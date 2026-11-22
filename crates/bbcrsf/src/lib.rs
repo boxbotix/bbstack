@@ -26,6 +26,7 @@ pub const CRSF_MIN_FRAME_LEN_FIELD: u8 = 2;
 pub const CRSF_MAX_FRAME_LEN_FIELD: u8 = 62;
 
 pub const CRSF_SYNC_BYTE: u8 = 0xC8;
+pub const CRSF_ADDR_BROADCAST: u8 = 0x00;
 pub const CRSF_ADDR_FLIGHT_CONTROLLER: u8 = 0xC8;
 pub const CRSF_ADDR_RADIO_TRANSMITTER: u8 = 0xEA;
 pub const CRSF_ADDR_CRSF_RECEIVER: u8 = 0xEC;
@@ -49,11 +50,13 @@ pub const fn crsf_crc8(bytes: &[u8]) -> u8 {
     CRSF_CRC8.checksum(bytes)
 }
 
-/// Returns `true` if `byte` is a valid CRSF sync / destination device address.
+/// Returns `true` if `byte` is a valid CRSF sync / destination device address
+/// (`0x00` general-call broadcast, `0xC8`, `0xEA`, `0xEC`, or `0xEE`).
 pub const fn is_valid_sync_addr(byte: u8) -> bool {
     matches!(
         byte,
-        CRSF_ADDR_FLIGHT_CONTROLLER
+        CRSF_ADDR_BROADCAST
+            | CRSF_ADDR_FLIGHT_CONTROLLER
             | CRSF_ADDR_RADIO_TRANSMITTER
             | CRSF_ADDR_CRSF_RECEIVER
             | CRSF_ADDR_CRSF_TRANSMITTER
@@ -96,8 +99,27 @@ mod tests {
         0xC8, 0x18, 0x16, 0xAC, 0x00, 0xDF, 0xC4, 0x59, 0x31, 0x71, 0xF0, 0x81, 0x0F, 0x7C, 0xE0,
         0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xDF,
     ];
+    const GOLDEN_RC_BROADCAST_FRAME: [u8; 26] = [
+        0x00, 0x18, 0x16, 0xAC, 0x00, 0xDF, 0xC4, 0x59, 0x31, 0x71, 0xF0, 0x81, 0x0F, 0x7C, 0xE0,
+        0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xDF,
+    ];
+    const GOLDEN_RC_EXTENDED_FRAME: [u8; 27] = [
+        0xC8, 0x19, 0x16, 0xAC, 0x00, 0xDF, 0xC4, 0x59, 0x31, 0x71, 0xF0, 0x81, 0x0F, 0x7C, 0xE0,
+        0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xA5, 0x3D,
+    ];
+    const SHORT_RC_FRAME: [u8; 25] = [
+        0xC8, 0x17, 0x16, 0xAC, 0x00, 0xDF, 0xC4, 0x59, 0x31, 0x71, 0xF0, 0x81, 0x0F, 0x7C, 0xE0,
+        0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x44,
+    ];
     const GOLDEN_LINK_STATS_FRAME: [u8; 14] = [
         0xC8, 0x0C, 0x14, 0x30, 0x34, 0x63, 0xFD, 0x01, 0x02, 0x03, 0x37, 0x62, 0x08, 0xBA,
+    ];
+    const GOLDEN_LINK_STATS_EXTENDED_FRAME: [u8; 16] = [
+        0xC8, 0x0E, 0x14, 0x30, 0x34, 0x63, 0xFD, 0x01, 0x02, 0x03, 0x37, 0x62, 0x08, 0x11, 0x22,
+        0x80,
+    ];
+    const SHORT_LINK_STATS_FRAME: [u8; 13] = [
+        0xC8, 0x0B, 0x14, 0x30, 0x34, 0x63, 0xFD, 0x01, 0x02, 0x03, 0x37, 0x62, 0x63,
     ];
     const GOLDEN_BATTERY_FRAME: [u8; 12] = [
         0xC8, 0x0A, 0x08, 0x00, 0xA8, 0x00, 0x7D, 0x00, 0x09, 0x92, 0x4E, 0x54,
@@ -120,21 +142,42 @@ mod tests {
         expected_channels[3] = CRSF_TICKS_MIN; // 172
         expected_channels[4] = CRSF_TICKS_MAX; // 1811
 
-        let mut parser = CrsfParser::new();
-        let mut decoded = None;
-        for (idx, &b) in GOLDEN_RC_FRAME.iter().enumerate() {
-            let out = parser.push_byte(b);
-            if idx < GOLDEN_RC_FRAME.len() - 1 {
-                assert_eq!(out, None);
-            } else {
-                decoded = out;
+        for frame in [
+            GOLDEN_RC_FRAME.as_slice(),
+            GOLDEN_RC_BROADCAST_FRAME.as_slice(),
+            GOLDEN_RC_EXTENDED_FRAME.as_slice(),
+        ] {
+            let mut parser = CrsfParser::new();
+            let mut decoded = None;
+            for (idx, &b) in frame.iter().enumerate() {
+                let out = parser.push_byte(b);
+                if idx < frame.len() - 1 {
+                    assert_eq!(out, None);
+                } else {
+                    decoded = out;
+                }
+            }
+            assert_eq!(decoded, Some(Ok(CrsfPacket::RcChannels(expected_channels))));
+            assert_eq!(parser.buffered_len(), 0);
+            assert_eq!(
+                decode_packet(frame),
+                Ok(CrsfPacket::RcChannels(expected_channels))
+            );
+        }
+
+        // Short RC payload (21 bytes, CRC-valid) must fail InvalidPayload via both entry points
+        assert_eq!(
+            decode_packet(&SHORT_RC_FRAME),
+            Err(CrsfError::InvalidPayload)
+        );
+        let mut short_parser = CrsfParser::new();
+        let mut short_stream_res = None;
+        for &b in &SHORT_RC_FRAME {
+            if let Some(res) = short_parser.push_byte(b) {
+                short_stream_res = Some(res);
             }
         }
-        assert_eq!(decoded, Some(Ok(CrsfPacket::RcChannels(expected_channels))));
-        assert_eq!(
-            decode_packet(&GOLDEN_RC_FRAME),
-            Ok(CrsfPacket::RcChannels(expected_channels))
-        );
+        assert_eq!(short_stream_res, Some(Err(CrsfError::InvalidPayload)));
 
         let mut encoded_buf = [0u8; CRSF_MAX_PACKET_LEN];
         let encoded = encode_rc_channels(&expected_channels, &mut encoded_buf).expect("encode rc");
@@ -175,10 +218,37 @@ mod tests {
             downlink_link_quality: 98,
             downlink_snr_db: 8,
         };
+        for ls_frame in [
+            GOLDEN_LINK_STATS_FRAME.as_slice(),
+            GOLDEN_LINK_STATS_EXTENDED_FRAME.as_slice(),
+        ] {
+            assert_eq!(
+                decode_packet(ls_frame),
+                Ok(CrsfPacket::LinkStatistics(expected_ls))
+            );
+            let mut ls_parser = CrsfParser::new();
+            let mut ls_stream = None;
+            for &b in ls_frame {
+                if let Some(res) = ls_parser.push_byte(b) {
+                    ls_stream = Some(res);
+                }
+            }
+            assert_eq!(ls_stream, Some(Ok(CrsfPacket::LinkStatistics(expected_ls))));
+            assert_eq!(ls_parser.buffered_len(), 0);
+        }
         assert_eq!(
-            decode_packet(&GOLDEN_LINK_STATS_FRAME),
-            Ok(CrsfPacket::LinkStatistics(expected_ls))
+            decode_packet(&SHORT_LINK_STATS_FRAME),
+            Err(CrsfError::InvalidPayload)
         );
+        let mut short_ls_parser = CrsfParser::new();
+        let mut short_ls_stream = None;
+        for &b in &SHORT_LINK_STATS_FRAME {
+            if let Some(res) = short_ls_parser.push_byte(b) {
+                short_ls_stream = Some(res);
+            }
+        }
+        assert_eq!(short_ls_stream, Some(Err(CrsfError::InvalidPayload)));
+
         let mut buf = [0u8; CRSF_MAX_PACKET_LEN];
         assert_eq!(
             encode_link_statistics(&expected_ls, &mut buf).unwrap(),
@@ -268,16 +338,30 @@ mod tests {
             }
         }
 
-        // Single-frame decode_packet must reject trailing bytes
-        let mut extended = [0u8; 27];
-        extended[..26].copy_from_slice(&GOLDEN_RC_FRAME);
-        extended[26] = 0xC8;
-        assert_eq!(decode_packet(&extended), Err(CrsfError::TrailingBytes));
+        // Single-frame decode_packet must reject bytes outside the declared frame length,
+        // both on standard frames and on frames carrying in-frame extension bytes.
+        let mut trailing_std = [0u8; 27];
+        trailing_std[..26].copy_from_slice(&GOLDEN_RC_FRAME);
+        trailing_std[26] = 0xC8;
+        assert_eq!(decode_packet(&trailing_std), Err(CrsfError::TrailingBytes));
+
+        let mut trailing_ext = [0u8; 28];
+        trailing_ext[..27].copy_from_slice(&GOLDEN_RC_EXTENDED_FRAME);
+        trailing_ext[27] = 0x55;
+        assert_eq!(decode_packet(&trailing_ext), Err(CrsfError::TrailingBytes));
+
+        // Non-allowlisted sync bytes remain rejected
+        let mut bad_sync = GOLDEN_RC_FRAME;
+        bad_sync[0] = 0x01;
+        assert_eq!(
+            decode_packet(&bad_sync),
+            Err(CrsfError::InvalidSyncByte(0x01))
+        );
 
         // Stream resynchronization across:
         //  (a) mid-frame startup non-sync garbage `[0x55, 0xAA, 0x13]`
-        //  (b) back-to-back false sync `[0xC8]` (`0xC8` as length = 200 -> InvalidFrameLength) + `GOLDEN_LINK_STATS_FRAME`
-        //  (c) false sync with plausible length `[0xC8, 0x18, 0x99]` immediately preceding `GOLDEN_RC_FRAME`
+        //  (b) back-to-back false sync `[0xC8]` (`0xC8` as length = 200 -> InvalidFrameLength) + `GOLDEN_LINK_STATS_EXTENDED_FRAME`
+        //  (c) false sync with plausible length `[0xC8, 0x18, 0x99]` immediately preceding `GOLDEN_RC_BROADCAST_FRAME`
         //  (d) long 64-byte false sync `[0xC8, 0x3E, ...]` wrapping `GOLDEN_BATTERY_FRAME` inside it!
         let mut stream = [0u8; 256];
         let mut n = 0usize;
@@ -287,13 +371,14 @@ mod tests {
 
         stream[n] = 0xC8;
         n += 1;
-        stream[n..n + GOLDEN_LINK_STATS_FRAME.len()].copy_from_slice(&GOLDEN_LINK_STATS_FRAME);
-        n += GOLDEN_LINK_STATS_FRAME.len();
+        stream[n..n + GOLDEN_LINK_STATS_EXTENDED_FRAME.len()]
+            .copy_from_slice(&GOLDEN_LINK_STATS_EXTENDED_FRAME);
+        n += GOLDEN_LINK_STATS_EXTENDED_FRAME.len();
 
         stream[n..n + 3].copy_from_slice(&[0xC8, 0x18, 0x99]);
         n += 3;
-        stream[n..n + GOLDEN_RC_FRAME.len()].copy_from_slice(&GOLDEN_RC_FRAME);
-        n += GOLDEN_RC_FRAME.len();
+        stream[n..n + GOLDEN_RC_BROADCAST_FRAME.len()].copy_from_slice(&GOLDEN_RC_BROADCAST_FRAME);
+        n += GOLDEN_RC_BROADCAST_FRAME.len();
 
         stream[n..n + 2].copy_from_slice(&[0xC8, 0x3E]);
         n += 2;
@@ -367,7 +452,11 @@ mod tests {
             }
 
             let mut wire = [0u8; CRSF_MAX_PACKET_LEN];
-            let encoded = encode_rc_channels(&ch, &mut wire).unwrap();
+            let len = encode_rc_channels(&ch, &mut wire).unwrap().len();
+            if round % 2 == 1 {
+                wire[0] = CRSF_ADDR_BROADCAST;
+            }
+            let encoded = &wire[..len];
             let mut recovered = None;
             for &b in encoded {
                 let mut next = parser.push_byte(b);
@@ -378,11 +467,11 @@ mod tests {
                     next = parser.poll();
                 }
             }
-            // Even if random noise contained a 0xC8 header extending into `encoded`, draining a
-            // trailing pad of non-sync bytes guarantees the sliding window unwinds and recovers `ch`.
+            // Even if random noise contained a valid sync header extending into `encoded`, draining a
+            // trailing pad of non-sync bytes (`0x01`) guarantees the sliding window unwinds and recovers `ch`.
             if recovered.is_none() {
                 for _ in 0..CRSF_MAX_PACKET_LEN {
-                    let mut next = parser.push_byte(0x00);
+                    let mut next = parser.push_byte(0x01);
                     while let Some(res) = next {
                         if let Ok(CrsfPacket::RcChannels(decoded_ch)) = res {
                             recovered = Some(decoded_ch);

@@ -57,7 +57,7 @@ pub enum CrsfPacket {
 pub enum CrsfError {
     /// Slice contained fewer bytes than a minimal or declared CRSF frame.
     IncompleteFrame,
-    /// First byte is not a recognized CRSF sync / device address (`0xC8`, `0xEA`, `0xEC`, `0xEE`).
+    /// First byte is not a recognized CRSF sync / destination address (`0x00`, `0xC8`, `0xEA`, `0xEC`, `0xEE`).
     InvalidSyncByte(u8),
     /// `frame_length` byte fell outside `2..=62`.
     InvalidFrameLength(u8),
@@ -121,16 +121,21 @@ pub fn decode_packet(raw: &[u8]) -> Result<CrsfPacket, CrsfError> {
     decode_verified_body(raw[2], &raw[3..total_len - 1])
 }
 
+fn payload_prefix<const N: usize>(payload: &[u8]) -> Result<&[u8; N], CrsfError> {
+    payload
+        .get(..N)
+        .and_then(|prefix| prefix.try_into().ok())
+        .ok_or(CrsfError::InvalidPayload)
+}
+
 fn decode_verified_body(packet_type: u8, payload: &[u8]) -> Result<CrsfPacket, CrsfError> {
     match packet_type {
         PACKET_TYPE_RC_CHANNELS_PACKED => {
-            let arr: &[u8; RC_CHANNELS_PAYLOAD_LEN] =
-                payload.try_into().map_err(|_| CrsfError::InvalidPayload)?;
+            let arr = payload_prefix::<RC_CHANNELS_PAYLOAD_LEN>(payload)?;
             Ok(CrsfPacket::RcChannels(unpack_rc_channels(arr)))
         }
         PACKET_TYPE_LINK_STATISTICS => {
-            let arr: &[u8; LINK_STATISTICS_PAYLOAD_LEN] =
-                payload.try_into().map_err(|_| CrsfError::InvalidPayload)?;
+            let arr = payload_prefix::<LINK_STATISTICS_PAYLOAD_LEN>(payload)?;
             Ok(CrsfPacket::LinkStatistics(LinkStatistics {
                 uplink_rssi_ant1: arr[0],
                 uplink_rssi_ant2: arr[1],
@@ -145,8 +150,7 @@ fn decode_verified_body(packet_type: u8, payload: &[u8]) -> Result<CrsfPacket, C
             }))
         }
         PACKET_TYPE_BATTERY_SENSOR => {
-            let arr: &[u8; BATTERY_SENSOR_PAYLOAD_LEN] =
-                payload.try_into().map_err(|_| CrsfError::InvalidPayload)?;
+            let arr = payload_prefix::<BATTERY_SENSOR_PAYLOAD_LEN>(payload)?;
             let voltage_dv = u16::from_be_bytes([arr[0], arr[1]]);
             let current_da = u16::from_be_bytes([arr[2], arr[3]]);
             let capacity_mah =
@@ -163,8 +167,7 @@ fn decode_verified_body(packet_type: u8, payload: &[u8]) -> Result<CrsfPacket, C
             }))
         }
         PACKET_TYPE_GPS => {
-            let arr: &[u8; GPS_PAYLOAD_LEN] =
-                payload.try_into().map_err(|_| CrsfError::InvalidPayload)?;
+            let arr = payload_prefix::<GPS_PAYLOAD_LEN>(payload)?;
             let latitude_deg_e7 = i32::from_be_bytes([arr[0], arr[1], arr[2], arr[3]]);
             let longitude_deg_e7 = i32::from_be_bytes([arr[4], arr[5], arr[6], arr[7]]);
             let groundspeed_d_kmh = u16::from_be_bytes([arr[8], arr[9]]);
@@ -184,14 +187,14 @@ fn decode_verified_body(packet_type: u8, payload: &[u8]) -> Result<CrsfPacket, C
             }))
         }
         PACKET_TYPE_FLIGHT_MODE => {
-            if payload.is_empty()
-                || payload.len() > MAX_FLIGHT_MODE_STR_LEN + 1
-                || payload.last() != Some(&0x00)
-            {
+            let Some(nul_pos) = payload.iter().position(|&b| b == 0x00) else {
                 return Err(CrsfError::InvalidPayload);
-            }
-            let text_bytes = &payload[..payload.len() - 1];
-            if text_bytes.contains(&0x00) || !text_bytes.is_ascii() {
+            };
+            let text_bytes = &payload[..nul_pos];
+            if text_bytes.is_empty()
+                || text_bytes.len() > MAX_FLIGHT_MODE_STR_LEN
+                || !text_bytes.is_ascii()
+            {
                 return Err(CrsfError::InvalidPayload);
             }
             let text = core::str::from_utf8(text_bytes).map_err(|_| CrsfError::InvalidPayload)?;

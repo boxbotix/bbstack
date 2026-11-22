@@ -322,11 +322,16 @@ impl CommandMux {
         }
         self.teleop_deadman_active = deadman_active;
 
+        if matches!(mode, CompanionMode::Disarmed) {
+            self.armed = false;
+            self.seen_clean_disarm = false;
+        }
+
         MuxOutput {
             authority,
             mode,
             crsf: crsf_out,
-            armed: self.armed && !matches!(mode, CompanionMode::Disarmed),
+            armed: self.armed,
             teleop_deadman_active: deadman_active,
         }
     }
@@ -564,6 +569,84 @@ mod tests {
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
     #[test]
+    fn companion_disarm_clears_latches_across_heartbeat_expiry_until_idle_switch_cycle() {
+        let mut mux = CommandMux::new();
+
+        // 1. Clean RC arm at idle throttle with override OFF
+        mux.update_crsf(rc_frame(0, 99, false, false, 0.0));
+        assert!(!mux.step(0).armed);
+        mux.update_crsf(rc_frame(1_000, 99, true, false, 0.0));
+        assert!(mux.step(1_000).armed);
+        assert!(mux.is_armed());
+
+        // 2. Effective companion Disarmed at 2_000 us clears both armed and seen_clean_disarm latches
+        mux.update_companion_command(
+            2_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 2_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        let disarmed_out = mux.step(2_000);
+        assert_eq!(
+            disarmed_out.authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(disarmed_out.mode, CompanionMode::Disarmed);
+        assert!(!disarmed_out.armed);
+        assert!(!mux.is_armed());
+        assert!(!mux.seen_clean_disarm());
+
+        // 3. Pilot holds RC arm switch HIGH across continuous healthy RC frames through 202_000 us
+        for &t_us in &[50_000u64, 100_000, 150_000, 200_000, 202_000] {
+            mux.update_crsf(rc_frame(t_us, 99, true, false, 0.0));
+            let out = mux.step(t_us);
+            assert_eq!(out.authority, ControlAuthority::CompanionAutonomous);
+            assert!(!out.armed, "must remain disarmed at {t_us} us");
+        }
+
+        // 4. At 202_001 us, companion heartbeat expires into McuFailsafe / HoldPosition:
+        // output MUST stay disarmed rather than silently re-arming from the held RC switch!
+        mux.update_crsf(rc_frame(202_001, 99, true, false, 0.0));
+        let failsafe_out = mux.step(202_001);
+        assert_eq!(failsafe_out.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(failsafe_out.mode, CompanionMode::HoldPosition);
+        assert!(!failsafe_out.armed);
+
+        // Even flipping override ON while still holding arm switch HIGH stays disarmed
+        mux.update_crsf(rc_frame(210_000, 99, true, true, 0.0));
+        let ovr_still_disarmed = mux.step(210_000);
+        assert_eq!(
+            ovr_still_disarmed.authority,
+            ControlAuthority::DirectCrsfOverride
+        );
+        assert!(!ovr_still_disarmed.armed);
+
+        // 5. Fresh idle switch cycle (arm=false, thr<=0.05 -> arm=true, thr<=0.05) re-arms cleanly
+        mux.update_crsf(rc_frame(220_000, 99, false, true, 0.0));
+        assert!(!mux.step(220_000).armed);
+        mux.update_crsf(rc_frame(230_000, 99, true, true, 0.0));
+        let rearmed = mux.step(230_000);
+        assert!(rearmed.armed);
+
+        // 6. While P1 DirectCrsfOverride is active, an un-selected companion Disarmed command
+        // must NOT clear the pilot's hardware manual override arm state.
+        mux.update_companion_command(
+            235_000,
+            CompanionCommand {
+                seq: 2,
+                timestamp_us: 235_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        let p1_protected = mux.step(235_000);
+        assert_eq!(p1_protected.authority, ControlAuthority::DirectCrsfOverride);
+        assert!(p1_protected.armed);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
     fn deterministic_history_matches_independent_reference_oracle_and_transition_counts() {
         let mut state: u64 = 0xD1B5_4A32_D192_ED03;
         let mut next_u64 = || {
@@ -757,11 +840,16 @@ mod tests {
             }
             ref_deadman = exp_deadman;
 
+            if matches!(exp_mode, CompanionMode::Disarmed) {
+                ref_armed = false;
+                ref_seen_clean_disarm = false;
+            }
+
             let expected = MuxOutput {
                 authority: exp_auth,
                 mode: exp_mode,
                 crsf: exp_crsf,
-                armed: ref_armed && !matches!(exp_mode, CompanionMode::Disarmed),
+                armed: ref_armed,
                 teleop_deadman_active: exp_deadman,
             };
 
