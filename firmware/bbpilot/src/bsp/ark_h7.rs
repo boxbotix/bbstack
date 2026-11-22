@@ -5,14 +5,18 @@
 //! Pin map provenance: ARK Electronics `ARK FPV` hardware documentation and
 //! BSD-3-Clause `PX4/PX4-Autopilot` (`boards/ark/fpv/`), documented in `docs/BOOTSTRAP.md`.
 
-use bbcore::actuator::{ACTUATOR_CHANNELS, ActuatorConfig, DEFAULT_PWM_HZ};
+use bbcore::actuator::{
+    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, DEFAULT_PWM_HZ,
+    PreloadArmSequencer,
+};
 use embassy_stm32::Peri;
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::peripherals;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::timer::low_level::CountingMode;
-use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm, SimplePwmChannel};
+use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
+use embassy_stm32::timer::simple_pwm::PwmPin;
+use embassy_stm32::timer::{Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel};
 
 pub const BOARD_NAME: &str = "ARK Electronics FPV H7 (STM32H743IIK6)";
 
@@ -69,37 +73,144 @@ impl StatusLeds {
     }
 }
 
-/// Hardware arming interlock on `PE6` (`nARMED`).
+/// Private hardware arming interlock on `PE6` (`nARMED`).
 ///
-/// - **Disarmed (SAFE):** `PE6` is configured as a floating high-Z input (`Pull::None`) so the
-///   board's external pull-up holds `nARMED` HIGH without push-pull rail contention.
-/// - **Armed:** `PE6` preloads output-low (`ODR = 0`) before switching to push-pull output,
-///   driving `nARMED` LOW cleanly.
-pub struct ArmInterlock {
+/// Kept private inside [`Board`] so external callers cannot bypass [`PreloadArmSequencer`] and
+/// assert `PE6` LOW before all three PWM timers (`TIM5`, `TIM8`, `TIM4`) have latched their
+/// newly staged compare values on a post-staging Update Event (`UEV`).
+struct ArmInterlock {
     pin: Flex<'static>,
-    armed: bool,
+    pin_driven_low: bool,
 }
 
 impl ArmInterlock {
     fn new_disarmed(pe6: Peri<'static, peripherals::PE6>) -> Self {
         let mut pin = Flex::new(pe6);
         pin.set_as_input(Pull::None);
-        Self { pin, armed: false }
+        Self {
+            pin,
+            pin_driven_low: false,
+        }
     }
 
     #[must_use]
-    pub const fn is_armed(&self) -> bool {
-        self.armed
+    const fn is_driven_low(&self) -> bool {
+        self.pin_driven_low
     }
 
-    pub fn set_armed(&mut self, armed: bool) {
-        if armed {
-            self.pin.set_low();
-            self.pin.set_as_output(Speed::Low);
-        } else {
+    fn set_drive_low(&mut self, drive_low: bool) {
+        if drive_low {
+            if !self.pin_driven_low {
+                self.pin.set_low();
+                self.pin.set_as_output(Speed::Low);
+                self.pin_driven_low = true;
+            }
+        } else if self.pin_driven_low {
             self.pin.set_as_input(Pull::None);
+            self.pin_driven_low = false;
         }
-        self.armed = armed;
+    }
+}
+
+/// Low-level hardware PWM timer bank owning its `Timer<T>` and `PwmPin` guards directly so boot
+/// initialization latches disarmed `CCRx` into active shadow registers BEFORE enabling `CCER` or
+/// starting `CEN`, and runtime arming polls `SR.UIF` (`clear_update_interrupt`) per bank.
+struct PwmBank<T: GeneralInstance4Channel> {
+    timer: Timer<'static, T>,
+    max_duty: u32,
+    _ch1: Option<PwmPin<'static, T, Ch1>>,
+    _ch2: Option<PwmPin<'static, T, Ch2>>,
+    _ch3: Option<PwmPin<'static, T, Ch3>>,
+    _ch4: Option<PwmPin<'static, T, Ch4>>,
+}
+
+impl<T: GeneralInstance4Channel> PwmBank<T> {
+    #[allow(clippy::too_many_arguments)]
+    fn new_disarmed(
+        tim: Peri<'static, T>,
+        ch1: Option<PwmPin<'static, T, Ch1>>,
+        ch2: Option<PwmPin<'static, T, Ch2>>,
+        ch3: Option<PwmPin<'static, T, Ch3>>,
+        ch4: Option<PwmPin<'static, T, Ch4>>,
+        freq: Hertz,
+        config: &ActuatorConfig,
+        channel_profiles: [Option<usize>; 4],
+    ) -> Self {
+        let timer = Timer::new(tim);
+        // 1. Keep counter stopped (`CEN = 0`) and channels disabled (`CCxE = 0`) while configuring ARR/PSC.
+        timer.stop();
+        timer.set_counting_mode(CountingMode::EdgeAlignedUp);
+        timer.set_frequency(freq, RoundTo::Slower);
+        timer.set_autoreload_preload(true);
+
+        let max_compare: u32 = timer.get_max_compare_value().into();
+        let max_duty = max_compare.saturating_add(1);
+
+        let raw_channels = [Channel::Ch1, Channel::Ch2, Channel::Ch3, Channel::Ch4];
+        for (idx, &ch) in raw_channels.iter().enumerate() {
+            timer.set_output_compare_mode(ch, OutputCompareMode::PwmMode1);
+            timer.set_output_compare_preload(ch, true);
+            let duty = match channel_profiles[idx] {
+                Some(out_idx) => bbcore::actuator::channel_duty(
+                    config.profiles[out_idx],
+                    false,
+                    0.0,
+                    config.period_us,
+                    max_duty,
+                ),
+                None => 0,
+            };
+            Self::write_ccr(&timer, ch, duty.min(max_duty));
+        }
+
+        // 2. Latch PSC, ARR, and all disarmed CCRx preload values into active shadow registers
+        //    BEFORE enabling any channel output (`CCxE`) or starting `CEN`, so the very first
+        //    counter tick emits the exact disarmed pulse width with zero stale-compare window.
+        timer.reset();
+        timer.generate_update_event();
+        let _ = timer.clear_update_interrupt();
+
+        if ch1.is_some() {
+            timer.enable_channel(Channel::Ch1, true);
+        }
+        if ch2.is_some() {
+            timer.enable_channel(Channel::Ch2, true);
+        }
+        if ch3.is_some() {
+            timer.enable_channel(Channel::Ch3, true);
+        }
+        if ch4.is_some() {
+            timer.enable_channel(Channel::Ch4, true);
+        }
+        timer.enable_outputs(); // Sets BDTR.MOE on advanced timer TIM8.
+        timer.start();
+
+        Self {
+            timer,
+            max_duty,
+            _ch1: ch1,
+            _ch2: ch2,
+            _ch3: ch3,
+            _ch4: ch4,
+        }
+    }
+
+    #[inline]
+    fn write_ccr(timer: &Timer<'static, T>, ch: Channel, duty: u32) {
+        let clamped: T::Word = duty
+            .try_into()
+            .unwrap_or_else(|_| timer.get_max_compare_value());
+        timer.set_compare_value(ch, clamped);
+    }
+
+    #[inline]
+    fn stage_channel(&self, ch: Channel, duty: u32) {
+        Self::write_ccr(&self.timer, ch, duty.min(self.max_duty));
+    }
+
+    #[inline]
+    fn clear_uif(&self) -> bool {
+        self.timer.clear_update_interrupt()
     }
 }
 
@@ -120,15 +231,9 @@ impl ArmInterlock {
 pub struct ActuatorOutputs {
     config: ActuatorConfig,
     max_duties: [u32; ACTUATOR_CHANNELS],
-    out1_pi0: SimplePwmChannel<'static, peripherals::TIM5>,
-    out2_ph12: SimplePwmChannel<'static, peripherals::TIM5>,
-    out3_ph11: SimplePwmChannel<'static, peripherals::TIM5>,
-    out4_ph10: SimplePwmChannel<'static, peripherals::TIM5>,
-    out5_pi5: SimplePwmChannel<'static, peripherals::TIM8>,
-    out6_pi6: SimplePwmChannel<'static, peripherals::TIM8>,
-    out7_pi7: SimplePwmChannel<'static, peripherals::TIM8>,
-    out8_pi2: SimplePwmChannel<'static, peripherals::TIM8>,
-    out9_pd12: SimplePwmChannel<'static, peripherals::TIM4>,
+    tim5: PwmBank<peripherals::TIM5>,
+    tim8: PwmBank<peripherals::TIM8>,
+    tim4: PwmBank<peripherals::TIM4>,
 }
 
 impl ActuatorOutputs {
@@ -150,96 +255,60 @@ impl ActuatorOutputs {
     ) -> Self {
         let freq = Hertz(DEFAULT_PWM_HZ);
 
-        // TIM5 channels map inversely to ARK FPV outputs 1..=4: CH4=Ch1, CH3=Ch2, CH2=Ch3, CH1=Ch4.
-        let pwm_tim5 = SimplePwm::new(
+        // TIM5 channels map inversely to ARK FPV outputs 1..=4: CH1=Out4(idx 3), CH2=Out3(idx 2), CH3=Out2(idx 1), CH4=Out1(idx 0).
+        let bank_tim5 = PwmBank::new_disarmed(
             tim5,
             Some(PwmPin::new(ph10, OutputType::PushPull)),
             Some(PwmPin::new(ph11, OutputType::PushPull)),
             Some(PwmPin::new(ph12, OutputType::PushPull)),
             Some(PwmPin::new(pi0, OutputType::PushPull)),
             freq,
-            CountingMode::EdgeAlignedUp,
+            &config,
+            [Some(3), Some(2), Some(1), Some(0)],
         );
-        let tim5_chs = pwm_tim5.split();
-        let mut out1_pi0 = tim5_chs.ch4;
-        let mut out2_ph12 = tim5_chs.ch3;
-        let mut out3_ph11 = tim5_chs.ch2;
-        let mut out4_ph10 = tim5_chs.ch1;
 
-        // TIM8 channels map 1:1 to ARK FPV outputs 5..=8: CH1=Ch5, CH2=Ch6, CH3=Ch7, CH4=Ch8.
-        let pwm_tim8 = SimplePwm::new(
+        // TIM8 channels map 1:1 to ARK FPV outputs 5..=8: CH1=Out5(idx 4)..CH4=Out8(idx 7).
+        let bank_tim8 = PwmBank::new_disarmed(
             tim8,
             Some(PwmPin::new(pi5, OutputType::PushPull)),
             Some(PwmPin::new(pi6, OutputType::PushPull)),
             Some(PwmPin::new(pi7, OutputType::PushPull)),
             Some(PwmPin::new(pi2, OutputType::PushPull)),
             freq,
-            CountingMode::EdgeAlignedUp,
+            &config,
+            [Some(4), Some(5), Some(6), Some(7)],
         );
-        let tim8_chs = pwm_tim8.split();
-        let mut out5_pi5 = tim8_chs.ch1;
-        let mut out6_pi6 = tim8_chs.ch2;
-        let mut out7_pi7 = tim8_chs.ch3;
-        let mut out8_pi2 = tim8_chs.ch4;
 
-        // TIM4_CH1 maps to ARK FPV output 9 on PD12.
-        let pwm_tim4 = SimplePwm::new(
+        // TIM4_CH1 maps to ARK FPV output 9 (idx 8) on PD12.
+        let bank_tim4 = PwmBank::new_disarmed(
             tim4,
             Some(PwmPin::new(pd12, OutputType::PushPull)),
             None,
             None,
             None,
             freq,
-            CountingMode::EdgeAlignedUp,
+            &config,
+            [Some(8), None, None, None],
         );
-        let mut out9_pd12 = pwm_tim4.split().ch1;
 
         let max_duties = [
-            out1_pi0.max_duty_cycle(),
-            out2_ph12.max_duty_cycle(),
-            out3_ph11.max_duty_cycle(),
-            out4_ph10.max_duty_cycle(),
-            out5_pi5.max_duty_cycle(),
-            out6_pi6.max_duty_cycle(),
-            out7_pi7.max_duty_cycle(),
-            out8_pi2.max_duty_cycle(),
-            out9_pd12.max_duty_cycle(),
+            bank_tim5.max_duty,
+            bank_tim5.max_duty,
+            bank_tim5.max_duty,
+            bank_tim5.max_duty,
+            bank_tim8.max_duty,
+            bank_tim8.max_duty,
+            bank_tim8.max_duty,
+            bank_tim8.max_duty,
+            bank_tim4.max_duty,
         ];
-
-        // Load disarmed compare ticks into CCR registers BEFORE enabling any channel output stage.
-        let disarmed = config.disarmed_duties(&max_duties);
-        out1_pi0.set_duty_cycle(disarmed[0]);
-        out2_ph12.set_duty_cycle(disarmed[1]);
-        out3_ph11.set_duty_cycle(disarmed[2]);
-        out4_ph10.set_duty_cycle(disarmed[3]);
-        out5_pi5.set_duty_cycle(disarmed[4]);
-        out6_pi6.set_duty_cycle(disarmed[5]);
-        out7_pi7.set_duty_cycle(disarmed[6]);
-        out8_pi2.set_duty_cycle(disarmed[7]);
-        out9_pd12.set_duty_cycle(disarmed[8]);
-
-        out1_pi0.enable();
-        out2_ph12.enable();
-        out3_ph11.enable();
-        out4_ph10.enable();
-        out5_pi5.enable();
-        out6_pi6.enable();
-        out7_pi7.enable();
-        out8_pi2.enable();
-        out9_pd12.enable();
 
         Self {
             config,
             max_duties,
-            out1_pi0,
-            out2_ph12,
-            out3_ph11,
-            out4_ph10,
-            out5_pi5,
-            out6_pi6,
-            out7_pi7,
-            out8_pi2,
-            out9_pd12,
+            tim5: bank_tim5,
+            tim8: bank_tim8,
+            tim4: bank_tim4,
         }
     }
 
@@ -248,52 +317,105 @@ impl ActuatorOutputs {
         &self.max_duties
     }
 
-    fn write_duties(&mut self, duties: &[u32; ACTUATOR_CHANNELS]) {
-        self.out1_pi0.set_duty_cycle(duties[0]);
-        self.out2_ph12.set_duty_cycle(duties[1]);
-        self.out3_ph11.set_duty_cycle(duties[2]);
-        self.out4_ph10.set_duty_cycle(duties[3]);
-        self.out5_pi5.set_duty_cycle(duties[4]);
-        self.out6_pi6.set_duty_cycle(duties[5]);
-        self.out7_pi7.set_duty_cycle(duties[6]);
-        self.out8_pi2.set_duty_cycle(duties[7]);
-        self.out9_pd12.set_duty_cycle(duties[8]);
+    fn stage_duties(&mut self, duties: &[u32; ACTUATOR_CHANNELS]) {
+        // TIM5: Out1=CH4(PI0), Out2=CH3(PH12), Out3=CH2(PH11), Out4=CH1(PH10)
+        self.tim5.stage_channel(Channel::Ch4, duties[0]);
+        self.tim5.stage_channel(Channel::Ch3, duties[1]);
+        self.tim5.stage_channel(Channel::Ch2, duties[2]);
+        self.tim5.stage_channel(Channel::Ch1, duties[3]);
+
+        // TIM8: Out5=CH1(PI5), Out6=CH2(PI6), Out7=CH3(PI7), Out8=CH4(PI2)
+        self.tim8.stage_channel(Channel::Ch1, duties[4]);
+        self.tim8.stage_channel(Channel::Ch2, duties[5]);
+        self.tim8.stage_channel(Channel::Ch3, duties[6]);
+        self.tim8.stage_channel(Channel::Ch4, duties[7]);
+
+        // TIM4: Out9=CH1(PD12)
+        self.tim4.stage_channel(Channel::Ch1, duties[8]);
+    }
+
+    fn clear_all_uif(&self) {
+        let _ = self.tim5.clear_uif();
+        let _ = self.tim8.clear_uif();
+        let _ = self.tim4.clear_uif();
+    }
+
+    fn take_bank_uifs(&self) -> [bool; ACTUATOR_TIMER_BANKS] {
+        [
+            self.tim5.clear_uif(),
+            self.tim8.clear_uif(),
+            self.tim4.clear_uif(),
+        ]
     }
 }
 
-/// Typed `ARK FPV` board handle owning the status LEDs, `PE6` `nARMED` interlock, and 9 PWM channels.
+/// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
+/// [`PreloadArmSequencer`], and the 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks.
 pub struct Board {
     pub leds: StatusLeds,
-    pub arm: ArmInterlock,
-    pub actuators: ActuatorOutputs,
+    arm: ArmInterlock,
+    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS>,
+    actuators: ActuatorOutputs,
 }
 
 impl Board {
-    /// Applies normalized actuator setpoints with glitch-free `nARMED` sequencing:
-    /// - When disarming (`!armed`), `PE6` (`nARMED`) releases to high-Z BEFORE compare registers drop.
-    /// - When arming (`armed`), compare registers update via `bbcore::actuator` BEFORE `PE6` drives LOW.
+    #[must_use]
+    pub const fn actuators(&self) -> &ActuatorOutputs {
+        &self.actuators
+    }
+
+    #[must_use]
+    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS> {
+        self.sequencer.state()
+    }
+
+    /// Returns `true` ONLY when armed AND `PE6` (`nARMED`) has been asserted LOW after all three
+    /// PWM timer banks (`TIM5`, `TIM8`, `TIM4`) confirmed a post-staging `UEV` rollover.
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.arm.is_driven_low()
+    }
+
+    /// Stages normalized actuator setpoints without ever exposing a stale pre-disarm active compare
+    /// value when `PE6` (`nARMED`) goes LOW:
+    /// - When disarming (`!armed`), `PE6` (`nARMED`) releases high-Z immediately BEFORE staging disarmed duties.
+    /// - When transitioning into armed (`Disarmed -> Armed`, or updating setpoints while awaiting latch),
+    ///   `PE6` remains high-Z, `CCRx` preload registers are written, stale `SR.UIF` flags are cleared
+    ///   across `TIM5`/`TIM8`/`TIM4`, and `PE6` asserts LOW only once [`Self::poll_arm_latch`] observes
+    ///   a post-staging `UEV` on all three timers.
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
         let duties = self
             .actuators
             .config
             .map_duties(armed, cmds_norm, &self.actuators.max_duties);
-        if !armed {
-            self.arm.set_armed(false);
-            self.actuators.write_duties(&duties);
-        } else {
-            self.actuators.write_duties(&duties);
-            self.arm.set_armed(true);
+        let directive = self.sequencer.stage_command(armed);
+        if !directive.drive_narmed_low {
+            self.arm.set_drive_low(false);
         }
+        self.actuators.stage_duties(&duties);
+        if directive.clear_timer_uif_after_stage {
+            self.actuators.clear_all_uif();
+        }
+        self.arm.set_drive_low(directive.drive_narmed_low);
     }
 
-    /// Forces `PE6` (`nARMED`) high-Z and locks all 9 PWM channels to disarmed pulse widths.
+    /// Polls `SR.UIF` on `TIM5`, `TIM8`, and `TIM4` and drives `PE6` (`nARMED`) LOW once all three
+    /// timer banks have latched their staged armed compare values into active shadow registers.
+    pub fn poll_arm_latch(&mut self) -> bool {
+        let uifs = self.actuators.take_bank_uifs();
+        let drive_low = self.sequencer.poll_timer_updates(uifs);
+        self.arm.set_drive_low(drive_low);
+        drive_low
+    }
+
+    /// Forces `PE6` (`nARMED`) high-Z and stages disarmed pulse widths across all 9 PWM channels.
     pub fn enforce_disarmed(&mut self) {
         self.apply_actuators(false, &[0.0; ACTUATOR_CHANNELS]);
     }
 
-    /// Toggles the disarmed heartbeat indicator (`nLED_BLUE`) while asserting `!is_armed()`.
+    /// Toggles the disarmed heartbeat indicator (`nLED_BLUE`) while enforcing disarmed interlock state.
     pub fn heartbeat_disarmed(&mut self) {
-        if self.arm.is_armed() {
+        if self.is_armed() || !matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
             self.enforce_disarmed();
         }
         self.leds.toggle_blue();
@@ -301,8 +423,8 @@ impl Board {
 }
 
 /// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO),
-/// locks `PE6` (`nARMED`) in high-Z disarmed mode, turns status LEDs off, and preloads disarmed
-/// pulse widths across outputs 1–9 before enabling timer channels.
+/// locks `PE6` (`nARMED`) in high-Z disarmed mode, turns status LEDs off, and latches disarmed
+/// pulse widths into active shadow registers across outputs 1–9 before enabling timer channels.
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
@@ -311,7 +433,8 @@ pub fn init() -> Board {
     let arm = ArmInterlock::new_disarmed(p.PE6);
     let leds = StatusLeds::new_off(p.PE3, p.PE4, p.PE5);
 
-    // 2. Preload disarmed compare duties across TIM5 (Ch 1-4), TIM8 (Ch 5-8), and TIM4 (Ch 9).
+    // 2. Latch disarmed compare duties into active shadow registers across TIM5, TIM8, and TIM4
+    //    before enabling channel outputs or starting counters.
     let actuators = ActuatorOutputs::new_disarmed(
         ActuatorConfig::ark_fpv_default(),
         p.TIM5,
@@ -339,6 +462,7 @@ pub fn init() -> Board {
     Board {
         leds,
         arm,
+        sequencer: PreloadArmSequencer::new_disarmed(),
         actuators,
     }
 }

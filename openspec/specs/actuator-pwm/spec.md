@@ -4,11 +4,11 @@
 Defines the pure `#![no_std]` normalized-command to microsecond pulse-width and hardware timer compare-tick mapping contract (`bbcore::actuator`), including unipolar motor and bipolar servo profiles, `NaN`/`±Inf` rejection, clamping, and hard disarmed-safe interlock behavior.
 ## Requirements
 ### Requirement: Pure `#![no_std]` actuator pulse-width and timer duty mapping
-The `bbcore::actuator` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocation, mapping normalized commands into microsecond pulse widths and hardware timer compare ticks (`u32`) for unipolar motor channels (`[0.0, 1.0] -> [min_us, max_us]`, default `1_000..=2_000 us`, disarmed `900 us`) and bipolar surface/servo channels (`[-1.0, 1.0] -> [min_us, max_us]` around `center_us`, default `1_000..=2_000 us` centered at `1_500 us`, disarmed `1_500 us`), plus an explicit zero-pulse profile (`0 us`).
+The `bbcore::actuator` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocation, mapping normalized commands into microsecond pulse widths (using exact `f64` scaling of the `f32` value with half-away-from-zero rounding so inputs just below a `0.5 us` boundary never double-round upward) and hardware timer compare ticks (`u32`) for unipolar motor channels (`[0.0, 1.0] -> [min_us, max_us]`, default `1_000..=2_000 us`, disarmed `900 us`) and bipolar surface/servo channels (`[-1.0, 1.0] -> [min_us, max_us]` around `center_us`, default `1_000..=2_000 us` centered at `1_500 us`, disarmed `1_500 us`), plus an explicit zero-pulse profile (`0 us`).
 
-#### Scenario: Armed unipolar motor command maps linearly with clamping
-- **WHEN** an armed `UnipolarMotor` channel (`disarmed_us = 900`, `min_us = 1_000`, `max_us = 2_000`) receives `0.0`, `0.5`, `1.0`, `-0.25`, and `1.5` at a `400 Hz` (`2_500 us`) PWM period
-- **THEN** `bbcore::actuator` emits `1_000 us`, `1_500 us`, `2_000 us`, clamped `1_000 us`, and clamped `2_000 us`, and converts each pulse width to compare ticks saturated to `[0, max_duty]`
+#### Scenario: Armed unipolar motor command maps linearly with clamping and exact half-microsecond rounding
+- **WHEN** an armed `UnipolarMotor` channel (`disarmed_us = 900`, `min_us = 1_000`, `max_us = 2_000`) receives `0.0`, `f32::from_bits(0x3b23d70a)`, `f32::from_bits(0x3b23d70b)`, `0.5`, `1.0`, `-0.25`, and `1.5` at a `400 Hz` (`2_500 us`) PWM period
+- **THEN** `bbcore::actuator` emits `1_000 us`, `1_002 us`, `1_003 us`, `1_500 us`, `2_000 us`, clamped `1_000 us`, and clamped `2_000 us`, and converts each pulse width to compare ticks saturated to `[0, max_duty]`
 
 #### Scenario: Armed bipolar servo command maps symmetrically around neutral with clamping
 - **WHEN** an armed `BipolarServo` channel (`disarmed_us = 1_500`, `min_us = 1_000`, `center_us = 1_500`, `max_us = 2_000`) receives `-1.0`, `0.0`, `1.0`, `-2.0`, and `2.0`

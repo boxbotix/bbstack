@@ -7,8 +7,9 @@ pub mod ekf;
 pub mod mux;
 
 pub use actuator::{
-    ACTUATOR_CHANNELS, ActuatorConfig, ChannelProfile, DEFAULT_PERIOD_US, DEFAULT_PWM_HZ,
-    channel_duty, pulse_us_to_duty, pulse_width_us,
+    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, ChannelProfile,
+    DEFAULT_PERIOD_US, DEFAULT_PWM_HZ, PreloadArmSequencer, StageDirective, channel_duty,
+    pulse_us_to_duty, pulse_width_us,
 };
 
 pub use mux::{
