@@ -1,6 +1,6 @@
 ## 1. Governance & Owner Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Premise: `.agents/protocol.md:19` places `Taskfile.yml` gate changes and target BSP retirement on the `design` track requiring owner `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` in `proposal.md` and removal of this hold in the same edit before archiving and merging PR #14. Acceptance: `ateam state spec-check` passes with no active hold.
+- [x] 1.1 Proposal approved by owner (`sha256:8431b72ce3dd`) — Premise: `.agents/protocol.md:19` places `Taskfile.yml` gate changes and target BSP retirement on the `design` track requiring owner `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` in `proposal.md` and removal of this hold in the same edit before archiving and merging PR #14. Acceptance: `ateam state spec-check` passes with no active hold.
 
 ## 2. `bbpilot` STM32H7 BSP Feature Gate & Verification Targets
 

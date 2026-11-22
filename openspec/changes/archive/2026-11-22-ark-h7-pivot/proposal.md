@@ -3,7 +3,7 @@
 Track: `design` (modifies `Taskfile.yml` firmware verification gate and `firmware/bbpilot` default BSP target)
 Addresses: #3 (Phase 1 Epic — Bench Link & ARK FPV H7 Bring-Up)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: Coby (2026-11-22) sha256:8431b72ce3dd
 
 ## Why
 
