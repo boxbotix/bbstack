@@ -3,7 +3,7 @@
 Track: `design` (new `fault-soak` capability, `McuTelemetry` wire-schema diagnostics, and `bbcore`/`bbsim`/`bbnav` safety seams)
 Addresses: #9 (Parent epic: #3, Roadmap milestone `M1.4` — laptop-verifiable fault-injection & soak slice)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by: Coby (2026-11-22) sha256:2f78079c8795
+Approved-by:
 
 ## Why
 
@@ -13,13 +13,13 @@ Approved-by: Coby (2026-11-22) sha256:2f78079c8795
 
 - Extend `McuTelemetry` in `crates/bbwire/src/lib.rs:60-69` with `max_loop_dt_us: u16`, `failsafe_count: u32`, and `crc_error_count: u32` health/watchdog diagnostics.
 - Harden `bbcore::mux` (`crates/bbcore/src/mux.rs`) with non-finite (`NaN`/`Inf`) setpoint rejection and a disarmed/authority-transition safe-output envelope helper guaranteeing zero `NaN` or uncommanded outputs when disarmed or transitioning.
-- Implement a seeded, deterministic 1 kHz `VirtualReflexNode` + `FaultCampaign` in `crates/bbsim` coupling `bbwire::FrameDecoder`, `bbcrsf::CrsfParser`, and `bbcore::CommandMux` across `100,000+` ticks of injected link faults.
-- Add `bbnav soak` in `crates/bbnav` (`SoakTransport` byte-stream seam + deterministic simulated/blackout endpoint) logging RTT/health counters and asserting `<= 200_000 us` `McuFailsafe` recovery and zero uncommanded spikes.
+- Implement a seeded, deterministic 1 kHz `VirtualReflexNode` + `FaultCampaign` in `crates/bbsim` coupling `bbwire::FrameDecoder`, `bbcrsf::CrsfParser`, and `bbcore::CommandMux` across `100,000+` ticks of injected link faults, recording true transition timestamps reconciled with `crsf-mux` inclusive freshness (`(200_000, 200_000 + step_dt_us]` failsafe, `(300_000, 300_000 + step_dt_us]` teleop deadman).
+- Add `bbnav soak` in `crates/bbnav` (`SoakTransport` timestamped `SoakRxChunk` seam + scheduled-delay simulated endpoint) logging genuine `ClockSync` RTT/offset and health counters while asserting confirmed pre-blackout companion authority and a fresh `McuFailsafe` transition during blackout.
 
 ## Capabilities
 
 ### New Capabilities
-- `fault-soak`: Seeded 1 kHz multi-fault reflex soak campaign (`bbsim`) and companion `bbnav soak` runner asserting `<= 200 ms` `McuFailsafe`, `<= 300 ms` teleop zero-velocity deadman, `<= 1 ms` CRSF override preemption, and zero `NaN` or uncommanded outputs.
+- `fault-soak`: Seeded 1 kHz multi-fault reflex soak campaign (`bbsim`) and companion `bbnav soak` runner asserting discrete-tick `McuFailsafe` (`(200_000, 200_000 + step_dt_us]`) and teleop zero-velocity deadman (`(300_000, 300_000 + step_dt_us]`) reconciled with `crsf-mux`, same-tick CRSF override preemption, genuine transport-scheduled `ClockSync` RTT, confirmed pre-blackout companion authority, and zero `NaN` or uncommanded outputs.
 
 ### Modified Capabilities
 - `wire-link`: Adds `max_loop_dt_us`, `failsafe_count`, and `crc_error_count` health/watchdog fields to `McuTelemetry`.
