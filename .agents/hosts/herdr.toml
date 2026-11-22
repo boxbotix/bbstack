@@ -1,6 +1,6 @@
-# herdr host manifest for ateam review request and notify (#295). A gate file:
-# a change here changes what review_launch: agent does, so it needs the owner's
-# gate-change-approved label.
+# herdr host manifest for ateam review request and notify (adapted from
+# C360Studio/ateam v0.4.1). Changes here alter review_launch: agent behavior
+# and require owner review before merging to main.
 #
 # herdr 0.9.5 starts an agent only in an existing pane at a shell prompt and
 # takes the prompt once the agent is ready (herdr agent start --help), so a
@@ -9,9 +9,10 @@
 # the selected agent's own CLI, whose model and effort flags differ by agent.
 # The new pane opens in the requester's checkout, so --env ATEAM_ROLE=review
 # keeps the reviewer's hooks off that checkout's writer lease (#315).
+# Effort floor: use 'high' whenever {effort} is none, minimal, low, medium, or default.
 
 [launch]
-tool = "run herdr pane split --pane {return_to} --direction right --no-focus --env ATEAM_ROLE=review and read the new pane id; then herdr agent start review-pr-{pr} --kind {agent} --pane <new pane id> -- <{agent}'s own flags for model {model} and effort {effort}: claude takes --model M --effort E, codex -m M -c model_reasoning_effort=E, gemini -m M>; then herdr agent prompt <new pane id> '{prompt}'; tell the reviewer to finish with ateam review notify --record <record file> --return-to {return_to} {pr}"
+tool = "run herdr pane split --pane {return_to} --direction right --no-focus --env ATEAM_ROLE=review and read the new pane id; then herdr agent start review-pr-{pr} --kind {agent} --pane <new pane id> -- <{agent}'s own flags for model {model} and effort E (where E is 'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'): claude takes --model M --effort E, codex -m M -c model_reasoning_effort=E, gemini -m M>; then herdr agent prompt <new pane id> '{prompt}'; tell the reviewer to finish with ateam review notify --record <record file> --return-to {return_to} {pr}"
 
 # The fixed message is appended as the last argument, never substituted.
 [notify]
