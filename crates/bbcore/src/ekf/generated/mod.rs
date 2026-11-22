@@ -1,2 +1,3 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Placeholder module index until `ekf-codegen` skill is executed.
+// @generated module index
+pub mod compute_heading_innov_var_and_h;

@@ -28,7 +28,10 @@ pub fn arbitrate_authority(
     if let Some(rc) = crsf {
         let fresh = now_us.saturating_sub(rc.last_frame_us) <= CRSF_TIMEOUT_US;
         if fresh && rc.link_quality > 0 && rc.override_switch_active {
-            return (ControlAuthority::DirectCrsfOverride, CompanionMode::HoldPosition);
+            return (
+                ControlAuthority::DirectCrsfOverride,
+                CompanionMode::HoldPosition,
+            );
         }
     }
 

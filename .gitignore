@@ -1,4 +1,4 @@
-/target/
+**/target/
 **/*.rs.bk
 tools/**/.venv/
 tools/**/__pycache__/
@@ -8,4 +8,3 @@ tools/**/__pycache__/
 .worktrees/
 .enjoy-logs/
 benchmarks/runs/
-firmware/bbpilot/target/
