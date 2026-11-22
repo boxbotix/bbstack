@@ -1,0 +1,10 @@
+[package]
+name = "bbcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bbwire = { path = "../bbwire" }
+nalgebra.workspace = true
+num-traits.workspace = true

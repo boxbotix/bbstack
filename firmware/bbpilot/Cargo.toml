@@ -1,0 +1,17 @@
+[package]
+name = "bbpilot"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+bbcore = { path = "../../crates/bbcore" }
+bbwire = { path = "../../crates/bbwire" }
+bbcrsf = { path = "../../crates/bbcrsf" }
+embassy-stm32 = { version = "0.6", default-features = false, features = ["rt", "time-driver-any", "exti", "memory-x"] }
+
+[features]
+default = ["bsp-pixracer-f4"]
+bsp-pixracer-f4 = ["embassy-stm32/stm32f427vi"]
+bsp-ark-h7      = ["embassy-stm32/stm32h743ii"]
+bsp-lucid-h7    = ["embassy-stm32/stm32h743vi"]

@@ -1,0 +1,12 @@
+# Third-Party Notices (`bbstack`)
+
+Portions of `bbcore` and `bbcrsf` incorporate mathematical derivations or clean-room Rust ports from permissively licensed upstream projects:
+
+1. PX4-Autopilot / Estimation and Control Library (ECL) — BSD 3-Clause License
+   Copyright (c) 2012-2026 PX4 Development Team. All rights reserved.
+
+2. SymForce — Apache License 2.0
+   Copyright (c) 2022 Skydio, Inc.
+
+3. BossHobby QUICKSILVER — MIT License
+   Copyright (c) BossHobby Contributors.

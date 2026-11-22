@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bbcore",
+    "crates/bbwire",
+    "crates/bbcrsf",
+    "crates/bbnav",
+    "crates/bblink",
+    "crates/bbsim",
+]
+exclude = [
+    "firmware/bbpilot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/boxbotix/bbstack"
+homepage = "https://boxbotix.com"
+
+[workspace.dependencies]
+nalgebra = { version = "0.33", default-features = false, features = ["libm"] }
+num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+postcard = { version = "1.1", default-features = false, features = ["use-crc"] }
+cobs = { version = "0.3", default-features = false }
+heapless = { version = "0.8", features = ["serde"] }
