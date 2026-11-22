@@ -1,6 +1,6 @@
 # BoxBotix (`bbstack`) Execution Roadmap
 
-Proves **85-90% of the architecture** on existing bench hardware (**Pixracer F4 + Raspberry Pi 4**) before purchasing NDAA production flight controllers (**ARK Electronics / Triumph Lucid H7**).
+Standardizes bench bring-up and field deployment directly on NDAA-compliant connectorized hardware (**`ARK FPV` `STM32H743II` + `ARK Just A Pi` Raspberry Pi CM5**), preserving zero-debt compute scaling to **`ARK Just A Jetson` (Orin)** over identical JST-GH / Molex CLIK-Mate / Hadron harnesses.
 
 ---
 
@@ -13,27 +13,27 @@ Proves **85-90% of the architecture** on existing bench hardware (**Pixracer F4 
 
 ---
 
-## Phase 1: Bench Link & Pixracer F4 Bring-Up (Weeks 5-8)
-**Hardware Required:** Existing Pixracer v1 (STM32F427) + Raspberry Pi 4 + ST-LINK + 2.4 GHz CRSF RX
-* **M1.1 — `bbpilot` F4 BSP:** Bring up `embassy-stm32` (`stm32f427vi`) on Pixracer: `defmt-rtt` over SWD, SPI DMA IMU + FRAM drivers, and 6 direct hardware timer outputs.
-* **M1.2 — `bbwire` Companion Trunk:** Wire Pi 4 UART to Pixracer `TELEM1`/`TELEM2` (with RTS/CTS flow control) using `postcard` + COBS framing and ping-pong microsecond clock sync.
-* **M1.3 — `bbcrsf` & 4-State Command Mux:** Connect 2.4 GHz CRSF RX at 420k baud; verify < 2 ms hardware-isolated override.
+## Phase 1: Bench Link & ARK FPV H7 Bring-Up (Weeks 5-8)
+**Hardware Required:** `ARK FPV` (`STM32H743IIK6`) + `ARK Just A Pi` (CM5 Wireless Lite) + `STLINK-V3MINIE` / `ARK Pixhawk Debug Adapter` + 2.4 GHz CRSF RX
+* **M1.1 — `bbpilot` ARK H7 BSP:** Bring up `embassy-stm32` (`stm32h743ii`) on `ARK FPV` at 480 MHz: `defmt-rtt` over SWD, `SPI1` DMA `IIM-42653` / `LSM6DSV32X` IMU driver, CRC32 internal Flash parameter store, and 9 direct hardware timer outputs (`TIM5` / `TIM8` / `TIM4`).
+* **M1.2 — `bbwire` Companion Trunk:** Wire `ARK Just A Pi` `UART3` (`/dev/ttyAMA3`) via 5-conductor null-modem JST-GH crossover (Pin 1 `5V` omitted) to `ARK FPV` `TELEM` (`UART7`, hardware `RTS`/`CTS` flow control) using `postcard` + COBS framing and ping-pong microsecond clock sync.
+* **M1.3 — `bbcrsf` & 4-State Command Mux:** Connect 2.4 GHz CRSF RX to `ARK FPV` `RC` (`USART6`) at 420k baud; verify < 2 ms hardware-isolated override.
 * **M1.4 — Fault-Injection Campaign:** Pull UART wires and `kill -9` `bbnav` under load; verify deterministic `MCU_FAILSAFE` transition within 200 ms over a 24-hour HITL burn-in.
 
 ---
 
-## Phase 2: State Estimation & Cheap Surface Rig (Weeks 9-14)
-**Hardware Required:** Pixracer F4 + Pi 4 + Low-cost Rover or Twin-Thruster Hull + u-blox M10/F9P GPS
+## Phase 2: State Estimation & Surface Rig (Weeks 9-14)
+**Hardware Required:** `ARK FPV` + `ARK Just A Pi` (CM5) + `ARK PAB Power` + Rover or Twin-Thruster Hull + GNSS / Compass
 * **M2.1 — SymForce-Generated EKF (`bbcore`):** Generate `#![no_std]` Rust 24-state covariance prediction and GNSS/Mag/Heading fusion kernels via SymForce with golden-vector parity tests.
-* **M2.2 — DroneCAN (`bxCAN`) Integration:** 1 Mbps DroneCAN driver on Pixracer CAN1 for external GNSS + compass pucks and smart BMS telemetry.
+* **M2.2 — DroneCAN (`FDCAN1`) & Onboard Baro/Mag:** 1 Mbps DroneCAN driver on `ARK FPV` `CAN` (`PD0`/`PD1`) plus `I2C2` `BMP388`/`BMP390` and `I2C4` `IIS2MDC` sensor fusion for external GNSS + compass pucks and smart BMS telemetry.
 * **M2.3 — Rover / Boat Field Trials:** Validate Pure Pursuit waypoint following, velocity PID, and heading stability while stationary/drifting outdoors.
 
 ---
 
-## Phase 3: NDAA H7 Migration & Airborne Trials (Weeks 15-20)
-**Hardware Required:** ARK FPV / ARKV6X + Pi6X *or* Triumph Lucid H7 Wing
-* **M3.1 — H7 BSP Swap:** Enable `bsp-ark-h7` / `bsp-lucid-h7` (`stm32h743ii` / `stm32h743vi`), 4 kHz `ICM-42688-P` / `IIM-42653` SPI DMA, dual `FDCAN`, and UART7 RTS/CTS.
-* **M3.2 — Bidirectional DShot & RPM Harmonics:** Per-motor eRPM telemetry driving dynamic biquad harmonic notch filters.
+## Phase 3: 4 kHz DSP, Bidirectional DShot & Airborne Trials (Weeks 15-20)
+**Hardware Required:** `ARK FPV` + `ARK 4IN1 ESC CONS` + `ARK Just A Pi` (CM5) *(optional EO/IR & compute flex: `ARK Hadron Adapter` + `ARK Just A Jetson`)*
+* **M3.1 — 4 kHz Gyro & Dynamic Notch Pipeline:** Scale `SPI1` DMA IMU loop from 1 kHz to 4 kHz with QUICKSILVER-derived PT1/PT2/biquad + Sliding DFT dynamic notch filters (and optional `bsp-lucid-h7` target parity).
+* **M3.2 — Bidirectional DShot & RPM Harmonics:** Per-motor eRPM telemetry on `TIM5`/`TIM8` DMA driving dynamic biquad harmonic notch filters.
 * **M3.3 — Free-Flight Quad Trials:** Tethered hover -> CRSF rate/angle -> `bbnav` autonomous velocity trajectories -> mid-flight companion reboot survival test.
 
 ---

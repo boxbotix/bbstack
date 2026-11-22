@@ -33,10 +33,10 @@ tasks:
       - cargo check -p bbcore -p bbwire -p bbcrsf --target {{.NOSTD_TARGET}}
 
   check:firmware:
-    desc: Check bbpilot for the Pixracer F4 and ARK H7 boards
+    desc: Check bbpilot for the ARK H7 and Lucid H7 boards
     cmds:
-      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-pixracer-f4
-      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-ark-h7
+      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
+      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
 
   spec:check:
     desc: "Validate OpenSpec changes/specs and fail on a Hold: written outside every task"
