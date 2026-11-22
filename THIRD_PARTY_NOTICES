@@ -10,8 +10,11 @@ Portions of `bbcore` and `bbcrsf` incorporate mathematical derivations or clean-
    - ImmersionRC / Orqa Ghost (`GHST`) 420k single-wire RC & telemetry protocol (`crates/bbcrsf/src/ghst.rs`):
      `PX4/PX4-Autopilot` `src/lib/rc/ghst.hpp`, `src/lib/rc/ghst.cpp`,
      `src/drivers/rc/ghst_rc/ghst_telemetry.hpp`, `src/drivers/rc/ghst_rc/ghst_telemetry.cpp`,
-     `test_data/ghst_rc_channels.txt` @ `ba31054992b00a5e59b73d1a1ce22b5b02efe312`
-     Copyright (c) 2021 PX4 Development Team. All rights reserved.
+     `test_data/ghst_rc_channels.txt` @ `ba31054992b00a5e59b73d1a1ce22b5b02efe312`,
+     plus `src/drivers/rc/ghst_rc/ghst_telemetry.cpp` (`GHST_DL_GPS_SECONDARY` groundspeed `cm/s`
+     and ground course `0.1 deg` `0..=3600` unit correction, PR `#29151`)
+     @ `94c66088acf485d02743244ba65a30f823516937`
+     Copyright (c) 2021-2026 PX4 Development Team. All rights reserved.
 
    Redistribution and use in source and binary forms, with or without
    modification, are permitted provided that the following conditions are met:

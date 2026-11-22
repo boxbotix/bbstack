@@ -8,9 +8,12 @@
 //   - src/drivers/rc/ghst_rc/ghst_telemetry.hpp
 //   - src/drivers/rc/ghst_rc/ghst_telemetry.cpp
 //   - test_data/ghst_rc_channels.txt
-// Upstream Commit: ba31054992b00a5e59b73d1a1ce22b5b02efe312
+// Upstream Commits:
+//   - ba31054992b00a5e59b73d1a1ce22b5b02efe312 (GHST framing, channel bitpacking, hardware captures)
+//   - 94c66088acf485d02743244ba65a30f823516937 (PX4/PX4-Autopilot#29151: GHST_DL_GPS_SECONDARY
+//     groundspeed cm/s and ground course 0.1 deg 0..=3600 unit correction in ghst_telemetry.cpp)
 //
-// Copyright (c) 2021 PX4 Development Team. All rights reserved.
+// Copyright (c) 2021-2026 PX4 Development Team. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are met:
@@ -687,29 +690,41 @@ impl GhstMuxSnapshot {
     }
 }
 
+#[inline]
+const fn is_fresh_ghst_age(now_us: u64, stamp_us: u64) -> bool {
+    matches!(now_us.checked_sub(stamp_us), Some(age_us) if age_us <= GHST_TIMEOUT_US)
+}
+
 /// Stateful Ghost multiplexed channel and link-readiness assembler protecting `CommandMux` pre-arm latching.
 ///
 /// Because Ghost multiplexes `Ch 5–8` (`0x10`), `Ch 9–12` (`0x11`), `Ch 13–16` (`0x12`), and
-/// `GhstLinkStatistics` (`0x13`) across sequential frames, feeding default-initialized (`992` = low)
-/// `Ch 5` ticks on an early `0x11` + `0x13` boot/reconnect pair would falsely satisfy
-/// `CommandMux`'s `seen_clean_disarm` latch while the physical arm switch is held high.
+/// `GhstLinkStatistics` (`0x13`) across sequential frames, both default-initialized (`992` = low)
+/// `Ch 5` ticks and pre-lock receiver-failsafe `Ch 5` ticks arriving before healthy link statistics
+/// could falsely satisfy `CommandMux`'s `seen_clean_disarm` latch while the physical arm switch is
+/// held high, and continuous `Ch 9–12` frames could otherwise keep stale arm/LQ state alive forever.
 ///
 /// [`GhstLinkTracker`] prevents this by:
 /// 1. Ignoring `0x89` half-duplex telemetry echoes completely (`last_uplink_us` is never refreshed).
-/// 2. Resetting cached channels, link stats, and bank-seen flags across any inter-uplink gap
-///    exceeding [`GHST_TIMEOUT_US`] (`150_000 us`) or non-monotonic timestamp.
-/// 3. Withholding active snapshots (`None`) until both `Ch 5–8` (`0x10`) and healthy
-///    `GhstLinkStatistics` (`0x13` with `link_quality > 0`) have been observed in the current link window.
-/// 4. Clearing auxiliary readiness on `link_quality == 0` (emitting one `link_quality == 0` disconnect
-///    snapshot if previously ready) and ignoring receiver-failsafe aux frames while `link_quality == 0`.
+/// 2. Resetting state across any overall inter-uplink gap exceeding [`GHST_TIMEOUT_US`] (`150_000 us`)
+///    or non-monotonic timestamp.
+/// 3. Tracking `GhstLinkStatistics` (`0x13`) and `Ch 5–8` (`0x10`) timestamps independently against
+///    [`GHST_TIMEOUT_US`], invalidating composite readiness whenever either input expires even if
+///    other uplink frames (`0x11`, `0x12`, `0x14..=0x1F`) continue every `4 ms`.
+/// 4. Accepting auxiliary channel banks (`0x10..=0x12`) only after healthy `GhstLinkStatistics`
+///    (`0x13` with `link_quality > 0`) has been established in the current connection window, and
+///    stamping emitted snapshots with `min(last_ch5_to_8_us, last_link_stats_us)` so `CommandMux`
+///    times out at `150_001 us` past the older required input and rejects hot-switch recovery.
+/// 5. Clearing auxiliary and link readiness on `link_quality == 0` (emitting one `link_quality == 0`
+///    disconnect snapshot if previously ready).
 #[derive(Debug, Clone)]
 pub struct GhstLinkTracker {
     channels: [u16; GHST_NUM_CHANNELS],
     last_uplink_us: Option<u64>,
     link_stats: Option<GhstLinkStatistics>,
-    seen_ch5_to_8: bool,
-    seen_ch9_to_12: bool,
-    seen_ch13_to_16: bool,
+    last_link_stats_us: Option<u64>,
+    last_ch5_to_8_us: Option<u64>,
+    last_ch9_to_12_us: Option<u64>,
+    last_ch13_to_16_us: Option<u64>,
 }
 
 impl Default for GhstLinkTracker {
@@ -724,9 +739,10 @@ impl GhstLinkTracker {
             channels: [GHST_TICKS_MID; GHST_NUM_CHANNELS],
             last_uplink_us: None,
             link_stats: None,
-            seen_ch5_to_8: false,
-            seen_ch9_to_12: false,
-            seen_ch13_to_16: false,
+            last_link_stats_us: None,
+            last_ch5_to_8_us: None,
+            last_ch9_to_12_us: None,
+            last_ch13_to_16_us: None,
         }
     }
 
@@ -734,12 +750,25 @@ impl GhstLinkTracker {
         *self = Self::new();
     }
 
+    const fn has_healthy_link(&self) -> bool {
+        self.last_link_stats_us.is_some()
+            && matches!(self.link_stats, Some(stats) if stats.link_quality > 0)
+    }
+
     pub const fn is_ready(&self) -> bool {
-        self.seen_ch5_to_8 && matches!(self.link_stats, Some(stats) if stats.link_quality > 0)
+        self.last_ch5_to_8_us.is_some() && self.has_healthy_link()
     }
 
     pub const fn last_uplink_us(&self) -> Option<u64> {
         self.last_uplink_us
+    }
+
+    pub const fn last_link_stats_us(&self) -> Option<u64> {
+        self.last_link_stats_us
+    }
+
+    pub const fn last_ch5_to_8_us(&self) -> Option<u64> {
+        self.last_ch5_to_8_us
     }
 
     pub const fn link_statistics(&self) -> Option<GhstLinkStatistics> {
@@ -748,9 +777,15 @@ impl GhstLinkTracker {
 
     fn clear_aux_state(&mut self) {
         self.channels[GHST_PRIMARY_CHANNELS..].fill(GHST_TICKS_MID);
-        self.seen_ch5_to_8 = false;
-        self.seen_ch9_to_12 = false;
-        self.seen_ch13_to_16 = false;
+        self.last_ch5_to_8_us = None;
+        self.last_ch9_to_12_us = None;
+        self.last_ch13_to_16_us = None;
+    }
+
+    fn clear_readiness(&mut self) {
+        self.link_stats = None;
+        self.last_link_stats_us = None;
+        self.clear_aux_state();
     }
 
     /// Applies one decoded [`GhstPacket`] received at MCU monotonic timestamp `now_us`.
@@ -762,13 +797,30 @@ impl GhstLinkTracker {
             return None;
         }
 
-        if let Some(prev_us) = self.last_uplink_us {
-            let expired = match now_us.checked_sub(prev_us) {
-                Some(age_us) => age_us > GHST_TIMEOUT_US,
-                None => true,
-            };
-            if expired {
-                self.reset();
+        if let Some(prev_us) = self.last_uplink_us
+            && !is_fresh_ghst_age(now_us, prev_us)
+        {
+            self.reset();
+        }
+
+        let link_expired = matches!(
+            self.last_link_stats_us,
+            Some(ls_us) if !is_fresh_ghst_age(now_us, ls_us)
+        );
+        let ch5_expired = matches!(
+            self.last_ch5_to_8_us,
+            Some(ch5_us) if !is_fresh_ghst_age(now_us, ch5_us)
+        );
+        if link_expired || ch5_expired {
+            self.clear_readiness();
+        } else {
+            if matches!(self.last_ch9_to_12_us, Some(t) if !is_fresh_ghst_age(now_us, t)) {
+                self.last_ch9_to_12_us = None;
+                self.channels[8..12].fill(GHST_TICKS_MID);
+            }
+            if matches!(self.last_ch13_to_16_us, Some(t) if !is_fresh_ghst_age(now_us, t)) {
+                self.last_ch13_to_16_us = None;
+                self.channels[12..16].fill(GHST_TICKS_MID);
             }
         }
         self.last_uplink_us = Some(now_us);
@@ -776,13 +828,13 @@ impl GhstLinkTracker {
         match packet {
             GhstPacket::RcChannels { bank, primary, aux } => {
                 self.channels[..GHST_PRIMARY_CHANNELS].copy_from_slice(primary);
-                if !matches!(self.link_stats, Some(stats) if stats.link_quality == 0) {
+                if self.has_healthy_link() {
                     let start = bank.start_channel_index();
                     self.channels[start..start + GHST_AUX_BANK_CHANNELS].copy_from_slice(aux);
                     match bank {
-                        GhstAuxBank::Ch5To8 => self.seen_ch5_to_8 = true,
-                        GhstAuxBank::Ch9To12 => self.seen_ch9_to_12 = true,
-                        GhstAuxBank::Ch13To16 => self.seen_ch13_to_16 = true,
+                        GhstAuxBank::Ch5To8 => self.last_ch5_to_8_us = Some(now_us),
+                        GhstAuxBank::Ch9To12 => self.last_ch9_to_12_us = Some(now_us),
+                        GhstAuxBank::Ch13To16 => self.last_ch13_to_16_us = Some(now_us),
                     }
                 }
             }
@@ -792,6 +844,7 @@ impl GhstLinkTracker {
                     let was_ready = self.is_ready();
                     self.clear_aux_state();
                     self.link_stats = Some(*stats);
+                    self.last_link_stats_us = None;
                     return was_ready.then_some(GhstMuxSnapshot {
                         last_frame_us: now_us,
                         channels: self.channels,
@@ -801,6 +854,7 @@ impl GhstLinkTracker {
                     });
                 }
                 self.link_stats = Some(*stats);
+                self.last_link_stats_us = Some(now_us);
             }
             GhstPacket::RcPrimaryOnly { primary, .. } => {
                 self.channels[..GHST_PRIMARY_CHANNELS].copy_from_slice(primary);
@@ -810,14 +864,20 @@ impl GhstLinkTracker {
             | GhstPacket::GpsSecondary(_) => unreachable!(),
         }
 
-        match self.link_stats {
-            Some(stats) if self.seen_ch5_to_8 && stats.link_quality > 0 => Some(GhstMuxSnapshot {
-                last_frame_us: now_us,
-                channels: self.channels,
-                stats,
-                seen_ch9_to_12: self.seen_ch9_to_12,
-                seen_ch13_to_16: self.seen_ch13_to_16,
-            }),
+        match (
+            self.link_stats,
+            self.last_link_stats_us,
+            self.last_ch5_to_8_us,
+        ) {
+            (Some(stats), Some(ls_us), Some(ch5_us)) if stats.link_quality > 0 => {
+                Some(GhstMuxSnapshot {
+                    last_frame_us: ch5_us.min(ls_us),
+                    channels: self.channels,
+                    stats,
+                    seen_ch9_to_12: self.last_ch9_to_12_us.is_some(),
+                    seen_ch13_to_16: self.last_ch13_to_16_us.is_some(),
+                })
+            }
             _ => None,
         }
     }
@@ -1376,34 +1436,55 @@ mod tests {
         let mut mux = CommandMux::new();
         assert!(!tracker.is_ready());
         assert_eq!(tracker.last_uplink_us(), None);
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
         assert_eq!(tracker.link_statistics(), None);
 
-        // 1. Hot-switch boot starting on 0x11 -> 0x12 -> 0x13 (lq = 98) BEFORE 0x10 arrives:
-        //    Tracker MUST withhold snapshots (`None`) until 0x10 arrives so CommandMux never sees a synthetic Ch5=992 disarm!
+        // 1. Cold-start pre-health failsafe protection:
+        //    Receiver emits pre-lock failsafe `0x10` (`Ch 5 = 200` LOW, idle throttle) + `0x11` + `0x12`
+        //    BEFORE first healthy `0x13` (`lq = 98`), while pilot's physical arm switch is held HIGH.
+        //    Tracker MUST ignore pre-health `Ch 5–16` frames so `0x13` does NOT publish failsafe `Ch 5 = low`
+        //    and live `0x10` (`Ch 5 = high`) cannot bypass CommandMux's pre-arm latch!
+        assert_eq!(tracker.push_packet(6_000, &pkt_arm_low), None);
         assert_eq!(tracker.push_packet(10_000, &pkt_ch9_12), None);
         assert_eq!(tracker.push_packet(14_000, &pkt_ch13_16), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
         assert_eq!(tracker.push_packet(18_000, &pkt_ls_ok), None);
         assert!(!tracker.is_ready());
         assert_eq!(tracker.last_uplink_us(), Some(18_000));
+        assert_eq!(tracker.last_link_stats_us(), Some(18_000));
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
         assert_eq!(tracker.link_statistics(), Some(stats_ok));
 
         let boot_snap = tracker
             .push_packet(22_000, &pkt_arm_high)
-            .expect("ready once 0x10 and 0x13 both seen");
+            .expect("ready once post-health 0x10 arrives after healthy 0x13");
         assert!(tracker.is_ready());
-        assert!(boot_snap.seen_ch9_to_12);
-        assert!(boot_snap.seen_ch13_to_16);
-        assert_eq!(boot_snap.channels[8], 1400);
-        assert_eq!(boot_snap.channels[12], 1600);
+        assert_eq!(boot_snap.last_frame_us, 18_000);
+        assert!(!boot_snap.seen_ch9_to_12);
+        assert!(!boot_snap.seen_ch13_to_16);
+        assert_eq!(boot_snap.channels[8..16], [GHST_TICKS_MID; 8]);
         assert!(boot_snap.arm_switch_active());
         assert!(boot_snap.override_switch_active());
 
         mux.update_crsf(snap_to_crsf(&boot_snap));
         let out_boot = mux.step(22_000);
-        assert!(!out_boot.armed, "hot-switch boot must NOT arm CommandMux");
+        assert!(
+            !out_boot.armed && !mux.seen_clean_disarm(),
+            "pre-health failsafe Ch5=low followed by live Ch5=high must NOT arm CommandMux"
+        );
         assert_eq!(out_boot.authority, ControlAuthority::DirectCrsfOverride);
 
-        // RcPrimaryOnly updates sticks while ready
+        // Post-health 0x11 and 0x12 populate Ch 9–16, and RcPrimaryOnly updates sticks while ready
+        let ch9_snap = tracker.push_packet(24_000, &pkt_ch9_12).unwrap();
+        assert!(ch9_snap.seen_ch9_to_12);
+        assert!(!ch9_snap.seen_ch13_to_16);
+        assert_eq!(ch9_snap.channels[8], 1400);
+        let ch13_snap = tracker.push_packet(25_000, &pkt_ch13_16).unwrap();
+        assert!(ch13_snap.seen_ch9_to_12);
+        assert!(ch13_snap.seen_ch13_to_16);
+        assert_eq!(ch13_snap.channels[12], 1600);
+
         let tilted_primary = [CRSF_TICKS_MAX, CRSF_TICKS_MIN, CRSF_TICKS_MIN, 1200];
         let pri_snap = tracker
             .push_packet(
@@ -1420,28 +1501,41 @@ mod tests {
         assert!((pri_snap.throttle_norm() - 0.0).abs() <= 1e-5);
         assert!(pri_snap.yaw_norm() > 0.2);
 
-        // 2. Pilot cycles Ch 5 LOW at idle throttle -> clean disarm observed -> Ch 5 HIGH -> arms!
+        // 2. Pilot cycles live post-health Ch 5 LOW at idle throttle -> clean disarm observed -> Ch 5 HIGH -> arms!
         let disarm_snap = tracker.push_packet(30_000, &pkt_arm_low).unwrap();
         assert!(!disarm_snap.arm_switch_active());
         mux.update_crsf(snap_to_crsf(&disarm_snap));
         assert!(mux.seen_clean_disarm());
         assert!(!mux.is_armed());
 
+        let ls_refresh = tracker.push_packet(32_000, &pkt_ls_ok).unwrap();
+        mux.update_crsf(snap_to_crsf(&ls_refresh));
         let arm_snap = tracker.push_packet(34_000, &pkt_arm_high).unwrap();
+        assert_eq!(arm_snap.last_frame_us, 32_000);
         mux.update_crsf(snap_to_crsf(&arm_snap));
         let out_armed = mux.step(34_000);
         assert!(out_armed.armed);
 
-        // 3. Exact 150_000 us boundary preserves readiness; echoed 0x89 telemetry MUST NOT refresh last_uplink_us!
-        let boundary_snap = tracker
-            .push_packet(34_000 + GHST_TIMEOUT_US, &pkt_ls_ok)
-            .expect("exact 150_000 us age remains valid");
-        assert!(boundary_snap.seen_ch9_to_12);
-        assert!(boundary_snap.seen_ch13_to_16);
-        mux.update_crsf(snap_to_crsf(&boundary_snap));
+        // 3. Exact 150_000 us boundary preserves readiness when both 0x13 and 0x10 stay <= 150_000 us;
+        //    echoed 0x89 telemetry MUST NOT refresh last_uplink_us, last_link_stats_us, or last_ch5_to_8_us!
+        let boundary_ls = tracker
+            .push_packet(32_000 + GHST_TIMEOUT_US, &pkt_ls_ok)
+            .expect("exact 150_000 us 0x13 age remains valid");
+        assert_eq!(boundary_ls.last_frame_us, 34_000);
+        assert!(!boundary_ls.seen_ch9_to_12);
+        assert!(!boundary_ls.seen_ch13_to_16);
+        assert_eq!(boundary_ls.channels[8..16], [GHST_TICKS_MID; 8]);
+        mux.update_crsf(snap_to_crsf(&boundary_ls));
+        assert!(mux.step(182_000).armed);
+
+        let boundary_ch5 = tracker
+            .push_packet(34_000 + GHST_TIMEOUT_US, &pkt_arm_high)
+            .expect("exact 150_000 us 0x10 age remains valid");
+        assert_eq!(boundary_ch5.last_frame_us, 182_000);
+        mux.update_crsf(snap_to_crsf(&boundary_ch5));
         assert!(mux.step(184_000).armed);
 
-        // Echoed 0x89 telemetry at 250_000 us must return None AND leave last_uplink_us at 184_000!
+        // Echoed 0x89 telemetry at 250_000 us must return None AND leave all uplink timestamps untouched!
         assert_eq!(tracker.push_packet(250_000, &pkt_echo), None);
         assert_eq!(
             tracker.push_packet(
@@ -1469,19 +1563,29 @@ mod tests {
             None
         );
         assert_eq!(tracker.last_uplink_us(), Some(184_000));
+        assert_eq!(tracker.last_link_stats_us(), Some(182_000));
+        assert_eq!(tracker.last_ch5_to_8_us(), Some(184_000));
 
-        // 4. Gap of 150_001 us (`184_000 + 150_001 = 334_001`) invalidates aux & link state;
-        //    reconnect with 0x11 -> 0x13 -> 0x10 (Ch 5 still HIGH) MUST NOT re-arm CommandMux!
-        assert_eq!(tracker.push_packet(334_001, &pkt_ch9_12), None);
+        // 4. Post-timeout (> 150_000 us) pre-health failsafe protection:
+        //    Gap of 150_001 us (`184_000 + 150_001 = 334_001`) resets tracker; if receiver emits failsafe
+        //    `0x10` (`Ch 5 = 200` LOW) + `0x11` BEFORE `0x13` (`lq = 98`), followed by live `0x10` (`Ch 5 = high`),
+        //    CommandMux MUST stay disarmed (even without calling `mux.step` during the gap)!
+        assert_eq!(tracker.push_packet(334_001, &pkt_arm_low), None);
+        assert_eq!(tracker.push_packet(336_000, &pkt_ch9_12), None);
         assert!(!tracker.is_ready());
         assert_eq!(tracker.link_statistics(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
         assert_eq!(tracker.push_packet(338_000, &pkt_ls_ok), None);
         let reconnect_snap = tracker.push_packet(342_000, &pkt_arm_high).unwrap();
-        assert!(reconnect_snap.seen_ch9_to_12);
+        assert_eq!(reconnect_snap.last_frame_us, 338_000);
+        assert!(!reconnect_snap.seen_ch9_to_12);
         assert!(!reconnect_snap.seen_ch13_to_16);
-        assert_eq!(reconnect_snap.channels[12..16], [GHST_TICKS_MID; 4]);
+        assert_eq!(reconnect_snap.channels[8..16], [GHST_TICKS_MID; 8]);
         mux.update_crsf(snap_to_crsf(&reconnect_snap));
-        assert!(!mux.step(342_000).armed);
+        assert!(
+            !mux.step(342_000).armed && !mux.seen_clean_disarm(),
+            "post-timeout pre-health failsafe Ch5=low must NOT re-arm CommandMux"
+        );
 
         // Re-arm cleanly so we can test 0x13 `lq == 0` immediate fade disarm + failsafe aux rejection
         let s1 = tracker.push_packet(346_000, &pkt_arm_low).unwrap();
@@ -1500,6 +1604,8 @@ mod tests {
         assert!(!fade_snap.seen_ch9_to_12);
         assert!(!fade_snap.seen_ch13_to_16);
         assert!(!tracker.is_ready());
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
         mux.update_crsf(snap_to_crsf(&fade_snap));
         assert!(!mux.step(354_000).armed);
 
@@ -1509,12 +1615,13 @@ mod tests {
         // RF recovers (`0x13` `lq = 98`) BEFORE fresh `0x10` (`Ch 5 = high`): must STILL wait for post-recovery `0x10`!
         assert_eq!(tracker.push_packet(366_000, &pkt_ls_ok), None);
         let post_fade_snap = tracker.push_packet(370_000, &pkt_arm_high).unwrap();
+        assert_eq!(post_fade_snap.last_frame_us, 366_000);
         assert!(!post_fade_snap.seen_ch9_to_12);
         assert!(!post_fade_snap.seen_ch13_to_16);
         assert_eq!(post_fade_snap.channels[8..16], [GHST_TICKS_MID; 8]);
         mux.update_crsf(snap_to_crsf(&post_fade_snap));
         assert!(
-            !mux.step(370_000).armed,
+            !mux.step(370_000).armed && !mux.seen_clean_disarm(),
             "failsafe Ch5=low during lq==0 must not arm mux on recovery"
         );
 
@@ -1524,7 +1631,192 @@ mod tests {
 
         tracker.reset();
         assert_eq!(tracker.last_uplink_us(), None);
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
         assert_eq!(tracker.link_statistics(), None);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
+    #[test]
+    fn ghst_link_tracker_expires_missing_ch5_or_link_stats_independently_under_continuous_uplinks()
+    {
+        let idle_primary = [
+            CRSF_TICKS_MID,
+            CRSF_TICKS_MID,
+            CRSF_TICKS_MIN,
+            CRSF_TICKS_MID,
+        ];
+        let stats_ok = GhstLinkStatistics {
+            link_quality: 98,
+            rssi_neg_dbm: 30,
+            rf_mode: 5,
+            tx_power_dbm: 20,
+        };
+        let pkt_ch9_12 = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch9To12,
+            primary: idle_primary,
+            aux: [1400, 1408, 1416, 1424],
+        };
+        let pkt_arm_low = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch5To8,
+            primary: idle_primary,
+            aux: [200, 1808, 992, 992],
+        };
+        let pkt_arm_high = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch5To8,
+            primary: idle_primary,
+            aux: [1808, 1808, 992, 992],
+        };
+        let pkt_ls_ok = GhstPacket::LinkStatistics {
+            primary: idle_primary,
+            stats: stats_ok,
+        };
+
+        let mut tracker = GhstLinkTracker::new();
+        let mut stepped_mux = CommandMux::new();
+        let mut unstepped_mux = CommandMux::new();
+
+        // Establish healthy link and arm both muxes cleanly (`last_link_stats_us = 12_000`, `last_ch5_to_8_us = 20_000`)
+        assert_eq!(tracker.push_packet(12_000, &pkt_ls_ok), None);
+        let s_low = tracker.push_packet(16_000, &pkt_arm_low).unwrap();
+        stepped_mux.update_crsf(snap_to_crsf(&s_low));
+        unstepped_mux.update_crsf(snap_to_crsf(&s_low));
+        let s_high = tracker.push_packet(20_000, &pkt_arm_high).unwrap();
+        stepped_mux.update_crsf(snap_to_crsf(&s_high));
+        unstepped_mux.update_crsf(snap_to_crsf(&s_high));
+        assert!(stepped_mux.step(20_000).armed);
+        assert!(unstepped_mux.step(20_000).armed);
+
+        // Case A: `Ch 5–8` (`0x10`) stops at `20_000` while `Ch 9–12` (`0x11`) and `LinkStatistics` (`0x13`)
+        //         continue arriving every 4 ms!
+        let mut now_us = 24_000u64;
+        let mut toggle = true;
+        while now_us < 20_000 + GHST_TIMEOUT_US {
+            let pkt = if toggle { &pkt_ls_ok } else { &pkt_ch9_12 };
+            toggle = !toggle;
+            let snap = tracker
+                .push_packet(now_us, pkt)
+                .expect("still valid while Ch 5-8 age <= 150_000 us");
+            // Emitted snapshot timestamp MUST stay pinned to the older required input (`20_000`)!
+            assert_eq!(snap.last_frame_us, 20_000);
+            stepped_mux.update_crsf(snap_to_crsf(&snap));
+            unstepped_mux.update_crsf(snap_to_crsf(&snap));
+            assert!(stepped_mux.step(now_us).armed);
+            now_us += 4_000;
+        }
+        let exact_a = tracker
+            .push_packet(20_000 + GHST_TIMEOUT_US, &pkt_ls_ok)
+            .expect("exact 150_000 us Ch 5-8 age remains valid");
+        assert_eq!(exact_a.last_frame_us, 20_000);
+        stepped_mux.update_crsf(snap_to_crsf(&exact_a));
+        unstepped_mux.update_crsf(snap_to_crsf(&exact_a));
+        assert!(stepped_mux.step(170_000).armed);
+
+        // Exact 150_000 us boundary (`170_000`) was armed; at `170_001` (`150_001 us` without `0x10`) AND
+        // for 2 full seconds of continuous 4 ms `0x11` / `0x13` frames, readiness MUST expire and mux MUST disarm!
+        assert_eq!(tracker.push_packet(170_001, &pkt_ch9_12), None);
+        assert!(!tracker.is_ready());
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
+        let expired_out = stepped_mux.step(170_001);
+        assert!(!expired_out.armed);
+        assert_eq!(expired_out.authority, ControlAuthority::McuFailsafe);
+
+        let mut t = 174_000u64;
+        while t <= 2_170_000 {
+            let pkt = if (t / 4_000).is_multiple_of(2) {
+                &pkt_ls_ok
+            } else {
+                &pkt_ch9_12
+            };
+            assert_eq!(tracker.push_packet(t, pkt), None);
+            assert!(!tracker.is_ready());
+            assert!(!stepped_mux.step(t).armed);
+            t += 4_000;
+        }
+
+        // Recovery after missing `0x10`: `0x13` (`2_174_000`) + `0x10` (`2_178_000`, `Ch 5 = high`)
+        // MUST NOT re-arm either `stepped_mux` OR `unstepped_mux` until a live `Ch 5` low -> high cycle!
+        assert_eq!(tracker.push_packet(2_174_000, &pkt_ls_ok), None);
+        let rec_a = tracker.push_packet(2_178_000, &pkt_arm_high).unwrap();
+        assert_eq!(rec_a.last_frame_us, 2_174_000);
+        stepped_mux.update_crsf(snap_to_crsf(&rec_a));
+        unstepped_mux.update_crsf(snap_to_crsf(&rec_a));
+        assert!(!stepped_mux.step(2_178_000).armed);
+        assert!(!unstepped_mux.step(2_178_000).armed);
+
+        // Re-arm both muxes cleanly (`last_link_stats_us = 2_186_000`, `last_ch5_to_8_us = 2_190_000`)
+        let r_low = tracker.push_packet(2_182_000, &pkt_arm_low).unwrap();
+        stepped_mux.update_crsf(snap_to_crsf(&r_low));
+        unstepped_mux.update_crsf(snap_to_crsf(&r_low));
+        let r_ls = tracker.push_packet(2_186_000, &pkt_ls_ok).unwrap();
+        stepped_mux.update_crsf(snap_to_crsf(&r_ls));
+        unstepped_mux.update_crsf(snap_to_crsf(&r_ls));
+        let r_high = tracker.push_packet(2_190_000, &pkt_arm_high).unwrap();
+        stepped_mux.update_crsf(snap_to_crsf(&r_high));
+        unstepped_mux.update_crsf(snap_to_crsf(&r_high));
+        assert!(stepped_mux.step(2_190_000).armed);
+        assert!(unstepped_mux.step(2_190_000).armed);
+
+        // Case B: `LinkStatistics` (`0x13`) stops at `2_186_000` while `Ch 5–8` (`0x10`) and `Ch 9–12` (`0x11`)
+        //         continue arriving every 4 ms!
+        let mut now_b = 2_194_000u64;
+        while now_b < 2_186_000 + GHST_TIMEOUT_US {
+            let pkt = if ((now_b - 2_194_000) / 4_000).is_multiple_of(2) {
+                &pkt_arm_high
+            } else {
+                &pkt_ch9_12
+            };
+            let snap = tracker
+                .push_packet(now_b, pkt)
+                .expect("still valid while 0x13 age <= 150_000 us");
+            // Emitted snapshot timestamp MUST stay pinned to `last_link_stats_us` (`2_186_000`)!
+            assert_eq!(snap.last_frame_us, 2_186_000);
+            stepped_mux.update_crsf(snap_to_crsf(&snap));
+            unstepped_mux.update_crsf(snap_to_crsf(&snap));
+            assert!(stepped_mux.step(now_b).armed);
+            now_b += 4_000;
+        }
+        let exact_b = tracker
+            .push_packet(2_186_000 + GHST_TIMEOUT_US, &pkt_arm_high)
+            .expect("exact 150_000 us 0x13 age remains valid");
+        assert_eq!(exact_b.last_frame_us, 2_186_000);
+        stepped_mux.update_crsf(snap_to_crsf(&exact_b));
+        unstepped_mux.update_crsf(snap_to_crsf(&exact_b));
+        assert!(stepped_mux.step(2_336_000).armed);
+
+        // At `2_186_000 + 150_001 = 2_336_001` AND across 2 seconds of continuous 4 ms `0x10` / `0x11`
+        // frames (including `pkt_arm_low` while `0x13` is missing!), readiness MUST stay false and mux disarmed!
+        assert_eq!(tracker.push_packet(2_336_001, &pkt_arm_high), None);
+        assert!(!tracker.is_ready());
+        assert_eq!(tracker.link_statistics(), None);
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
+        let expired_b = stepped_mux.step(2_336_001);
+        assert!(!expired_b.armed);
+        assert_eq!(expired_b.authority, ControlAuthority::McuFailsafe);
+
+        let mut tb = 2_340_000u64;
+        while tb <= 4_340_000 {
+            let pkt = match (tb / 4_000) % 3 {
+                0 => &pkt_arm_high,
+                1 => &pkt_arm_low, // failsafe/unverified Ch5=low while 0x13 is absent MUST be ignored!
+                _ => &pkt_ch9_12,
+            };
+            assert_eq!(tracker.push_packet(tb, pkt), None);
+            assert!(!tracker.is_ready());
+            assert!(!stepped_mux.step(tb).armed);
+            tb += 4_000;
+        }
+
+        // Recovery after missing `0x13`: `0x13` (`4_344_000`) + `0x10` (`4_348_000`, `Ch 5 = high`)
+        // MUST NOT re-arm either `stepped_mux` OR `unstepped_mux`!
+        assert_eq!(tracker.push_packet(4_344_000, &pkt_ls_ok), None);
+        let rec_b = tracker.push_packet(4_348_000, &pkt_arm_high).unwrap();
+        assert_eq!(rec_b.last_frame_us, 4_344_000);
+        stepped_mux.update_crsf(snap_to_crsf(&rec_b));
+        unstepped_mux.update_crsf(snap_to_crsf(&rec_b));
+        assert!(!stepped_mux.step(4_348_000).armed && !stepped_mux.seen_clean_disarm());
+        assert!(!unstepped_mux.step(4_348_000).armed && !unstepped_mux.seen_clean_disarm());
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
