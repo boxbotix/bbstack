@@ -61,7 +61,7 @@ tasks:
   verify:
     desc: Run every Definition of Done gate
     cmds:
-      # fmt:check is not here yet: main has formatting drift; add it after one `task fmt` commit.
+      - task: fmt:check
       - task: lint
       - task: test
       - task: check:nostd

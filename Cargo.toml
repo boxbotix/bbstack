@@ -25,4 +25,5 @@ num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 postcard = { version = "1.1", default-features = false, features = ["use-crc"] }
 cobs = { version = "0.3", default-features = false }
+crc = { version = "3.4", default-features = false }
 heapless = { version = "0.8", features = ["serde"] }
