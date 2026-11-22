@@ -8,3 +8,8 @@ homepage.workspace = true
 
 [dependencies]
 crc.workspace = true
+
+[dev-dependencies]
+bbcore = { path = "../bbcore" }
+bbwire = { path = "../bbwire" }
+

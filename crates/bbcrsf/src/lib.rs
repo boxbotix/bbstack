@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod ghst;
 pub mod parser;
 pub mod telemetry;
 
@@ -443,7 +444,7 @@ mod tests {
             }
 
             // Inject 0..5 random noise bytes (including occasional sync bytes) before valid frame
-            let noise_len = (round % 6) as usize;
+            let noise_len = round % 6;
             for _ in 0..noise_len {
                 let mut next = parser.push_byte(next_u64() as u8);
                 while next.is_some() {

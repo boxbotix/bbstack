@@ -3,7 +3,7 @@
 Track: `design` (adds exported `#![no_std]` surface in `crates/bbcrsf` and adds a Requirement to `openspec/specs/crsf-mux/spec.md`)
 Addresses: #8 (Parent epic: #3 — Milestone `M1.3c`, Orqa Ghost Atto 2.4 GHz Receiver)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: Coby (2026-11-22) sha256:a932477ecf82
 
 ## Why
 
