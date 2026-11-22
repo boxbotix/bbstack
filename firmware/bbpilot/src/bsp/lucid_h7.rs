@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Board Support Package stub for the `Triumph Lucid H7` (`STM32H743VIH6`, LQFP100).
+//!
+//! Initializes the shared `480 MHz` `STM32H743` (`VOS0`) clock tree (`8 MHz` HSE / `1` * `120` =
+//! `960 MHz` VCO) while deferring the LQFP100 pin split to Phase 3 (`M3.1`).
+
+use bbcore::actuator::{
+    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
+};
+use embassy_stm32::rcc::{PllMul, PllPreDiv};
+
+pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
+
+/// `Lucid H7` external crystal frequency (`8 MHz` standard flight-controller HSE).
+pub const HSE_FREQ_HZ: u32 = 8_000_000;
+
+const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
+
+// shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
+pub struct Board {
+    config: ActuatorConfig,
+    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
+    armed: bool,
+}
+
+impl Board {
+    #[must_use]
+    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS> {
+        self.sequencer.state()
+    }
+
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
+        let duties = self.config.map_duties(armed, cmds_norm, &STUB_MAX_DUTIES);
+        let dir = self.sequencer.stage_command(armed, &duties);
+        self.armed = dir.drive_narmed_low;
+    }
+
+    pub fn poll_arm_latch(&mut self) -> bool {
+        let drive_low = self
+            .sequencer
+            .poll_timer_updates([true; ACTUATOR_TIMER_BANKS]);
+        self.armed = drive_low;
+        drive_low
+    }
+
+    pub fn enforce_disarmed(&mut self) {
+        self.apply_actuators(false, &[0.0; ACTUATOR_CHANNELS]);
+    }
+
+    pub fn heartbeat_disarmed(&mut self) {
+        if self.armed || !matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
+            self.enforce_disarmed();
+        }
+    }
+}
+
+pub fn init() -> Board {
+    let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL120);
+    let _p = embassy_stm32::init(rcc);
+    defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
+    Board {
+        config: ActuatorConfig::ark_fpv_default(),
+        sequencer: PreloadArmSequencer::new_disarmed(),
+        armed: false,
+    }
+}
