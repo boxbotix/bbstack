@@ -1,0 +1,18 @@
+# Enjoy host manifest for ateam review request and notify (#295). A gate file:
+# a change here changes what review_launch: agent does, so it needs the owner's
+# gate-change-approved label.
+#
+# Enjoy is MCP-only: it starts and messages conversations through its MCP
+# tools, never a command, so both actions are tool text the agent follows.
+# Enjoy puts no conversation id in the environment: pass your conversation id
+# as --return-to to ateam review request, and the reviewer passes its own
+# conversation id as --from and the launch spec's return_to to ateam review notify.
+# Default reviewer in bbstack is Codex Astra High (codex:gpt-6.2-astra at high
+# reasoning); when {agent} is codex and {effort} resolved below high because an
+# implementer ran at low/medium, upgrade reasoning to 'high'.
+
+[launch]
+tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'>, model: '{model}', reasoning: <'high' when {agent} is codex and {effort} is low or medium, else '{effort}'>, permissionMode: <'full-access' for codex, 'bypassPermissions' for claude, 'bypass' for antigravity>}, and text '{prompt} at {sha}; when your record is posted, run ateam review notify --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}'"
+
+[notify]
+tool = "call the Enjoy MCP tool queue_message with conversationId '{return_to}' and text set to the message below (message_project_conversation only when that conversation is in another project)"
