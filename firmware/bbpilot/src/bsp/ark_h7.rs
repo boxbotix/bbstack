@@ -7,7 +7,7 @@
 
 use bbcore::actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, DEFAULT_PWM_HZ,
-    PreloadArmSequencer,
+    PreloadArmSequencer, inactive_boot_counter,
 };
 use embassy_stm32::Peri;
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
@@ -16,7 +16,9 @@ use embassy_stm32::rcc::{PllMul, PllPreDiv};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
 use embassy_stm32::timer::simple_pwm::PwmPin;
-use embassy_stm32::timer::{Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel};
+use embassy_stm32::timer::{
+    Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel, GeneralInstance32bit4Channel,
+};
 
 pub const BOARD_NAME: &str = "ARK Electronics FPV H7 (STM32H743IIK6)";
 
@@ -112,10 +114,49 @@ impl ArmInterlock {
     }
 }
 
+/// Trait writing the stopped timer counter (`CNT`) across both 16-bit (`TIM4`, `TIM8`) and 32-bit
+/// (`TIM5`) timers so `PwmBank::new_disarmed` can park `CNT = ARR` (`inactive_boot_counter`) prior
+/// to enabling `CCxE` and `MOE`.
+trait ParkStoppedCounter: GeneralInstance4Channel {
+    fn park_counter_at(timer: &Timer<'static, Self>, cnt: u32);
+}
+
+impl ParkStoppedCounter for peripherals::TIM5 {
+    #[inline]
+    fn park_counter_at(timer: &Timer<'static, Self>, cnt: u32) {
+        fn write_32<T: GeneralInstance32bit4Channel>(t: &Timer<'static, T>, val: u32) {
+            t.regs_gp32().cnt().write_value(val);
+        }
+        write_32(timer, cnt);
+    }
+}
+
+impl ParkStoppedCounter for peripherals::TIM8 {
+    #[inline]
+    fn park_counter_at(timer: &Timer<'static, Self>, cnt: u32) {
+        let cnt16 = u16::try_from(cnt).unwrap_or(u16::MAX);
+        timer.regs_core().cnt().write(|r| r.set_cnt(cnt16));
+    }
+}
+
+impl ParkStoppedCounter for peripherals::TIM4 {
+    #[inline]
+    fn park_counter_at(timer: &Timer<'static, Self>, cnt: u32) {
+        let cnt16 = u16::try_from(cnt).unwrap_or(u16::MAX);
+        timer.regs_core().cnt().write(|r| r.set_cnt(cnt16));
+    }
+}
+
 /// Low-level hardware PWM timer bank owning its `Timer<T>` and `PwmPin` guards directly so boot
-/// initialization latches disarmed `CCRx` into active shadow registers BEFORE enabling `CCER` or
-/// starting `CEN`, and runtime arming polls `SR.UIF` (`clear_update_interrupt`) per bank.
-struct PwmBank<T: GeneralInstance4Channel> {
+/// initialization:
+/// 1. Transfers `PSC`, `ARR`, and disarmed `CCRx` preload values into active shadow registers via
+///    `generate_update_event()` (`UG = 1`) while `CCxE = 0` and `CEN = 0`;
+/// 2. Parks the stopped counter at `CNT = ARR` (`inactive_boot_counter(max_compare)`) so in
+///    edge-aligned `PWM Mode 1` (`CNT < CCR`), every channel output evaluates **inactive LOW**
+///    throughout `CCxE` / `MOE` enable writes and any intervening interrupt latency before `CEN = 1`;
+/// 3. Starts `CEN = 1`, rolling `ARR -> 0` on the next clock tick to begin an exact, deterministic
+///    first disarmed pulse (`900 us`) with zero software-latency stretch.
+struct PwmBank<T: ParkStoppedCounter> {
     timer: Timer<'static, T>,
     max_duty: u32,
     _ch1: Option<PwmPin<'static, T, Ch1>>,
@@ -124,7 +165,7 @@ struct PwmBank<T: GeneralInstance4Channel> {
     _ch4: Option<PwmPin<'static, T, Ch4>>,
 }
 
-impl<T: GeneralInstance4Channel> PwmBank<T> {
+impl<T: ParkStoppedCounter> PwmBank<T> {
     #[allow(clippy::too_many_arguments)]
     fn new_disarmed(
         tim: Peri<'static, T>,
@@ -137,7 +178,6 @@ impl<T: GeneralInstance4Channel> PwmBank<T> {
         channel_profiles: [Option<usize>; 4],
     ) -> Self {
         let timer = Timer::new(tim);
-        // 1. Keep counter stopped (`CEN = 0`) and channels disabled (`CCxE = 0`) while configuring ARR/PSC.
         timer.stop();
         timer.set_counting_mode(CountingMode::EdgeAlignedUp);
         timer.set_frequency(freq, RoundTo::Slower);
@@ -163,11 +203,11 @@ impl<T: GeneralInstance4Channel> PwmBank<T> {
             Self::write_ccr(&timer, ch, duty.min(max_duty));
         }
 
-        // 2. Latch PSC, ARR, and all disarmed CCRx preload values into active shadow registers
-        //    BEFORE enabling any channel output (`CCxE`) or starting `CEN`, so the very first
-        //    counter tick emits the exact disarmed pulse width with zero stale-compare window.
-        timer.reset();
+        // 1. Transfer PSC, ARR, and disarmed CCRx preload values into active shadow registers.
         timer.generate_update_event();
+        // 2. Park stopped CNT at ARR (`inactive_boot_counter(max_compare)`) AFTER `UG=1` (which
+        //    resets CNT to 0) so `CNT < CCR` is FALSE when `CCxE`/`MOE` expose the pins!
+        T::park_counter_at(&timer, inactive_boot_counter(max_compare));
         let _ = timer.clear_update_interrupt();
 
         if ch1.is_some() {
@@ -182,7 +222,7 @@ impl<T: GeneralInstance4Channel> PwmBank<T> {
         if ch4.is_some() {
             timer.enable_channel(Channel::Ch4, true);
         }
-        timer.enable_outputs(); // Sets BDTR.MOE on advanced timer TIM8.
+        timer.enable_outputs(); // Sets BDTR.MOE on advanced timer TIM8 while CNT == ARR (inactive).
         timer.start();
 
         Self {
@@ -376,13 +416,14 @@ impl Board {
         self.arm.is_driven_low()
     }
 
-    /// Stages normalized actuator setpoints without ever exposing a stale pre-disarm active compare
-    /// value when `PE6` (`nARMED`) goes LOW:
-    /// - When disarming (`!armed`), `PE6` (`nARMED`) releases high-Z immediately BEFORE staging disarmed duties.
-    /// - When transitioning into armed (`Disarmed -> Armed`, or updating setpoints while awaiting latch),
-    ///   `PE6` remains high-Z, `CCRx` preload registers are written, stale `SR.UIF` flags are cleared
-    ///   across `TIM5`/`TIM8`/`TIM4`, and `PE6` asserts LOW only once [`Self::poll_arm_latch`] observes
-    ///   a post-staging `UEV` on all three timers.
+    /// Stages normalized actuator setpoints without exposing stale pre-disarm active compares or
+    /// starving `PE6` (`nARMED`) under high-rate (`1 kHz+`) constant or varying setpoint refreshes:
+    /// - Disarm (`!armed`): immediately releases `PE6` high-Z BEFORE staging disarmed `CCRx` duties.
+    /// - Rising-edge arm (`Disarmed -> ArmingPendingLatch`): keeps `PE6` high-Z, writes initial
+    ///   post-arm `CCRx` preload registers, and clears stale pre-arm `SR.UIF` flags across all banks.
+    /// - Subsequent pending refreshes (`ArmingPendingLatch`): updates `CCRx` preload registers with
+    ///   the latest post-arm duties WITHOUT clearing `SR.UIF` or wiping collected rollover
+    ///   confirmations, so [`Self::poll_arm_latch`] always completes within one `2.5 ms` period.
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
         let duties = self
             .actuators
@@ -424,7 +465,8 @@ impl Board {
 
 /// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO),
 /// locks `PE6` (`nARMED`) in high-Z disarmed mode, turns status LEDs off, and latches disarmed
-/// pulse widths into active shadow registers across outputs 1–9 before enabling timer channels.
+/// pulse widths into active shadow registers with `CNT = ARR` (inactive LOW) across outputs 1–9
+/// before enabling timer channels.
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
@@ -433,8 +475,8 @@ pub fn init() -> Board {
     let arm = ArmInterlock::new_disarmed(p.PE6);
     let leds = StatusLeds::new_off(p.PE3, p.PE4, p.PE5);
 
-    // 2. Latch disarmed compare duties into active shadow registers across TIM5, TIM8, and TIM4
-    //    before enabling channel outputs or starting counters.
+    // 2. Latch disarmed compare duties into active shadow registers with stopped CNT parked at ARR
+    //    across TIM5, TIM8, and TIM4 before enabling channel outputs or starting counters.
     let actuators = ActuatorOutputs::new_disarmed(
         ActuatorConfig::ark_fpv_default(),
         p.TIM5,

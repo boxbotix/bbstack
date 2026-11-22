@@ -6,7 +6,7 @@
 //! `960 MHz` VCO) while deferring the LQFP100 pin split to Phase 3 (`M3.1`).
 
 use bbcore::actuator::{
-    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ArmLatchState, PreloadArmSequencer,
+    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
 };
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
 
@@ -15,8 +15,11 @@ pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
 /// `Lucid H7` external crystal frequency (`8 MHz` standard flight-controller HSE).
 pub const HSE_FREQ_HZ: u32 = 8_000_000;
 
+const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
+
 // shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
 pub struct Board {
+    config: ActuatorConfig,
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS>,
     armed: bool,
 }
@@ -32,7 +35,8 @@ impl Board {
         self.armed
     }
 
-    pub fn apply_actuators(&mut self, armed: bool, _cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
+    pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
+        let _duties = self.config.map_duties(armed, cmds_norm, &STUB_MAX_DUTIES);
         let dir = self.sequencer.stage_command(armed);
         self.armed = dir.drive_narmed_low;
     }
@@ -61,6 +65,7 @@ pub fn init() -> Board {
     let _p = embassy_stm32::init(rcc);
     defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
     Board {
+        config: ActuatorConfig::ark_fpv_default(),
         sequencer: PreloadArmSequencer::new_disarmed(),
         armed: false,
     }
