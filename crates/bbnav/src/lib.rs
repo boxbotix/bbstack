@@ -3,5 +3,6 @@
 pub mod soak;
 
 pub use soak::{
-    SimulatedMcuEndpoint, SoakConfig, SoakSummary, SoakTransport, parse_soak_args, run_soak,
+    SimulatedMcuEndpoint, SoakConfig, SoakRxChunk, SoakSummary, SoakTransport, parse_soak_args,
+    run_soak,
 };
