@@ -18,10 +18,10 @@ Use these verified pin mappings (from ARK Electronics documentation & BSD-3 `PX4
 * **Primary IMU (`SPI1`):** `PA5` (`SCK`), `PG9` (`MISO`), `PB5` (`MOSI`), `PI9` (`CS`), `PF2` (`DRDY`), `PI11` (`VDD_3V3_SENSORS1_EN`), `PB10` (`HEATER` / `TIM2_CH3`) — InvenSense `IIM-42653` (`WHO_AM_I = 0x56`, `ARK-FPV` up to 24 MHz SPI) or ST `LSM6DSV32X` (`WHO_AM_I = 0x70`, `ARK-FPV-32X` up to 10 MHz SPI).
 * **Onboard Baro & Mag:** Bosch `BMP388`/`BMP390` on `I2C2` (`PF1` `SCL`, `PF0` `SDA`); ST `IIS2MDC` on `I2C4` (`PF14` `SCL`, `PF15` `SDA`, `PF13` `DRDY`).
 * **Non-Volatile Parameter Store:** Internal `STM32H743II` dual-bank Flash (2 MB) + `SDMMC2` MicroSD (`PD6` `CK`, `PD7` `CMD`, `PB14` `D0`, `PB15` `D1`, `PG11` `D2`, `PB4` `D3`); no external SPI FRAM chip.
-* **Actuator Timer Outputs 1–9 (`ESC` + `PWM`):**
-  * Outputs 1–4 (`TIM5`, DMA1 BDShot/PWM on 8-pin `ESC`): `PI0` (`TIM5_CH4`), `PH12` (`TIM5_CH3`), `PH11` (`TIM5_CH2`), `PH10` (`TIM5_CH1`)
-  * Outputs 5–8 (`TIM8`, DMA1 BDShot/PWM on 8-pin `PWM`): `PI5` (`TIM8_CH1`), `PI6` (`TIM8_CH2`), `PI7` (`TIM8_CH3`), `PI2` (`TIM8_CH4`)
-  * Output 9 (`TIM4`, PWM on 8-pin `PWM`): `PD12` (`TIM4_CH1`)
+* **Actuator Timer Outputs 1–9 (`PWM UART4` + `PWM EXTRA`):**
+  * Outputs 1–4 (`TIM5`, DMA1 BDShot/PWM on **8-pin JST-GH `PWM UART4`**, Pins 4–7; Pin 1 `VBAT IN`, Pin 2 `CURR_IN_EXT`, Pin 3 `UART4_RX_EXT` ESC telemetry, Pin 8 `GND`): `PI0` (`TIM5_CH4` = Ch 1), `PH12` (`TIM5_CH3` = Ch 2), `PH11` (`TIM5_CH2` = Ch 3), `PH10` (`TIM5_CH1` = Ch 4)
+  * Outputs 5–8 (`TIM8`, DMA1 BDShot/PWM on **6-pin JST-SH `PWM EXTRA`**, Pins 1–4; Pin 6 `GND`): `PI5` (`TIM8_CH1` = Ch 5), `PI6` (`TIM8_CH2` = Ch 6), `PI7` (`TIM8_CH3` = Ch 7), `PI2` (`TIM8_CH4` = Ch 8)
+  * Output 9 (`TIM4`, PWM on **6-pin JST-SH `PWM EXTRA`**, Pin 5; Pin 6 `GND`): `PD12` (`TIM4_CH1` = Ch 9)
   * Arming & RGB status GPIOs: `PE6` (`nARMED`, high-Z input when disarmed via external pull-up, driven LOW when armed); `PE3` (`nLED_RED`), `PE4` (`nLED_GREEN`), `PE5` (`nLED_BLUE`).
 * **`CAN` (`FDCAN1` 1 Mbps DroneCAN):** `PD0` (`RX`), `PD1` (`TX`).
 * **`GPS` (`USART1` + `I2C1`):** `PB6` (`TX`), `PB7` (`RX`), `PB8` (`SCL`), `PB9` (`SDA`).
