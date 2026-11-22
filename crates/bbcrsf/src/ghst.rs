@@ -878,13 +878,13 @@ impl GhstLinkTracker {
             }
         }
 
+        self.last_uplink_us = Some(now_us);
+
         if let GhstPacket::LinkStatistics { stats, .. } = packet
             && !stats.is_valid_percentage()
         {
             return None;
         }
-
-        self.last_uplink_us = Some(now_us);
 
         match packet {
             GhstPacket::RcChannels { bank, primary, aux } => {
@@ -1812,6 +1812,58 @@ mod tests {
         assert_eq!(timeout_then_rb.stats.link_quality, 0);
         unstepped_rollback_mux.update_crsf(snap_to_crsf(&timeout_then_rb));
         assert!(!unstepped_rollback_mux.step(385_000).armed);
+
+        // Variant: first sample after a `> 150_000 us` gap carries an INVALID typed `link_quality = 101`,
+        // followed by a rollback (`392_000 < 560_000`, back inside `[389_000, 539_000]`).
+        // Neither health timestamp may advance on the invalid sample, the rollback MUST still emit
+        // one disconnect snapshot to disarm an unstepped mux, and recovery MUST require a fresh switch cycle!
+        assert_eq!(tracker.push_packet(389_000, &pkt_ls_ok), None);
+        let re_low = tracker.push_packet(390_000, &pkt_arm_low).unwrap();
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&re_low));
+        let re_arm = tracker.push_packet(391_000, &pkt_arm_high).unwrap();
+        assert_eq!(re_arm.last_frame_us, 389_000);
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&re_arm));
+        assert!(unstepped_rollback_mux.step(391_000).armed);
+
+        let pkt_ls_bad = GhstPacket::LinkStatistics {
+            primary: idle_primary,
+            stats: GhstLinkStatistics {
+                link_quality: 101,
+                ..stats_ok
+            },
+        };
+        assert_eq!(tracker.push_packet(560_000, &pkt_ls_bad), None);
+        assert_eq!(tracker.last_uplink_us(), Some(560_000));
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
+        assert_eq!(tracker.link_statistics(), None);
+
+        let bad_timeout_rb = tracker
+            .push_packet(392_000, &pkt_ls_ok)
+            .expect("disconnect snapshot on rollback after invalid-LQ timeout sample");
+        assert_eq!(bad_timeout_rb.last_frame_us, 392_000);
+        assert_eq!(bad_timeout_rb.stats.link_quality, 0);
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&bad_timeout_rb));
+        assert!(
+            !unstepped_rollback_mux.step(392_000).armed
+                && !unstepped_rollback_mux.seen_clean_disarm()
+        );
+        // Second rollback emits no duplicate disconnect, and hot `Ch 5 = high` recovery stays disarmed
+        assert_eq!(tracker.push_packet(391_500, &pkt_ls_ok), None);
+        assert_eq!(tracker.push_packet(392_000, &pkt_ls_ok), None);
+        let bad_rb_hot = tracker.push_packet(392_500, &pkt_arm_high).unwrap();
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&bad_rb_hot));
+        assert!(
+            !unstepped_rollback_mux.step(392_500).armed
+                && !unstepped_rollback_mux.seen_clean_disarm()
+        );
+        let bad_rb_low = tracker.push_packet(393_000, &pkt_arm_low).unwrap();
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&bad_rb_low));
+        let bad_rb_rearm = tracker.push_packet(393_500, &pkt_arm_high).unwrap();
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&bad_rb_rearm));
+        assert!(unstepped_rollback_mux.step(393_500).armed);
 
         tracker.reset();
         assert_eq!(tracker.last_uplink_us(), None);
