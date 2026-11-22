@@ -3,7 +3,7 @@
 Track: `design` (touches MCU boot path in `firmware/bbpilot`, adds `actuator-pwm` spec capability, and modifies `firmware-bsp`)
 Addresses: #4 (Parent epic: #3 — Milestone `M1.1a`)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: Coby (2026-11-22) sha256:a5e0375a04db
 
 ## Why
 

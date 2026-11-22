@@ -2,8 +2,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod actuator;
 pub mod ekf;
 pub mod mux;
+
+pub use actuator::{
+    ACTUATOR_CHANNELS, ActuatorConfig, ChannelProfile, DEFAULT_PERIOD_US, DEFAULT_PWM_HZ,
+    channel_duty, pulse_us_to_duty, pulse_width_us,
+};
 
 pub use mux::{
     COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
