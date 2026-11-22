@@ -65,6 +65,9 @@ dependencies = [
 [[package]]
 name = "bbcrsf"
 version = "0.1.0"
+dependencies = [
+ "crc",
+]
 
 [[package]]
 name = "bbpilot"

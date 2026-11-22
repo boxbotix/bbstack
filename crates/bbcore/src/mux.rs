@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use bbwire::{CompanionCommand, CompanionMode, ControlAuthority};
+
+pub const CRSF_TIMEOUT_US: u64 = 150_000;
+pub const COMPANION_TIMEOUT_US: u64 = 200_000;
+pub const TELEOP_DEADMAN_US: u64 = 300_000;
+pub const IDLE_THROTTLE_MAX_NORM: f32 = 0.05;
+
+const ZERO_TELEOP_MODE: CompanionMode = CompanionMode::TeleopVelocity {
+    vx_m_s: 0.0,
+    vy_m_s: 0.0,
+    vz_m_s: 0.0,
+    yaw_rate_rad_s: 0.0,
+};
+
+#[inline]
+pub(crate) const fn is_fresh(now_us: u64, stamp_us: u64, timeout_us: u64) -> bool {
+    matches!(now_us.checked_sub(stamp_us), Some(age_us) if age_us <= timeout_us)
+}
+
+#[inline]
+fn is_idle_throttle(throttle_norm: f32) -> bool {
+    (0.0..=IDLE_THROTTLE_MAX_NORM).contains(&throttle_norm)
+}
+
+/// Normalized RC link snapshot fed into [`CommandMux`] and [`arbitrate_authority`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CrsfInput {
+    pub last_frame_us: u64,
+    pub link_quality: u8,
+    pub arm_switch_active: bool,
+    pub override_switch_active: bool,
+    pub roll_norm: f32,
+    pub pitch_norm: f32,
+    pub yaw_norm: f32,
+    pub throttle_norm: f32,
+}
+
+/// Cumulative authority-state and deadman transition counters for [`CommandMux`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxTransitions {
+    pub total: u32,
+    pub to_direct_crsf_override: u32,
+    pub to_companion_teleop: u32,
+    pub to_companion_autonomous: u32,
+    pub to_mcu_failsafe: u32,
+    pub teleop_deadman_activations: u32,
+}
+
+/// Deterministic 1 kHz output of [`CommandMux::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MuxOutput {
+    pub authority: ControlAuthority,
+    pub mode: CompanionMode,
+    /// Populated only when `authority == ControlAuthority::DirectCrsfOverride` so downstream
+    /// controllers cannot mix manual CRSF sticks into companion or failsafe modes.
+    pub crsf: Option<CrsfInput>,
+    pub armed: bool,
+    pub teleop_deadman_active: bool,
+}
+
+/// Stateless 4-state priority helper preserved for lightweight callers.
+///
+/// Because stateless callers provide no separate companion link heartbeat timestamp, all
+/// companion commands expire into [`ControlAuthority::McuFailsafe`] after
+/// [`COMPANION_TIMEOUT_US`] (`200_000 us`). Use [`CommandMux`] in the 1 kHz reflex loop for
+/// decoupled `200 ms` companion heartbeat failsafe vs `300 ms` `TeleopVelocity` deadman
+/// clamping, pre-arm switch/throttle latching, and transition counters.
+pub fn arbitrate_authority(
+    now_us: u64,
+    crsf: Option<&CrsfInput>,
+    companion: Option<&CompanionCommand>,
+) -> (ControlAuthority, CompanionMode) {
+    if let Some(rc) = crsf
+        && rc.link_quality > 0
+        && rc.override_switch_active
+        && is_fresh(now_us, rc.last_frame_us, CRSF_TIMEOUT_US)
+    {
+        return (
+            ControlAuthority::DirectCrsfOverride,
+            CompanionMode::HoldPosition,
+        );
+    }
+
+    if let Some(cmd) = companion
+        && is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US)
+    {
+        return match cmd.mode {
+            CompanionMode::TeleopVelocity { .. } => (ControlAuthority::CompanionTeleop, cmd.mode),
+            other => (ControlAuthority::CompanionAutonomous, other),
+        };
+    }
+
+    (ControlAuthority::McuFailsafe, CompanionMode::HoldPosition)
+}
+
+/// Stateful 1 kHz 4-state safety command multiplexer (`P1 > P2 > P3 > P4`).
+///
+/// Enforces:
+/// - `P1` [`ControlAuthority::DirectCrsfOverride`] (`<= 150_000 us`, `link_quality > 0`,
+///   `override_switch_active == true`)
+/// - `P2` [`ControlAuthority::CompanionTeleop`] (`last_companion_heartbeat_us <= 200_000 us`;
+///   clamps `TeleopVelocity` to zero velocity once command age exceeds `300_000 us`)
+/// - `P3` [`ControlAuthority::CompanionAutonomous`] (`last_companion_heartbeat_us <= 200_000 us`
+///   and command age `<= 200_000 us`)
+/// - `P4` [`ControlAuthority::McuFailsafe`] (`CompanionMode::HoldPosition`)
+/// - Pre-arm safety latch requiring at least one fresh CRSF frame with
+///   `!arm_switch_active && throttle_norm <= 0.05` before latching `armed = true` on
+///   `arm_switch_active && throttle_norm <= 0.05`.
+#[derive(Debug, Clone)]
+pub struct CommandMux {
+    crsf: Option<CrsfInput>,
+    last_valid_crsf_us: Option<u64>,
+    last_companion_heartbeat_us: Option<u64>,
+    last_companion_cmd: Option<CompanionCommand>,
+    last_step_us: Option<u64>,
+    seen_clean_disarm: bool,
+    armed: bool,
+    active_authority: ControlAuthority,
+    teleop_deadman_active: bool,
+    transitions: MuxTransitions,
+}
+
+impl Default for CommandMux {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandMux {
+    pub const fn new() -> Self {
+        Self {
+            crsf: None,
+            last_valid_crsf_us: None,
+            last_companion_heartbeat_us: None,
+            last_companion_cmd: None,
+            last_step_us: None,
+            seen_clean_disarm: false,
+            armed: false,
+            active_authority: ControlAuthority::McuFailsafe,
+            teleop_deadman_active: false,
+            transitions: MuxTransitions {
+                total: 0,
+                to_direct_crsf_override: 0,
+                to_companion_teleop: 0,
+                to_companion_autonomous: 0,
+                to_mcu_failsafe: 0,
+                teleop_deadman_activations: 0,
+            },
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub const fn active_authority(&self) -> ControlAuthority {
+        self.active_authority
+    }
+
+    pub const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub const fn seen_clean_disarm(&self) -> bool {
+        self.seen_clean_disarm
+    }
+
+    pub const fn transitions(&self) -> MuxTransitions {
+        self.transitions
+    }
+
+    /// Feeds a decoded CRSF RC/link snapshot and updates the hardware pre-arm safety latch.
+    pub fn update_crsf(&mut self, rc: CrsfInput) {
+        let already_stale = matches!(
+            self.last_step_us,
+            Some(step_us) if !is_fresh(step_us.max(rc.last_frame_us), rc.last_frame_us, CRSF_TIMEOUT_US)
+        );
+        if rc.link_quality == 0 || already_stale {
+            self.armed = false;
+            self.seen_clean_disarm = false;
+            self.last_valid_crsf_us = None;
+            self.crsf = Some(rc);
+            return;
+        }
+
+        let connected_without_gap = matches!(
+            self.last_valid_crsf_us,
+            Some(prev_valid_us) if is_fresh(rc.last_frame_us, prev_valid_us, CRSF_TIMEOUT_US)
+        );
+        if !connected_without_gap {
+            self.armed = false;
+            self.seen_clean_disarm = false;
+        }
+
+        let idle_throttle = is_idle_throttle(rc.throttle_norm);
+        if !rc.arm_switch_active {
+            self.armed = false;
+            self.seen_clean_disarm = idle_throttle;
+        } else if !self.armed {
+            if self.seen_clean_disarm && idle_throttle {
+                self.armed = true;
+            } else {
+                // Reject hot-switch boot/reconnect or raised-throttle arm attempts; pilot must
+                // cycle arm_switch_active back to false at idle throttle before arming.
+                self.seen_clean_disarm = false;
+            }
+        }
+
+        self.last_valid_crsf_us = Some(rc.last_frame_us);
+        self.crsf = Some(rc);
+    }
+
+    /// Records receipt of any valid `bbwire` frame (`Ping`, `LinkStatus`, or `CompanionCommand`)
+    /// from the companion computer at MCU monotonic timestamp `rx_us`.
+    pub fn note_companion_heartbeat(&mut self, rx_us: u64) {
+        self.last_companion_heartbeat_us = Some(rx_us);
+    }
+
+    /// Records receipt of a `CompanionCommand` at MCU monotonic timestamp `rx_us`, refreshing
+    /// the companion heartbeat and clamping positive `ClockSync` residual skew (`timestamp_us > rx_us`)
+    /// to `rx_us` while preserving older relayed mesh timestamps (`timestamp_us <= rx_us`).
+    pub fn update_companion_command(&mut self, rx_us: u64, mut cmd: CompanionCommand) {
+        self.last_companion_heartbeat_us = Some(rx_us);
+        cmd.timestamp_us = cmd.timestamp_us.min(rx_us);
+        self.last_companion_cmd = Some(cmd);
+    }
+
+    /// Evaluates the 1 kHz 4-state safety multiplexer at MCU monotonic timestamp `now_us`.
+    pub fn step(&mut self, now_us: u64) -> MuxOutput {
+        self.last_step_us = Some(now_us);
+
+        let fresh_crsf = match self.crsf {
+            Some(rc)
+                if rc.link_quality > 0 && is_fresh(now_us, rc.last_frame_us, CRSF_TIMEOUT_US) =>
+            {
+                Some(rc)
+            }
+            _ => None,
+        };
+        if fresh_crsf.is_none() {
+            self.armed = false;
+            self.seen_clean_disarm = false;
+            self.last_valid_crsf_us = None;
+        }
+
+        let (authority, mode, crsf_out, deadman_active) =
+            if let Some(rc) = fresh_crsf.filter(|rc| rc.override_switch_active) {
+                (
+                    ControlAuthority::DirectCrsfOverride,
+                    CompanionMode::HoldPosition,
+                    Some(rc),
+                    false,
+                )
+            } else {
+                let heartbeat_fresh = matches!(
+                    self.last_companion_heartbeat_us,
+                    Some(hb_us) if is_fresh(now_us, hb_us, COMPANION_TIMEOUT_US)
+                );
+                match self.last_companion_cmd {
+                    Some(cmd) if heartbeat_fresh => match cmd.mode {
+                        CompanionMode::TeleopVelocity { .. } => {
+                            if is_fresh(now_us, cmd.timestamp_us, TELEOP_DEADMAN_US) {
+                                (ControlAuthority::CompanionTeleop, cmd.mode, None, false)
+                            } else {
+                                (
+                                    ControlAuthority::CompanionTeleop,
+                                    ZERO_TELEOP_MODE,
+                                    None,
+                                    true,
+                                )
+                            }
+                        }
+                        other if is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) => {
+                            (ControlAuthority::CompanionAutonomous, other, None, false)
+                        }
+                        _ => (
+                            ControlAuthority::McuFailsafe,
+                            CompanionMode::HoldPosition,
+                            None,
+                            false,
+                        ),
+                    },
+                    _ => (
+                        ControlAuthority::McuFailsafe,
+                        CompanionMode::HoldPosition,
+                        None,
+                        false,
+                    ),
+                }
+            };
+
+        if authority != self.active_authority {
+            self.active_authority = authority;
+            self.transitions.total = self.transitions.total.saturating_add(1);
+            match authority {
+                ControlAuthority::DirectCrsfOverride => {
+                    self.transitions.to_direct_crsf_override =
+                        self.transitions.to_direct_crsf_override.saturating_add(1);
+                }
+                ControlAuthority::CompanionTeleop => {
+                    self.transitions.to_companion_teleop =
+                        self.transitions.to_companion_teleop.saturating_add(1);
+                }
+                ControlAuthority::CompanionAutonomous => {
+                    self.transitions.to_companion_autonomous =
+                        self.transitions.to_companion_autonomous.saturating_add(1);
+                }
+                ControlAuthority::McuFailsafe => {
+                    self.transitions.to_mcu_failsafe =
+                        self.transitions.to_mcu_failsafe.saturating_add(1);
+                }
+            }
+        }
+
+        if deadman_active && !self.teleop_deadman_active {
+            self.transitions.teleop_deadman_activations = self
+                .transitions
+                .teleop_deadman_activations
+                .saturating_add(1);
+        }
+        self.teleop_deadman_active = deadman_active;
+
+        if matches!(mode, CompanionMode::Disarmed) {
+            self.armed = false;
+            self.seen_clean_disarm = false;
+        }
+
+        MuxOutput {
+            authority,
+            mode,
+            crsf: crsf_out,
+            armed: self.armed,
+            teleop_deadman_active: deadman_active,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rc_frame(
+        last_frame_us: u64,
+        link_quality: u8,
+        arm_switch_active: bool,
+        override_switch_active: bool,
+        throttle_norm: f32,
+    ) -> CrsfInput {
+        CrsfInput {
+            last_frame_us,
+            link_quality,
+            arm_switch_active,
+            override_switch_active,
+            roll_norm: 0.25,
+            pitch_norm: -0.25,
+            yaw_norm: 0.1,
+            throttle_norm,
+        }
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn hardware_crsf_override_priority_and_150ms_microsecond_boundaries() {
+        let mut mux = CommandMux::new();
+        let teleop_cmd = CompanionCommand {
+            seq: 1,
+            timestamp_us: 1_000_000,
+            mode: CompanionMode::TeleopVelocity {
+                vx_m_s: 1.5,
+                vy_m_s: -0.5,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.3,
+            },
+        };
+        mux.update_companion_command(1_000_000, teleop_cmd);
+        mux.update_crsf(rc_frame(1_000_000, 99, false, true, 0.0));
+
+        // 149_999 us and 150_000 us remain in DirectCrsfOverride, preempting CompanionTeleop
+        for &now_us in &[1_149_999u64, 1_150_000u64] {
+            let out = mux.step(now_us);
+            assert_eq!(out.authority, ControlAuthority::DirectCrsfOverride);
+            assert_eq!(out.mode, CompanionMode::HoldPosition);
+            assert!(out.crsf.is_some());
+        }
+
+        // At 150_001 us, CRSF override expires and falls through to fresh CompanionTeleop
+        let out_expired = mux.step(1_150_001);
+        assert_eq!(out_expired.authority, ControlAuthority::CompanionTeleop);
+        assert_eq!(out_expired.mode, teleop_cmd.mode);
+        assert_eq!(out_expired.crsf, None);
+
+        // Zero link quality never activates DirectCrsfOverride even at 0 us age
+        mux.update_crsf(rc_frame(1_150_001, 0, false, true, 0.0));
+        let out_zero_lq = mux.step(1_150_001);
+        assert_eq!(out_zero_lq.authority, ControlAuthority::CompanionTeleop);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn companion_200ms_heartbeat_failsafe_and_300ms_teleop_deadman_boundaries() {
+        let mut mux = CommandMux::new();
+        let live_teleop = CompanionMode::TeleopVelocity {
+            vx_m_s: 2.2,
+            vy_m_s: -0.8,
+            vz_m_s: 0.1,
+            yaw_rate_rad_s: -0.4,
+        };
+
+        // Operator TeleopVelocity stamped at t = 1_000_000; companion link stays alive via heartbeats.
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 7,
+                timestamp_us: 1_000_000,
+                mode: live_teleop,
+            },
+        );
+        mux.note_companion_heartbeat(1_150_000);
+        mux.note_companion_heartbeat(1_250_000);
+
+        // At 299_999 us and 300_000 us command age (heartbeat age 49_999 / 50_000 us <= 200_000 us):
+        // passes live commanded velocity with deadman inactive.
+        for &now_us in &[1_299_999u64, 1_300_000u64] {
+            let out = mux.step(now_us);
+            assert_eq!(out.authority, ControlAuthority::CompanionTeleop);
+            assert_eq!(out.mode, live_teleop);
+            assert!(!out.teleop_deadman_active);
+        }
+        assert_eq!(mux.transitions().teleop_deadman_activations, 0);
+
+        // At 300_001 us command age (heartbeat age 50_001 us <= 200_000 us):
+        // remains in CompanionTeleop with clamped zero velocity.
+        let out_deadman = mux.step(1_300_001);
+        assert_eq!(out_deadman.authority, ControlAuthority::CompanionTeleop);
+        assert_eq!(out_deadman.mode, ZERO_TELEOP_MODE);
+        assert!(out_deadman.teleop_deadman_active);
+        assert_eq!(mux.transitions().teleop_deadman_activations, 1);
+
+        // Companion heartbeat at 1_250_000 remains fresh at +199_999 and +200_000 us (1_449_999 / 1_450_000)
+        for &now_us in &[1_449_999u64, 1_450_000u64] {
+            let out = mux.step(now_us);
+            assert_eq!(out.authority, ControlAuthority::CompanionTeleop);
+            assert_eq!(out.mode, ZERO_TELEOP_MODE);
+            assert!(out.teleop_deadman_active);
+        }
+
+        // At +200_001 us companion heartbeat age (1_450_001), transitions to McuFailsafe (HoldPosition)
+        let out_failsafe = mux.step(1_450_001);
+        assert_eq!(out_failsafe.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(out_failsafe.mode, CompanionMode::HoldPosition);
+        assert!(!out_failsafe.teleop_deadman_active);
+
+        // AutonomousVelocity enforces strict 200_000 us command age even if heartbeat stays fresh
+        let auto_mode = CompanionMode::AutonomousVelocity {
+            vx_m_s: 3.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+        mux.update_companion_command(
+            2_000_000,
+            CompanionCommand {
+                seq: 8,
+                timestamp_us: 2_000_000,
+                mode: auto_mode,
+            },
+        );
+        mux.note_companion_heartbeat(2_150_000);
+        assert_eq!(
+            mux.step(2_199_999).authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(
+            mux.step(2_200_000).authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        let auto_stale = mux.step(2_200_001);
+        assert_eq!(auto_stale.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(auto_stale.mode, CompanionMode::HoldPosition);
+
+        // Future / corrupted timestamps fail safe or clamp to rx_us rather than becoming immortal
+        mux.update_companion_command(
+            3_000_000,
+            CompanionCommand {
+                seq: 9,
+                timestamp_us: u64::MAX,
+                mode: auto_mode,
+            },
+        );
+        assert_eq!(
+            mux.step(3_000_000).authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(mux.step(3_200_001).authority, ControlAuthority::McuFailsafe);
+        mux.note_companion_heartbeat(u64::MAX);
+        assert_eq!(mux.step(3_200_100).authority, ControlAuthority::McuFailsafe);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn prearm_safety_latch_blocks_hot_switch_raised_throttle_and_reconnect() {
+        let mut mux = CommandMux::new();
+
+        // 1. Power-on with arm switch already ON at zero throttle -> stays disarmed
+        mux.update_crsf(rc_frame(100_000, 99, true, true, 0.0));
+        assert!(!mux.step(100_000).armed);
+
+        // 2. Disarm switch OFF, but throttle above 0.05 (0.050_1) -> still not clean disarm
+        mux.update_crsf(rc_frame(120_000, 99, false, true, 0.050_1));
+        assert!(!mux.step(120_000).armed);
+        mux.update_crsf(rc_frame(140_000, 99, true, true, 0.0));
+        assert!(!mux.step(140_000).armed);
+
+        // 3. NaN and negative throttle never clear pre-arm latch
+        mux.update_crsf(rc_frame(150_000, 99, false, true, f32::NAN));
+        mux.update_crsf(rc_frame(155_000, 99, true, true, 0.0));
+        assert!(!mux.step(155_000).armed);
+        mux.update_crsf(rc_frame(160_000, 99, false, true, -0.01));
+        mux.update_crsf(rc_frame(165_000, 99, true, true, 0.0));
+        assert!(!mux.step(165_000).armed);
+
+        // 4. Clean disarm at exact 0.05 boundary, followed by hot-throttle arm attempt (0.20):
+        // must reject arm AND require re-cycling arm switch back to false before arming!
+        mux.update_crsf(rc_frame(180_000, 99, false, true, 0.05));
+        assert!(mux.seen_clean_disarm());
+        mux.update_crsf(rc_frame(200_000, 99, true, true, 0.20));
+        assert!(!mux.step(200_000).armed);
+        mux.update_crsf(rc_frame(220_000, 99, true, true, 0.0));
+        assert!(!mux.step(220_000).armed);
+
+        // 5. Clean disarm at 0.05 + arm at 0.05 -> latches armed = true, stays armed as throttle rises
+        mux.update_crsf(rc_frame(240_000, 99, false, true, 0.05));
+        assert!(!mux.step(240_000).armed);
+        mux.update_crsf(rc_frame(260_000, 99, true, true, 0.05));
+        assert!(mux.step(260_000).armed);
+        mux.update_crsf(rc_frame(280_000, 99, true, true, 0.85));
+        assert!(mux.step(280_000).armed);
+
+        // 6. Companion Disarmed mode forces output armed == false when not overriding
+        mux.update_companion_command(
+            290_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 290_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        mux.update_crsf(rc_frame(290_000, 99, true, false, 0.0));
+        let disarmed_mode_out = mux.step(290_000);
+        assert_eq!(
+            disarmed_mode_out.authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert!(!disarmed_mode_out.armed);
+
+        // 7. CRSF link outage (> 150_000 us gap) + reconnect with arm_switch_active == true stays disarmed
+        mux.update_crsf(rc_frame(440_001, 99, true, true, 0.0));
+        assert!(!mux.step(440_001).armed);
+
+        // Re-arm cleanly, then flip arm_switch_active == false -> disarms immediately
+        mux.update_crsf(rc_frame(460_000, 99, false, true, 0.0));
+        mux.update_crsf(rc_frame(480_000, 99, true, true, 0.0));
+        assert!(mux.step(480_000).armed);
+        mux.update_crsf(rc_frame(500_000, 99, false, true, 0.5));
+        assert!(!mux.step(500_000).armed);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn companion_disarm_clears_latches_across_heartbeat_expiry_until_idle_switch_cycle() {
+        let mut mux = CommandMux::new();
+
+        // 1. Clean RC arm at idle throttle with override OFF
+        mux.update_crsf(rc_frame(0, 99, false, false, 0.0));
+        assert!(!mux.step(0).armed);
+        mux.update_crsf(rc_frame(1_000, 99, true, false, 0.0));
+        assert!(mux.step(1_000).armed);
+        assert!(mux.is_armed());
+
+        // 2. Effective companion Disarmed at 2_000 us clears both armed and seen_clean_disarm latches
+        mux.update_companion_command(
+            2_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 2_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        let disarmed_out = mux.step(2_000);
+        assert_eq!(
+            disarmed_out.authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(disarmed_out.mode, CompanionMode::Disarmed);
+        assert!(!disarmed_out.armed);
+        assert!(!mux.is_armed());
+        assert!(!mux.seen_clean_disarm());
+
+        // 3. Pilot holds RC arm switch HIGH across continuous healthy RC frames through 202_000 us
+        for &t_us in &[50_000u64, 100_000, 150_000, 200_000, 202_000] {
+            mux.update_crsf(rc_frame(t_us, 99, true, false, 0.0));
+            let out = mux.step(t_us);
+            assert_eq!(out.authority, ControlAuthority::CompanionAutonomous);
+            assert!(!out.armed, "must remain disarmed at {t_us} us");
+        }
+
+        // 4. At 202_001 us, companion heartbeat expires into McuFailsafe / HoldPosition:
+        // output MUST stay disarmed rather than silently re-arming from the held RC switch!
+        mux.update_crsf(rc_frame(202_001, 99, true, false, 0.0));
+        let failsafe_out = mux.step(202_001);
+        assert_eq!(failsafe_out.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(failsafe_out.mode, CompanionMode::HoldPosition);
+        assert!(!failsafe_out.armed);
+
+        // Even flipping override ON while still holding arm switch HIGH stays disarmed
+        mux.update_crsf(rc_frame(210_000, 99, true, true, 0.0));
+        let ovr_still_disarmed = mux.step(210_000);
+        assert_eq!(
+            ovr_still_disarmed.authority,
+            ControlAuthority::DirectCrsfOverride
+        );
+        assert!(!ovr_still_disarmed.armed);
+
+        // 5. Fresh idle switch cycle (arm=false, thr<=0.05 -> arm=true, thr<=0.05) re-arms cleanly
+        mux.update_crsf(rc_frame(220_000, 99, false, true, 0.0));
+        assert!(!mux.step(220_000).armed);
+        mux.update_crsf(rc_frame(230_000, 99, true, true, 0.0));
+        let rearmed = mux.step(230_000);
+        assert!(rearmed.armed);
+
+        // 6. While P1 DirectCrsfOverride is active, an un-selected companion Disarmed command
+        // must NOT clear the pilot's hardware manual override arm state.
+        mux.update_companion_command(
+            235_000,
+            CompanionCommand {
+                seq: 2,
+                timestamp_us: 235_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        let p1_protected = mux.step(235_000);
+        assert_eq!(p1_protected.authority, ControlAuthority::DirectCrsfOverride);
+        assert!(p1_protected.armed);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn deterministic_history_matches_independent_reference_oracle_and_transition_counts() {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut mux = CommandMux::new();
+
+        // Independent test-owned reference model state
+        let mut ref_crsf: Option<CrsfInput> = None;
+        let mut ref_last_valid_crsf_us: Option<u64> = None;
+        let mut ref_hb_us: Option<u64> = None;
+        let mut ref_cmd: Option<CompanionCommand> = None;
+        let mut ref_seen_clean_disarm = false;
+        let mut ref_armed = false;
+        let mut ref_auth = ControlAuthority::McuFailsafe;
+        let mut ref_deadman = false;
+        let mut ref_transitions = MuxTransitions::default();
+
+        let mut now_us = 10_000u64;
+        for step_idx in 0..250u32 {
+            now_us += ((next_u64() % 90_000) + 5_000) as u64;
+            let draw = next_u64();
+
+            // Randomly inject a CRSF packet
+            if draw & 0b11 != 0 {
+                let lq = if (draw >> 2) % 10 == 0 { 0 } else { 95 };
+                let arm = ((draw >> 6) & 1) == 1;
+                let ovr = ((draw >> 7) & 1) == 1;
+                let thr = match (draw >> 8) % 4 {
+                    0 => 0.0,
+                    1 => 0.05,
+                    2 => 0.12,
+                    _ => 0.75,
+                };
+                let rc = rc_frame(now_us, lq, arm, ovr, thr);
+                mux.update_crsf(rc);
+
+                if lq == 0 {
+                    ref_armed = false;
+                    ref_seen_clean_disarm = false;
+                    ref_last_valid_crsf_us = None;
+                } else {
+                    if !matches!(ref_last_valid_crsf_us, Some(p) if now_us - p <= 150_000) {
+                        ref_armed = false;
+                        ref_seen_clean_disarm = false;
+                    }
+                    let idle = (0.0..=0.05).contains(&thr);
+                    if !arm {
+                        ref_armed = false;
+                        ref_seen_clean_disarm = idle;
+                    } else if !ref_armed {
+                        if ref_seen_clean_disarm && idle {
+                            ref_armed = true;
+                        } else {
+                            ref_seen_clean_disarm = false;
+                        }
+                    }
+                    ref_last_valid_crsf_us = Some(now_us);
+                }
+                ref_crsf = Some(rc);
+            }
+
+            // Randomly inject companion heartbeat or command
+            match (draw >> 12) % 4 {
+                0 => {
+                    mux.note_companion_heartbeat(now_us);
+                    ref_hb_us = Some(now_us);
+                }
+                1 => {
+                    let cmd_age_back = ((draw >> 16) % 360_000) as u64;
+                    let cmd_ts = now_us.saturating_sub(cmd_age_back);
+                    let cmd = CompanionCommand {
+                        seq: step_idx,
+                        timestamp_us: cmd_ts,
+                        mode: CompanionMode::TeleopVelocity {
+                            vx_m_s: 1.0,
+                            vy_m_s: -0.2,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.1,
+                        },
+                    };
+                    mux.update_companion_command(now_us, cmd);
+                    ref_hb_us = Some(now_us);
+                    ref_cmd = Some(cmd);
+                }
+                2 => {
+                    let mode = if ((draw >> 20) & 1) == 0 {
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: 2.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        }
+                    } else {
+                        CompanionMode::Disarmed
+                    };
+                    let cmd = CompanionCommand {
+                        seq: step_idx,
+                        timestamp_us: now_us,
+                        mode,
+                    };
+                    mux.update_companion_command(now_us, cmd);
+                    ref_hb_us = Some(now_us);
+                    ref_cmd = Some(cmd);
+                }
+                _ => {}
+            }
+
+            let actual = mux.step(now_us);
+
+            let crsf_ok =
+                ref_crsf.filter(|rc| rc.link_quality > 0 && now_us - rc.last_frame_us <= 150_000);
+            if crsf_ok.is_none() {
+                ref_armed = false;
+                ref_seen_clean_disarm = false;
+                ref_last_valid_crsf_us = None;
+            }
+            let (exp_auth, exp_mode, exp_crsf, exp_deadman) =
+                if let Some(rc) = crsf_ok.filter(|rc| rc.override_switch_active) {
+                    (
+                        ControlAuthority::DirectCrsfOverride,
+                        CompanionMode::HoldPosition,
+                        Some(rc),
+                        false,
+                    )
+                } else if matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000) {
+                    match ref_cmd {
+                        Some(cmd) => match cmd.mode {
+                            CompanionMode::TeleopVelocity { .. } => {
+                                if now_us - cmd.timestamp_us <= 300_000 {
+                                    (ControlAuthority::CompanionTeleop, cmd.mode, None, false)
+                                } else {
+                                    (
+                                        ControlAuthority::CompanionTeleop,
+                                        ZERO_TELEOP_MODE,
+                                        None,
+                                        true,
+                                    )
+                                }
+                            }
+                            other if now_us - cmd.timestamp_us <= 200_000 => {
+                                (ControlAuthority::CompanionAutonomous, other, None, false)
+                            }
+                            _ => (
+                                ControlAuthority::McuFailsafe,
+                                CompanionMode::HoldPosition,
+                                None,
+                                false,
+                            ),
+                        },
+                        None => (
+                            ControlAuthority::McuFailsafe,
+                            CompanionMode::HoldPosition,
+                            None,
+                            false,
+                        ),
+                    }
+                } else {
+                    (
+                        ControlAuthority::McuFailsafe,
+                        CompanionMode::HoldPosition,
+                        None,
+                        false,
+                    )
+                };
+
+            if exp_auth != ref_auth {
+                ref_auth = exp_auth;
+                ref_transitions.total += 1;
+                match exp_auth {
+                    ControlAuthority::DirectCrsfOverride => {
+                        ref_transitions.to_direct_crsf_override += 1;
+                    }
+                    ControlAuthority::CompanionTeleop => {
+                        ref_transitions.to_companion_teleop += 1;
+                    }
+                    ControlAuthority::CompanionAutonomous => {
+                        ref_transitions.to_companion_autonomous += 1;
+                    }
+                    ControlAuthority::McuFailsafe => {
+                        ref_transitions.to_mcu_failsafe += 1;
+                    }
+                }
+            }
+            if exp_deadman && !ref_deadman {
+                ref_transitions.teleop_deadman_activations += 1;
+            }
+            ref_deadman = exp_deadman;
+
+            if matches!(exp_mode, CompanionMode::Disarmed) {
+                ref_armed = false;
+                ref_seen_clean_disarm = false;
+            }
+
+            let expected = MuxOutput {
+                authority: exp_auth,
+                mode: exp_mode,
+                crsf: exp_crsf,
+                armed: ref_armed,
+                teleop_deadman_active: exp_deadman,
+            };
+
+            assert_eq!(actual, expected, "step {step_idx} at {now_us} us");
+            assert_eq!(
+                mux.transitions(),
+                ref_transitions,
+                "transitions at step {step_idx}"
+            );
+        }
+        assert!(mux.transitions().total >= 10);
+        assert!(mux.transitions().teleop_deadman_activations >= 1);
+    }
+}
