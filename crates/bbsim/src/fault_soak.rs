@@ -688,65 +688,79 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         }
 
         // Companion blackout / wire-pull discrete-tick McuFailsafe check:
-        // `crsf-mux` holds fresh authority inclusively through `200_000 us` and transitions on the
-        // first discrete tick strictly past `200_000 us` (`(200_000, 200_000 + dt_us]`).
+        // `crsf-mux` holds fresh authority inclusively through `200_000 us`, transitions on the
+        // first discrete tick strictly past `200_000 us` (`(200_000, 200_000 + dt_us]`), and must
+        // remain in zero-motion `McuFailsafe` for every remaining tick of the blackout.
         if (in_kill9_blackout || in_wire_pull)
-            && awaiting_blackout_failsafe
             && !matches!(out.authority, ControlAuthority::DirectCrsfOverride)
         {
             let hb_age_us = last_valid_companion_rx_us
                 .map(|rx| now_mcu_us.saturating_sub(rx))
                 .unwrap_or(0);
-            if hb_age_us <= COMPANION_TIMEOUT_US {
-                if out.authority == ControlAuthority::McuFailsafe {
+            if awaiting_blackout_failsafe {
+                if hb_age_us <= COMPANION_TIMEOUT_US {
+                    if out.authority == ControlAuthority::McuFailsafe {
+                        min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
+                        deadline_window_violations += 1;
+                        awaiting_blackout_failsafe = false;
+                    }
+                } else if out.authority == ControlAuthority::McuFailsafe
+                    && safe_env.is_zero_motion()
+                {
                     min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
-                    deadline_window_violations += 1;
+                    max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
+                    if hb_age_us > COMPANION_TIMEOUT_US + dt_us {
+                        deadline_window_violations += 1;
+                    }
                     awaiting_blackout_failsafe = false;
-                }
-            } else if out.authority == ControlAuthority::McuFailsafe {
-                min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
-                max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
-                if hb_age_us > COMPANION_TIMEOUT_US + dt_us {
+                } else {
                     deadline_window_violations += 1;
+                    max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
                 }
-                awaiting_blackout_failsafe = false;
-            } else {
+            } else if out.authority != ControlAuthority::McuFailsafe || !safe_env.is_zero_motion() {
                 deadline_window_violations += 1;
-                max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
             }
         }
 
         // Stale mesh TeleopVelocity discrete-tick zero-velocity deadman check:
-        // `crsf-mux` preserves commanded velocity through `300_000 us` and zeroes velocity on the
-        // first discrete tick strictly past `300_000 us` (`(300_000, 300_000 + dt_us]`).
+        // `crsf-mux` preserves commanded velocity through `300_000 us`, zeroes velocity on the
+        // first discrete tick strictly past `300_000 us` (`(300_000, 300_000 + dt_us]`), and must
+        // keep velocity clamped to `0.0` in `CompanionTeleop` across all subsequent stale ticks
+        // even as frozen-timestamp `TeleopVelocity` packets continue arriving.
         if (3_500..4_150).contains(&phase_tick)
-            && !stale_teleop_zeroed
             && !matches!(out.authority, ControlAuthority::DirectCrsfOverride)
             && let Some(frozen_ts) = stale_teleop_cmd_stamp_us
         {
             let age_us = now_mcu_us.saturating_sub(frozen_ts);
-            if age_us <= TELEOP_DEADMAN_US {
-                if out.teleop_deadman_active
-                    || safe_env.is_zero_motion()
-                    || out.authority != ControlAuthority::CompanionTeleop
+            if !stale_teleop_zeroed {
+                if age_us <= TELEOP_DEADMAN_US {
+                    if out.teleop_deadman_active
+                        || safe_env.is_zero_motion()
+                        || out.authority != ControlAuthority::CompanionTeleop
+                    {
+                        min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
+                        deadline_window_violations += 1;
+                        stale_teleop_zeroed = true;
+                    }
+                } else if out.teleop_deadman_active
+                    && safe_env.is_zero_motion()
+                    && out.authority == ControlAuthority::CompanionTeleop
                 {
                     min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
-                    deadline_window_violations += 1;
+                    max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
+                    if age_us > TELEOP_DEADMAN_US + dt_us {
+                        deadline_window_violations += 1;
+                    }
                     stale_teleop_zeroed = true;
-                }
-            } else if out.teleop_deadman_active
-                && safe_env.is_zero_motion()
-                && out.authority == ControlAuthority::CompanionTeleop
-            {
-                min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
-                max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
-                if age_us > TELEOP_DEADMAN_US + dt_us {
+                } else {
                     deadline_window_violations += 1;
+                    max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
                 }
-                stale_teleop_zeroed = true;
-            } else {
+            } else if !out.teleop_deadman_active
+                || !safe_env.is_zero_motion()
+                || out.authority != ControlAuthority::CompanionTeleop
+            {
                 deadline_window_violations += 1;
-                max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
             }
         }
 
@@ -896,7 +910,7 @@ mod tests {
         node.feed_companion_bytes(10_000, encode_frame(&auto_env, &mut wire_buf).unwrap());
 
         let mut first_failsafe_elapsed_us = None;
-        for step in 0..=202u64 {
+        for step in 0..=205u64 {
             let now_us = 10_000 + step * 1_000;
             if step.is_multiple_of(20) {
                 node.feed_crsf_bytes(
@@ -909,10 +923,12 @@ mod tests {
             if elapsed_us <= 200_000 {
                 assert_eq!(out.authority, ControlAuthority::CompanionAutonomous);
                 assert_eq!(safe.vx_m_s, 2.5);
-            } else if first_failsafe_elapsed_us.is_none() {
+            } else {
                 assert_eq!(out.authority, ControlAuthority::McuFailsafe);
                 assert!(safe.is_zero_motion());
-                first_failsafe_elapsed_us = Some(elapsed_us);
+                if first_failsafe_elapsed_us.is_none() {
+                    first_failsafe_elapsed_us = Some(elapsed_us);
+                }
             }
         }
         let fs_elapsed = first_failsafe_elapsed_us.expect("must enter McuFailsafe");
@@ -920,9 +936,10 @@ mod tests {
         assert!(fs_elapsed > 200_000 && fs_elapsed <= 200_000 + 1_000);
 
         // 2. Aligned 1_000 us ticks: TeleopVelocity stamped at 300_000 us with live 50 ms Ping
-        // heartbeats stays active through 600_000 us (age == 300_000 us) and zeroes at 601_000 us
-        // (actual age == 301_000 us).
-        for now_us in (213_000u64..=299_000).step_by(1_000) {
+        // heartbeats stays active through 600_000 us (age == 300_000 us), zeroes at 601_000 us
+        // (actual age == 301_000 us), and stays zeroed through 750_000 us (age == 450_000 us)
+        // even as frozen-timestamp TeleopVelocity frames continue arriving.
+        for now_us in (216_000u64..=299_000).step_by(1_000) {
             if (now_us / 1_000).is_multiple_of(20) {
                 node.feed_crsf_bytes(
                     now_us,
@@ -948,7 +965,7 @@ mod tests {
         node.feed_companion_bytes(300_000, encode_frame(&teleop_env, &mut wire_buf).unwrap());
 
         let mut first_deadman_elapsed_us = None;
-        for step in 0..=302u64 {
+        for step in 0..=450u64 {
             let now_us = 300_000 + step * 1_000;
             if step.is_multiple_of(20) {
                 node.feed_crsf_bytes(
@@ -967,16 +984,38 @@ mod tests {
                 );
                 node.feed_companion_bytes(now_us, encode_frame(&ping, &mut wire_buf).unwrap());
             }
+            if step > 0 && step.is_multiple_of(40) {
+                let frozen_teleop = WireEnvelope::new(
+                    500 + step as u32,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: 500 + step as u32,
+                        timestamp_us: 300_000,
+                        mode: CompanionMode::TeleopVelocity {
+                            vx_m_s: 1.5,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: -0.1,
+                        },
+                    }),
+                );
+                node.feed_companion_bytes(
+                    now_us,
+                    encode_frame(&frozen_teleop, &mut wire_buf).unwrap(),
+                );
+            }
             let (out, safe) = node.step_1khz(now_us, false);
             let elapsed_us = now_us - 300_000;
             assert_eq!(out.authority, ControlAuthority::CompanionTeleop);
             if elapsed_us <= 300_000 {
                 assert!(!out.teleop_deadman_active);
                 assert_eq!(safe.vx_m_s, 1.5);
-            } else if first_deadman_elapsed_us.is_none() {
+            } else {
                 assert!(out.teleop_deadman_active);
                 assert!(safe.is_zero_motion());
-                first_deadman_elapsed_us = Some(elapsed_us);
+                if first_deadman_elapsed_us.is_none() {
+                    first_deadman_elapsed_us = Some(elapsed_us);
+                }
             }
         }
         let dm_elapsed = first_deadman_elapsed_us.expect("must activate teleop deadman");
@@ -1037,11 +1076,13 @@ mod tests {
             if elapsed_us <= 200_000 {
                 assert_eq!(out.authority, ControlAuthority::CompanionAutonomous);
                 assert_eq!(safe.vx_m_s, 2.5);
-            } else if first_failsafe_elapsed_us.is_none() {
+            } else {
                 assert_eq!(out.authority, ControlAuthority::McuFailsafe);
                 assert!(safe.is_zero_motion());
-                assert!(elapsed_us > 200_000 && elapsed_us <= 200_000 + step_dt_us);
-                first_failsafe_elapsed_us = Some(elapsed_us);
+                if first_failsafe_elapsed_us.is_none() {
+                    assert!(elapsed_us > 200_000 && elapsed_us <= 200_000 + step_dt_us);
+                    first_failsafe_elapsed_us = Some(elapsed_us);
+                }
             }
         }
         assert_eq!(first_failsafe_elapsed_us, Some(201_250));
@@ -1066,7 +1107,7 @@ mod tests {
 
         // 2. Jittered crossing over 300_000 us teleop deadman: command at 300_000 us, step to
         // 599_500 us (age 299_500 us <= 300_000 us), then a 1_750 us jitter tick to 601_250 us
-        // (actual age 301_250 us).
+        // (actual age 301_250 us), and hold zero motion on subsequent tick 602_250 us.
         while now_us + 1_000 < 300_000 {
             now_us += 1_000;
             if (now_us / 1_000).is_multiple_of(20) {
@@ -1102,7 +1143,7 @@ mod tests {
         assert_eq!(safe0.vx_m_s, 1.5);
 
         let mut first_deadman_elapsed_us = None;
-        for tick in 1..=301u64 {
+        for tick in 1..=302u64 {
             let step_dt_us = if tick == 1 {
                 500
             } else if tick == 301 {
@@ -1134,11 +1175,13 @@ mod tests {
             if elapsed_us <= 300_000 {
                 assert!(!out.teleop_deadman_active);
                 assert_eq!(safe.vx_m_s, 1.5);
-            } else if first_deadman_elapsed_us.is_none() {
+            } else {
                 assert!(out.teleop_deadman_active);
                 assert!(safe.is_zero_motion());
-                assert!(elapsed_us > 300_000 && elapsed_us <= 300_000 + step_dt_us);
-                first_deadman_elapsed_us = Some(elapsed_us);
+                if first_deadman_elapsed_us.is_none() {
+                    assert!(elapsed_us > 300_000 && elapsed_us <= 300_000 + step_dt_us);
+                    first_deadman_elapsed_us = Some(elapsed_us);
+                }
             }
         }
         assert_eq!(first_deadman_elapsed_us, Some(301_250));
@@ -1146,10 +1189,10 @@ mod tests {
         // 3. Hardware DirectCrsfOverride preempts fresh CompanionAutonomous on the VERY SAME tick
         let auto2 = WireEnvelope::new(
             3,
-            602_000,
+            603_000,
             WireFrame::CompanionCommand(CompanionCommand {
                 seq: 3,
-                timestamp_us: 602_000,
+                timestamp_us: 603_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 3.0,
                     vy_m_s: 0.0,
@@ -1158,15 +1201,15 @@ mod tests {
                 },
             }),
         );
-        node.feed_companion_bytes(602_000, encode_frame(&auto2, &mut wire_buf).unwrap());
-        let (out_auto, _) = node.step_1khz(602_000, false);
+        node.feed_companion_bytes(603_000, encode_frame(&auto2, &mut wire_buf).unwrap());
+        let (out_auto, _) = node.step_1khz(603_000, false);
         assert_eq!(out_auto.authority, ControlAuthority::CompanionAutonomous);
 
         node.feed_crsf_bytes(
-            603_000,
+            604_000,
             build_crsf_rc_bytes(1811, 992, 992, 992, true, true, &mut crsf_buf),
         );
-        let (out_ovr, env_ovr) = node.step_1khz(603_000, false);
+        let (out_ovr, env_ovr) = node.step_1khz(604_000, false);
         assert_eq!(out_ovr.authority, ControlAuthority::DirectCrsfOverride);
         assert!((env_ovr.rc_roll_norm - 1.0).abs() <= 1e-5);
         assert_eq!(env_ovr.vx_m_s, 0.0);

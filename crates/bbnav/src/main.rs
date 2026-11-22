@@ -18,11 +18,12 @@ fn main() -> ExitCode {
         summary.envelope_violations += endpoint.envelope_violations();
 
         println!(
-            "bbnav soak: ticks={} clock_locked={} rtt_us={} offset_us={} telemetry_frames={} failsafe_count={} crc_error_count={} max_loop_dt_us={} blackout_to_failsafe_us={} recovered={} passed={}",
+            "bbnav soak: ticks={} clock_locked={} rtt_us={} offset_us={} rtt_rejects={} telemetry_frames={} failsafe_count={} crc_error_count={} max_loop_dt_us={} blackout_to_failsafe_us={} recovered={} passed={}",
             summary.ticks,
             summary.clock_locked,
             summary.last_rtt_us.unwrap_or(0),
             summary.estimated_offset_us.unwrap_or(0),
+            summary.clock_sync_rejected_samples,
             summary.telemetry_frames,
             summary.failsafe_count,
             summary.crc_error_count,
