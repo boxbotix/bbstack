@@ -3,7 +3,7 @@
 Track: `design` (new `wire-link` spec capability and shared companion/MCU contract)
 Addresses: #6 (Parent epic: #3, Roadmap milestone `M1.2a`)
 Author: `gemini` (`gemini-3.1-pro`, `high`)
-Approved-by:
+Approved-by: Coby (2026-11-22) sha256:b06f6b4a716c
 
 ## Why
 

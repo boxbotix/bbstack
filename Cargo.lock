@@ -59,6 +59,7 @@ name = "bbwire"
 version = "0.1.0"
 dependencies = [
  "cobs",
+ "crc",
  "postcard",
  "serde",
 ]
