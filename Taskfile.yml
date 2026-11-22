@@ -1,0 +1,71 @@
+version: "3"
+
+vars:
+  NOSTD_TARGET: thumbv7em-none-eabihf
+  FIRMWARE: firmware/bbpilot/Cargo.toml
+
+tasks:
+  fmt:
+    desc: Format Rust sources
+    cmds:
+      - cargo fmt --all
+      - cargo fmt --manifest-path {{.FIRMWARE}}
+
+  fmt:check:
+    desc: Fail on Rust formatting drift
+    cmds:
+      - cargo fmt --all -- --check
+      - cargo fmt --manifest-path {{.FIRMWARE}} -- --check
+
+  lint:
+    desc: Run clippy on the host workspace with warnings as errors
+    cmds:
+      - cargo clippy --workspace -- -D warnings
+
+  test:
+    desc: Run host workspace and golden-vector tests
+    cmds:
+      - cargo test --workspace
+
+  check:nostd:
+    desc: Check the no_std crates on the Cortex-M target
+    cmds:
+      - cargo check -p bbcore -p bbwire -p bbcrsf --target {{.NOSTD_TARGET}}
+
+  check:firmware:
+    desc: Check bbpilot for the Pixracer F4 and ARK H7 boards
+    cmds:
+      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-pixracer-f4
+      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-ark-h7
+
+  spec:check:
+    desc: "Validate OpenSpec changes/specs and fail on a Hold: written outside every task"
+    cmds:
+      - ateam state spec-check
+
+  spec:queue:
+    desc: Show each in-flight OpenSpec change with its holds and blocking conditions
+    cmds:
+      - ateam state spec-queue
+
+  test:spec:
+    desc: Check test-to-spec citations (Rust tests are not scanned until C360Studio/ateam#384)
+    cmds:
+      - ateam test-spec
+
+  doctor:
+    desc: Check ateam version pin, agent parity, and hook latency
+    cmds:
+      - ateam doctor --check
+
+  verify:
+    desc: Run every Definition of Done gate
+    cmds:
+      # fmt:check is not here yet: main has formatting drift; add it after one `task fmt` commit.
+      - task: lint
+      - task: test
+      - task: check:nostd
+      - task: check:firmware
+      - task: spec:check
+      - task: test:spec
+      - task: doctor
