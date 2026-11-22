@@ -37,6 +37,135 @@ pub struct CrsfInput {
     pub throttle_norm: f32,
 }
 
+impl CrsfInput {
+    /// Returns `true` iff all four normalized RC stick/throttle axes are finite (`!NaN && !±Inf`).
+    #[inline]
+    pub const fn has_finite_axes(&self) -> bool {
+        self.roll_norm.is_finite()
+            && self.pitch_norm.is_finite()
+            && self.yaw_norm.is_finite()
+            && self.throttle_norm.is_finite()
+    }
+}
+
+/// Returns `true` iff all floating-point setpoints carried by `mode` are finite (`!NaN && !±Inf`).
+#[inline]
+pub const fn mode_is_finite(mode: &CompanionMode) -> bool {
+    match *mode {
+        CompanionMode::Disarmed | CompanionMode::HoldPosition => true,
+        CompanionMode::TeleopVelocity {
+            vx_m_s,
+            vy_m_s,
+            vz_m_s,
+            yaw_rate_rad_s,
+        }
+        | CompanionMode::AutonomousVelocity {
+            vx_m_s,
+            vy_m_s,
+            vz_m_s,
+            yaw_rate_rad_s,
+        } => {
+            vx_m_s.is_finite()
+                && vy_m_s.is_finite()
+                && vz_m_s.is_finite()
+                && yaw_rate_rad_s.is_finite()
+        }
+    }
+}
+
+#[inline]
+fn sanitize_bipolar(v: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(-1.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_unipolar(v: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        0.0
+    }
+}
+
+/// Sanitized, strictly finite actuator/velocity setpoint envelope derived from [`MuxOutput`].
+///
+/// Guarantees:
+/// - Every floating-point axis is finite (`!NaN && !±Inf`).
+/// - Whenever `armed == false` or `mode == CompanionMode::Disarmed`, all stick and velocity axes
+///   are identically `0.0`.
+/// - Manual RC axes (`rc_*`) are populated only in [`ControlAuthority::DirectCrsfOverride`], and
+///   companion velocity axes (`vx_m_s..yaw_rate_rad_s`) only in companion velocity authorities.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SafeEnvelope {
+    pub authority: ControlAuthority,
+    pub armed: bool,
+    pub rc_roll_norm: f32,
+    pub rc_pitch_norm: f32,
+    pub rc_yaw_norm: f32,
+    pub rc_throttle_norm: f32,
+    pub vx_m_s: f32,
+    pub vy_m_s: f32,
+    pub vz_m_s: f32,
+    pub yaw_rate_rad_s: f32,
+}
+
+impl SafeEnvelope {
+    #[inline]
+    pub const fn zeroed(authority: ControlAuthority, armed: bool) -> Self {
+        Self {
+            authority,
+            armed,
+            rc_roll_norm: 0.0,
+            rc_pitch_norm: 0.0,
+            rc_yaw_norm: 0.0,
+            rc_throttle_norm: 0.0,
+            vx_m_s: 0.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_all_finite(&self) -> bool {
+        self.rc_roll_norm.is_finite()
+            && self.rc_pitch_norm.is_finite()
+            && self.rc_yaw_norm.is_finite()
+            && self.rc_throttle_norm.is_finite()
+            && self.vx_m_s.is_finite()
+            && self.vy_m_s.is_finite()
+            && self.vz_m_s.is_finite()
+            && self.yaw_rate_rad_s.is_finite()
+    }
+
+    #[inline]
+    pub fn is_zero_motion(&self) -> bool {
+        self.rc_roll_norm == 0.0
+            && self.rc_pitch_norm == 0.0
+            && self.rc_yaw_norm == 0.0
+            && self.rc_throttle_norm == 0.0
+            && self.vx_m_s == 0.0
+            && self.vy_m_s == 0.0
+            && self.vz_m_s == 0.0
+            && self.yaw_rate_rad_s == 0.0
+    }
+}
+
 /// Cumulative authority-state and deadman transition counters for [`CommandMux`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MuxTransitions {
@@ -60,6 +189,69 @@ pub struct MuxOutput {
     pub teleop_deadman_active: bool,
 }
 
+impl MuxOutput {
+    /// Projects [`MuxOutput`] onto a strictly finite [`SafeEnvelope`] enforcing exact `0.0`
+    /// outputs whenever disarmed or in [`CompanionMode::HoldPosition`] / [`ControlAuthority::McuFailsafe`].
+    pub fn safe_envelope(&self) -> SafeEnvelope {
+        if !self.armed || matches!(self.mode, CompanionMode::Disarmed) {
+            return SafeEnvelope::zeroed(self.authority, false);
+        }
+
+        match self.authority {
+            ControlAuthority::DirectCrsfOverride => match self.crsf {
+                Some(rc) if rc.has_finite_axes() => SafeEnvelope {
+                    authority: ControlAuthority::DirectCrsfOverride,
+                    armed: true,
+                    rc_roll_norm: sanitize_bipolar(rc.roll_norm),
+                    rc_pitch_norm: sanitize_bipolar(rc.pitch_norm),
+                    rc_yaw_norm: sanitize_bipolar(rc.yaw_norm),
+                    rc_throttle_norm: sanitize_unipolar(rc.throttle_norm),
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+                _ => SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, false),
+            },
+            ControlAuthority::CompanionTeleop | ControlAuthority::CompanionAutonomous => {
+                if !mode_is_finite(&self.mode) {
+                    return SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true);
+                }
+                match self.mode {
+                    CompanionMode::TeleopVelocity {
+                        vx_m_s,
+                        vy_m_s,
+                        vz_m_s,
+                        yaw_rate_rad_s,
+                    }
+                    | CompanionMode::AutonomousVelocity {
+                        vx_m_s,
+                        vy_m_s,
+                        vz_m_s,
+                        yaw_rate_rad_s,
+                    } => SafeEnvelope {
+                        authority: self.authority,
+                        armed: true,
+                        rc_roll_norm: 0.0,
+                        rc_pitch_norm: 0.0,
+                        rc_yaw_norm: 0.0,
+                        rc_throttle_norm: 0.0,
+                        vx_m_s: sanitize_finite(vx_m_s),
+                        vy_m_s: sanitize_finite(vy_m_s),
+                        vz_m_s: sanitize_finite(vz_m_s),
+                        yaw_rate_rad_s: sanitize_finite(yaw_rate_rad_s),
+                    },
+                    CompanionMode::HoldPosition => SafeEnvelope::zeroed(self.authority, true),
+                    CompanionMode::Disarmed => SafeEnvelope::zeroed(self.authority, false),
+                }
+            }
+            ControlAuthority::McuFailsafe => {
+                SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true)
+            }
+        }
+    }
+}
+
 /// Stateless 4-state priority helper preserved for lightweight callers.
 ///
 /// Because stateless callers provide no separate companion link heartbeat timestamp, all
@@ -75,6 +267,7 @@ pub fn arbitrate_authority(
     if let Some(rc) = crsf
         && rc.link_quality > 0
         && rc.override_switch_active
+        && rc.has_finite_axes()
         && is_fresh(now_us, rc.last_frame_us, CRSF_TIMEOUT_US)
     {
         return (
@@ -84,6 +277,7 @@ pub fn arbitrate_authority(
     }
 
     if let Some(cmd) = companion
+        && mode_is_finite(&cmd.mode)
         && is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US)
     {
         return match cmd.mode {
@@ -177,7 +371,7 @@ impl CommandMux {
             self.last_step_us,
             Some(step_us) if !is_fresh(step_us.max(rc.last_frame_us), rc.last_frame_us, CRSF_TIMEOUT_US)
         );
-        if rc.link_quality == 0 || already_stale {
+        if rc.link_quality == 0 || !rc.has_finite_axes() || already_stale {
             self.armed = false;
             self.seen_clean_disarm = false;
             self.last_valid_crsf_us = None;
@@ -233,7 +427,9 @@ impl CommandMux {
 
         let fresh_crsf = match self.crsf {
             Some(rc)
-                if rc.link_quality > 0 && is_fresh(now_us, rc.last_frame_us, CRSF_TIMEOUT_US) =>
+                if rc.link_quality > 0
+                    && rc.has_finite_axes()
+                    && is_fresh(now_us, rc.last_frame_us, CRSF_TIMEOUT_US) =>
             {
                 Some(rc)
             }
@@ -259,7 +455,7 @@ impl CommandMux {
                     Some(hb_us) if is_fresh(now_us, hb_us, COMPANION_TIMEOUT_US)
                 );
                 match self.last_companion_cmd {
-                    Some(cmd) if heartbeat_fresh => match cmd.mode {
+                    Some(cmd) if heartbeat_fresh && mode_is_finite(&cmd.mode) => match cmd.mode {
                         CompanionMode::TeleopVelocity { .. } => {
                             if is_fresh(now_us, cmd.timestamp_us, TELEOP_DEADMAN_US) {
                                 (ControlAuthority::CompanionTeleop, cmd.mode, None, false)
@@ -862,5 +1058,159 @@ mod tests {
         }
         assert!(mux.transitions().total >= 10);
         assert!(mux.transitions().teleop_deadman_activations >= 1);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Non-finite setpoint rejection and disarmed zero-output safety invariant
+    #[test]
+    fn non_finite_companion_and_crsf_setpoints_fail_safe_and_disarmed_envelope_is_zero() {
+        let non_finites = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+        // 1. Every non-finite axis in TeleopVelocity or AutonomousVelocity trips McuFailsafe
+        //    in both CommandMux (incrementing to_mcu_failsafe) and stateless arbitrate_authority.
+        for &bad in &non_finites {
+            for axis in 0..4usize {
+                let mut axes = [1.0f32, -0.5, 0.25, 0.1];
+                axes[axis] = bad;
+                for is_teleop in [true, false] {
+                    let bad_mode = if is_teleop {
+                        CompanionMode::TeleopVelocity {
+                            vx_m_s: axes[0],
+                            vy_m_s: axes[1],
+                            vz_m_s: axes[2],
+                            yaw_rate_rad_s: axes[3],
+                        }
+                    } else {
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: axes[0],
+                            vy_m_s: axes[1],
+                            vz_m_s: axes[2],
+                            yaw_rate_rad_s: axes[3],
+                        }
+                    };
+                    assert!(!mode_is_finite(&bad_mode));
+
+                    let bad_cmd = CompanionCommand {
+                        seq: 2,
+                        timestamp_us: 100_000,
+                        mode: bad_mode,
+                    };
+                    assert_eq!(
+                        arbitrate_authority(100_000, None, Some(&bad_cmd)),
+                        (ControlAuthority::McuFailsafe, CompanionMode::HoldPosition)
+                    );
+
+                    let mut mux = CommandMux::new();
+                    // Arm cleanly first with override OFF and nominal companion velocity
+                    mux.update_crsf(rc_frame(90_000, 99, false, false, 0.0));
+                    mux.update_crsf(rc_frame(95_000, 99, true, false, 0.0));
+                    mux.update_companion_command(
+                        95_000,
+                        CompanionCommand {
+                            seq: 1,
+                            timestamp_us: 95_000,
+                            mode: CompanionMode::AutonomousVelocity {
+                                vx_m_s: 2.0,
+                                vy_m_s: -0.4,
+                                vz_m_s: 0.1,
+                                yaw_rate_rad_s: 0.2,
+                            },
+                        },
+                    );
+                    let nominal = mux.step(95_000);
+                    assert_eq!(nominal.authority, ControlAuthority::CompanionAutonomous);
+                    let nom_env = nominal.safe_envelope();
+                    assert!(nom_env.armed);
+                    assert_eq!(nom_env.vx_m_s, 2.0);
+                    assert_eq!(nom_env.rc_throttle_norm, 0.0);
+
+                    let before_fs = mux.transitions().to_mcu_failsafe;
+                    mux.update_companion_command(100_000, bad_cmd);
+                    let out = mux.step(100_000);
+                    assert_eq!(out.authority, ControlAuthority::McuFailsafe);
+                    assert_eq!(out.mode, CompanionMode::HoldPosition);
+                    assert_eq!(mux.transitions().to_mcu_failsafe, before_fs + 1);
+                    let env = out.safe_envelope();
+                    assert!(env.is_all_finite());
+                    assert!(env.is_zero_motion());
+
+                    // Even past 300 ms teleop deadman with fresh heartbeats, non-finite command
+                    // stays in McuFailsafe rather than re-entering CompanionTeleop.
+                    mux.note_companion_heartbeat(250_000);
+                    mux.note_companion_heartbeat(410_000);
+                    let out_later = mux.step(410_000);
+                    assert_eq!(out_later.authority, ControlAuthority::McuFailsafe);
+                    assert!(out_later.safe_envelope().is_zero_motion());
+                }
+            }
+        }
+
+        // 2. Non-finite CRSF stick/throttle axis disarms, clears seen_clean_disarm, and never
+        //    activates DirectCrsfOverride.
+        for &bad in &non_finites {
+            for axis in 0..4usize {
+                let mut mux = CommandMux::new();
+                mux.update_crsf(rc_frame(10_000, 99, false, true, 0.0));
+                mux.update_crsf(rc_frame(20_000, 99, true, true, 0.0));
+                let armed_ovr = mux.step(20_000);
+                assert!(armed_ovr.armed);
+                assert_eq!(armed_ovr.authority, ControlAuthority::DirectCrsfOverride);
+                let armed_env = armed_ovr.safe_envelope();
+                assert!(armed_env.armed);
+                assert_eq!(armed_env.rc_roll_norm, 0.25);
+                assert_eq!(armed_env.vx_m_s, 0.0);
+
+                let mut bad_rc = rc_frame(30_000, 99, true, true, 0.5);
+                match axis {
+                    0 => bad_rc.roll_norm = bad,
+                    1 => bad_rc.pitch_norm = bad,
+                    2 => bad_rc.yaw_norm = bad,
+                    _ => bad_rc.throttle_norm = bad,
+                }
+                assert!(!bad_rc.has_finite_axes());
+                assert_eq!(
+                    arbitrate_authority(30_000, Some(&bad_rc), None),
+                    (ControlAuthority::McuFailsafe, CompanionMode::HoldPosition)
+                );
+
+                mux.update_crsf(bad_rc);
+                let out_bad_rc = mux.step(30_000);
+                assert!(!out_bad_rc.armed);
+                assert!(!mux.seen_clean_disarm());
+                assert_eq!(out_bad_rc.authority, ControlAuthority::McuFailsafe);
+                let bad_env = out_bad_rc.safe_envelope();
+                assert!(!bad_env.armed);
+                assert!(bad_env.is_all_finite());
+                assert!(bad_env.is_zero_motion());
+            }
+        }
+
+        // 3. Disarmed states across all authorities strictly emit zero motion in SafeEnvelope.
+        let mut mux = CommandMux::new();
+        // Hot-switch DirectCrsfOverride (disarmed) with stick deflection
+        mux.update_crsf(rc_frame(10_000, 99, true, true, 0.8));
+        let disarmed_ovr = mux.step(10_000);
+        assert_eq!(disarmed_ovr.authority, ControlAuthority::DirectCrsfOverride);
+        assert!(!disarmed_ovr.armed);
+        assert!(disarmed_ovr.safe_envelope().is_zero_motion());
+
+        // Companion TeleopVelocity while disarmed -> zero motion
+        mux.update_crsf(rc_frame(20_000, 99, false, false, 0.0));
+        mux.update_companion_command(
+            20_000,
+            CompanionCommand {
+                seq: 10,
+                timestamp_us: 20_000,
+                mode: CompanionMode::TeleopVelocity {
+                    vx_m_s: 3.5,
+                    vy_m_s: -1.2,
+                    vz_m_s: 0.4,
+                    yaw_rate_rad_s: 0.8,
+                },
+            },
+        );
+        let disarmed_teleop = mux.step(20_000);
+        assert_eq!(disarmed_teleop.authority, ControlAuthority::CompanionTeleop);
+        assert!(!disarmed_teleop.armed);
+        assert!(disarmed_teleop.safe_envelope().is_zero_motion());
     }
 }

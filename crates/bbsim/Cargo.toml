@@ -8,4 +8,5 @@ homepage.workspace = true
 
 [dependencies]
 bbcore = { path = "../bbcore" }
+bbcrsf = { path = "../bbcrsf" }
 bbwire = { path = "../bbwire" }

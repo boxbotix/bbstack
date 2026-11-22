@@ -3,7 +3,7 @@
 Track: `design` (new `fault-soak` capability, `McuTelemetry` wire-schema diagnostics, and `bbcore`/`bbsim`/`bbnav` safety seams)
 Addresses: #9 (Parent epic: #3, Roadmap milestone `M1.4` — laptop-verifiable fault-injection & soak slice)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: Coby (2026-11-22) sha256:2f78079c8795
 
 ## Why
 
