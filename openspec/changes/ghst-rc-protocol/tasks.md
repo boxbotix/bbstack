@@ -1,0 +1,12 @@
+## 1. Governance & Owner Approval
+
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Premise: `.agents/protocol.md:19` places new exported `#![no_std]` surface in `crates/bbcrsf` and added `crsf-mux` spec requirements on the `design` track requiring owner `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` in `proposal.md` and removal of this hold in the same edit before implementation. Acceptance: `ateam state spec-check` passes and `ateam state spec-queue` shows zero active holds.
+
+## 2. Zero-Allocation `#![no_std]` `bbcrsf::ghst` Codec & Pre-Arm-Safe Link Tracker
+
+- [ ] 2.1 Implement `crates/bbcrsf/src/ghst.rs` (and export `pub mod ghst` in `crates/bbcrsf/src/lib.rs:5-18`) with BSD-3 `PX4/PX4-Autopilot` (`ba31054992b00a5e59b73d1a1ce22b5b02efe312`) SPDX provenance header, `decode_ghst_packet`, `GhstParser` sliding-window streaming decoder (`0x82` `0x10..=0x1F` + `0x89` `0x23`/`0x25`/`0x26`), `0x89` little-endian telemetry encoders, and stateful `GhstLinkTracker` (`150_000 us` freshness window + `Ch 5–8` & `LinkStatistics` readiness gate) — Premise: `crates/bbcrsf/src/lib.rs:5-64` currently supports only `CRSF` (`0xC8`), while `crates/bbcore/src/mux.rs:369-407` requires atomic switch + LQ validity to preserve its hot-switch pre-arm latch. Acceptance: Unit tests with `// spec:` citations cover `PX4` `test_data/ghst_rc_channels.txt` captures, extension-byte tolerance, bad-CRC sliding resync, `0x89` half-duplex echo + telemetry round-trips, and `GhstLinkTracker` -> `CommandMux` hot-switch rejection across boot and `150_001 us` RF gaps.
+- [ ] 2.2 Run non-destructive mutation testing on `crates/bbcrsf/src/ghst.rs` — Premise: `.agents/protocol.md:27-29` requires proving tests fail under mutation using `cargo mutants` without mutating the working checkout. Acceptance: `cargo mutants -p bbcrsf -f crates/bbcrsf/src/ghst.rs` reports zero surviving mutants (or documents equivalent mutants).
+
+## 3. `ARK FPV` `RC` (`USART6`) Single-Wire `GHST` Bootstrap & Architecture Docs
+
+- [ ] 3.1 Update `docs/BOOTSTRAP.md:17`, `docs/ARCHITECTURE.md:28,40-55,102`, and `docs/ROADMAP.md:17,20,43` to document 1-wire half-duplex `GHST` (`Orqa Ghost Atto` `S` on `ARK FPV` `RC` Pin 3 `PC6` `USART6_TX`, Pin 2 `PC7` empty, STM32H7 `USART_CR2.SWAP` fallback) alongside 2-wire `CRSF` (`PC6`/`PC7`) — Premise: `docs/BOOTSTRAP.md:17` currently lists only 2-wire `CRSF` on `USART6`. Acceptance: `task verify` (`fmt:check`, `lint`, `test`, `check:nostd`, `check:firmware` across `bsp-ark-h7` and `bsp-lucid-h7`, `spec:check`, `test:spec`, `doctor`) exits `0`.
