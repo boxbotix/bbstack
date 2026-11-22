@@ -13,7 +13,7 @@
 //   - 94c66088acf485d02743244ba65a30f823516937 (PX4/PX4-Autopilot#29151: GHST_DL_GPS_SECONDARY
 //     groundspeed cm/s and ground course 0.1 deg 0..=3600 unit correction in ghst_telemetry.cpp)
 //
-// Copyright (c) 2021-2026 PX4 Development Team. All rights reserved.
+// Copyright (c) 2021 PX4 Development Team. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are met:
@@ -78,6 +78,7 @@ pub const GHST_DL_PACK_STAT: u8 = 0x23;
 pub const GHST_DL_GPS_PRIMARY: u8 = 0x25;
 pub const GHST_DL_GPS_SECONDARY: u8 = 0x26;
 
+pub const GHST_MAX_LINK_QUALITY: u8 = 100;
 pub const GHST_MAX_HEADING_DDEG: u16 = 3_600;
 pub const GHST_GPS_FLAG_FIX: u8 = 0x01;
 pub const GHST_GPS_FLAG_FIX_HOME: u8 = 0x02;
@@ -129,6 +130,20 @@ pub struct GhstLinkStatistics {
     pub rf_mode: u8,
     /// Transmitter RF output power in `dBm` (signed two's complement).
     pub tx_power_dbm: i8,
+}
+
+impl GhstLinkStatistics {
+    /// Returns `true` iff `link_quality` lies within the valid Ghost percentage range (`0..=100`).
+    #[inline]
+    pub const fn is_valid_percentage(&self) -> bool {
+        self.link_quality <= GHST_MAX_LINK_QUALITY
+    }
+
+    /// Returns `true` iff `link_quality` indicates an active, valid RF link (`1..=100`).
+    #[inline]
+    pub const fn is_healthy(&self) -> bool {
+        self.link_quality > 0 && self.link_quality <= GHST_MAX_LINK_QUALITY
+    }
 }
 
 /// Ghost `0x23` (`GHST_DL_PACK_STAT`) 10-byte little-endian battery telemetry payload.
@@ -337,9 +352,13 @@ fn decode_verified_ghst_body(
             }
             GHST_UL_RC_CHANS_HS4_RSSI => {
                 let arr = payload_prefix::<GHST_STANDARD_PAYLOAD_LEN>(payload)?;
+                let link_quality = arr[6];
+                if link_quality > GHST_MAX_LINK_QUALITY {
+                    return Err(GhstError::InvalidPayload);
+                }
                 let primary = unpack_primary_prefix(arr);
                 let stats = GhstLinkStatistics {
-                    link_quality: arr[6],
+                    link_quality,
                     rssi_neg_dbm: arr[7],
                     rf_mode: arr[8],
                     tx_power_dbm: arr[9] as i8,
@@ -458,6 +477,9 @@ pub fn encode_ghst_link_statistics<'a>(
     stats: &GhstLinkStatistics,
     out: &'a mut [u8],
 ) -> Result<&'a [u8], EncodeError> {
+    if !stats.is_valid_percentage() {
+        return Err(EncodeError::ValueOutOfRange);
+    }
     let packed_primary = pack_primary_channels(primary)?;
     let payload: [u8; GHST_STANDARD_PAYLOAD_LEN] = [
         packed_primary[0],
@@ -706,16 +728,20 @@ const fn is_fresh_ghst_age(now_us: u64, stamp_us: u64) -> bool {
 /// [`GhstLinkTracker`] prevents this by:
 /// 1. Ignoring `0x89` half-duplex telemetry echoes completely (`last_uplink_us` is never refreshed).
 /// 2. Resetting state across any overall inter-uplink gap exceeding [`GHST_TIMEOUT_US`] (`150_000 us`)
-///    or non-monotonic timestamp.
-/// 3. Tracking `GhstLinkStatistics` (`0x13`) and `Ch 5–8` (`0x10`) timestamps independently against
+///    or backward-clock timestamp (`now_us < last_uplink_us`), emitting a one-shot `link_quality == 0`
+///    disconnect snapshot on backward-clock rollback whenever the consumer held a healthy snapshot so
+///    `CommandMux` disarms immediately even if `now_us` falls inside the prior freshness window.
+/// 3. Rejecting out-of-range `GhstLinkStatistics` (`link_quality > 100`) so malformed samples cannot
+///    establish or extend link health.
+/// 4. Tracking `GhstLinkStatistics` (`0x13`) and `Ch 5–8` (`0x10`) timestamps independently against
 ///    [`GHST_TIMEOUT_US`], invalidating composite readiness whenever either input expires even if
 ///    other uplink frames (`0x11`, `0x12`, `0x14..=0x1F`) continue every `4 ms`.
-/// 4. Accepting auxiliary channel banks (`0x10..=0x12`) only after healthy `GhstLinkStatistics`
-///    (`0x13` with `link_quality > 0`) has been established in the current connection window, and
-///    stamping emitted snapshots with `min(last_ch5_to_8_us, last_link_stats_us)` so `CommandMux`
+/// 5. Accepting auxiliary channel banks (`0x10..=0x12`) only after healthy `GhstLinkStatistics`
+///    (`0x13` with `link_quality` in `1..=100`) has been established in the current connection window,
+///    and stamping emitted snapshots with `min(last_ch5_to_8_us, last_link_stats_us)` so `CommandMux`
 ///    times out at `150_001 us` past the older required input and rejects hot-switch recovery.
-/// 5. Clearing auxiliary and link readiness on `link_quality == 0` (emitting one `link_quality == 0`
-///    disconnect snapshot if previously ready).
+/// 6. Clearing auxiliary and link readiness on `link_quality == 0` (emitting one `link_quality == 0`
+///    disconnect snapshot if the consumer held a healthy snapshot).
 #[derive(Debug, Clone)]
 pub struct GhstLinkTracker {
     channels: [u16; GHST_NUM_CHANNELS],
@@ -725,6 +751,7 @@ pub struct GhstLinkTracker {
     last_ch5_to_8_us: Option<u64>,
     last_ch9_to_12_us: Option<u64>,
     last_ch13_to_16_us: Option<u64>,
+    consumer_has_healthy_snapshot: bool,
 }
 
 impl Default for GhstLinkTracker {
@@ -743,6 +770,7 @@ impl GhstLinkTracker {
             last_ch5_to_8_us: None,
             last_ch9_to_12_us: None,
             last_ch13_to_16_us: None,
+            consumer_has_healthy_snapshot: false,
         }
     }
 
@@ -752,7 +780,7 @@ impl GhstLinkTracker {
 
     const fn has_healthy_link(&self) -> bool {
         self.last_link_stats_us.is_some()
-            && matches!(self.link_stats, Some(stats) if stats.link_quality > 0)
+            && matches!(self.link_stats, Some(stats) if stats.is_healthy())
     }
 
     pub const fn is_ready(&self) -> bool {
@@ -773,6 +801,24 @@ impl GhstLinkTracker {
 
     pub const fn link_statistics(&self) -> Option<GhstLinkStatistics> {
         self.link_stats
+    }
+
+    const fn disconnect_snapshot(
+        now_us: u64,
+        channels: [u16; GHST_NUM_CHANNELS],
+    ) -> GhstMuxSnapshot {
+        GhstMuxSnapshot {
+            last_frame_us: now_us,
+            channels,
+            stats: GhstLinkStatistics {
+                link_quality: 0,
+                rssi_neg_dbm: u8::MAX,
+                rf_mode: 0,
+                tx_power_dbm: 0,
+            },
+            seen_ch9_to_12: false,
+            seen_ch13_to_16: false,
+        }
     }
 
     fn clear_aux_state(&mut self) {
@@ -797,10 +843,18 @@ impl GhstLinkTracker {
             return None;
         }
 
-        if let Some(prev_us) = self.last_uplink_us
-            && !is_fresh_ghst_age(now_us, prev_us)
-        {
-            self.reset();
+        if let Some(prev_us) = self.last_uplink_us {
+            if now_us < prev_us {
+                let emit_disconnect = self.is_ready() || self.consumer_has_healthy_snapshot;
+                self.reset();
+                self.last_uplink_us = Some(now_us);
+                return emit_disconnect.then_some(Self::disconnect_snapshot(now_us, self.channels));
+            }
+            if now_us - prev_us > GHST_TIMEOUT_US {
+                let preserve_disconnect_flag = self.consumer_has_healthy_snapshot;
+                self.reset();
+                self.consumer_has_healthy_snapshot = preserve_disconnect_flag;
+            }
         }
 
         let link_expired = matches!(
@@ -823,6 +877,13 @@ impl GhstLinkTracker {
                 self.channels[12..16].fill(GHST_TICKS_MID);
             }
         }
+
+        if let GhstPacket::LinkStatistics { stats, .. } = packet
+            && !stats.is_valid_percentage()
+        {
+            return None;
+        }
+
         self.last_uplink_us = Some(now_us);
 
         match packet {
@@ -841,11 +902,12 @@ impl GhstLinkTracker {
             GhstPacket::LinkStatistics { primary, stats } => {
                 self.channels[..GHST_PRIMARY_CHANNELS].copy_from_slice(primary);
                 if stats.link_quality == 0 {
-                    let was_ready = self.is_ready();
+                    let emit_disconnect = self.is_ready() || self.consumer_has_healthy_snapshot;
                     self.clear_aux_state();
                     self.link_stats = Some(*stats);
                     self.last_link_stats_us = None;
-                    return was_ready.then_some(GhstMuxSnapshot {
+                    self.consumer_has_healthy_snapshot = false;
+                    return emit_disconnect.then_some(GhstMuxSnapshot {
                         last_frame_us: now_us,
                         channels: self.channels,
                         stats: *stats,
@@ -869,7 +931,8 @@ impl GhstLinkTracker {
             self.last_link_stats_us,
             self.last_ch5_to_8_us,
         ) {
-            (Some(stats), Some(ls_us), Some(ch5_us)) if stats.link_quality > 0 => {
+            (Some(stats), Some(ls_us), Some(ch5_us)) if stats.is_healthy() => {
+                self.consumer_has_healthy_snapshot = true;
                 Some(GhstMuxSnapshot {
                     last_frame_us: ch5_us.min(ls_us),
                     channels: self.channels,
@@ -1096,6 +1159,55 @@ mod tests {
             ),
             Err(EncodeError::OutputBufferTooSmall)
         );
+
+        // Link-quality percentage boundary validation (`0` and `100` valid; `101` and `255` rejected)
+        for valid_lq in [0u8, GHST_MAX_LINK_QUALITY] {
+            let stats = GhstLinkStatistics {
+                link_quality: valid_lq,
+                rssi_neg_dbm: 40,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            };
+            let encoded = encode_ghst_link_statistics(&[992; 4], &stats, &mut buf).unwrap();
+            assert_eq!(
+                decode_ghst_packet(encoded),
+                Ok(GhstPacket::LinkStatistics {
+                    primary: [992; 4],
+                    stats,
+                })
+            );
+        }
+        for invalid_lq in [101u8, u8::MAX] {
+            assert_eq!(
+                encode_ghst_link_statistics(
+                    &[992; 4],
+                    &GhstLinkStatistics {
+                        link_quality: invalid_lq,
+                        rssi_neg_dbm: 40,
+                        rf_mode: 5,
+                        tx_power_dbm: 20,
+                    },
+                    &mut buf
+                ),
+                Err(EncodeError::ValueOutOfRange)
+            );
+
+            let mut bad_lq_wire = PX4_CAPTURE_RSSI_LQ0;
+            bad_lq_wire[9] = invalid_lq;
+            bad_lq_wire[13] = crsf_crc8(&bad_lq_wire[2..13]);
+            assert_eq!(
+                decode_ghst_packet(&bad_lq_wire),
+                Err(GhstError::InvalidPayload)
+            );
+            let mut lq_parser = GhstParser::new();
+            let mut stream_res = None;
+            for &b in &bad_lq_wire {
+                if let Some(res) = lq_parser.push_byte(b) {
+                    stream_res = Some(res);
+                }
+            }
+            assert_eq!(stream_res, Some(Err(GhstError::InvalidPayload)));
+        }
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
@@ -1625,15 +1737,181 @@ mod tests {
             "failsafe Ch5=low during lq==0 must not arm mux on recovery"
         );
 
-        // 6. Non-monotonic timestamp (`369_999 < 370_000`) resets tracker readiness
-        assert_eq!(tracker.push_packet(369_999, &pkt_ls_ok), None);
+        // 6. Armed backward-clock rollback into the active composite freshness interval:
+        //    Re-arm `mux` and `unstepped_rollback_mux` cleanly (`last_link_stats_us = 378_000`,
+        //    `last_ch5_to_8_us = 382_000`, cached `last_frame_us = 378_000`), then roll back to
+        //    `380_000` (`380_000 < 382_000`, still inside `[378_000, 528_000]`!).
+        //    Tracker MUST emit a one-shot `link_quality == 0` disconnect snapshot so `CommandMux`
+        //    disarms immediately and requires a new clean switch cycle before re-arming!
+        let mut unstepped_rollback_mux = CommandMux::new();
+        let rb_low = tracker.push_packet(374_000, &pkt_arm_low).unwrap();
+        mux.update_crsf(snap_to_crsf(&rb_low));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&rb_low));
+        let rb_ls = tracker.push_packet(378_000, &pkt_ls_ok).unwrap();
+        mux.update_crsf(snap_to_crsf(&rb_ls));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&rb_ls));
+        let rb_high = tracker.push_packet(382_000, &pkt_arm_high).unwrap();
+        assert_eq!(rb_high.last_frame_us, 378_000);
+        mux.update_crsf(snap_to_crsf(&rb_high));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&rb_high));
+        assert!(mux.step(382_000).armed);
+        assert!(unstepped_rollback_mux.step(382_000).armed);
+
+        let rollback_snap = tracker
+            .push_packet(380_000, &pkt_ls_ok)
+            .expect("one-shot disconnect snapshot on backward clock while armed");
+        assert_eq!(rollback_snap.last_frame_us, 380_000);
+        assert_eq!(rollback_snap.stats.link_quality, 0);
+        assert_eq!(rollback_snap.channels[4..], [GHST_TICKS_MID; 12]);
         assert!(!tracker.is_ready());
+        assert_eq!(tracker.link_statistics(), None);
+        assert_eq!(tracker.last_link_stats_us(), None);
+        assert_eq!(tracker.last_ch5_to_8_us(), None);
+
+        mux.update_crsf(snap_to_crsf(&rollback_snap));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&rollback_snap));
+        let out_rollback = mux.step(380_000);
+        assert!(
+            !out_rollback.armed && !mux.seen_clean_disarm(),
+            "backward-clock reset must immediately disarm CommandMux"
+        );
+        assert_eq!(out_rollback.authority, ControlAuthority::McuFailsafe);
+        assert!(!unstepped_rollback_mux.is_armed());
+
+        // Second rollback while already disconnected returns `None`
+        assert_eq!(tracker.push_packet(379_000, &pkt_ls_ok), None);
+
+        // Post-rollback recovery: pre-health failsafe `Ch 5 = low` (`379_500`) + `0x13` (`380_000`) +
+        // live `Ch 5 = high` (`380_500`) MUST NOT re-arm either mux; clean low->high cycle IS required!
+        assert_eq!(tracker.push_packet(379_500, &pkt_arm_low), None);
+        assert_eq!(tracker.push_packet(380_000, &pkt_ls_ok), None);
+        let post_rb_hot = tracker.push_packet(380_500, &pkt_arm_high).unwrap();
+        mux.update_crsf(snap_to_crsf(&post_rb_hot));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&post_rb_hot));
+        assert!(!mux.step(380_500).armed && !mux.seen_clean_disarm());
+        assert!(
+            !unstepped_rollback_mux.step(380_500).armed
+                && !unstepped_rollback_mux.seen_clean_disarm()
+        );
+
+        let post_rb_low = tracker.push_packet(381_000, &pkt_arm_low).unwrap();
+        mux.update_crsf(snap_to_crsf(&post_rb_low));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&post_rb_low));
+        let post_rb_arm = tracker.push_packet(381_500, &pkt_arm_high).unwrap();
+        mux.update_crsf(snap_to_crsf(&post_rb_arm));
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&post_rb_arm));
+        assert!(mux.step(381_500).armed);
+        assert!(unstepped_rollback_mux.step(381_500).armed);
+
+        // Timeout (`550_000 > 381_500 + 150_000`) followed by rollback (`385_000 < 550_000`, back inside
+        // `[380_000, 530_000]`) ALSO emits the disconnect snapshot so an unstepped mux disarms!
+        assert_eq!(tracker.push_packet(550_000, &pkt_ch9_12), None);
+        let timeout_then_rb = tracker
+            .push_packet(385_000, &pkt_ch9_12)
+            .expect("disconnect snapshot when rolling back after un-notified timeout");
+        assert_eq!(timeout_then_rb.stats.link_quality, 0);
+        unstepped_rollback_mux.update_crsf(snap_to_crsf(&timeout_then_rb));
+        assert!(!unstepped_rollback_mux.step(385_000).armed);
 
         tracker.reset();
         assert_eq!(tracker.last_uplink_us(), None);
         assert_eq!(tracker.last_link_stats_us(), None);
         assert_eq!(tracker.last_ch5_to_8_us(), None);
         assert_eq!(tracker.link_statistics(), None);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
+    #[test]
+    fn ghst_link_tracker_enforces_link_quality_percentage_bounds_0_100_101_255() {
+        let idle_primary = [
+            CRSF_TICKS_MID,
+            CRSF_TICKS_MID,
+            CRSF_TICKS_MIN,
+            CRSF_TICKS_MID,
+        ];
+        let pkt_arm_low = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch5To8,
+            primary: idle_primary,
+            aux: [200, 1808, 992, 992],
+        };
+        let pkt_arm_high = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch5To8,
+            primary: idle_primary,
+            aux: [1808, 1808, 992, 992],
+        };
+        let make_ls = |link_quality: u8| GhstPacket::LinkStatistics {
+            primary: idle_primary,
+            stats: GhstLinkStatistics {
+                link_quality,
+                rssi_neg_dbm: 35,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+        };
+
+        let mut tracker = GhstLinkTracker::new();
+        let mut mux = CommandMux::new();
+
+        // 1. Cold start: `0`, `101`, and `255` MUST NOT establish health or open the pre-arm gate!
+        for bad_or_zero_lq in [0u8, 101u8, u8::MAX] {
+            assert_eq!(tracker.push_packet(10_000, &make_ls(bad_or_zero_lq)), None);
+            assert!(!tracker.is_ready());
+            assert_eq!(tracker.last_link_stats_us(), None);
+            assert_eq!(tracker.push_packet(12_000, &pkt_arm_low), None);
+            assert_eq!(tracker.push_packet(14_000, &pkt_arm_high), None);
+            assert!(!tracker.is_ready());
+            assert_eq!(tracker.last_ch5_to_8_us(), None);
+        }
+
+        // 2. Boundary `100` (`GHST_MAX_LINK_QUALITY`) establishes health and allows clean arming!
+        assert_eq!(tracker.push_packet(20_000, &make_ls(100)), None);
+        assert_eq!(tracker.last_link_stats_us(), Some(20_000));
+        let s_low = tracker.push_packet(24_000, &pkt_arm_low).unwrap();
+        assert_eq!(s_low.stats.link_quality, 100);
+        mux.update_crsf(snap_to_crsf(&s_low));
+        let s_high = tracker.push_packet(28_000, &pkt_arm_high).unwrap();
+        mux.update_crsf(snap_to_crsf(&s_high));
+        assert!(mux.step(28_000).armed);
+
+        // 3. Invalid typed inputs (`101` and `255`) while ready MUST NOT extend `last_link_stats_us` (`20_000`)!
+        assert_eq!(tracker.push_packet(90_000, &make_ls(101)), None);
+        assert_eq!(tracker.last_link_stats_us(), Some(20_000));
+        assert_eq!(tracker.link_statistics().unwrap().link_quality, 100);
+
+        let keep_ch5 = tracker.push_packet(100_000, &pkt_arm_high).unwrap();
+        assert_eq!(keep_ch5.last_frame_us, 20_000);
+        mux.update_crsf(snap_to_crsf(&keep_ch5));
+        assert!(mux.step(100_000).armed);
+
+        assert_eq!(tracker.push_packet(160_000, &make_ls(u8::MAX)), None);
+        assert_eq!(tracker.last_link_stats_us(), Some(20_000));
+        let exact_100 = tracker
+            .push_packet(20_000 + GHST_TIMEOUT_US, &pkt_arm_high)
+            .expect("valid 100% sample at 20_000 still valid at exact 170_000");
+        assert_eq!(exact_100.last_frame_us, 20_000);
+        mux.update_crsf(snap_to_crsf(&exact_100));
+        assert!(mux.step(170_000).armed);
+
+        // At `170_001` (`20_000 + 150_001`), health expires because `101` and `255` did NOT extend it!
+        assert_eq!(tracker.push_packet(170_001, &pkt_arm_high), None);
+        assert!(!tracker.is_ready());
+        assert_eq!(tracker.link_statistics(), None);
+        assert!(!mux.step(170_001).armed);
+
+        // 4. Re-establish with `100`, then verify boundary `0` emits immediate disconnect
+        assert_eq!(tracker.push_packet(174_000, &make_ls(100)), None);
+        let r_low = tracker.push_packet(178_000, &pkt_arm_low).unwrap();
+        mux.update_crsf(snap_to_crsf(&r_low));
+        let r_high = tracker.push_packet(182_000, &pkt_arm_high).unwrap();
+        mux.update_crsf(snap_to_crsf(&r_high));
+        assert!(mux.step(182_000).armed);
+
+        let zero_snap = tracker
+            .push_packet(186_000, &make_ls(0))
+            .expect("lq=0 emits disconnect");
+        assert_eq!(zero_snap.stats.link_quality, 0);
+        mux.update_crsf(snap_to_crsf(&zero_snap));
+        assert!(!mux.step(186_000).armed);
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
