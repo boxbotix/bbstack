@@ -264,8 +264,11 @@ impl Default for ActuatorConfig {
 ///    all banks, and holds `nARMED` high-Z until every bank reports a post-staging `UEV`.
 /// 2. **Forward progress under `1 kHz+` identical idle refreshes (`400 Hz` PWM):** Repeating an
 ///    arm request whose `duties` equal `pending_duties` is idempotent — it leaves `CCRx` preload
-///    registers, hardware `SR.UIF` flags, and collected `bank_latched` confirmations untouched so
-///    arming completes within one `2.5 ms` PWM period.
+///    registers, hardware `SR.UIF` flags, and collected `bank_latched` confirmations untouched.
+///    All hardware shadow registers finish latching within one `2_500 us` (`400 Hz`) PWM period,
+///    and `nARMED` asserts LOW on the first subsequent [`PreloadArmSequencer::poll_timer_updates`]
+///    call after the final bank's rollover (`<= 2_500 us + poll_period_us`, e.g. `<= 3_500 us`
+///    worst-case or `3_000 us` for `700/1_600/2_300 us` phases polled at `0, 1_000, 2_000, 3_000 us`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArmLatchState<
     const BANKS: usize = ACTUATOR_TIMER_BANKS,
@@ -914,8 +917,11 @@ mod tests {
         };
 
         // Schedule A: 100-request 1 kHz (`1_000 us`) control tick refreshing identical `[0.0; 9]`
-        // idle commands over three staggered 400 Hz (`2_500 us`, offsets `700 us`, `1_600 us`,
-        // `2_300 us`) banks: MUST arm on tick 2 (`<= 2.5 ms`) and remain armed across all 100 ticks!
+        // idle commands and polling at `t = 0, 1_000, 2_000, ..., 99_000 us` over three staggered
+        // 400 Hz (`2_500 us`, rollovers at `700`, `1_600`, `2_300 us`) banks:
+        // - Final hardware rollover completes at `2_300 us` (`<= 2_500 us` = 1 PWM period).
+        // - First subsequent `poll_timer_updates` runs at `3_000 us`, asserting `PE6` LOW at
+        //   `first_armed_poll_us == Some(3_000)` and keeping `PE6` LOW across all remaining polls!
         {
             let mut sim_seq = PreloadArmSequencer::<3, 9>::new_disarmed();
             let mut sim_pe6 = false;
@@ -926,11 +932,33 @@ mod tests {
             b8.hardware_rollover_uev();
             b4.hardware_rollover_uev();
 
-            let mut first_armed_tick_ms = None;
-            for tick_ms in 0..100_u32 {
-                let t_start_us = tick_ms * 1_000;
-                let t_end_us = t_start_us + 1_000;
+            let mut last_required_rollover_us = None;
+            let mut first_armed_poll_us = None;
+            for poll_idx in 0..100_u32 {
+                let poll_us = poll_idx * 1_000;
+                if poll_idx > 0 {
+                    let prev_poll_us = (poll_idx - 1) * 1_000;
+                    for uev_t in (700..=100_000).step_by(2_500) {
+                        if uev_t > prev_poll_us && uev_t <= poll_us {
+                            b5.hardware_rollover_uev();
+                        }
+                    }
+                    for uev_t in (1_600..=100_000).step_by(2_500) {
+                        if uev_t > prev_poll_us && uev_t <= poll_us {
+                            b8.hardware_rollover_uev();
+                        }
+                    }
+                    for uev_t in (2_300..=100_000).step_by(2_500) {
+                        if uev_t > prev_poll_us && uev_t <= poll_us {
+                            b4.hardware_rollover_uev();
+                            if last_required_rollover_us.is_none() {
+                                last_required_rollover_us = Some(uev_t);
+                            }
+                        }
+                    }
+                }
 
+                // At `poll_us`, control loop refreshes identical `[0.0; 9]` and then polls UIFs:
                 apply_cmd(
                     &mut sim_seq,
                     &mut sim_pe6,
@@ -940,42 +968,26 @@ mod tests {
                     true,
                     &[0.0; 9],
                 );
-                if first_armed_tick_ms.is_none() {
+                if first_armed_poll_us.is_none() {
                     assert!(!sim_pe6);
                 }
-
-                for uev_t in (700..=100_000).step_by(2_500) {
-                    if uev_t > t_start_us && uev_t <= t_end_us {
-                        b5.hardware_rollover_uev();
-                    }
-                }
-                for uev_t in (1_600..=100_000).step_by(2_500) {
-                    if uev_t > t_start_us && uev_t <= t_end_us {
-                        b8.hardware_rollover_uev();
-                    }
-                }
-                for uev_t in (2_300..=100_000).step_by(2_500) {
-                    if uev_t > t_start_us && uev_t <= t_end_us {
-                        b4.hardware_rollover_uev();
-                    }
-                }
-
                 sim_pe6 = sim_seq.poll_timer_updates([b5.take_uif(), b8.take_uif(), b4.take_uif()]);
-                if sim_pe6 && first_armed_tick_ms.is_none() {
-                    first_armed_tick_ms = Some(tick_ms);
+                if sim_pe6 && first_armed_poll_us.is_none() {
+                    first_armed_poll_us = Some(poll_us);
                     assert_eq!(b5.active, [240_000; 4]);
                     assert_eq!(b8.active, [24_000; 4]);
                     assert_eq!(b4.active, [24_000]);
                 }
-                if first_armed_tick_ms.is_some() {
+                if first_armed_poll_us.is_some() {
                     assert!(sim_pe6, "Once latched, 1 kHz refreshes keep PE6 LOW");
                 }
             }
-            assert_eq!(first_armed_tick_ms, Some(2));
+            assert_eq!(last_required_rollover_us, Some(2_300));
+            assert_eq!(first_armed_poll_us, Some(3_000));
         }
 
-        // Schedule B: Single initial arm request with otherwise identical 1 ms polling over the
-        // same staggered 400 Hz banks: arms on tick 2 (`2_300 us` rollover) identically to Schedule A!
+        // Schedule B: Single initial arm request at `t = 0` with polls at `0, 1_000, 2_000, 3_000 us`
+        // over the same staggered 400 Hz banks: final rollover at `2_300 us`, first armed poll at `3_000 us`.
         {
             let mut sim_seq = PreloadArmSequencer::<3, 9>::new_disarmed();
             let mut sim_pe6 = false;
@@ -997,89 +1009,180 @@ mod tests {
             );
             assert!(!sim_pe6);
 
-            let mut first_armed_tick_ms = None;
-            for tick_ms in 0..10_u32 {
-                let t_start_us = tick_ms * 1_000;
-                let t_end_us = t_start_us + 1_000;
-                for uev_t in (700..=10_000).step_by(2_500) {
-                    if uev_t > t_start_us && uev_t <= t_end_us {
-                        b5.hardware_rollover_uev();
+            let mut first_armed_poll_us = None;
+            for poll_idx in 0..10_u32 {
+                let poll_us = poll_idx * 1_000;
+                if poll_idx > 0 {
+                    let prev_poll_us = (poll_idx - 1) * 1_000;
+                    for uev_t in (700..=10_000).step_by(2_500) {
+                        if uev_t > prev_poll_us && uev_t <= poll_us {
+                            b5.hardware_rollover_uev();
+                        }
                     }
-                }
-                for uev_t in (1_600..=10_000).step_by(2_500) {
-                    if uev_t > t_start_us && uev_t <= t_end_us {
-                        b8.hardware_rollover_uev();
+                    for uev_t in (1_600..=10_000).step_by(2_500) {
+                        if uev_t > prev_poll_us && uev_t <= poll_us {
+                            b8.hardware_rollover_uev();
+                        }
                     }
-                }
-                for uev_t in (2_300..=10_000).step_by(2_500) {
-                    if uev_t > t_start_us && uev_t <= t_end_us {
-                        b4.hardware_rollover_uev();
+                    for uev_t in (2_300..=10_000).step_by(2_500) {
+                        if uev_t > prev_poll_us && uev_t <= poll_us {
+                            b4.hardware_rollover_uev();
+                        }
                     }
                 }
                 sim_pe6 = sim_seq.poll_timer_updates([b5.take_uif(), b8.take_uif(), b4.take_uif()]);
-                if sim_pe6 && first_armed_tick_ms.is_none() {
-                    first_armed_tick_ms = Some(tick_ms);
+                if sim_pe6 && first_armed_poll_us.is_none() {
+                    first_armed_poll_us = Some(poll_us);
                 }
             }
-            assert_eq!(first_armed_tick_ms, Some(2));
+            assert_eq!(first_armed_poll_us, Some(3_000));
         }
 
-        // Schedule C: Stale-high-compare protection across mid-period disarm/re-arm AND changed
-        // pending duties (`[1.0; 9]` latched in TIM5 -> superseded by `[0.0; 9]` before TIM4 rolls over):
-        let mut tim5 = SimulatedPreloadBank::new_boot_latched([disarmed[0]; 4]);
-        let mut tim8 = SimulatedPreloadBank::new_boot_latched([disarmed[4]; 4]);
-        let mut tim4 = SimulatedPreloadBank::new_boot_latched([disarmed[8]]);
-        let mut seq = PreloadArmSequencer::<3, 9>::new_disarmed();
-        let mut pe6_low = false;
+        // Schedule C: Changed pending duty while in `ArmingPendingLatch` (`[1.0; 9]` latched in
+        // TIM5/TIM8 -> superseded by `[0.0; 9]` before TIM4 rolls over): resets barrier!
+        {
+            let mut tim5 = SimulatedPreloadBank::new_boot_latched([disarmed[0]; 4]);
+            let mut tim8 = SimulatedPreloadBank::new_boot_latched([disarmed[4]; 4]);
+            let mut tim4 = SimulatedPreloadBank::new_boot_latched([disarmed[8]]);
+            let mut seq = PreloadArmSequencer::<3, 9>::new_disarmed();
+            let mut pe6_low = false;
 
-        // Arm at full throttle (`1.0` -> `480_000` / `48_000`), verify stale pre-arm UIFs scrubbed:
-        tim5.hardware_rollover_uev();
-        tim8.hardware_rollover_uev();
-        tim4.hardware_rollover_uev();
-        apply_cmd(
-            &mut seq,
-            &mut pe6_low,
-            &mut tim5,
-            &mut tim8,
-            &mut tim4,
-            true,
-            &[1.0; 9],
-        );
-        assert!(!pe6_low);
-        pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(!pe6_low);
+            tim5.hardware_rollover_uev();
+            tim8.hardware_rollover_uev();
+            tim4.hardware_rollover_uev();
+            apply_cmd(
+                &mut seq,
+                &mut pe6_low,
+                &mut tim5,
+                &mut tim8,
+                &mut tim4,
+                true,
+                &[1.0; 9],
+            );
+            assert!(!pe6_low);
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(!pe6_low);
 
-        // Suppose TIM5 & TIM8 roll over (`480_000` / `48_000` active!), and BEFORE TIM4 rolls over
-        // the pending duty changes to idle `[0.0; 9]` (`240_000` / `24_000`):
-        // The barrier MUST reset so TIM4 rolling over alone CANNOT expose TIM5/TIM8's `2_000 us`!
-        tim5.hardware_rollover_uev();
-        tim8.hardware_rollover_uev();
-        pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(!pe6_low);
+            tim5.hardware_rollover_uev();
+            tim8.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(!pe6_low);
 
-        apply_cmd(
-            &mut seq,
-            &mut pe6_low,
-            &mut tim5,
-            &mut tim8,
-            &mut tim4,
-            true,
-            &[0.0; 9],
-        );
-        assert!(!pe6_low);
-        tim4.hardware_rollover_uev();
-        pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(
-            !pe6_low,
-            "Changed pending duty MUST reset barrier so TIM5/TIM8's superseded 2000 us is not exposed"
-        );
+            apply_cmd(
+                &mut seq,
+                &mut pe6_low,
+                &mut tim5,
+                &mut tim8,
+                &mut tim4,
+                true,
+                &[0.0; 9],
+            );
+            assert!(!pe6_low);
+            tim4.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(
+                !pe6_low,
+                "Changed pending duty MUST reset barrier so TIM5/TIM8's superseded 2000 us is not exposed"
+            );
 
-        tim5.hardware_rollover_uev();
-        tim8.hardware_rollover_uev();
-        pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(pe6_low);
-        assert_eq!(tim5.active, [240_000; 4]);
-        assert_eq!(tim8.active, [24_000; 4]);
-        assert_eq!(tim4.active, [24_000]);
+            tim5.hardware_rollover_uev();
+            tim8.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(pe6_low);
+            assert_eq!(tim5.active, [240_000; 4]);
+            assert_eq!(tim8.active, [24_000; 4]);
+            assert_eq!(tim4.active, [24_000]);
+        }
+
+        // Schedule D: Latched full-throttle (`ArmedLatched` at `[1.0; 9]` -> `480_000` / `48_000`
+        // active) -> mid-period DISARM (`armed = false`) -> immediate `PE6` high-Z release +
+        // disarmed preload staging -> same-period RE-ARM at idle (`[0.0; 9]`) before rollover:
+        // verifies `ArmedLatched -> Disarmed -> ArmingPendingLatch -> ArmedLatched` requires fresh
+        // confirmations from all 3 banks so stale `2_000 us` active shadow duties are never exposed!
+        {
+            let mut tim5 = SimulatedPreloadBank::new_boot_latched([disarmed[0]; 4]);
+            let mut tim8 = SimulatedPreloadBank::new_boot_latched([disarmed[4]; 4]);
+            let mut tim4 = SimulatedPreloadBank::new_boot_latched([disarmed[8]]);
+            let mut seq = PreloadArmSequencer::<3, 9>::new_disarmed();
+            let mut pe6_low = false;
+
+            // 1. Reach `ArmedLatched` at full throttle (`1.0` -> `480_000` / `48_000`):
+            apply_cmd(
+                &mut seq,
+                &mut pe6_low,
+                &mut tim5,
+                &mut tim8,
+                &mut tim4,
+                true,
+                &[1.0; 9],
+            );
+            assert!(!pe6_low);
+            tim5.hardware_rollover_uev();
+            tim8.hardware_rollover_uev();
+            tim4.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(pe6_low);
+            assert_eq!(seq.state(), ArmLatchState::ArmedLatched);
+            assert_eq!(tim5.active, [480_000; 4]);
+            assert_eq!(tim8.active, [48_000; 4]);
+            assert_eq!(tim4.active, [48_000]);
+
+            // 2. Mid-period disarm (`armed = false`) BEFORE any timer rolls over:
+            //    `PE6` MUST release immediately, `state()` transitions to `Disarmed`, and disarmed
+            //    duties are written into preload while active shadow registers still hold `2_000 us`.
+            apply_cmd(
+                &mut seq,
+                &mut pe6_low,
+                &mut tim5,
+                &mut tim8,
+                &mut tim4,
+                false,
+                &[0.0; 9],
+            );
+            assert!(
+                !pe6_low,
+                "Disarm from ArmedLatched MUST release PE6 immediately"
+            );
+            assert_eq!(seq.state(), ArmLatchState::Disarmed);
+            assert_eq!(tim5.preload, [216_000; 4]);
+            assert_eq!(tim5.active, [480_000; 4]);
+            assert!(!seq.poll_timer_updates([true, true, true]));
+
+            // 3. Re-arm at idle (`[0.0; 9]`) within the same PWM period while active shadow
+            //    registers STILL hold `480_000` / `48_000` (`2_000 us`):
+            tim5.uif = true; // stale pre-rearm UIF must be cleared on stage!
+            apply_cmd(
+                &mut seq,
+                &mut pe6_low,
+                &mut tim5,
+                &mut tim8,
+                &mut tim4,
+                true,
+                &[0.0; 9],
+            );
+            assert!(!pe6_low);
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(!pe6_low, "Stale UIF cleared on re-arm");
+
+            // Partial rollovers (`TIM5`, then `TIM8`) MUST keep `PE6` high-Z while `TIM4` still holds `48_000`:
+            tim5.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(!pe6_low);
+            assert_eq!(tim4.active, [48_000]);
+
+            tim8.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(!pe6_low);
+            assert_eq!(tim4.active, [48_000]);
+
+            // Final bank (`TIM4`) rolls over (`24_000`): all 3 banks now hold idle (`1_000 us`), `PE6` goes LOW!
+            tim4.hardware_rollover_uev();
+            pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+            assert!(pe6_low);
+            assert_eq!(seq.state(), ArmLatchState::ArmedLatched);
+            assert_eq!(tim5.active, [240_000; 4]);
+            assert_eq!(tim8.active, [24_000; 4]);
+            assert_eq!(tim4.active, [24_000]);
+        }
     }
 }

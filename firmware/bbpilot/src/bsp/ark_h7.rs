@@ -422,8 +422,9 @@ impl Board {
     /// - Initial arm or changed pending duty: keeps `PE6` high-Z, writes `CCRx` preload registers,
     ///   and clears stale `SR.UIF` flags across `TIM5`/`TIM8`/`TIM4`.
     /// - Identical pending duty refresh (`write_ccr_preload == false`): leaves `CCRx`, `SR.UIF`,
-    ///   and collected rollover confirmations untouched so [`Self::poll_arm_latch`] completes within
-    ///   one `2.5 ms` (`400 Hz`) period.
+    ///   and collected rollover confirmations untouched so all three banks finish rolling over within
+    ///   one `2_500 us` (`400 Hz`) period and [`Self::poll_arm_latch`] asserts `PE6` LOW on the first
+    ///   subsequent poll (`<= 2_500 us + poll_period_us`, e.g. at `3_000 us` under `1 kHz` polling).
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
         let duties = self
             .actuators
