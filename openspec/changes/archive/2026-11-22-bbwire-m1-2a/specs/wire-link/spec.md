@@ -34,7 +34,7 @@ The streaming frame decoder SHALL accept arbitrary byte chunks (from 1 byte at a
 The clock synchronizer SHALL compute round-trip delay `rtt_us = (t4 - t1) - (t3 - t2)` and companion-to-MCU offset `offset_us = ((t2 - t1) + (t3 - t4)) / 2` using exact integer microsecond arithmetic, reject samples with negative turnaround/RTT or `rtt_us > max_rtt_us`, and bound per-update offset changes after initial lock to `max_slew_us`.
 
 #### Scenario: Convergence to true clock offset under bounded jitter
-- **WHEN** valid four-timestamp ping-pong samples `(t1, t2, t3, t4)` with bounded asymmetric link jitter and `rtt_us <= max_rtt_us` are observed
+- **WHEN** valid four-timestamp ping-pong samples `(t1, t2, t3, t4)` with directional propagation-delay difference `|d_fwd - d_rev| <= 100 us` and `rtt_us <= max_rtt_us` are observed
 - **THEN** the synchronizer locks on the first valid sample and converges within `50 us` of the true MCU-minus-companion clock offset without `f32` precision loss across multi-hour microsecond timestamps
 
 #### Scenario: High-RTT scheduling spike rejected without corrupting offset

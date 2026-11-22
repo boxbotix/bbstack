@@ -203,7 +203,9 @@ mod tests {
         // Independent golden-byte oracle for a deterministic Ping envelope:
         // version = 1 (0x01), seq = 0 (varint 0x00), timestamp_us = 0 (varint 0x00),
         // WireFrame::Ping discriminant = 2 (varint 0x02), ping_seq = 1 (varint 0x01),
-        // t1_companion_tx_us = 2 (varint 0x02) -> postcard bytes [0x01, 0x00, 0x00, 0x02, 0x01, 0x02]
+        // t1_companion_tx_us = 2 (varint 0x02) -> postcard payload [0x01, 0x00, 0x00, 0x02, 0x01, 0x02],
+        // Castagnoli CRC-32C = 0x05ec_ad1e -> fixed 4-byte LE trailer [0x1e, 0xad, 0xec, 0x05],
+        // COBS + 0x00 delimiter -> [0x02, 0x01, 0x01, 0x08, 0x02, 0x01, 0x02, 0x1e, 0xad, 0xec, 0x05, 0x00].
         let ping_env = WireEnvelope::new(
             0,
             0,
@@ -212,21 +214,21 @@ mod tests {
                 t1_companion_tx_us: 2,
             }),
         );
-        let expected_postcard_prefix = [0x01u8, 0x00, 0x00, 0x02, 0x01, 0x02];
-        let expected_crc32c =
-            crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&expected_postcard_prefix);
+        let expected_unstuffed: [u8; 10] =
+            [0x01, 0x00, 0x00, 0x02, 0x01, 0x02, 0x1e, 0xad, 0xec, 0x05];
+        let expected_wire: [u8; 12] = [
+            0x02, 0x01, 0x01, 0x08, 0x02, 0x01, 0x02, 0x1e, 0xad, 0xec, 0x05, 0x00,
+        ];
 
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let encoded = encode_frame(&ping_env, &mut wire_buf).expect("ping encode");
+        assert_eq!(encoded, &expected_wire);
+
         let mut unstuffed = [0u8; 32];
         let unstuffed_len =
             cobs::decode(&encoded[..encoded.len() - 1], &mut unstuffed).expect("cobs decode");
-
-        assert_eq!(&unstuffed[..6], &expected_postcard_prefix);
-        // postcard varint-encodes the trailing u32 CRC-32C; verify decoding fails if CRC changes
-        assert!(unstuffed_len >= 7 && unstuffed_len <= 11);
-        assert_ne!(expected_crc32c, 0);
-        assert_eq!(decode_frame(encoded), Ok(ping_env));
+        assert_eq!(&unstuffed[..unstuffed_len], &expected_unstuffed);
+        assert_eq!(decode_frame(&expected_wire), Ok(ping_env));
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
@@ -492,5 +494,101 @@ mod tests {
         // t1=50_000, t2=88_700, t3=88_750, t4=50_450 -> raw_offset = +38_500 us, rtt = 400 us
         let slewed_down = sync.observe(50_000, 88_700, 88_750, 50_450).unwrap();
         assert_eq!(slewed_down.offset_us, 40_000);
+    }
+
+    // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Self-healing byte-stream resynchronization
+    #[test]
+    fn decoder_rejects_joined_frames_and_surplus_payload_bytes_then_recovers() {
+        let ping = sample_envelopes()[2];
+        let pong = sample_envelopes()[3];
+
+        let mut f1_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut f2_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let f1 = encode_frame(&ping, &mut f1_buf).expect("encode ping");
+        let f2 = encode_frame(&pong, &mut f2_buf).expect("encode pong");
+
+        // 1. Two delimited frames passed into single-frame decode_frame must fail (interior 0x00).
+        let mut joined = [0u8; MAX_WIRE_FRAME_LEN];
+        joined[..f1.len()].copy_from_slice(f1);
+        joined[f1.len()..f1.len() + f2.len()].copy_from_slice(f2);
+        assert_eq!(
+            decode_frame(&joined[..f1.len() + f2.len()]),
+            Err(DecodeError::CobsFailure)
+        );
+
+        // 2. Surplus decoded bytes after a valid postcard + CRC-32C envelope must fail at both
+        //    single-frame and streaming layers, and the streaming decoder must recover on the next packet.
+        let mut unstuffed = [0u8; 64];
+        let unstuffed_len =
+            cobs::decode(&f1[..f1.len() - 1], &mut unstuffed).expect("unstuff ping");
+        unstuffed[unstuffed_len] = 0xDE;
+        unstuffed[unstuffed_len + 1] = 0xAD;
+
+        let mut extended_wire = [0u8; 64];
+        let ext_cobs_len = cobs::encode(&unstuffed[..unstuffed_len + 2], &mut extended_wire);
+        extended_wire[ext_cobs_len] = 0x00;
+        let ext_packet = &extended_wire[..ext_cobs_len + 1];
+
+        assert_eq!(
+            decode_frame(ext_packet),
+            Err(DecodeError::IntegrityOrDeserializeFailure)
+        );
+
+        let mut stream_decoder = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut first_outcome = None;
+        for &b in ext_packet {
+            if let Some(res) = stream_decoder.push_byte(b) {
+                first_outcome = Some(res);
+            }
+        }
+        assert_eq!(
+            first_outcome,
+            Some(Err(DecodeError::IntegrityOrDeserializeFailure))
+        );
+
+        let mut second_outcome = None;
+        for &b in f2 {
+            if let Some(res) = stream_decoder.push_byte(b) {
+                second_outcome = Some(res);
+            }
+        }
+        assert_eq!(second_outcome, Some(Ok(pong)));
+    }
+
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Four-timestamp ping-pong microsecond clock synchronization
+    #[test]
+    fn clock_sync_enforces_100us_asymmetry_boundary_and_counts_offset_overflow_rejections() {
+        let true_offset_us: i64 = 250_000;
+        let t1: u64 = 1_000_000;
+
+        // +100 us directional asymmetry (d_fwd = 250 us, d_rev = 150 us -> +50 us offset error)
+        let mut sync_pos = ClockSync::new(5_000, 500);
+        let t2_pos = (i128::from(t1) + i128::from(true_offset_us) + 250) as u64;
+        let t3_pos = t2_pos + 40;
+        let t4_pos = (i128::from(t3_pos) - i128::from(true_offset_us) + 150) as u64;
+        let sample_pos = sync_pos.observe(t1, t2_pos, t3_pos, t4_pos).unwrap();
+        assert_eq!(sample_pos.rtt_us, 400);
+        assert_eq!(sample_pos.offset_us - true_offset_us, 50);
+
+        // -100 us directional asymmetry (d_fwd = 150 us, d_rev = 250 us -> -50 us offset error)
+        let mut sync_neg = ClockSync::new(5_000, 500);
+        let t2_neg = (i128::from(t1) + i128::from(true_offset_us) + 150) as u64;
+        let t3_neg = t2_neg + 40;
+        let t4_neg = (i128::from(t3_neg) - i128::from(true_offset_us) + 250) as u64;
+        let sample_neg = sync_neg.observe(t1, t2_neg, t3_neg, t4_neg).unwrap();
+        assert_eq!(sample_neg.rtt_us, 400);
+        assert_eq!(sample_neg.offset_us - true_offset_us, -50);
+
+        // Unrepresentable raw offset (t1=0, t2=u64::MAX, t3=u64::MAX, t4=0 -> rtt=0, offset > i64::MAX)
+        // must increment rejected_samples and preserve last good offset, RTT, and valid_samples.
+        assert_eq!(
+            sync_pos.observe(0, u64::MAX, u64::MAX, 0),
+            Err(ClockSyncReject::OffsetOverflow)
+        );
+        assert_eq!(sync_pos.offset_us(), Some(true_offset_us + 50));
+        assert_eq!(sync_pos.last_rtt_us(), Some(400));
+        assert_eq!(sync_pos.valid_samples(), 1);
+        assert_eq!(sync_pos.rejected_samples(), 1);
     }
 }

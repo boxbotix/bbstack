@@ -33,7 +33,7 @@ pub enum ClockSyncReject {
 ///
 /// Rejects scheduling spikes (`rtt_us > max_rtt_us`) and bounds post-lock updates
 /// to `±max_slew_us` per sample.
-/// // shortcut: steps offset without crystal PPM rate-tracking, upgrade if Ping cadence drops below 1 Hz
+// shortcut: steps offset without crystal PPM rate-tracking, upgrade if Ping cadence drops below 1 Hz
 #[derive(Debug, Clone, Copy)]
 pub struct ClockSync {
     max_rtt_us: u64,
@@ -121,8 +121,10 @@ impl ClockSync {
         let t4 = i128::from(t4_companion_rx_us);
 
         let raw_offset_i128 = ((t2 - t1) + (t3 - t4)) / 2;
-        let raw_offset =
-            i64::try_from(raw_offset_i128).map_err(|_| ClockSyncReject::OffsetOverflow)?;
+        let Ok(raw_offset) = i64::try_from(raw_offset_i128) else {
+            self.rejected_samples = self.rejected_samples.saturating_add(1);
+            return Err(ClockSyncReject::OffsetOverflow);
+        };
 
         let next_offset = match self.offset_us {
             None => raw_offset,
@@ -130,8 +132,11 @@ impl ClockSync {
                 let delta = i128::from(raw_offset) - i128::from(prev);
                 let slew_limit = i128::from(self.max_slew_us);
                 let clamped_delta = delta.clamp(-slew_limit, slew_limit);
-                i64::try_from(i128::from(prev) + clamped_delta)
-                    .map_err(|_| ClockSyncReject::OffsetOverflow)?
+                let Ok(slewed) = i64::try_from(i128::from(prev) + clamped_delta) else {
+                    self.rejected_samples = self.rejected_samples.saturating_add(1);
+                    return Err(ClockSyncReject::OffsetOverflow);
+                };
+                slewed
             }
         };
 

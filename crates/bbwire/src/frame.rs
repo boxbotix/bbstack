@@ -71,6 +71,9 @@ pub fn decode_frame(cobs_frame: &[u8]) -> Result<WireEnvelope, DecodeError> {
     if trimmed.is_empty() {
         return Err(DecodeError::EmptyFrame);
     }
+    if trimmed.contains(&0x00) {
+        return Err(DecodeError::CobsFailure);
+    }
     if trimmed.len() > MAX_WIRE_FRAME_LEN {
         return Err(DecodeError::FrameOverflow);
     }
@@ -79,9 +82,12 @@ pub fn decode_frame(cobs_frame: &[u8]) -> Result<WireEnvelope, DecodeError> {
     let decoded_len =
         cobs::decode(trimmed, &mut decoded_buf).map_err(|_| DecodeError::CobsFailure)?;
 
-    let envelope: WireEnvelope =
-        postcard::from_bytes_crc32(&decoded_buf[..decoded_len], WIRE_CRC32.digest())
+    let (envelope, remainder): (WireEnvelope, &[u8]) =
+        postcard::take_from_bytes_crc32(&decoded_buf[..decoded_len], WIRE_CRC32.digest())
             .map_err(|_| DecodeError::IntegrityOrDeserializeFailure)?;
+    if !remainder.is_empty() {
+        return Err(DecodeError::IntegrityOrDeserializeFailure);
+    }
 
     if envelope.version != WIRE_PROTOCOL_VERSION {
         return Err(DecodeError::UnsupportedVersion(envelope.version));
