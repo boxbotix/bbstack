@@ -25,7 +25,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 | :--- | :--- | :--- |
 | **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines: 24-state EKF, cascaded PIDs, dynamic biquad notch filters, quad/rover/boat mixers, 4-state Command Mux. Compiles on host (SITL) and Cortex-M. |
 | **`bbwire`** | `#![no_std]` | Shared wire schemas serialized via `postcard` + COBS framing with CRC32 integrity and ping-pong microsecond clock sync. |
-| **`bbcrsf`** | `#![no_std]` | Zero-allocation 420,000-baud CRSF parser and telemetry injector (RC channels, Link Quality, RSSI, battery/GPS return packets). |
+| **`bbcrsf`** | `#![no_std]` | Zero-allocation 420,000-baud CRSF (2-wire) & Orqa/ImmersionRC Ghost `GHST` (1-wire half-duplex) parser, pre-arm-safe link tracker, and telemetry injector (RC channels, Link Quality, RSSI, battery/GPS return packets). |
 | **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + RTIC). Houses board support modules (`bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`FDCAN`). |
 | **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Runs trajectory planners, Pure Pursuit / L1 surface guidance, `.mcap` flight recorder, Foxglove live server, and optional MAVLink GCS bridge. |
 | **`bblink`** | Linux `std` | Reticulum mesh transport daemon. Manages adaptive manual teleop rate-limiting and telemetry compression across Wi-Fi, 900 MHz HaLow, and LoRa. |
@@ -36,27 +36,27 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 ## 3. System Topology
 
 ```text
-                       [ Operator EdgeTX Radio / GCS ]
-                          /                       \
-     Dedicated 2.4GHz CRSF RF                JR-Bay / USB CRSF Ingest
-     (Zero-Latency Safety Pilot)                      |
-            |                                         v
-            |                            +-------------------------+
-            |                            | Reticulum Ground Node   |
-            |                            | (Wi-Fi / HaLow / LoRa)  |
-            |                            +-------------------------+
-            |                                         | Encrypted Mesh
-            v                                         v
+                     [ Operator Orqa / EdgeTX Radio / GCS ]
+                           /                       \
+     Dedicated 2.4GHz GHST/CRSF RF            JR-Bay / USB RC Ingest
+      (Zero-Latency Safety Pilot)                      |
+             |                                         v
+             |                            +-------------------------+
+             |                            | Reticulum Ground Node   |
+             |                            | (Wi-Fi / HaLow / LoRa)  |
+             |                            +-------------------------+
+             |                                         | Encrypted Mesh
+             v                                         v
 +-----------------------+                +-------------------------+
-| 2.4GHz CRSF Receiver  |                | LINUX COMPANION         |
+| 2.4GHz GHST / CRSF RX |                | LINUX COMPANION         |
 +-----------------------+                | (CM5 Just A Pi->Jetson) |
-            |                            |                         |
-            | 420k UART                  |  [bblink: Reticulum]    |
-            | (Hardware Isolated)        |          |              |
-            |                            |  [bbnav: Tokio Brain]   |
-            |                            |  - Waypoint / Splines   |
-            |                            |  - MCAP + Foxglove WS   |
-            +-----------------------+    +-------------------------+
+             |                            |                         |
+             | 420k 1-Wire/2-Wire UART    |  [bblink: Reticulum]    |
+             | (Hardware Isolated)        |          |              |
+             |                            |  [bbnav: Tokio Brain]   |
+             |                            |  - Waypoint / Splines   |
+             |                            |  - MCAP + Foxglove WS   |
+             +-----------------------+    +-------------------------+
                                     |                 |
                                     |      UART Trunk (RTS/CTS)
                                     |      [bbwire: postcard+COBS]
@@ -99,5 +99,5 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 ## 5. RF Spectrum & Adaptive Mesh Teleop
 
 * **902-928 MHz ISM (`bblink` Reticulum Vertical):** Wi-Fi HaLow (802.11ah) for medium-range high-rate telemetry + 25-50 Hz velocity teleop, paired with US915 LoRa (`RNode`) for NLOS survivability fallback.
-* **2.4 GHz ISM (Safety Pilot & Local Ops):** Hardware-isolated 2.4 GHz CRSF receiver (TBS Tracer / ELRS 2.4) wired directly to STM32 UART to avoid 900 MHz LNA desense.
+* **2.4 GHz ISM (Safety Pilot & Local Ops):** Hardware-isolated 2.4 GHz `GHST` (Orqa Ghost Atto, 1-wire half-duplex `PC6`) or `CRSF` (TBS Tracer / ELRS 2.4, 2-wire `PC6`/`PC7`) receiver wired directly to STM32 `USART6` to avoid 900 MHz LNA desense.
 * **Mesh Safety Law:** Never transmit Acro/Rate commands over Reticulum. Mesh sticks map strictly to `TeleopVelocity` with a hard 300 ms zero-velocity deadman timer; on LoRa failover, continuous stick streaming drops to discrete 1 Hz supervisory commands (`NudgeHeading`, `SetCruiseSpeed`, `Hold`, `RTL`).
