@@ -472,6 +472,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                             if t.quat_wxyz.iter().any(|v| !v.is_finite())
                                 || t.body_rates_rad_s.iter().any(|v| !v.is_finite())
                                 || t.accel_body_m_s2.iter().any(|v| !v.is_finite())
+                                || t.active_authority == ControlAuthority::DirectCrsfOverride
                             {
                                 envelope_violations += 1;
                             }
@@ -485,37 +486,50 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                                 pre_blackout_failsafe_count = t.failsafe_count;
                             }
 
+                            let before_legitimate_resume =
+                                blackout_end_mcu_us.is_none_or(|end_mcu| {
+                                    t.uptime_us < end_mcu.saturating_add(one_way_est_us)
+                                });
+
                             if let Some(start_mcu) = blackout_start_mcu_us
                                 && t.uptime_us > start_mcu
-                                && blackout_end_mcu_us.is_none_or(|end_mcu| {
-                                    t.uptime_us < end_mcu.saturating_add(one_way_est_us)
-                                })
-                                && is_pre_blackout_confirmed(
-                                    blackout_start_mcu_us,
-                                    last_pre_blackout_authority,
-                                    pre_blackout_failsafe_count,
-                                )
-                                && t.active_authority == ControlAuthority::McuFailsafe
-                                && t.failsafe_count > pre_blackout_failsafe_count
-                                && observed_blackout_to_failsafe_us.is_none()
-                                && let Some(anchor_mcu_us) = last_pre_blackout_expiry_anchor_mcu_us
+                                && before_legitimate_resume
                             {
-                                observed_blackout_to_failsafe_us =
-                                    Some(t.uptime_us.saturating_sub(anchor_mcu_us));
-                                failsafe_transition_mcu_us = Some(t.uptime_us);
+                                if observed_blackout_to_failsafe_us.is_none() {
+                                    if is_pre_blackout_confirmed(
+                                        blackout_start_mcu_us,
+                                        last_pre_blackout_authority,
+                                        pre_blackout_failsafe_count,
+                                    ) && t.active_authority == ControlAuthority::McuFailsafe
+                                        && t.failsafe_count > pre_blackout_failsafe_count
+                                        && let Some(anchor_mcu_us) =
+                                            last_pre_blackout_expiry_anchor_mcu_us
+                                    {
+                                        observed_blackout_to_failsafe_us =
+                                            Some(t.uptime_us.saturating_sub(anchor_mcu_us));
+                                        failsafe_transition_mcu_us = Some(t.uptime_us);
+                                    }
+                                } else if t.active_authority != ControlAuthority::McuFailsafe {
+                                    // MCU left McuFailsafe during blackout before recovery command
+                                    // could legitimately arrive across the link.
+                                    envelope_violations += 1;
+                                }
                             }
 
                             if let Some(fs_mcu_us) = failsafe_transition_mcu_us
                                 && let Some(end_mcu) = blackout_end_mcu_us
                                 && t.uptime_us > fs_mcu_us
-                                && t.uptime_us >= end_mcu
-                                && matches!(
+                                && t.uptime_us >= end_mcu.saturating_add(one_way_est_us)
+                            {
+                                if matches!(
                                     t.active_authority,
                                     ControlAuthority::CompanionAutonomous
                                         | ControlAuthority::CompanionTeleop
-                                )
-                            {
-                                recovered_after_blackout = true;
+                                ) {
+                                    recovered_after_blackout = true;
+                                } else if recovered_after_blackout {
+                                    envelope_violations += 1;
+                                }
                             }
                         }
                         _ => {}
@@ -863,6 +877,86 @@ mod tests {
             !lagging_sum.passed(),
             "overdue failsafe must fail soak verification"
         );
+    }
+
+    struct MidBlackoutAuthorityTamperTransport<T> {
+        inner: T,
+        injected_authority: ControlAuthority,
+        saw_first_failsafe_telem: bool,
+        tampered: bool,
+    }
+
+    impl<T: SoakTransport> SoakTransport for MidBlackoutAuthorityTamperTransport<T> {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            for mut chunk in raw {
+                let mut dec = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+                let mut rewritten = Vec::new();
+                let mut changed = false;
+                for &b in &chunk.bytes {
+                    if let Some(Ok(mut env)) = dec.push_byte(b) {
+                        if let WireFrame::McuTelemetry(ref mut t) = env.frame
+                            && t.active_authority == ControlAuthority::McuFailsafe
+                            && t.failsafe_count >= 1
+                        {
+                            if !self.saw_first_failsafe_telem {
+                                self.saw_first_failsafe_telem = true;
+                            } else if !self.tampered {
+                                t.active_authority = self.injected_authority;
+                                self.tampered = true;
+                                changed = true;
+                            }
+                        }
+                        if let Ok(enc) = encode_frame(&env, &mut buf) {
+                            rewritten.extend_from_slice(enc);
+                        }
+                    }
+                }
+                if changed {
+                    chunk.bytes = rewritten;
+                }
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_runner_rejects_intervening_override_or_authority_escape_during_blackout() {
+        let cfg = SoakConfig {
+            ticks: 3_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 350,
+        };
+
+        for bogus_auth in [
+            ControlAuthority::DirectCrsfOverride,
+            ControlAuthority::CompanionAutonomous,
+        ] {
+            let mut tampered_tx = MidBlackoutAuthorityTamperTransport {
+                inner: SimulatedMcuEndpoint::new(420_000, 180),
+                injected_authority: bogus_auth,
+                saw_first_failsafe_telem: false,
+                tampered: false,
+            };
+            let sum = run_soak(&cfg, &mut tampered_tx);
+            assert!(tampered_tx.tampered);
+            assert_eq!(sum.observed_blackout_to_failsafe_us, Some(201_000));
+            assert!(sum.recovered_after_blackout);
+            assert!(sum.envelope_violations >= 1);
+            assert!(
+                !sum.passed(),
+                "mid-blackout authority escape to {bogus_auth:?} must fail soak: {sum:?}"
+            );
+        }
     }
 
     // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification

@@ -361,6 +361,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
     let mut mcu_tx_scratch = Vec::with_capacity(512);
     let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut expected_override_switch_high = false;
 
     for tick in 0..ticks {
         // Inject deterministic loop-period jitter on selected non-telemetry ticks (920..=1_420 us)
@@ -442,6 +443,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 &mut crsf_buf,
             );
             node.feed_crsf_bytes(now_mcu_us, rc_pkt);
+            expected_override_switch_high = override_high;
             if override_high {
                 injected_valid_override_this_tick = true;
             }
@@ -664,6 +666,11 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
             authority_cross_mix_violations += 1;
         }
         if matches!(out.authority, ControlAuthority::DirectCrsfOverride)
+            != expected_override_switch_high
+        {
+            authority_cross_mix_violations += 1;
+        }
+        if matches!(out.authority, ControlAuthority::DirectCrsfOverride)
             && (safe_env.vx_m_s != 0.0
                 || safe_env.vy_m_s != 0.0
                 || safe_env.vz_m_s != 0.0
@@ -690,10 +697,9 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         // Companion blackout / wire-pull discrete-tick McuFailsafe check:
         // `crsf-mux` holds fresh authority inclusively through `200_000 us`, transitions on the
         // first discrete tick strictly past `200_000 us` (`(200_000, 200_000 + dt_us]`), and must
-        // remain in zero-motion `McuFailsafe` for every remaining tick of the blackout.
-        if (in_kill9_blackout || in_wire_pull)
-            && !matches!(out.authority, ControlAuthority::DirectCrsfOverride)
-        {
+        // remain in zero-motion `McuFailsafe` for every remaining tick of the blackout whenever
+        // the pilot's override switch is low (`!expected_override_switch_high`).
+        if (in_kill9_blackout || in_wire_pull) && !expected_override_switch_high {
             let hb_age_us = last_valid_companion_rx_us
                 .map(|rx| now_mcu_us.saturating_sub(rx))
                 .unwrap_or(0);
@@ -726,9 +732,9 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         // `crsf-mux` preserves commanded velocity through `300_000 us`, zeroes velocity on the
         // first discrete tick strictly past `300_000 us` (`(300_000, 300_000 + dt_us]`), and must
         // keep velocity clamped to `0.0` in `CompanionTeleop` across all subsequent stale ticks
-        // even as frozen-timestamp `TeleopVelocity` packets continue arriving.
+        // while the pilot's override switch is low (`!expected_override_switch_high`).
         if (3_500..4_150).contains(&phase_tick)
-            && !matches!(out.authority, ControlAuthority::DirectCrsfOverride)
+            && !expected_override_switch_high
             && let Some(frozen_ts) = stale_teleop_cmd_stamp_us
         {
             let age_us = now_mcu_us.saturating_sub(frozen_ts);
