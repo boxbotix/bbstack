@@ -23,11 +23,11 @@ Architect: `gemini` (`gemini-4-carbon`, `medium`)
 ## Decisions
 
 ### Decision 1: CRSF Stream Framing, CRC-8 & Sliding Resynchronization (`bbcrsf`)
-- **Option A (Recommended): Fixed 64-byte sliding ring buffer (`CrsfParser`) validating sync/address (`0xC8`, `0xEA`, `0xEC`, `0xEE`), `len` in `2..=62`, and `crc::CRC_8_DVB_S2` over `[type, payload..]`, advancing by 1 byte on CRC failure.**
+- **Option A (Chosen): Fixed 64-byte sliding ring buffer (`CrsfParser`) validating sync/address (`0x00` broadcast, `0xC8`, `0xEA`, `0xEC`, `0xEE`), `len` in `2..=62`, and `crc::CRC_8_DVB_S2` over the full declared `[type, payload..]`, decoding known payload prefixes for forward-compatible extension bytes and advancing by 1 byte on CRC failure.**
   - *Cost:* Up to 63-byte shift/ring re-scan on corrupted sync bytes (~1 µs at 168 MHz Cortex-M4F).
   - *Blast radius:* Contained in `crates/bbcrsf`.
   - *Forecloses:* Custom vendor packets > 64 total bytes (outside CRSF spec).
-  - *Adopter seam:* Callers feed raw UART bytes via `parser.push_byte(b)`. If mid-stream noise contains a fake `0xC8` byte immediately before a real CRSF frame, single-byte sliding resync still recovers that very first valid frame even if the caller does nothing on `Err`.
+  - *Adopter seam:* Callers feed raw UART bytes via `parser.push_byte(b)` (and `parser.poll()`). General-call (`0x00`) and standard device-addressed frames, as well as frames carrying future CRSF extension bytes inside their CRC-verified length, decode identically while short payloads and bytes outside `frame_length + 2` are rejected; if mid-stream noise contains a fake sync byte before a real frame, 1-byte sliding resync recovers the valid frame.
 - **Option B: Flush the entire accumulation buffer on CRC mismatch or copy a 256-entry CRC8 table from `QUICKSILVER`.**
   - *Cost:* Buffer flush drops a valid frame whenever preceding garbage happened to contain `0xC8`; copying a lookup table triggers Tier-2 `git blame` provenance auditing (`PROVENANCE.md:17`).
   - *Blast radius:* Slower RC override recovery (< 2 ms budget) under UART line glitches.
@@ -56,13 +56,13 @@ Architect: `gemini` (`gemini-4-carbon`, `medium`)
   - *Forecloses:* Uniform `<= 200 ms` companion hardware-link failsafe across all modes.
 
 ### Decision 4: Pre-Arm Switch & Idle-Throttle Safety Latch (`bbcore::CommandMux`)
-- **Option A (Recommended): Require observing a fresh CRSF input with `!arm_switch_active && throttle_norm <= 0.05` before latching `armed = true` on a subsequent `arm_switch_active && throttle_norm <= 0.05`; disarm immediately when `!arm_switch_active`.**
+- **Option A (Chosen): Require observing a fresh CRSF input with `!arm_switch_active && throttle_norm <= 0.05` before latching `armed = true` on a subsequent `arm_switch_active && throttle_norm <= 0.05`; disarm immediately when `!arm_switch_active`, and clear both `armed` and `seen_clean_disarm` whenever an effective `CompanionMode::Disarmed` takes effect.**
   - *Cost:* Two booleans (`seen_clean_disarm`, `armed`) in `CommandMux`.
   - *Blast radius:* Contained in `CommandMux`.
-  - *Forecloses:* Mid-air boot auto-arming without cycling the arm switch.
-  - *Adopter seam:* Callers read `mux.step(now_us).armed`; if power is applied with the radio arm switch already flipped ON or throttle raised, `armed` stays `false` until the pilot disarms and lowers throttle.
-- **Option B: Stateless `armed = crsf.arm_switch_active`.**
-  - *Cost:* Unsafe prop/thruster spin-up if powered on or reconnected with arm switch hot.
+  - *Forecloses:* Mid-air boot auto-arming or silent re-arming when a companion `Disarmed` command expires into `McuFailsafe` with the RC arm switch still held high.
+  - *Adopter seam:* Callers read `mux.step(now_us).armed`; if power is applied with the radio arm switch already ON, throttle raised, or after an effective companion disarm + heartbeat expiry, `armed` stays `false` until the pilot cycles the arm switch OFF and back ON at idle throttle.
+- **Option B: Stateless `armed = crsf.arm_switch_active` (or output-only `Disarmed` masking).**
+  - *Cost:* Unsafe prop/thruster spin-up if powered on with arm switch hot or when companion heartbeat expires after a companion disarm.
   - *Blast radius:* Physical safety hazard on bench and field rigs.
   - *Forecloses:* Bench/field pre-arm safety compliance.
 
@@ -73,10 +73,10 @@ Architect: `gemini` (`gemini-4-carbon`, `medium`)
 
 ## Migration Plan
 
-1. Add `crc.workspace = true` to `crates/bbcrsf/Cargo.toml` and implement `bbcrsf` parser, channel helpers, and telemetry packers.
-2. Add `crates/bbcore/src/mux.rs` (`CommandMux`, `MuxOutput`, `CrsfInput` arm fields with defaults/compatibility) while keeping `crates/bbcore/src/lib.rs:23` `arbitrate_authority` passing existing tests.
+1. Add `crc.workspace = true` to `crates/bbcrsf/Cargo.toml` and implement `bbcrsf` parser (`0x00`/`0xC8`/`0xEA`/`0xEC`/`0xEE` addresses, prefix payload decode), channel helpers, and telemetry packers.
+2. Add `crates/bbcore/src/mux.rs` (`CommandMux`, `MuxOutput`, `CrsfInput` arm fields, `Disarmed` latch reset) while keeping `crates/bbcore/src/lib.rs:23` `arbitrate_authority` passing existing tests.
 3. Verify golden vectors, exact `±1 us` timeout boundaries, and mutation kills before archiving `bbcrsf-m1-3a` into `openspec/specs/crsf-mux/spec.md`.
 
 ## Open Questions
 
-- **OPEN-Q-1 (Owner ruling via approval):** Confirm **Decision 3 Option A** (separate `200 ms` companion link heartbeat vs `300 ms` `TeleopVelocity` command-timestamp deadman) over **Option B** (single timer delaying teleop `McuFailsafe` to `300 ms`).
+None — Coby selected **Decision 3 Option A**; PR #12 review revision adds `0x00` broadcast address, forward-compatible CRSF payload prefix decoding, and `CompanionMode::Disarmed` latch clearing.

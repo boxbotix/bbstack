@@ -3,7 +3,7 @@
 Track: `design` (new `crsf-mux` spec capability and exported `#![no_std]` surface in `bbcrsf` + `bbcore`)
 Addresses: #8 (Parent epic: #3, Roadmap milestone `M1.3` — laptop-verifiable codec & mux slice)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by: Coby (2026-11-22) sha256:d742b224e482
+Approved-by:
 
 ## Why
 
