@@ -26,7 +26,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 | **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines: 24-state EKF, cascaded PIDs, dynamic biquad notch filters, quad/rover/boat mixers, 4-state Command Mux. Compiles on host (SITL) and Cortex-M. |
 | **`bbwire`** | `#![no_std]` | Shared wire schemas serialized via `postcard` + COBS framing with CRC32 integrity and ping-pong microsecond clock sync. |
 | **`bbcrsf`** | `#![no_std]` | Zero-allocation 420,000-baud CRSF parser and telemetry injector (RC channels, Link Quality, RSSI, battery/GPS return packets). |
-| **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + RTIC). Houses board support modules (`bsp_pixracer_f4`, `bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`bxCAN`/`FDCAN`). |
+| **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + RTIC). Houses board support modules (`bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`FDCAN`). |
 | **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Runs trajectory planners, Pure Pursuit / L1 surface guidance, `.mcap` flight recorder, Foxglove live server, and optional MAVLink GCS bridge. |
 | **`bblink`** | Linux `std` | Reticulum mesh transport daemon. Manages adaptive manual teleop rate-limiting and telemetry compression across Wi-Fi, 900 MHz HaLow, and LoRa. |
 | **`bbsim`** | Host `std` | Lightweight 6-DOF multi-domain SITL physics harness (Quad aerodynamics, Rover tire slip, USV hydrodynamic drag + current drift) feeding `bbcore`. |
@@ -49,7 +49,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
             v                                         v
 +-----------------------+                +-------------------------+
 | 2.4GHz CRSF Receiver  |                | LINUX COMPANION         |
-+-----------------------+                | (Pi 4 -> CM5 / Jetson)  |
++-----------------------+                | (CM5 Just A Pi->Jetson) |
             |                            |                         |
             | 420k UART                  |  [bblink: Reticulum]    |
             | (Hardware Isolated)        |          |              |
@@ -58,12 +58,12 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
             |                            |  - MCAP + Foxglove WS   |
             +-----------------------+    +-------------------------+
                                     |                 |
-                                    |      3 Mbps UART (RTS/CTS)
+                                    |      UART Trunk (RTS/CTS)
                                     |      [bbwire: postcard+COBS]
                                     v                 v
 +------------------------------------------------------------------+
-| STM32 MCU [bbpilot: Embassy + RTIC]                              |
-| (Bench: Pixracer STM32F427  --->  Prod: ARK H7 / Lucid H743)     |
+| STM32H7 MCU [bbpilot: Embassy + RTIC]                            |
+| (Primary: ARK FPV STM32H743II  /  Alt: Lucid STM32H743VI)        |
 |                                                                  |
 |  +------------------------------------------------------------+  |
 |  | [bbcore] 4-State Deterministic Command Multiplexer (1 kHz) |  |
@@ -79,7 +79,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 |  - Rover/Boat: Speed/Yaw + 2D Mix     - Baro / Mag / RTK GNSS    |
 +---------------|----------------------------------|---------------+
                 |                                  |
-      DShot / Bi-Dir DShot / PWM           CAN Bus (bxCAN / FDCAN)
+      DShot / Bi-Dir DShot / PWM             CAN Bus (FDCAN)
                 v                                  v
        [ ESCs / Servos / Thrusters ]     [ Smart BMS / Dual-F9P GPS ]
 ```
