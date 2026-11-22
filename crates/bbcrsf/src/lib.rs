@@ -1,5 +1,401 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod parser;
+pub mod telemetry;
+
+pub use parser::{
+    BATTERY_SENSOR_PAYLOAD_LEN, CrsfError, CrsfPacket, CrsfParser, GPS_PAYLOAD_LEN,
+    LINK_STATISTICS_PAYLOAD_LEN, LinkStatistics, RC_CHANNELS_PAYLOAD_LEN, decode_packet,
+    unpack_rc_channels,
+};
+pub use telemetry::{
+    BatterySensor, EncodeError, FlightMode, GpsTelemetry, MAX_BATTERY_CAPACITY_MAH,
+    MAX_FLIGHT_MODE_STR_LEN, encode_battery_sensor, encode_flight_mode, encode_gps,
+    encode_link_statistics, encode_rc_channels, pack_rc_channels,
+};
+
+use crc::{CRC_8_DVB_S2, Crc};
+
+const CRSF_CRC8: Crc<u8> = Crc::<u8>::new(&CRC_8_DVB_S2);
+
 pub const CRSF_BAUDRATE: u32 = 420_000;
 pub const CRSF_MAX_PACKET_LEN: usize = 64;
+pub const CRSF_MIN_FRAME_LEN_FIELD: u8 = 2;
+pub const CRSF_MAX_FRAME_LEN_FIELD: u8 = 62;
+
+pub const CRSF_SYNC_BYTE: u8 = 0xC8;
+pub const CRSF_ADDR_FLIGHT_CONTROLLER: u8 = 0xC8;
+pub const CRSF_ADDR_RADIO_TRANSMITTER: u8 = 0xEA;
+pub const CRSF_ADDR_CRSF_RECEIVER: u8 = 0xEC;
+pub const CRSF_ADDR_CRSF_TRANSMITTER: u8 = 0xEE;
+
+pub const PACKET_TYPE_GPS: u8 = 0x02;
+pub const PACKET_TYPE_BATTERY_SENSOR: u8 = 0x08;
+pub const PACKET_TYPE_LINK_STATISTICS: u8 = 0x14;
+pub const PACKET_TYPE_RC_CHANNELS_PACKED: u8 = 0x16;
+pub const PACKET_TYPE_FLIGHT_MODE: u8 = 0x21;
+
+pub const CRSF_NUM_CHANNELS: usize = 16;
+pub const CRSF_CHANNEL_MAX_RAW: u16 = 0x07FF;
+pub const CRSF_TICKS_MIN: u16 = 172;
+pub const CRSF_TICKS_MID: u16 = 992;
+pub const CRSF_TICKS_MAX: u16 = 1811;
+pub const CRSF_SWITCH_HIGH_TICKS: u16 = 1500;
+
+/// Computes the CRSF DVB-S2 CRC-8 (`poly = 0xD5`, `init = 0x00`) over `bytes`.
+pub const fn crsf_crc8(bytes: &[u8]) -> u8 {
+    CRSF_CRC8.checksum(bytes)
+}
+
+/// Returns `true` if `byte` is a valid CRSF sync / destination device address.
+pub const fn is_valid_sync_addr(byte: u8) -> bool {
+    matches!(
+        byte,
+        CRSF_ADDR_FLIGHT_CONTROLLER
+            | CRSF_ADDR_RADIO_TRANSMITTER
+            | CRSF_ADDR_CRSF_RECEIVER
+            | CRSF_ADDR_CRSF_TRANSMITTER
+    )
+}
+
+/// Maps 11-bit CRSF channel ticks (`172..=1811`, center `992`) onto clamped bipolar `[-1.0, 1.0]`.
+///
+/// Accounts for the standard 1-tick CRSF span asymmetry (`992 - 172 = 820` below center vs
+/// `1811 - 992 = 819` above center) so `172 -> -1.0`, `992 -> 0.0`, and `1811 -> +1.0` exact.
+pub fn ticks_to_bipolar(ticks: u16) -> f32 {
+    if ticks <= CRSF_TICKS_MID {
+        ((f32::from(ticks) - f32::from(CRSF_TICKS_MID))
+            / f32::from(CRSF_TICKS_MID - CRSF_TICKS_MIN))
+        .clamp(-1.0, 0.0)
+    } else {
+        ((f32::from(ticks) - f32::from(CRSF_TICKS_MID))
+            / f32::from(CRSF_TICKS_MAX - CRSF_TICKS_MID))
+        .clamp(0.0, 1.0)
+    }
+}
+
+/// Maps 11-bit CRSF channel ticks (`172..=1811`, center `992`) onto clamped unipolar `[0.0, 1.0]`,
+/// preserving exact midpoint `992 -> 0.5`, minimum `172 -> 0.0`, and maximum `1811 -> 1.0`.
+pub fn ticks_to_unipolar(ticks: u16) -> f32 {
+    (0.5 * (ticks_to_bipolar(ticks) + 1.0)).clamp(0.0, 1.0)
+}
+
+/// Returns `true` when 11-bit CRSF switch ticks are in the active high position (`>= 1500`).
+pub const fn ticks_to_switch_active(ticks: u16) -> bool {
+    ticks >= CRSF_SWITCH_HIGH_TICKS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independent Golden Wire Packets (hand-verified & bit-level CRC-8 0xD5 oracle):
+    const GOLDEN_RC_FRAME: [u8; 26] = [
+        0xC8, 0x18, 0x16, 0xAC, 0x00, 0xDF, 0xC4, 0x59, 0x31, 0x71, 0xF0, 0x81, 0x0F, 0x7C, 0xE0,
+        0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xDF,
+    ];
+    const GOLDEN_LINK_STATS_FRAME: [u8; 14] = [
+        0xC8, 0x0C, 0x14, 0x30, 0x34, 0x63, 0xFD, 0x01, 0x02, 0x03, 0x37, 0x62, 0x08, 0xBA,
+    ];
+    const GOLDEN_BATTERY_FRAME: [u8; 12] = [
+        0xC8, 0x0A, 0x08, 0x00, 0xA8, 0x00, 0x7D, 0x00, 0x09, 0x92, 0x4E, 0x54,
+    ];
+    const GOLDEN_GPS_FRAME: [u8; 19] = [
+        0xC8, 0x11, 0x02, 0x16, 0x83, 0xFE, 0x08, 0xB7, 0x08, 0x48, 0x30, 0x00, 0x36, 0x46, 0x69,
+        0x04, 0x12, 0x0E, 0x34,
+    ];
+    const GOLDEN_FLIGHT_MODE_FRAME: [u8; 13] = [
+        0xC8, 0x0B, 0x21, 0x43, 0x52, 0x53, 0x46, 0x5F, 0x4F, 0x56, 0x52, 0x00, 0x26,
+    ];
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding
+    #[test]
+    fn golden_rc_channels_packed_decode_encode_and_normalization_parity() {
+        let mut expected_channels = [CRSF_TICKS_MID; CRSF_NUM_CHANNELS];
+        expected_channels[0] = CRSF_TICKS_MIN; // 172
+        expected_channels[1] = CRSF_TICKS_MID; // 992
+        expected_channels[2] = CRSF_TICKS_MAX; // 1811
+        expected_channels[3] = CRSF_TICKS_MIN; // 172
+        expected_channels[4] = CRSF_TICKS_MAX; // 1811
+
+        let mut parser = CrsfParser::new();
+        let mut decoded = None;
+        for (idx, &b) in GOLDEN_RC_FRAME.iter().enumerate() {
+            let out = parser.push_byte(b);
+            if idx < GOLDEN_RC_FRAME.len() - 1 {
+                assert_eq!(out, None);
+            } else {
+                decoded = out;
+            }
+        }
+        assert_eq!(decoded, Some(Ok(CrsfPacket::RcChannels(expected_channels))));
+        assert_eq!(
+            decode_packet(&GOLDEN_RC_FRAME),
+            Ok(CrsfPacket::RcChannels(expected_channels))
+        );
+
+        let mut encoded_buf = [0u8; CRSF_MAX_PACKET_LEN];
+        let encoded = encode_rc_channels(&expected_channels, &mut encoded_buf).expect("encode rc");
+        assert_eq!(encoded, &GOLDEN_RC_FRAME);
+
+        // Exact <= 1e-5 boundary normalization checks + out-of-range clamping
+        assert!((ticks_to_bipolar(172) - (-1.0)).abs() <= 1e-5);
+        assert!((ticks_to_bipolar(992) - 0.0).abs() <= 1e-5);
+        assert!((ticks_to_bipolar(1811) - 1.0).abs() <= 1e-5);
+        assert_eq!(ticks_to_bipolar(0), -1.0);
+        assert_eq!(ticks_to_bipolar(2047), 1.0);
+
+        assert!((ticks_to_unipolar(172) - 0.0).abs() <= 1e-5);
+        assert!((ticks_to_unipolar(992) - 0.5).abs() <= 1e-5);
+        assert!((ticks_to_unipolar(1811) - 1.0).abs() <= 1e-5);
+        assert_eq!(ticks_to_unipolar(0), 0.0);
+        assert_eq!(ticks_to_unipolar(2047), 1.0);
+
+        assert!(!ticks_to_switch_active(992));
+        assert!(!ticks_to_switch_active(1499));
+        assert!(ticks_to_switch_active(1500));
+        assert!(ticks_to_switch_active(1811));
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding
+    #[test]
+    fn golden_telemetry_and_link_statistics_wire_literals_and_validation() {
+        // 1. LINK_STATISTICS (0x14)
+        let expected_ls = LinkStatistics {
+            uplink_rssi_ant1: 48,
+            uplink_rssi_ant2: 52,
+            uplink_link_quality: 99,
+            uplink_snr_db: -3,
+            active_antenna: 1,
+            rf_mode: 2,
+            uplink_tx_power: 3,
+            downlink_rssi: 55,
+            downlink_link_quality: 98,
+            downlink_snr_db: 8,
+        };
+        assert_eq!(
+            decode_packet(&GOLDEN_LINK_STATS_FRAME),
+            Ok(CrsfPacket::LinkStatistics(expected_ls))
+        );
+        let mut buf = [0u8; CRSF_MAX_PACKET_LEN];
+        assert_eq!(
+            encode_link_statistics(&expected_ls, &mut buf).unwrap(),
+            &GOLDEN_LINK_STATS_FRAME
+        );
+
+        // 2. BATTERY_SENSOR (0x08)
+        let bat = BatterySensor {
+            voltage_dv: 168,
+            current_da: 125,
+            capacity_mah: 2_450,
+            remaining_pct: 78,
+        };
+        assert_eq!(
+            encode_battery_sensor(&bat, &mut buf).unwrap(),
+            &GOLDEN_BATTERY_FRAME
+        );
+        assert_eq!(
+            decode_packet(&GOLDEN_BATTERY_FRAME),
+            Ok(CrsfPacket::BatterySensor(bat))
+        );
+        assert_eq!(
+            encode_battery_sensor(
+                &BatterySensor {
+                    remaining_pct: 101,
+                    ..bat
+                },
+                &mut buf
+            ),
+            Err(EncodeError::ValueOutOfRange)
+        );
+
+        // 3. GPS (0x02)
+        let gps = GpsTelemetry {
+            latitude_deg_e7: 377_749_000,
+            longitude_deg_e7: -1_224_194_000,
+            groundspeed_d_kmh: 54,
+            heading_cdeg: 18_025,
+            altitude_m: 42,
+            satellites: 14,
+        };
+        assert_eq!(encode_gps(&gps, &mut buf).unwrap(), &GOLDEN_GPS_FRAME);
+        assert_eq!(decode_packet(&GOLDEN_GPS_FRAME), Ok(CrsfPacket::Gps(gps)));
+        assert_eq!(
+            encode_gps(
+                &GpsTelemetry {
+                    altitude_m: -1_001,
+                    ..gps
+                },
+                &mut buf
+            ),
+            Err(EncodeError::ValueOutOfRange)
+        );
+
+        // 4. FLIGHT_MODE (0x21)
+        assert_eq!(
+            encode_flight_mode("CRSF_OVR", &mut buf).unwrap(),
+            &GOLDEN_FLIGHT_MODE_FRAME
+        );
+        let CrsfPacket::FlightMode(fm) = decode_packet(&GOLDEN_FLIGHT_MODE_FRAME).unwrap() else {
+            panic!("expected FlightMode packet");
+        };
+        assert_eq!(fm.as_str(), "CRSF_OVR");
+        assert_eq!(
+            encode_flight_mode("BAD\0MODE", &mut buf),
+            Err(EncodeError::InvalidFlightMode)
+        );
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            encode_battery_sensor(&bat, &mut tiny),
+            Err(EncodeError::OutputBufferTooSmall)
+        );
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding
+    #[test]
+    fn bad_crc_trailing_bytes_and_false_sync_sliding_resync() {
+        // Single-bit flips across the entire GOLDEN_RC_FRAME payload/type/crc must fail decode_packet
+        for idx in 2..GOLDEN_RC_FRAME.len() {
+            for bit in 0..8u8 {
+                let mut corrupted = GOLDEN_RC_FRAME;
+                corrupted[idx] ^= 1u8 << bit;
+                assert!(
+                    decode_packet(&corrupted).is_err(),
+                    "corrupted byte {idx} bit {bit} must be rejected"
+                );
+            }
+        }
+
+        // Single-frame decode_packet must reject trailing bytes
+        let mut extended = [0u8; 27];
+        extended[..26].copy_from_slice(&GOLDEN_RC_FRAME);
+        extended[26] = 0xC8;
+        assert_eq!(decode_packet(&extended), Err(CrsfError::TrailingBytes));
+
+        // Stream resynchronization across:
+        //  (a) mid-frame startup non-sync garbage `[0x55, 0xAA, 0x13]`
+        //  (b) back-to-back false sync `[0xC8]` (`0xC8` as length = 200 -> InvalidFrameLength) + `GOLDEN_LINK_STATS_FRAME`
+        //  (c) false sync with plausible length `[0xC8, 0x18, 0x99]` immediately preceding `GOLDEN_RC_FRAME`
+        //  (d) long 64-byte false sync `[0xC8, 0x3E, ...]` wrapping `GOLDEN_BATTERY_FRAME` inside it!
+        let mut stream = [0u8; 256];
+        let mut n = 0usize;
+
+        stream[n..n + 3].copy_from_slice(&[0x55, 0xAA, 0x13]);
+        n += 3;
+
+        stream[n] = 0xC8;
+        n += 1;
+        stream[n..n + GOLDEN_LINK_STATS_FRAME.len()].copy_from_slice(&GOLDEN_LINK_STATS_FRAME);
+        n += GOLDEN_LINK_STATS_FRAME.len();
+
+        stream[n..n + 3].copy_from_slice(&[0xC8, 0x18, 0x99]);
+        n += 3;
+        stream[n..n + GOLDEN_RC_FRAME.len()].copy_from_slice(&GOLDEN_RC_FRAME);
+        n += GOLDEN_RC_FRAME.len();
+
+        stream[n..n + 2].copy_from_slice(&[0xC8, 0x3E]);
+        n += 2;
+        stream[n..n + GOLDEN_BATTERY_FRAME.len()].copy_from_slice(&GOLDEN_BATTERY_FRAME);
+        n += GOLDEN_BATTERY_FRAME.len();
+        let pad_len = 62 - GOLDEN_BATTERY_FRAME.len();
+        for b in &mut stream[n..n + pad_len] {
+            *b = 0x55;
+        }
+        n += pad_len;
+
+        let mut parser = CrsfParser::new();
+        let mut good_packets = [None; 3];
+        let mut good_count = 0usize;
+        let mut err_count = 0usize;
+
+        for &b in &stream[..n] {
+            let mut next = parser.push_byte(b);
+            while let Some(res) = next {
+                match res {
+                    Ok(pkt) => {
+                        good_packets[good_count] = Some(pkt);
+                        good_count += 1;
+                    }
+                    Err(_) => {
+                        err_count += 1;
+                    }
+                }
+                next = parser.poll();
+            }
+        }
+
+        assert_eq!(err_count, 3);
+        assert_eq!(good_count, 3);
+        assert!(matches!(
+            good_packets[0],
+            Some(CrsfPacket::LinkStatistics(_))
+        ));
+        assert!(matches!(good_packets[1], Some(CrsfPacket::RcChannels(_))));
+        assert!(matches!(
+            good_packets[2],
+            Some(CrsfPacket::BatterySensor(_))
+        ));
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding
+    #[test]
+    fn deterministic_prng_channel_roundtrip_and_adversarial_stream_never_panics() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut parser = CrsfParser::new();
+        for round in 0..128usize {
+            let mut ch = [0u16; CRSF_NUM_CHANNELS];
+            for slot in &mut ch {
+                *slot = (next_u64() as u16) & CRSF_CHANNEL_MAX_RAW;
+            }
+
+            // Inject 0..5 random noise bytes (including occasional sync bytes) before valid frame
+            let noise_len = (round % 6) as usize;
+            for _ in 0..noise_len {
+                let mut next = parser.push_byte(next_u64() as u8);
+                while next.is_some() {
+                    next = parser.poll();
+                }
+            }
+
+            let mut wire = [0u8; CRSF_MAX_PACKET_LEN];
+            let encoded = encode_rc_channels(&ch, &mut wire).unwrap();
+            let mut recovered = None;
+            for &b in encoded {
+                let mut next = parser.push_byte(b);
+                while let Some(res) = next {
+                    if let Ok(CrsfPacket::RcChannels(decoded_ch)) = res {
+                        recovered = Some(decoded_ch);
+                    }
+                    next = parser.poll();
+                }
+            }
+            // Even if random noise contained a 0xC8 header extending into `encoded`, draining a
+            // trailing pad of non-sync bytes guarantees the sliding window unwinds and recovers `ch`.
+            if recovered.is_none() {
+                for _ in 0..CRSF_MAX_PACKET_LEN {
+                    let mut next = parser.push_byte(0x00);
+                    while let Some(res) = next {
+                        if let Ok(CrsfPacket::RcChannels(decoded_ch)) = res {
+                            recovered = Some(decoded_ch);
+                        }
+                        next = parser.poll();
+                    }
+                }
+            }
+            assert_eq!(
+                recovered,
+                Some(ch),
+                "round {round}: failed to recover RC channels"
+            );
+        }
+    }
+}
