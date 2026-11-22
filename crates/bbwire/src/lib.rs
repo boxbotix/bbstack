@@ -66,6 +66,9 @@ pub struct McuTelemetry {
     pub body_rates_rad_s: [f32; 3],
     pub accel_body_m_s2: [f32; 3],
     pub loop_dt_us: u16,
+    pub max_loop_dt_us: u16,
+    pub failsafe_count: u32,
+    pub crc_error_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +153,9 @@ mod tests {
                     body_rates_rad_s: [0.01, -0.02, 0.15],
                     accel_body_m_s2: [0.1, 0.0, -9.806_65],
                     loop_dt_us: 1_000,
+                    max_loop_dt_us: 1_120,
+                    failsafe_count: 1,
+                    crc_error_count: 3,
                 }),
             ),
             WireEnvelope::new(
@@ -590,5 +596,52 @@ mod tests {
         assert_eq!(sync_pos.last_rtt_us(), Some(400));
         assert_eq!(sync_pos.valid_samples(), 1);
         assert_eq!(sync_pos.rejected_samples(), 1);
+    }
+
+    // spec: openspec/specs/wire-link/spec.md#Requirement: MCU health and watchdog telemetry diagnostics
+    #[test]
+    fn mcu_telemetry_watchdog_diagnostics_round_trip_and_worst_case_bounds() {
+        // Worst-case varint width envelope (u64::MAX / u32::MAX / u16::MAX) must still fit well
+        // inside MAX_WIRE_FRAME_LEN (256 bytes) and preserve distinct field ordering.
+        let worst_case_telem = McuTelemetry {
+            uptime_us: u64::MAX,
+            domain: VehicleDomain::Quadcopter,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [0.5, -0.5, 0.5, -0.5],
+            body_rates_rad_s: [-3.5, 2.25, 1.125],
+            accel_body_m_s2: [0.25, -0.75, -9.806_65],
+            loop_dt_us: 1_000,
+            max_loop_dt_us: u16::MAX,
+            failsafe_count: u32::MAX - 1,
+            crc_error_count: u32::MAX,
+        };
+        let env = WireEnvelope::new(
+            u32::MAX,
+            u64::MAX,
+            WireFrame::McuTelemetry(worst_case_telem),
+        );
+
+        let mut buf = [0xFFu8; MAX_WIRE_FRAME_LEN];
+        let wire = encode_frame(&env, &mut buf).expect("worst-case McuTelemetry must encode");
+        assert!(
+            wire.len() <= 128,
+            "worst-case McuTelemetry wire frame ({}) should remain compact inside 256B budget",
+            wire.len()
+        );
+        assert_eq!(wire.last(), Some(&0x00));
+        assert!(!wire[..wire.len() - 1].contains(&0x00));
+
+        let decoded = decode_frame(wire).expect("decode worst-case McuTelemetry");
+        assert_eq!(decoded, env);
+        match decoded.frame {
+            WireFrame::McuTelemetry(t) => {
+                assert_eq!(t.loop_dt_us, 1_000);
+                assert_eq!(t.max_loop_dt_us, u16::MAX);
+                assert_eq!(t.failsafe_count, u32::MAX - 1);
+                assert_eq!(t.crc_error_count, u32::MAX);
+            }
+            other => panic!("unexpected frame variant: {other:?}"),
+        }
     }
 }

@@ -7,7 +7,8 @@ pub mod mux;
 
 pub use mux::{
     COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
-    MuxOutput, MuxTransitions, TELEOP_DEADMAN_US, arbitrate_authority,
+    MuxOutput, MuxTransitions, SafeEnvelope, TELEOP_DEADMAN_US, arbitrate_authority,
+    mode_is_finite,
 };
 
 #[cfg(test)]
