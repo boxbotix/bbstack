@@ -20,13 +20,13 @@ const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
 // shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
 pub struct Board {
     config: ActuatorConfig,
-    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS>,
+    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     armed: bool,
 }
 
 impl Board {
     #[must_use]
-    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS> {
+    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS> {
         self.sequencer.state()
     }
 
@@ -36,8 +36,8 @@ impl Board {
     }
 
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
-        let _duties = self.config.map_duties(armed, cmds_norm, &STUB_MAX_DUTIES);
-        let dir = self.sequencer.stage_command(armed);
+        let duties = self.config.map_duties(armed, cmds_norm, &STUB_MAX_DUTIES);
+        let dir = self.sequencer.stage_command(armed, &duties);
         self.armed = dir.drive_narmed_low;
     }
 

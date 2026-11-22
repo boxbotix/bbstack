@@ -394,7 +394,7 @@ impl ActuatorOutputs {
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
-    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS>,
+    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     actuators: ActuatorOutputs,
 }
 
@@ -405,7 +405,7 @@ impl Board {
     }
 
     #[must_use]
-    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS> {
+    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS> {
         self.sequencer.state()
     }
 
@@ -416,24 +416,26 @@ impl Board {
         self.arm.is_driven_low()
     }
 
-    /// Stages normalized actuator setpoints without exposing stale pre-disarm active compares or
-    /// starving `PE6` (`nARMED`) under high-rate (`1 kHz+`) constant or varying setpoint refreshes:
+    /// Stages normalized actuator setpoints without exposing stale pre-disarm or superseded active
+    /// compares, while preserving arming progress under `1 kHz+` identical idle refreshes:
     /// - Disarm (`!armed`): immediately releases `PE6` high-Z BEFORE staging disarmed `CCRx` duties.
-    /// - Rising-edge arm (`Disarmed -> ArmingPendingLatch`): keeps `PE6` high-Z, writes initial
-    ///   post-arm `CCRx` preload registers, and clears stale pre-arm `SR.UIF` flags across all banks.
-    /// - Subsequent pending refreshes (`ArmingPendingLatch`): updates `CCRx` preload registers with
-    ///   the latest post-arm duties WITHOUT clearing `SR.UIF` or wiping collected rollover
-    ///   confirmations, so [`Self::poll_arm_latch`] always completes within one `2.5 ms` period.
+    /// - Initial arm or changed pending duty: keeps `PE6` high-Z, writes `CCRx` preload registers,
+    ///   and clears stale `SR.UIF` flags across `TIM5`/`TIM8`/`TIM4`.
+    /// - Identical pending duty refresh (`write_ccr_preload == false`): leaves `CCRx`, `SR.UIF`,
+    ///   and collected rollover confirmations untouched so [`Self::poll_arm_latch`] completes within
+    ///   one `2.5 ms` (`400 Hz`) period.
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
         let duties = self
             .actuators
             .config
             .map_duties(armed, cmds_norm, &self.actuators.max_duties);
-        let directive = self.sequencer.stage_command(armed);
+        let directive = self.sequencer.stage_command(armed, &duties);
         if !directive.drive_narmed_low {
             self.arm.set_drive_low(false);
         }
-        self.actuators.stage_duties(&duties);
+        if directive.write_ccr_preload {
+            self.actuators.stage_duties(&duties);
+        }
         if directive.clear_timer_uif_after_stage {
             self.actuators.clear_all_uif();
         }

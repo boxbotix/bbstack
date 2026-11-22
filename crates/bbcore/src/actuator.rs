@@ -255,24 +255,27 @@ impl Default for ActuatorConfig {
 }
 
 /// Pure `#![no_std]` state machine gating the hardware `nARMED` output-enable line across `BANKS`
-/// independent preloaded PWM timers (`OCxPE = 1`).
+/// independent preloaded PWM timers (`OCxPE = 1`) driving `CH` channels.
 ///
 /// Key invariants:
-/// 1. **No stale pre-disarm high-throttle exposure on same-period re-arm:** Entering
-///    `ArmingPendingLatch` on the `Disarmed -> armed` rising edge writes the initial post-arm
-///    `CCRx` preload values, clears stale pre-arm `SR.UIF` flags across all banks, and holds
-///    `nARMED` high-Z until every bank reports at least one post-arm `UEV`.
-/// 2. **Unconditional forward progress under `1 kHz+` control updates (`400 Hz` PWM) for both
-///    constant AND varying setpoints:** Subsequent `stage_command(true)` calls while already in
-///    `ArmingPendingLatch` refresh `CCRx` preload registers with the latest post-arm command
-///    WITHOUT clearing `SR.UIF` or wiping `bank_latched`. Because writing `TIMx_CCRx` never clears
-///    `TIMx_SR.UIF` in hardware, any bank whose `UIF` fires after the rising-edge barrier is
-///    guaranteed to have transferred a post-arm preload value into its active shadow register,
-///    and arming completes within one `2.5 ms` period regardless of control-loop rate or PID jitter.
+/// 1. **No stale high-throttle exposure on same-period re-arm or superseded pending duty:**
+///    Entering `ArmingPendingLatch` from `Disarmed` — or changing `duties` while still in
+///    `ArmingPendingLatch` — writes `CCRx` preload registers, clears stale `SR.UIF` flags across
+///    all banks, and holds `nARMED` high-Z until every bank reports a post-staging `UEV`.
+/// 2. **Forward progress under `1 kHz+` identical idle refreshes (`400 Hz` PWM):** Repeating an
+///    arm request whose `duties` equal `pending_duties` is idempotent — it leaves `CCRx` preload
+///    registers, hardware `SR.UIF` flags, and collected `bank_latched` confirmations untouched so
+///    arming completes within one `2.5 ms` PWM period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArmLatchState<const BANKS: usize = ACTUATOR_TIMER_BANKS> {
+pub enum ArmLatchState<
+    const BANKS: usize = ACTUATOR_TIMER_BANKS,
+    const CH: usize = ACTUATOR_CHANNELS,
+> {
     Disarmed,
-    ArmingPendingLatch { bank_latched: [bool; BANKS] },
+    ArmingPendingLatch {
+        bank_latched: [bool; BANKS],
+        pending_duties: [u32; CH],
+    },
     ArmedLatched,
 }
 
@@ -281,20 +284,26 @@ pub enum ArmLatchState<const BANKS: usize = ACTUATOR_TIMER_BANKS> {
 pub struct StageDirective {
     /// Whether the hardware `nARMED` line may be driven LOW (`true`) or MUST be held high-Z (`false`).
     pub drive_narmed_low: bool,
+    /// Whether the caller should write `duties` into hardware `CCRx` preload registers (`false` on
+    /// an identical pending refresh so hardware preload & `UIF` progress remain undisturbed).
+    pub write_ccr_preload: bool,
     /// When `true`, the caller MUST clear stale `UIF` flags on all timer banks AFTER writing `CCRx`
-    /// preload registers so only a post-arm-staging `UEV` can satisfy the arming barrier.
+    /// preload registers so only a post-staging `UEV` can satisfy the arming barrier.
     pub clear_timer_uif_after_stage: bool,
 }
 
 /// Tracks multi-timer `CCRx` preload latching to guarantee `nARMED` never asserts while a pre-disarm
-/// active compare value is still live in any timer shadow register, while preserving forward progress
-/// when a faster control loop (`1 kHz+`) refreshes constant or varying armed setpoints.
+/// or superseded high compare value is still live in any timer shadow register, while preserving
+/// forward progress when a faster control loop (`1 kHz+`) refreshes identical idle duties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreloadArmSequencer<const BANKS: usize = ACTUATOR_TIMER_BANKS> {
-    state: ArmLatchState<BANKS>,
+pub struct PreloadArmSequencer<
+    const BANKS: usize = ACTUATOR_TIMER_BANKS,
+    const CH: usize = ACTUATOR_CHANNELS,
+> {
+    state: ArmLatchState<BANKS, CH>,
 }
 
-impl<const BANKS: usize> PreloadArmSequencer<BANKS> {
+impl<const BANKS: usize, const CH: usize> PreloadArmSequencer<BANKS, CH> {
     /// Starts strictly in [`ArmLatchState::Disarmed`] (`nARMED` high-Z).
     #[must_use]
     pub const fn new_disarmed() -> Self {
@@ -304,22 +313,23 @@ impl<const BANKS: usize> PreloadArmSequencer<BANKS> {
     }
 
     #[must_use]
-    pub const fn state(&self) -> ArmLatchState<BANKS> {
+    pub const fn state(&self) -> ArmLatchState<BANKS, CH> {
         self.state
     }
 
-    /// Returns `true` ONLY when armed AND every timer bank has latched its post-arm compare register.
+    /// Returns `true` ONLY when armed AND every timer bank has latched its staged compare register.
     #[must_use]
     pub const fn is_pin_armed(&self) -> bool {
         matches!(self.state, ArmLatchState::ArmedLatched)
     }
 
-    /// Evaluates a desired `armed` state when staging `CCRx` preload values.
-    pub fn stage_command(&mut self, request_armed: bool) -> StageDirective {
+    /// Evaluates a desired `armed` request and mapped `duties` when staging `CCRx` preload values.
+    pub fn stage_command(&mut self, request_armed: bool, duties: &[u32; CH]) -> StageDirective {
         if !request_armed {
             self.state = ArmLatchState::Disarmed;
             return StageDirective {
                 drive_narmed_low: false,
+                write_ccr_preload: true,
                 clear_timer_uif_after_stage: false,
             };
         }
@@ -327,32 +337,34 @@ impl<const BANKS: usize> PreloadArmSequencer<BANKS> {
         match self.state {
             ArmLatchState::ArmedLatched => StageDirective {
                 drive_narmed_low: true,
+                write_ccr_preload: true,
                 clear_timer_uif_after_stage: false,
             },
-            ArmLatchState::ArmingPendingLatch { .. } => {
-                // Already awaiting initial post-arm UEV across banks: allow the caller to update
-                // `CCRx` preload registers with the latest armed command WITHOUT clearing `SR.UIF`
-                // or resetting `bank_latched`. Every preload written since `Disarmed -> ArmingPendingLatch`
-                // belongs to the current armed session, so any post-barrier UEV overwrites stale
-                // pre-disarm shadow state and arming always finishes within 1 PWM period!
+            ArmLatchState::ArmingPendingLatch { pending_duties, .. }
+                if pending_duties == *duties =>
+            {
                 StageDirective {
                     drive_narmed_low: false,
+                    write_ccr_preload: false,
                     clear_timer_uif_after_stage: false,
                 }
             }
-            ArmLatchState::Disarmed => {
+            ArmLatchState::Disarmed | ArmLatchState::ArmingPendingLatch { .. } => {
                 if BANKS == 0 {
                     self.state = ArmLatchState::ArmedLatched;
                     StageDirective {
                         drive_narmed_low: true,
+                        write_ccr_preload: true,
                         clear_timer_uif_after_stage: false,
                     }
                 } else {
                     self.state = ArmLatchState::ArmingPendingLatch {
                         bank_latched: [false; BANKS],
+                        pending_duties: *duties,
                     };
                     StageDirective {
                         drive_narmed_low: false,
+                        write_ccr_preload: true,
                         clear_timer_uif_after_stage: true,
                     }
                 }
@@ -360,13 +372,13 @@ impl<const BANKS: usize> PreloadArmSequencer<BANKS> {
         }
     }
 
-    /// Records per-bank hardware timer update flags (`UIF`) observed since the rising-edge arm
-    /// barrier and returns whether `nARMED` may now be driven LOW.
+    /// Records per-bank hardware timer update flags (`UIF`) observed since the last staging barrier
+    /// and returns whether `nARMED` may now be driven LOW.
     pub fn poll_timer_updates(&mut self, uev_observed: [bool; BANKS]) -> bool {
         match &mut self.state {
             ArmLatchState::Disarmed => false,
             ArmLatchState::ArmedLatched => true,
-            ArmLatchState::ArmingPendingLatch { bank_latched } => {
+            ArmLatchState::ArmingPendingLatch { bank_latched, .. } => {
                 let mut all_latched = true;
                 let mut i = 0;
                 while i < BANKS {
@@ -389,7 +401,7 @@ impl<const BANKS: usize> PreloadArmSequencer<BANKS> {
     }
 }
 
-impl<const BANKS: usize> Default for PreloadArmSequencer<BANKS> {
+impl<const BANKS: usize, const CH: usize> Default for PreloadArmSequencer<BANKS, CH> {
     fn default() -> Self {
         Self::new_disarmed()
     }
@@ -868,14 +880,15 @@ mod tests {
     // spec: openspec/specs/firmware-bsp/spec.md#Requirement: ARK FPV `PE6` (`nARMED`) high-Z disarm interlock and 9-channel disarmed PWM boot initialization
     // spec: openspec/specs/actuator-pwm/spec.md#Requirement: Hard disarmed-safe interlock and non-finite setpoint rejection
     #[test]
-    fn preload_arm_sequencer_prevents_stale_high_throttle_and_progresses_under_1khz_refreshes() {
+    fn preload_arm_sequencer_prevents_stale_high_throttle_and_progresses_under_1khz_identical_refresh()
+     {
         let cfg = ActuatorConfig::ark_fpv_default();
         let max_duties = [
             600_000, 600_000, 600_000, 600_000, 60_000, 60_000, 60_000, 60_000, 60_000,
         ];
         let disarmed = cfg.disarmed_duties(&max_duties);
 
-        let apply_cmd = |seq: &mut PreloadArmSequencer<3>,
+        let apply_cmd = |seq: &mut PreloadArmSequencer<3, 9>,
                          pe6_low: &mut bool,
                          tim5: &mut SimulatedPreloadBank<4>,
                          tim8: &mut SimulatedPreloadBank<4>,
@@ -883,13 +896,15 @@ mod tests {
                          armed: bool,
                          cmds: &[f32; 9]| {
             let duties = cfg.map_duties(armed, cmds, &max_duties);
-            let dir = seq.stage_command(armed);
+            let dir = seq.stage_command(armed, &duties);
             if !dir.drive_narmed_low {
                 *pe6_low = false;
             }
-            tim5.stage_preload([duties[0], duties[1], duties[2], duties[3]]);
-            tim8.stage_preload([duties[4], duties[5], duties[6], duties[7]]);
-            tim4.stage_preload([duties[8]]);
+            if dir.write_ccr_preload {
+                tim5.stage_preload([duties[0], duties[1], duties[2], duties[3]]);
+                tim8.stage_preload([duties[4], duties[5], duties[6], duties[7]]);
+                tim4.stage_preload([duties[8]]);
+            }
             if dir.clear_timer_uif_after_stage {
                 tim5.clear_uif();
                 tim8.clear_uif();
@@ -898,15 +913,15 @@ mod tests {
             *pe6_low = dir.drive_narmed_low;
         };
 
-        // 1. Constant 1 kHz idle refresh (`[0.0; 9]`) over staggered 400 Hz (`2_500 us`, offsets
-        //    `700 us`, `1_600 us`, `2_300 us`) timer banks: MUST arm on tick 2 (`<= 2.5 ms`).
+        // Schedule A: 100-request 1 kHz (`1_000 us`) control tick refreshing identical `[0.0; 9]`
+        // idle commands over three staggered 400 Hz (`2_500 us`, offsets `700 us`, `1_600 us`,
+        // `2_300 us`) banks: MUST arm on tick 2 (`<= 2.5 ms`) and remain armed across all 100 ticks!
         {
-            let mut sim_seq = PreloadArmSequencer::<3>::new_disarmed();
+            let mut sim_seq = PreloadArmSequencer::<3, 9>::new_disarmed();
             let mut sim_pe6 = false;
             let mut b5 = SimulatedPreloadBank::new_boot_latched([disarmed[0]; 4]);
             let mut b8 = SimulatedPreloadBank::new_boot_latched([disarmed[4]; 4]);
             let mut b4 = SimulatedPreloadBank::new_boot_latched([disarmed[8]]);
-            // Pre-populate stale UIFs prior to t=0 to verify initial rising-edge stage scrubs them.
             b5.hardware_rollover_uev();
             b8.hardware_rollover_uev();
             b4.hardware_rollover_uev();
@@ -959,88 +974,65 @@ mod tests {
             assert_eq!(first_armed_tick_ms, Some(2));
         }
 
-        // 2. Varying 1 kHz PID/stick refresh (`0.01`, `0.02`, `0.03`, ...) immediately after a
-        //    mid-period disarm from FULL THROTTLE (`1.0` -> `480_000` / `48_000` active shadow!):
-        //    MUST ALSO arm on tick 2 (`<= 2.5 ms`) AND guarantee zero pre-disarm `2_000 us` duties
-        //    remain in any active shadow register when `PE6` goes LOW!
+        // Schedule B: Single initial arm request with otherwise identical 1 ms polling over the
+        // same staggered 400 Hz banks: arms on tick 2 (`2_300 us` rollover) identically to Schedule A!
         {
-            let mut sim_seq = PreloadArmSequencer::<3>::new_disarmed();
+            let mut sim_seq = PreloadArmSequencer::<3, 9>::new_disarmed();
             let mut sim_pe6 = false;
-            let mut b5 = SimulatedPreloadBank::new_boot_latched([480_000; 4]);
-            let mut b8 = SimulatedPreloadBank::new_boot_latched([48_000; 4]);
-            let mut b4 = SimulatedPreloadBank::new_boot_latched([48_000]);
-            // Stale pre-disarm UIFs set while active shadow registers still hold `2_000 us`:
-            b5.uif = true;
-            b8.uif = true;
-            b4.uif = true;
+            let mut b5 = SimulatedPreloadBank::new_boot_latched([disarmed[0]; 4]);
+            let mut b8 = SimulatedPreloadBank::new_boot_latched([disarmed[4]; 4]);
+            let mut b4 = SimulatedPreloadBank::new_boot_latched([disarmed[8]]);
+            b5.hardware_rollover_uev();
+            b8.hardware_rollover_uev();
+            b4.hardware_rollover_uev();
+
             apply_cmd(
                 &mut sim_seq,
                 &mut sim_pe6,
                 &mut b5,
                 &mut b8,
                 &mut b4,
-                false,
+                true,
                 &[0.0; 9],
             );
             assert!(!sim_pe6);
 
             let mut first_armed_tick_ms = None;
-            for tick_ms in 0..20_u32 {
+            for tick_ms in 0..10_u32 {
                 let t_start_us = tick_ms * 1_000;
                 let t_end_us = t_start_us + 1_000;
-                let varying_cmd = ((tick_ms + 1) as f32) * 0.01; // 0.01 (1010 us), 0.02 (1020 us), 0.03 (1030 us)...
-
-                apply_cmd(
-                    &mut sim_seq,
-                    &mut sim_pe6,
-                    &mut b5,
-                    &mut b8,
-                    &mut b4,
-                    true,
-                    &[varying_cmd; 9],
-                );
-                if first_armed_tick_ms.is_none() {
-                    assert!(!sim_pe6);
-                }
-
-                for uev_t in (700..=20_000).step_by(2_500) {
+                for uev_t in (700..=10_000).step_by(2_500) {
                     if uev_t > t_start_us && uev_t <= t_end_us {
                         b5.hardware_rollover_uev();
                     }
                 }
-                for uev_t in (1_600..=20_000).step_by(2_500) {
+                for uev_t in (1_600..=10_000).step_by(2_500) {
                     if uev_t > t_start_us && uev_t <= t_end_us {
                         b8.hardware_rollover_uev();
                     }
                 }
-                for uev_t in (2_300..=20_000).step_by(2_500) {
+                for uev_t in (2_300..=10_000).step_by(2_500) {
                     if uev_t > t_start_us && uev_t <= t_end_us {
                         b4.hardware_rollover_uev();
                     }
                 }
-
                 sim_pe6 = sim_seq.poll_timer_updates([b5.take_uif(), b8.take_uif(), b4.take_uif()]);
                 if sim_pe6 && first_armed_tick_ms.is_none() {
                     first_armed_tick_ms = Some(tick_ms);
-                    // TIM5 rolled at 700 us (cmd=0.01 -> 1010 us = 242_400),
-                    // TIM8 rolled at 1600 us (cmd=0.02 -> 1020 us = 24_480),
-                    // TIM4 rolled at 2300 us (cmd=0.03 -> 1030 us = 24_720).
-                    // ZERO banks hold pre-disarm 480_000 / 48_000!
-                    assert_eq!(b5.active, [242_400; 4]);
-                    assert_eq!(b8.active, [24_480; 4]);
-                    assert_eq!(b4.active, [24_720]);
                 }
             }
             assert_eq!(first_armed_tick_ms, Some(2));
         }
 
-        // 3. Single-request bank-by-bank latch verification (partial bank rollover MUST NOT arm):
+        // Schedule C: Stale-high-compare protection across mid-period disarm/re-arm AND changed
+        // pending duties (`[1.0; 9]` latched in TIM5 -> superseded by `[0.0; 9]` before TIM4 rolls over):
         let mut tim5 = SimulatedPreloadBank::new_boot_latched([disarmed[0]; 4]);
         let mut tim8 = SimulatedPreloadBank::new_boot_latched([disarmed[4]; 4]);
         let mut tim4 = SimulatedPreloadBank::new_boot_latched([disarmed[8]]);
-        let mut seq = PreloadArmSequencer::<3>::new_disarmed();
+        let mut seq = PreloadArmSequencer::<3, 9>::new_disarmed();
         let mut pe6_low = false;
 
+        // Arm at full throttle (`1.0` -> `480_000` / `48_000`), verify stale pre-arm UIFs scrubbed:
         tim5.hardware_rollover_uev();
         tim8.hardware_rollover_uev();
         tim4.hardware_rollover_uev();
@@ -1055,18 +1047,39 @@ mod tests {
         );
         assert!(!pe6_low);
         pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(!pe6_low, "Stale pre-arm UIFs must be cleared");
+        assert!(!pe6_low);
 
+        // Suppose TIM5 & TIM8 roll over (`480_000` / `48_000` active!), and BEFORE TIM4 rolls over
+        // the pending duty changes to idle `[0.0; 9]` (`240_000` / `24_000`):
+        // The barrier MUST reset so TIM4 rolling over alone CANNOT expose TIM5/TIM8's `2_000 us`!
         tim5.hardware_rollover_uev();
-        pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(!pe6_low, "TIM8 and TIM4 have not rolled over yet");
-
         tim8.hardware_rollover_uev();
         pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(!pe6_low, "TIM4 has not rolled over yet");
+        assert!(!pe6_low);
 
+        apply_cmd(
+            &mut seq,
+            &mut pe6_low,
+            &mut tim5,
+            &mut tim8,
+            &mut tim4,
+            true,
+            &[0.0; 9],
+        );
+        assert!(!pe6_low);
         tim4.hardware_rollover_uev();
         pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
-        assert!(pe6_low, "All 3 banks rolled over -> PE6 asserts LOW");
+        assert!(
+            !pe6_low,
+            "Changed pending duty MUST reset barrier so TIM5/TIM8's superseded 2000 us is not exposed"
+        );
+
+        tim5.hardware_rollover_uev();
+        tim8.hardware_rollover_uev();
+        pe6_low = seq.poll_timer_updates([tim5.take_uif(), tim8.take_uif(), tim4.take_uif()]);
+        assert!(pe6_low);
+        assert_eq!(tim5.active, [240_000; 4]);
+        assert_eq!(tim8.active, [24_000; 4]);
+        assert_eq!(tim4.active, [24_000]);
     }
 }
