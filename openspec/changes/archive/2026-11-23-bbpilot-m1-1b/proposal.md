@@ -3,7 +3,7 @@
 Track: `design` (adds `#![no_std]` `imu-spi` and `param-store` capabilities in `crates/bbcore`, modifies `firmware-bsp`, and touches MCU boot & Flash durability paths in `firmware/bbpilot`)
 Addresses: #5 (Parent epic: #3 — Milestone `M1.1b`)
 Author: `gemini` (`gemini-4-carbon`, `low`)
-Approved-by:
+Approved-by: coby (2026-11-23) sha256:4612f71638a0
 
 ## Why
 

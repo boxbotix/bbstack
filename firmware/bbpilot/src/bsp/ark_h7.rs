@@ -9,21 +9,45 @@ use bbcore::actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, DEFAULT_PWM_HZ,
     PreloadArmSequencer, inactive_boot_counter,
 };
-use embassy_stm32::Peri;
+use bbcore::imu::{
+    ArkImuCodec, IMU_BURST14_LEN, IMU_DMA_FRAME_LEN, IMU_PROBE_SPI_HZ, Iim42653Config, ImuSample,
+    ImuVariant, Lsm6dsv32xConfig, encode_reg_read, encode_reg_write, iim42653_regs,
+    lsm6dsv32x_regs,
+};
+use bbcore::param::{ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError};
+use embassy_futures::select::{Either, select};
+use embassy_stm32::exti::{self, ExtiInput};
+use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as FlashError, Flash};
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
-use embassy_stm32::peripherals;
+use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
+use embassy_stm32::spi::{self, MODE_3, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
 use embassy_stm32::timer::simple_pwm::PwmPin;
 use embassy_stm32::timer::{
     Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel, GeneralInstance32bit4Channel,
 };
+use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, peripherals};
+use embassy_time::{Duration, Timer as AsyncTimer};
+
+bind_interrupts!(struct ArkIrqs {
+    DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
+    DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
+    EXTI2 => exti::InterruptHandler<interrupt::typelevel::EXTI2>;
+});
 
 pub const BOARD_NAME: &str = "ARK Electronics FPV H7 (STM32H743IIK6)";
 
 /// `ARK FPV` external crystal frequency (`PH0`/`PH1` = `16 MHz`).
 pub const HSE_FREQ_HZ: u32 = 16_000_000;
+
+/// Bank 2 Sector 6 offset (`0x000C_0000` relative to `0x0810_0000` = `0x081C_0000`).
+pub const PARAM_SECTOR_A_OFFSET: u32 = 0x000C_0000;
+/// Bank 2 Sector 7 offset (`0x000E_0000` relative to `0x0810_0000` = `0x081E_0000`).
+pub const PARAM_SECTOR_B_OFFSET: u32 = 0x000E_0000;
+/// `STM32H743` erase sector size (`128 KB`).
+pub const PARAM_SECTOR_SIZE: u32 = 128 * 1024;
 
 /// Active-low onboard RGB status LEDs (`PE3` Red, `PE4` Green, `PE5` Blue).
 pub struct StatusLeds {
@@ -389,13 +413,365 @@ impl ActuatorOutputs {
     }
 }
 
+/// Live `SPI1` IMU telemetry & fault counters for health reporting and bench diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImuHealth {
+    pub variant: Option<ImuVariant>,
+    pub valid_samples: u32,
+    pub invalid_samples: u32,
+    pub spi_errors: u32,
+    pub drdy_timeouts: u32,
+}
+
+/// `ARK FPV` `SPI1` (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` `DRDY` `EXTI2`, `PI11` `VDD_3V3_SENSORS1_EN`)
+/// async DMA inertial driver supporting both `IIM-42653` and `LSM6DSV32X`.
+pub struct ArkSpiImu {
+    _sensor_pwr_en: Output<'static>,
+    spi: Spi<'static, Async, spi::mode::Master>,
+    cs: Output<'static>,
+    drdy: ExtiInput<'static, Async>,
+    codec: Option<ArkImuCodec>,
+    health: ImuHealth,
+    last_sample: Option<ImuSample>,
+}
+
+struct ArkSpi1Pins {
+    pwr_en: Peri<'static, peripherals::PI11>,
+    spi1: Peri<'static, peripherals::SPI1>,
+    sck: Peri<'static, peripherals::PA5>,
+    mosi: Peri<'static, peripherals::PB5>,
+    miso: Peri<'static, peripherals::PG9>,
+    cs: Peri<'static, peripherals::PI9>,
+    drdy: Peri<'static, peripherals::PF2>,
+    exti2: Peri<'static, peripherals::EXTI2>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH0>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH1>,
+}
+
+impl ArkSpiImu {
+    fn new_powered(pins: ArkSpi1Pins) -> Self {
+        // Deassert CS high before enabling the 3.3V sensor rail so the shared I2C/I3C/SPI state
+        // machine on LSM6DSV32X / IIM-42653 sees a clean idle-high CS from power-up.
+        let cs = Output::new(pins.cs, Level::High, Speed::VeryHigh);
+        let sensor_pwr_en = Output::new(pins.pwr_en, Level::High, Speed::Low);
+        let drdy = ExtiInput::new(pins.drdy, pins.exti2, Pull::Down, ArkIrqs);
+
+        let mut spi_cfg = spi::Config::default();
+        spi_cfg.mode = MODE_3;
+        spi_cfg.frequency = Hertz(IMU_PROBE_SPI_HZ);
+
+        let spi = Spi::new(
+            pins.spi1,
+            pins.sck,
+            pins.mosi,
+            pins.miso,
+            pins.tx_dma,
+            pins.rx_dma,
+            ArkIrqs,
+            spi_cfg,
+        );
+
+        Self {
+            _sensor_pwr_en: sensor_pwr_en,
+            spi,
+            cs,
+            drdy,
+            codec: None,
+            health: ImuHealth::default(),
+            last_sample: None,
+        }
+    }
+
+    async fn read_reg(&mut self, reg: u8) -> Result<u8, spi::Error> {
+        let tx = encode_reg_read(reg);
+        let mut rx = [0u8; 2];
+        self.cs.set_low();
+        let res = self.spi.transfer(&mut rx, &tx).await;
+        self.cs.set_high();
+        res?;
+        Ok(rx[1])
+    }
+
+    async fn write_reg(&mut self, reg: u8, value: u8) -> Result<(), spi::Error> {
+        let tx = encode_reg_write(reg, value);
+        let mut rx = [0u8; 2];
+        self.cs.set_low();
+        let res = self.spi.transfer(&mut rx, &tx).await;
+        self.cs.set_high();
+        res
+    }
+
+    fn set_spi_hz(&mut self, hz: u32) -> bool {
+        let mut cfg = spi::Config::default();
+        cfg.mode = MODE_3;
+        cfg.frequency = Hertz(hz);
+        self.spi.set_config(&cfg).is_ok()
+    }
+
+    /// Probes `SPI1` at `1 MHz` after sensor rail power-up, identifies `IIM-42653` (`0x56`) or
+    /// `LSM6DSV32X` (`0x70` + post-reset `CTRL8 bit2 == 1`), configures `1 kHz` UI `DRDY` mode,
+    /// and steps `SPI1` up to `20 MHz` (`IIM-42653`) or `10 MHz` (`LSM6DSV32X`).
+    pub async fn probe_and_init(
+        &mut self,
+        rotation: bbcore::imu::BoardRotation,
+    ) -> Option<ImuVariant> {
+        let _ = self.set_spi_hz(IMU_PROBE_SPI_HZ);
+        // Allow VDD_3V3_SENSORS1_EN rail and MEMS POR to settle (~10 ms).
+        AsyncTimer::after_millis(10).await;
+
+        // 1. Probe InvenSense IIM-42653 (Bank 0 `0x75 == 0x56`):
+        for _ in 0..3 {
+            let _ = self
+                .write_reg(iim42653_regs::REG_BANK_SEL, iim42653_regs::BANK_SEL_0)
+                .await;
+            if let Ok(who) = self.read_reg(iim42653_regs::WHO_AM_I).await
+                && Iim42653Config::validate_who_am_i(who).is_ok()
+            {
+                if self.init_iim42653(rotation).await.is_ok() {
+                    return Some(ImuVariant::Iim42653);
+                }
+                break;
+            }
+            AsyncTimer::after_millis(1).await;
+        }
+
+        // 2. Probe ST LSM6DSV32X (`0x0F == 0x70` + post-reset `CTRL8 bit2 == 1`):
+        for _ in 0..3 {
+            if let Ok(who) = self.read_reg(lsm6dsv32x_regs::WHO_AM_I).await
+                && who == lsm6dsv32x_regs::WHO_AM_I_VALUE
+            {
+                if self.init_lsm6dsv32x(who, rotation).await.is_ok() {
+                    return Some(ImuVariant::Lsm6dsv32x);
+                }
+                break;
+            }
+            AsyncTimer::after_millis(1).await;
+        }
+
+        defmt::warn!("ark_h7 spi1: no supported IMU responded (holding disarmed)");
+        self.codec = None;
+        self.health.variant = None;
+        None
+    }
+
+    async fn init_iim42653(
+        &mut self,
+        rotation: bbcore::imu::BoardRotation,
+    ) -> Result<(), spi::Error> {
+        let mut cfg = Iim42653Config::ark_fpv_default();
+        cfg.rotation = rotation;
+
+        self.write_reg(iim42653_regs::REG_BANK_SEL, iim42653_regs::BANK_SEL_0)
+            .await?;
+        self.write_reg(
+            iim42653_regs::DEVICE_CONFIG,
+            iim42653_regs::SOFT_RESET_CONFIG,
+        )
+        .await?;
+        AsyncTimer::after_millis(2).await;
+
+        let mut reset_ready = false;
+        for _ in 0..20 {
+            let status = self.read_reg(iim42653_regs::INT_STATUS).await?;
+            if (status & iim42653_regs::RESET_DONE_INT) != 0 {
+                reset_ready = true;
+                break;
+            }
+            AsyncTimer::after_millis(1).await;
+        }
+        if !reset_ready {
+            defmt::warn!("ark_h7 spi1: IIM-42653 RESET_DONE_INT timeout");
+            return Err(spi::Error::Framing);
+        }
+
+        for w in cfg.init_register_writes() {
+            self.write_reg(w.reg, w.value).await?;
+        }
+        // Gyro startup from sleep to Low-Noise valid output requires ~30 ms (`DS-000529`).
+        AsyncTimer::after_millis(30).await;
+
+        let codec = ArkImuCodec::Iim42653(cfg);
+        let _ = self.set_spi_hz(codec.run_spi_hz());
+        self.codec = Some(codec);
+        self.health.variant = Some(ImuVariant::Iim42653);
+        defmt::info!("ark_h7 spi1: IIM-42653 online at 20MHz (1kHz DRDY, Roll180Yaw270)");
+        Ok(())
+    }
+
+    async fn init_lsm6dsv32x(
+        &mut self,
+        who_am_i: u8,
+        rotation: bbcore::imu::BoardRotation,
+    ) -> Result<(), spi::Error> {
+        // Power down ODRs before issuing SW_RESET per ST DS13511 / PX4 LSM6DSV.cpp:224-238.
+        self.write_reg(lsm6dsv32x_regs::CTRL1, 0x00).await?;
+        self.write_reg(lsm6dsv32x_regs::CTRL2, 0x00).await?;
+        self.write_reg(lsm6dsv32x_regs::CTRL3, lsm6dsv32x_regs::CTRL3_SW_RESET)
+            .await?;
+
+        let mut reset_done = false;
+        for _ in 0..15 {
+            AsyncTimer::after_millis(1).await;
+            let ctrl3 = self.read_reg(lsm6dsv32x_regs::CTRL3).await?;
+            if (ctrl3 & lsm6dsv32x_regs::CTRL3_SW_RESET) == 0 {
+                reset_done = true;
+                break;
+            }
+        }
+        if !reset_done {
+            defmt::warn!("ark_h7 spi1: LSM6DSV SW_RESET timeout");
+            return Err(spi::Error::Framing);
+        }
+
+        let reset_ctrl8 = self.read_reg(lsm6dsv32x_regs::CTRL8).await?;
+        if Lsm6dsv32xConfig::validate_identity(who_am_i, reset_ctrl8).is_err() {
+            defmt::warn!(
+                "ark_h7 spi1: unsupported LSM6DSV variant (CTRL8=0x{:02x}, expected 32X bit2=1)",
+                reset_ctrl8
+            );
+            return Err(spi::Error::Framing);
+        }
+
+        let mut cfg = Lsm6dsv32xConfig::ark_fpv_default();
+        cfg.rotation = rotation;
+        for w in cfg.init_register_writes() {
+            self.write_reg(w.reg, w.value).await?;
+        }
+        let start_gyro = cfg.start_gyro_write();
+        self.write_reg(start_gyro.reg, start_gyro.value).await?;
+        AsyncTimer::after_millis(30).await;
+
+        let codec = ArkImuCodec::Lsm6dsv32x(cfg);
+        let _ = self.set_spi_hz(codec.run_spi_hz());
+        self.codec = Some(codec);
+        self.health.variant = Some(ImuVariant::Lsm6dsv32x);
+        defmt::info!("ark_h7 spi1: LSM6DSV32X online at 10MHz (1kHz HAODR DRDY, 140mdps/LSB)");
+        Ok(())
+    }
+
+    /// Waits for a `PF2` `DRDY` rising edge (up to `2 ms` bounded fallback) and executes a single
+    /// `15`-byte `SPI1` DMA burst read into AXI SRAM.
+    pub async fn sample_1khz(&mut self, cal: &ParamBlock) -> Option<ImuSample> {
+        let codec = self.codec?;
+
+        if matches!(
+            select(
+                self.drdy.wait_for_rising_edge(),
+                AsyncTimer::after(Duration::from_millis(2)),
+            )
+            .await,
+            Either::Second(())
+        ) {
+            self.health.drdy_timeouts = self.health.drdy_timeouts.saturating_add(1);
+        }
+
+        let tx = codec.burst14_tx_frame();
+        let mut rx = [0u8; IMU_DMA_FRAME_LEN];
+        self.cs.set_low();
+        let xfer = self.spi.transfer(&mut rx, &tx).await;
+        self.cs.set_high();
+
+        if xfer.is_err() {
+            self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+            return None;
+        }
+
+        let mut payload = [0u8; IMU_BURST14_LEN];
+        payload.copy_from_slice(&rx[1..IMU_DMA_FRAME_LEN]);
+
+        match codec.parse_burst14(&payload) {
+            Ok(mut sample) => {
+                for axis in 0..3 {
+                    sample.gyro_rad_s[axis] -= cal.gyro_bias_rad_s[axis];
+                    sample.accel_m_s2[axis] = (sample.accel_m_s2[axis] - cal.accel_bias_m_s2[axis])
+                        * cal.accel_scale[axis];
+                }
+                self.health.valid_samples = self.health.valid_samples.saturating_add(1);
+                self.last_sample = Some(sample);
+                Some(sample)
+            }
+            Err(_) => {
+                self.health.invalid_samples = self.health.invalid_samples.saturating_add(1);
+                None
+            }
+        }
+    }
+}
+
+/// Internal `STM32H743` Bank 2 (`0x081C_0000..0x0820_0000`) `CRC-32C` parameter storage handle.
+pub struct Bank2ParamStorage {
+    bank2: Bank2Region<'static, FlashBlocking>,
+    store: ParamStore,
+    active_params: ParamBlock,
+}
+
+impl Bank2ParamStorage {
+    fn init_bank2(flash_peri: Peri<'static, peripherals::FLASH>) -> Self {
+        let layout = Flash::new_blocking(flash_peri).into_blocking_regions();
+        let mut bank2 = layout.bank2_region;
+        let mut store = ParamStore::new(
+            PARAM_SECTOR_A_OFFSET,
+            PARAM_SECTOR_B_OFFSET,
+            PARAM_SECTOR_SIZE,
+        )
+        .expect("valid STM32H7 Bank 2 sector geometry");
+        let defaults = ParamBlock::ark_fpv_default();
+
+        let active_params = match store.load_or_init(&mut bank2, &defaults) {
+            Ok(ParamLoadOutcome {
+                params,
+                generation,
+                formatted_fresh,
+                corrupt_slots_skipped,
+            }) => {
+                defmt::info!(
+                    "ark_h7 param: Bank2 CRC32C store ok (gen={}, fresh={}, skipped={})",
+                    generation,
+                    formatted_fresh,
+                    corrupt_slots_skipped,
+                );
+                params
+            }
+            Err(ParamStoreError::CorruptNoFallback) => {
+                defmt::warn!("ark_h7 param: Bank2 unformatted/corrupt, formatting defaults");
+                match store.format_with_defaults(&mut bank2, &defaults) {
+                    Ok(out) => out.params,
+                    Err(_) => defaults,
+                }
+            }
+            Err(_) => {
+                defmt::warn!("ark_h7 param: Bank2 Flash error, using RAM defaults");
+                defaults
+            }
+        };
+
+        Self {
+            bank2,
+            store,
+            active_params,
+        }
+    }
+
+    pub fn save_if_changed(
+        &mut self,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<FlashError>> {
+        let changed = self.store.save_if_changed(&mut self.bank2, params)?;
+        self.active_params = *params;
+        Ok(changed)
+    }
+}
+
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
-/// [`PreloadArmSequencer`], and the 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks.
+/// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU, and
+/// Bank 2 `CRC-32C` parameter storage.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     actuators: ActuatorOutputs,
+    imu: ArkSpiImu,
+    params: Bank2ParamStorage,
 }
 
 impl Board {
@@ -414,6 +790,48 @@ impl Board {
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.arm.is_driven_low()
+    }
+
+    #[must_use]
+    pub const fn params(&self) -> &ParamBlock {
+        &self.params.active_params
+    }
+
+    #[must_use]
+    pub const fn param_generation(&self) -> u32 {
+        self.params.store.generation()
+    }
+
+    #[must_use]
+    pub const fn imu_health(&self) -> ImuHealth {
+        self.imu.health
+    }
+
+    #[must_use]
+    pub const fn last_imu_sample(&self) -> Option<ImuSample> {
+        self.imu.last_sample
+    }
+
+    pub fn save_params_if_changed(
+        &mut self,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<FlashError>> {
+        self.params.save_if_changed(params)
+    }
+
+    /// Probes `SPI1` (`IIM-42653` / `LSM6DSV32X`) while holding `PE6` (`nARMED`) disarmed.
+    pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {
+        self.enforce_disarmed();
+        let rotation = self.params.active_params.imu_rotation;
+        let variant = self.imu.probe_and_init(rotation).await;
+        self.leds.set_red(variant.is_none());
+        variant
+    }
+
+    /// Performs one `1 kHz` `DRDY`-paced `SPI1` DMA inertial read with active parameter calibration.
+    pub async fn step_imu_1khz(&mut self) -> Option<ImuSample> {
+        let cal = self.params.active_params;
+        self.imu.sample_1khz(&cal).await
     }
 
     /// Stages normalized actuator setpoints without exposing stale pre-disarm or superseded active
@@ -466,15 +884,14 @@ impl Board {
     }
 }
 
-/// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO),
-/// locks `PE6` (`nARMED`) in high-Z disarmed mode, turns status LEDs off, and latches disarmed
-/// pulse widths into active shadow registers with `CNT = ARR` (inactive LOW) across outputs 1–9
-/// before enabling timer channels.
+/// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO,
+/// `PLL1_Q = 160 MHz`), locks `PE6` (`nARMED`) in high-Z disarmed mode, latches disarmed PWM pulse
+/// widths across outputs 1–9, loads/initializes `Bank2Region` `CRC-32C` parameters, and powers `SPI1`.
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
 
-    // 1. Lock hardware arming line high-Z (DISARMED) before touching any actuator pin.
+    // 1. Lock hardware arming line high-Z (DISARMED) before touching any actuator or sensor pin.
     let arm = ArmInterlock::new_disarmed(p.PE6);
     let leds = StatusLeds::new_off(p.PE3, p.PE4, p.PE5);
 
@@ -496,12 +913,30 @@ pub fn init() -> Board {
         p.PD12,
     );
 
+    // 3. Load or initialize Bank 2 CRC-32C non-volatile parameters (zero Flash writes on clean boot).
+    let params = Bank2ParamStorage::init_bank2(p.FLASH);
+
+    // 4. Enable `PI11` (`VDD_3V3_SENSORS1_EN`) and bind `SPI1` DMA (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` DRDY).
+    let imu = ArkSpiImu::new_powered(ArkSpi1Pins {
+        pwr_en: p.PI11,
+        spi1: p.SPI1,
+        sck: p.PA5,
+        mosi: p.PB5,
+        miso: p.PG9,
+        cs: p.PI9,
+        drdy: p.PF2,
+        exti2: p.EXTI2,
+        tx_dma: p.DMA1_CH0,
+        rx_dma: p.DMA1_CH1,
+    });
+
     defmt::info!(
-        "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}]",
+        "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}",
         bbcore::actuator::DEFAULT_DISARMED_MOTOR_US,
         actuators.max_duties()[0],
         actuators.max_duties()[4],
         actuators.max_duties()[8],
+        params.store.generation(),
     );
 
     Board {
@@ -509,5 +944,7 @@ pub fn init() -> Board {
         arm,
         sequencer: PreloadArmSequencer::new_disarmed(),
         actuators,
+        imu,
+        params,
     }
 }

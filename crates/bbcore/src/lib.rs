@@ -4,7 +4,9 @@
 
 pub mod actuator;
 pub mod ekf;
+pub mod imu;
 pub mod mux;
+pub mod param;
 
 pub use actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, ChannelProfile,
@@ -12,10 +14,20 @@ pub use actuator::{
     inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
 };
 
+pub use imu::{
+    AccelFullScale, ArkImuCodec, BoardRotation, GyroFullScale, IMU_BURST14_LEN, IMU_DMA_FRAME_LEN,
+    Iim42653Config, ImuError, ImuSample, ImuVariant, Lsm6dsv32xConfig, STANDARD_GRAVITY_M_S2,
+};
+
 pub use mux::{
     COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
     MuxOutput, MuxTransitions, SafeEnvelope, TELEOP_DEADMAN_US, arbitrate_authority,
     mode_is_finite,
+};
+
+pub use param::{
+    FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore,
+    ParamStoreError,
 };
 
 #[cfg(test)]

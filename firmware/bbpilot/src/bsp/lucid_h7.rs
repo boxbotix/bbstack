@@ -8,7 +8,11 @@
 use bbcore::actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
 };
+use bbcore::imu::{ImuSample, ImuVariant};
+use bbcore::param::{ParamBlock, ParamStoreError};
+use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
+use embassy_time::Timer;
 
 pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
 
@@ -17,10 +21,20 @@ pub const HSE_FREQ_HZ: u32 = 8_000_000;
 
 const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImuHealth {
+    pub variant: Option<ImuVariant>,
+    pub valid_samples: u32,
+    pub invalid_samples: u32,
+    pub spi_errors: u32,
+    pub drdy_timeouts: u32,
+}
+
 // shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
 pub struct Board {
     config: ActuatorConfig,
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
+    params: ParamBlock,
     armed: bool,
 }
 
@@ -33,6 +47,54 @@ impl Board {
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.armed
+    }
+
+    #[must_use]
+    pub const fn params(&self) -> &ParamBlock {
+        &self.params
+    }
+
+    #[must_use]
+    pub const fn param_generation(&self) -> u32 {
+        1
+    }
+
+    #[must_use]
+    pub const fn imu_health(&self) -> ImuHealth {
+        ImuHealth {
+            variant: None,
+            valid_samples: 0,
+            invalid_samples: 0,
+            spi_errors: 0,
+            drdy_timeouts: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn last_imu_sample(&self) -> Option<ImuSample> {
+        None
+    }
+
+    pub fn save_params_if_changed(
+        &mut self,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<FlashError>> {
+        if !params.is_valid() {
+            return Err(ParamStoreError::InvalidParamBlock);
+        }
+        let changed = !self.params.payload_eq(params);
+        self.params = *params;
+        Ok(changed)
+    }
+
+    pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {
+        self.enforce_disarmed();
+        None
+    }
+
+    pub async fn step_imu_1khz(&mut self) -> Option<ImuSample> {
+        Timer::after_millis(1).await;
+        None
     }
 
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
@@ -67,6 +129,7 @@ pub fn init() -> Board {
     Board {
         config: ActuatorConfig::ark_fpv_default(),
         sequencer: PreloadArmSequencer::new_disarmed(),
+        params: ParamBlock::ark_fpv_default(),
         armed: false,
     }
 }

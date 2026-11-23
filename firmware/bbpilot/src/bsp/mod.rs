@@ -11,12 +11,12 @@ compile_error!("Enable one board feature: `bsp-ark-h7` (default) or `bsp-lucid-h
 #[cfg(feature = "bsp-ark-h7")]
 pub mod ark_h7;
 #[cfg(feature = "bsp-ark-h7")]
-pub use ark_h7::{BOARD_NAME, Board, init};
+pub use ark_h7::{BOARD_NAME, Board, ImuHealth, init};
 
 #[cfg(feature = "bsp-lucid-h7")]
 pub mod lucid_h7;
 #[cfg(feature = "bsp-lucid-h7")]
-pub use lucid_h7::{BOARD_NAME, Board, init};
+pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, init};
 
 /// Shared `STM32H743` `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`VOS0`)
 /// clock configuration driven by an external `HSE` crystal oscillator.
@@ -45,7 +45,7 @@ pub fn stm32h743_480mhz_clock_config(
         mul,
         fracn: None,
         divp: Some(PllDiv::DIV2), // 960 MHz / 2 = 480 MHz SYSCLK
-        divq: Some(PllDiv::DIV4), // 960 MHz / 4 = 240 MHz PLL1_Q
+        divq: Some(PllDiv::DIV6), // 960 MHz / 6 = 160 MHz PLL1_Q (SPI1: /8 = 20 MHz, /16 = 10 MHz)
         divr: Some(PllDiv::DIV2), // 960 MHz / 2 = 480 MHz PLL1_R
     });
     config.rcc.sys = Sysclk::PLL1_P;
