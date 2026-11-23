@@ -125,7 +125,7 @@ async fn main(spawner: Spawner) {
 
         let mux_out = step_mux_with_inputs(&mut mux, &mut cmd_rx, now_mcu_us);
         let safe = mux_out.safe_envelope();
-        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire board.apply_actuators once #22 (M0.3 domain mixers) maps SafeEnvelope onto stabilized actuator commands
+        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire bbcore::mix_safe_envelope -> board.apply_actuators once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
 
         tick_1khz = tick_1khz.wrapping_add(1);

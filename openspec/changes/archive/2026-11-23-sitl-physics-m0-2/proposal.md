@@ -3,7 +3,7 @@
 Track: `design` (introduces canonical `openspec/specs/sitl-physics/spec.md` capability, adds multi-domain control-allocation/outer-loop surface across `bbcore`/`bbsim`, and couples `VirtualReflexNode` telemetry for downstream `#24` MAVLink SITL & `#25` `.mcap`/Foxglove)
 Addresses: #22 (Parent epic: #21 — Milestone `M0.2` / `M0.3` seed)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-23) sha256:e62b4e50e6df
 
 ## Why
 
