@@ -26,7 +26,7 @@ use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as Flas
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
-use embassy_stm32::spi::{self, MODE_3, Spi};
+use embassy_stm32::spi::{self, MODE_0, MODE_3, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
 use embassy_stm32::timer::simple_pwm::PwmPin;
@@ -442,22 +442,52 @@ impl ActuatorOutputs {
 }
 
 struct ArkSpi1Bus {
-    _sensor_pwr_en: Output<'static>,
+    sensor_pwr_en: Output<'static>,
     spi: Spi<'static, Async, spi::mode::Master>,
-    cs: Output<'static>,
+    cs: Flex<'static>,
     drdy: ExtiInput<'static, Async>,
+    configured_hz: u32,
+    rail_powered: bool,
+}
+
+impl ArkSpi1Bus {
+    fn reconfigure_spi(&mut self, mode: spi::Mode, hz: u32) -> Result<(), spi::Error> {
+        let mut cfg = spi::Config::default();
+        cfg.mode = mode;
+        cfg.frequency = Hertz(hz);
+        self.spi.set_config(&cfg).map_err(|()| spi::Error::Framing)
+    }
 }
 
 impl ImuBus for ArkSpi1Bus {
     type Error = spi::Error;
 
+    fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error> {
+        if powered {
+            // Re-enable 3.3V sensor rail (`PI11 = HIGH`), drive `PI9` (`CS`) idle-HIGH, and restore
+            // `SPI Mode 3` (`CPOL = 1, CPHA = 1`) so both `IIM-42653` and `LSM6DSV32X` observe a
+            // clean SPI idle bus throughout power-on reset.
+            self.sensor_pwr_en.set_high();
+            self.cs.set_high();
+            self.cs.set_as_output(Speed::VeryHigh);
+            self.reconfigure_spi(MODE_3, self.configured_hz)?;
+            self.rail_powered = true;
+        } else {
+            // Switch `SPI1` to `MODE_0` (`CPOL = 0` -> `PA5` SCK & `PB5` MOSI idle LOW `0.0 V`) and
+            // pull `PI9` (`CS`) LOW before disabling `PI11` (`VDD_3V3_SENSORS1_EN = LOW`), matching
+            // PX4 `board_spi_reset` so I/O ESD clamp diodes cannot back-power `VDDIO` during discharge.
+            self.reconfigure_spi(MODE_0, self.configured_hz)?;
+            self.cs.set_as_input(Pull::Down);
+            self.sensor_pwr_en.set_low();
+            self.rail_powered = false;
+        }
+        Ok(())
+    }
+
     fn set_spi_frequency_hz(&mut self, requested_hz: u32) -> Result<u32, Self::Error> {
-        let mut cfg = spi::Config::default();
-        cfg.mode = MODE_3;
-        cfg.frequency = Hertz(requested_hz);
-        self.spi
-            .set_config(&cfg)
-            .map_err(|()| spi::Error::Framing)?;
+        let mode = if self.rail_powered { MODE_3 } else { MODE_0 };
+        self.reconfigure_spi(mode, requested_hz)?;
+        self.configured_hz = requested_hz;
         Ok(self.spi.get_current_config().frequency.0)
     }
 
@@ -531,14 +561,16 @@ struct ArkSpi1Pins {
 
 impl ArkSpiImu {
     fn new_powered(pins: ArkSpi1Pins) -> Self {
-        // Deassert CS high before enabling the 3.3V sensor rail so the shared I2C/I3C/SPI state
-        // machine on LSM6DSV32X / IIM-42653 sees a clean idle-high CS from power-up.
-        let cs = Output::new(pins.cs, Level::High, Speed::VeryHigh);
-        let sensor_pwr_en = Output::new(pins.pwr_en, Level::High, Speed::Low);
+        // Hold `PI11` (`VDD_3V3_SENSORS1_EN`), `PI9` (`CS`), `PF2` (`DRDY`), and `SPI1` (`MODE_0`
+        // `CPOL = 0` idle-low `SCK`/`MOSI`) de-energized at boot until `ImuSession::probe_and_init`
+        // completes its `10 ms` rail discharge and brings the rail up cleanly into `SPI Mode 3`.
+        let mut cs = Flex::new(pins.cs);
+        cs.set_as_input(Pull::Down);
+        let sensor_pwr_en = Output::new(pins.pwr_en, Level::Low, Speed::Low);
         let drdy = ExtiInput::new(pins.drdy, pins.exti2, Pull::Down, ArkIrqs);
 
         let mut spi_cfg = spi::Config::default();
-        spi_cfg.mode = MODE_3;
+        spi_cfg.mode = MODE_0;
         spi_cfg.frequency = Hertz(IMU_PROBE_SPI_HZ);
 
         let spi = Spi::new(
@@ -554,10 +586,12 @@ impl ArkSpiImu {
 
         Self {
             bus: ArkSpi1Bus {
-                _sensor_pwr_en: sensor_pwr_en,
+                sensor_pwr_en,
                 spi,
                 cs,
                 drdy,
+                configured_hz: IMU_PROBE_SPI_HZ,
+                rail_powered: false,
             },
             session: ImuSession::new(),
         }

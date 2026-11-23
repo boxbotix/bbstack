@@ -16,9 +16,10 @@ pub use actuator::{
 
 pub use imu::{
     AccelFullScale, ArkImuCodec, BoardRotation, DrdyWaitOutcome, GyroFullScale, IMU_BURST14_LEN,
-    IMU_DMA_FRAME_LEN, IMU_PROBE_MAX_SPI_HZ, IMU_PROBE_SPI_HZ, Iim42653Config, ImuBus, ImuError,
-    ImuHealth, ImuSample, ImuSession, ImuVariant, Lsm6dsv32xConfig, STANDARD_GRAVITY_M_S2,
-    STM32H7_SPI1_KERNEL_HZ, stm32h7_spi_effective_hz, validate_spi_clock_hz,
+    IMU_DMA_FRAME_LEN, IMU_PROBE_MAX_SPI_HZ, IMU_PROBE_SPI_HZ, IMU_RAIL_DISCHARGE_MS,
+    Iim42653Config, ImuBus, ImuError, ImuHealth, ImuSample, ImuSession, ImuVariant,
+    Lsm6dsv32xConfig, STANDARD_GRAVITY_M_S2, STM32H7_SPI1_KERNEL_HZ, stm32h7_spi_effective_hz,
+    validate_spi_clock_hz,
 };
 
 pub use mux::{
