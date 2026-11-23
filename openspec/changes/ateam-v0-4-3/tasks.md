@@ -1,6 +1,6 @@
 ## 1. Governance & Design Sign-off
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/ateam-v0-4-3/proposal.md:1-30` and `openspec/changes/ateam-v0-4-3/design.md:1-78` touch gate files (`.agents/{ateam.json,protocol.md,rules-index.md,hosts/*.toml}`, `AGENTS.md`, `Taskfile.yml`) and request owner ruling `OPEN-Q-1` across Decisions 1–3. Check: Owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` in `proposal.md`, removes this `Hold:` prefix in the same edit, and `ateam state spec-check` exits `0`.
+- [x] 1.1 Proposal & design approved (`sha256:844a200b263b`) — Premise: `openspec/changes/ateam-v0-4-3/proposal.md:1-30` and `openspec/changes/ateam-v0-4-3/design.md:1-78` approved by Coby with Option A across Decisions 1–3 (`OPEN-Q-1`). Check: `ateam state spec-check` exits `0` with `Approved-by: Coby (2026-11-23) sha256:844a200b263b`.
 
 ## 2. Pin `ateam v0.4.3`, Sync Harness & Host Manifests, and Clear `bbstack` Gate Items
 

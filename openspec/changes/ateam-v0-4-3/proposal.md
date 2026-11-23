@@ -3,7 +3,7 @@
 Track: `design` (touches gate files `.agents/{ateam.json,protocol.md,rules-index.md,hosts/*.toml}`, `AGENTS.md`, `Taskfile.yml`, and adds `ekf` spec capability)
 Addresses: #18 (Upstream closeout: `C360Studio/ateam#382` — Milestone #19 `v0.4.3 Rust adopter support`)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: Coby (2026-11-23) sha256:844a200b263b
 
 ## Why
 
