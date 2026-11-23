@@ -4,7 +4,9 @@
 
 pub mod actuator;
 pub mod ekf;
+pub mod imu;
 pub mod mux;
+pub mod param;
 
 pub use actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, ChannelProfile,
@@ -12,10 +14,25 @@ pub use actuator::{
     inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
 };
 
+pub use imu::{
+    AccelFullScale, ArkImuCodec, BoardRotation, DrdyWaitOutcome, GyroFullScale, IMU_BURST14_LEN,
+    IMU_DMA_FRAME_LEN, IMU_PROBE_MAX_SPI_HZ, IMU_PROBE_SPI_HZ, IMU_RAIL_DISCHARGE_MS,
+    Iim42653Config, ImuBus, ImuError, ImuHealth, ImuSample, ImuSession, ImuVariant,
+    Lsm6dsv32xConfig, STANDARD_GRAVITY_M_S2, STM32H7_SPI1_KERNEL_HZ, stm32h7_spi_effective_hz,
+    validate_spi_clock_hz,
+};
+
 pub use mux::{
     COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
     MuxOutput, MuxTransitions, SafeEnvelope, TELEOP_DEADMAN_US, arbitrate_authority,
     mode_is_finite,
+};
+
+pub use param::{
+    FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore,
+    ParamStoreError, PlainNorFlash, SlotReadFlash, Stm32h7FlashwordProbeDecision,
+    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe,
+    evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
 };
 
 #[cfg(test)]

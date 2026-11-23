@@ -1,7 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use std::path::PathBuf;
+
+/// Linker memory map for `STM32H743` (`2 MB` dual-bank internal Flash + `512 KB` AXI SRAM):
+/// - `FLASH` (`0x0800_0000..0x081C_0000`, `1792 KB`): Bank 1 (`1024 KB`) + Bank 2 Sectors 0..5 (`768 KB`).
+/// - `PARAM` (`0x081C_0000..0x0820_0000`, `256 KB`): Reserved exclusively for `Bank2ParamStorage`
+///   A/B erase sectors (Bank 2 Sectors 6 & 7, `2 x 128 KB`). Never placed by `.text`/`.rodata`/`.data`.
+/// - `RAM` (`0x2400_0000..0x2408_0000`, `512 KB`): D1 `AXISRAM` (accessible by `DMA1`/`DMA2`).
+const MEMORY_X: &str = "\
+MEMORY
+{
+    FLASH : ORIGIN = 0x08000000, LENGTH = 1792K
+    PARAM : ORIGIN = 0x081C0000, LENGTH =  256K
+    RAM   : ORIGIN = 0x24000000, LENGTH =  512K
+}
+";
+
+/// Post-`link.x` assertions guaranteeing that neither `FLASH` nor the `.data` load image (`LMA`)
+/// crosses `0x081C_0000` into Bank 2 Sectors 6 & 7.
+const FLASH_GUARD_X: &str = "\
+ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) <= 0x081C0000, \"ERROR(bbpilot): FLASH region overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
+ASSERT(ADDR(.rodata) + SIZEOF(.rodata) <= 0x081C0000, \"ERROR(bbpilot): .rodata overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
+ASSERT(__sidata + (__edata - __sdata) <= 0x081C0000, \"ERROR(bbpilot): .data LMA overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
+";
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rustc-check-cfg=cfg(bbpilot_link_overflow_probe)");
+
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
+    std::fs::write(out_dir.join("memory.x"), MEMORY_X.as_bytes()).expect("write memory.x");
+    std::fs::write(out_dir.join("flash-guard.x"), FLASH_GUARD_X.as_bytes())
+        .expect("write flash-guard.x");
+    println!("cargo:rustc-link-search={}", out_dir.display());
 
     let encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
     let has_link_x = encoded.split('\x1f').any(|flag| flag.contains("-Tlink.x"));
@@ -11,6 +43,7 @@ fn main() {
     if !has_link_x {
         println!("cargo:rustc-link-arg-bins=-Tlink.x");
     }
+    println!("cargo:rustc-link-arg-bins=-Tflash-guard.x");
     if !has_defmt_x {
         println!("cargo:rustc-link-arg-bins=-Tdefmt.x");
     }

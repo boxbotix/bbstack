@@ -9,21 +9,73 @@ use bbcore::actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, DEFAULT_PWM_HZ,
     PreloadArmSequencer, inactive_boot_counter,
 };
-use embassy_stm32::Peri;
+pub use bbcore::imu::ImuHealth;
+use bbcore::imu::{
+    BoardRotation, DrdyWaitOutcome, IMU_DMA_FRAME_LEN, IMU_PROBE_SPI_HZ, ImuBus, ImuSample,
+    ImuSession, ImuVariant, STM32H7_SPI1_KERNEL_HZ, encode_reg_read, encode_reg_write,
+};
+use bbcore::param::{
+    FLASHWORD_BYTES, ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError,
+    STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
+    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, evaluate_stm32h7_flashword_probe,
+    stm32h7_can_start_flashword_probe,
+};
+use embassy_futures::select::{Either, select};
+use embassy_stm32::exti::{self, ExtiInput};
+use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as FlashError, Flash};
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
-use embassy_stm32::peripherals;
+use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
+use embassy_stm32::spi::{self, MODE_3, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
 use embassy_stm32::timer::simple_pwm::PwmPin;
 use embassy_stm32::timer::{
     Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel, GeneralInstance32bit4Channel,
 };
+use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, peripherals};
+use embassy_time::{Duration, Timer as AsyncTimer};
+use embedded_storage::nor_flash::{
+    ErrorType as NorFlashErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
+};
+
+bind_interrupts!(struct ArkIrqs {
+    DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
+    DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
+    EXTI2 => exti::InterruptHandler<interrupt::typelevel::EXTI2>;
+});
 
 pub const BOARD_NAME: &str = "ARK Electronics FPV H7 (STM32H743IIK6)";
 
 /// `ARK FPV` external crystal frequency (`PH0`/`PH1` = `16 MHz`).
 pub const HSE_FREQ_HZ: u32 = 16_000_000;
+
+/// Bank 2 memory-mapped base address (`0x0810_0000`, `1 MB` total capacity).
+const BANK2_BASE_ADDR: u32 = 0x0810_0000;
+/// Bank 2 capacity in bytes (`1 MB`).
+const BANK2_SIZE_BYTES: u32 = 1024 * 1024;
+/// `STM32H743` Flash Bank 2 `FLASH_SR2` register (`RM0433 §4.9.15`).
+const STM32H7_FLASH_SR2_ADDR: usize = 0x5200_2110;
+/// `STM32H743` Flash Bank 2 `FLASH_CCR2` register (`RM0433 §4.9.16`).
+const STM32H7_FLASH_CCR2_ADDR: usize = 0x5200_2114;
+/// `STM32H743` Flash Bank 2 `FLASH_ECC_FA2R` register (`RM0433 §4.9.25`).
+const STM32H7_FLASH_ECC_FA2R_ADDR: usize = 0x5200_2160;
+/// Cortex-M7 `SCB->CCR` Configuration and Control Register (`BFHFNMIGN = bit 8`).
+const CORTEX_M7_SCB_CCR_ADDR: usize = 0xE000_ED14;
+const CORTEX_M7_SCB_CCR_BFHFNMIGN: u32 = 1 << 8;
+/// Cortex-M7 `SCB->SHCSR` System Handler Control and State Register (`BUSFAULTPENDED = bit 14`).
+const CORTEX_M7_SCB_SHCSR_ADDR: usize = 0xE000_ED24;
+/// Cortex-M7 `SCB->CFSR` Configurable Fault Status Register (`BFSR = bits 15:8`, W1C).
+const CORTEX_M7_SCB_CFSR_ADDR: usize = 0xE000_ED28;
+/// Cortex-M7 `SCB->BFAR` BusFault Address Register (`ARMv7-M §B3.2.2`).
+const CORTEX_M7_SCB_BFAR_ADDR: usize = 0xE000_ED38;
+
+/// Bank 2 Sector 6 offset (`0x000C_0000` relative to `0x0810_0000` = `0x081C_0000`).
+pub const PARAM_SECTOR_A_OFFSET: u32 = 0x000C_0000;
+/// Bank 2 Sector 7 offset (`0x000E_0000` relative to `0x0810_0000` = `0x081E_0000`).
+pub const PARAM_SECTOR_B_OFFSET: u32 = 0x000E_0000;
+/// `STM32H743` erase sector size (`128 KB`).
+pub const PARAM_SECTOR_SIZE: u32 = 128 * 1024;
 
 /// Active-low onboard RGB status LEDs (`PE3` Red, `PE4` Green, `PE5` Blue).
 pub struct StatusLeds {
@@ -389,13 +441,607 @@ impl ActuatorOutputs {
     }
 }
 
+/// Mutually-exclusive ownership state for `SPI1` (`PA5` `SCK`, `PG9` `MISO`, `PB5` `MOSI`,
+/// `DMA1_CH0`, `DMA1_CH1`) across switched `3.3 V` sensor-rail (`PI11`) discharge and active DMA
+/// operation.
+enum ArkSpi1DriverState {
+    /// Rail de-energized: `SPI1` peripheral clock disabled (`Spi` dropped) and `PA5` (`SCK`),
+    /// `PG9` (`MISO`), and `PB5` (`MOSI`) held in GPIO `Input` + `Pull::Down` (`MODER = INPUT`,
+    /// `PUPDR = PULL_DOWN`, matching PX4 `board_spi_reset`) so no push-pull SPI output (such as
+    /// `PB5` `MOSI`) can back-power sensor `VDDIO` through I/O protection diodes during the
+    /// `10 ms` rail discharge.
+    Parked {
+        _sck: Flex<'static>,
+        _miso: Flex<'static>,
+        _mosi: Flex<'static>,
+    },
+    /// Rail energized: `Parked` `Flex` guards dropped first and `Spi::new` active in `SPI Mode 3`
+    /// (`CPOL = 1, CPHA = 1`), restoring `AF5` peripheral functions on `PA5` (`SCK`), `PG9`
+    /// (`MISO`), and `PB5` (`MOSI`).
+    Active(Spi<'static, Async, spi::mode::Master>),
+}
+
+struct ArkSpi1Bus {
+    sensor_pwr_en: Output<'static>,
+    spi1: Peri<'static, peripherals::SPI1>,
+    sck: Peri<'static, peripherals::PA5>,
+    miso: Peri<'static, peripherals::PG9>,
+    mosi: Peri<'static, peripherals::PB5>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH0>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH1>,
+    driver: Option<ArkSpi1DriverState>,
+    cs: Flex<'static>,
+    drdy: ExtiInput<'static, Async>,
+    configured_hz: u32,
+}
+
+impl ArkSpi1Bus {
+    /// Disables `SPI1` (if active), parks `PI9` (`CS`), `PA5` (`SCK`), `PG9` (`MISO`), and `PB5`
+    /// (`MOSI`) in `Input` + `Pull::Down` (`PF2` `DRDY` is permanently `ExtiInput` `Pull::Down`),
+    /// and then drives `PI11` (`VDD_3V3_SENSORS1_EN`) LOW (`0.0 V`), matching PX4
+    /// `board_spi_reset(10, 0xffff)` (`platforms/nuttx/src/px4/stm/stm32_common/spi/spi.cpp:318-404`).
+    fn park_pins_and_cut_rail(&mut self) {
+        self.configured_hz = IMU_PROBE_SPI_HZ;
+        self.cs.set_as_input(Pull::Down);
+        // Drop any active `Spi` driver FIRST so `SPI1` clock is disabled in `RCC` and `Spi`'s
+        // internal `Flex` / DMA handles are released before parking `PA5`/`PG9`/`PB5`.
+        drop(self.driver.take());
+
+        // SAFETY: `ArkSpi1Bus` exclusively owns `self.sck` (`PA5`), `self.miso` (`PG9`), and
+        // `self.mosi` (`PB5`), and `self.driver` was cleared to `None` above (`Spi` dropped), so
+        // zero other handles to these pins exist.
+        let (mut sck, mut miso, mut mosi) = unsafe {
+            (
+                Flex::new(self.sck.clone_unchecked()),
+                Flex::new(self.miso.clone_unchecked()),
+                Flex::new(self.mosi.clone_unchecked()),
+            )
+        };
+        sck.set_as_input(Pull::Down);
+        miso.set_as_input(Pull::Down);
+        mosi.set_as_input(Pull::Down);
+        self.driver = Some(ArkSpi1DriverState::Parked {
+            _sck: sck,
+            _miso: miso,
+            _mosi: mosi,
+        });
+
+        // Ensure all GPIO `MODER`/`PUPDR` writes on `AHB4` retire before dropping `PI11`.
+        cortex_m::asm::dsb();
+        self.sensor_pwr_en.set_low();
+    }
+
+    /// Drives `PI11` (`VDD_3V3_SENSORS1_EN`) HIGH (`3.3 V`), waits `100 us` for load-switch ramp
+    /// (matching PX4 `board_spi_reset` `usleep(100)` at `spi.cpp:412`), restores `PI9` (`CS`)
+    /// idle-HIGH push-pull output, drops parked GPIO `Flex` guards, and restores `SPI1` `AF5`
+    /// peripheral functions (`SPI Mode 3`) on `PA5` (`SCK`), `PG9` (`MISO`), and `PB5` (`MOSI`).
+    async fn power_rail_and_restore_spi(&mut self) -> Result<(), spi::Error> {
+        if self.configured_hz == 0 || self.configured_hz > STM32H7_SPI1_KERNEL_HZ {
+            return Err(spi::Error::Framing);
+        }
+
+        self.sensor_pwr_en.set_high();
+        cortex_m::asm::dsb();
+        AsyncTimer::after_micros(100).await;
+
+        self.cs.set_high();
+        self.cs.set_as_output(Speed::VeryHigh);
+
+        // Drop `Parked` `Flex` guards FIRST so `Flex::drop` (`set_as_disconnected`) runs BEFORE
+        // `Spi::new` configures `AF5` on `PA5`, `PG9`, and `PB5`.
+        drop(self.driver.take());
+
+        let mut spi_cfg = spi::Config::default();
+        spi_cfg.mode = MODE_3;
+        spi_cfg.frequency = Hertz(self.configured_hz);
+
+        // SAFETY: `ArkSpi1Bus` exclusively owns `SPI1`, `PA5`, `PB5`, `PG9`, `DMA1_CH0`, and
+        // `DMA1_CH1`, and `self.driver` was cleared to `None` above (`Parked` guards dropped),
+        // guaranteeing unique ownership for the new `Spi` instance.
+        let spi = unsafe {
+            Spi::new(
+                self.spi1.clone_unchecked(),
+                self.sck.clone_unchecked(),
+                self.mosi.clone_unchecked(),
+                self.miso.clone_unchecked(),
+                self.tx_dma.clone_unchecked(),
+                self.rx_dma.clone_unchecked(),
+                ArkIrqs,
+                spi_cfg,
+            )
+        };
+        self.driver = Some(ArkSpi1DriverState::Active(spi));
+        Ok(())
+    }
+}
+
+impl ImuBus for ArkSpi1Bus {
+    type Error = spi::Error;
+
+    async fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error> {
+        if powered {
+            self.power_rail_and_restore_spi().await
+        } else {
+            self.park_pins_and_cut_rail();
+            Ok(())
+        }
+    }
+
+    fn set_spi_frequency_hz(&mut self, requested_hz: u32) -> Result<u32, Self::Error> {
+        if requested_hz == 0 || requested_hz > STM32H7_SPI1_KERNEL_HZ {
+            return Err(spi::Error::Framing);
+        }
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
+        let mut cfg = spi::Config::default();
+        cfg.mode = MODE_3;
+        cfg.frequency = Hertz(requested_hz);
+        spi.set_config(&cfg).map_err(|()| spi::Error::Framing)?;
+        self.configured_hz = requested_hz;
+        Ok(spi.get_current_config().frequency.0)
+    }
+
+    async fn read_reg(&mut self, reg: u8) -> Result<u8, Self::Error> {
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
+        let tx = encode_reg_read(reg);
+        let mut rx = [0u8; 2];
+        self.cs.set_low();
+        let res = spi.transfer(&mut rx, &tx).await;
+        self.cs.set_high();
+        res?;
+        Ok(rx[1])
+    }
+
+    async fn write_reg(&mut self, reg: u8, value: u8) -> Result<(), Self::Error> {
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
+        let tx = encode_reg_write(reg, value);
+        let mut rx = [0u8; 2];
+        self.cs.set_low();
+        let res = spi.transfer(&mut rx, &tx).await;
+        self.cs.set_high();
+        res
+    }
+
+    async fn transfer_burst14(
+        &mut self,
+        tx: &[u8; IMU_DMA_FRAME_LEN],
+    ) -> Result<[u8; IMU_DMA_FRAME_LEN], Self::Error> {
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
+        let mut rx = [0u8; IMU_DMA_FRAME_LEN];
+        self.cs.set_low();
+        let res = spi.transfer(&mut rx, tx).await;
+        self.cs.set_high();
+        res?;
+        Ok(rx)
+    }
+
+    async fn delay_ms(&mut self, ms: u32) {
+        AsyncTimer::after_millis(u64::from(ms)).await;
+    }
+
+    async fn wait_drdy_or_timeout(&mut self, timeout_ms: u32) -> DrdyWaitOutcome {
+        match select(
+            self.drdy.wait_for_rising_edge(),
+            AsyncTimer::after(Duration::from_millis(u64::from(timeout_ms))),
+        )
+        .await
+        {
+            Either::First(()) => DrdyWaitOutcome::RisingEdge,
+            Either::Second(()) => DrdyWaitOutcome::TimedOut,
+        }
+    }
+}
+
+/// `ARK FPV` `SPI1` (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` `DRDY` `EXTI2`, `PI11` `VDD_3V3_SENSORS1_EN`)
+/// async DMA inertial driver supporting both `IIM-42653` and `LSM6DSV32X` via [`ImuSession`].
+pub struct ArkSpiImu {
+    bus: ArkSpi1Bus,
+    session: ImuSession,
+}
+
+struct ArkSpi1Pins {
+    pwr_en: Peri<'static, peripherals::PI11>,
+    spi1: Peri<'static, peripherals::SPI1>,
+    sck: Peri<'static, peripherals::PA5>,
+    mosi: Peri<'static, peripherals::PB5>,
+    miso: Peri<'static, peripherals::PG9>,
+    cs: Peri<'static, peripherals::PI9>,
+    drdy: Peri<'static, peripherals::PF2>,
+    exti2: Peri<'static, peripherals::EXTI2>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH0>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH1>,
+}
+
+impl ArkSpiImu {
+    fn new_powered(pins: ArkSpi1Pins) -> Self {
+        // Park `PI9` (`CS`), `PF2` (`DRDY`), `PA5` (`SCK`), `PG9` (`MISO`), and `PB5` (`MOSI`) in
+        // GPIO `Input` + `Pull::Down` with `PI11` (`VDD_3V3_SENSORS1_EN`) held LOW at boot until
+        // `ImuSession::probe_and_init` completes its `10 ms` rail discharge and brings `VDD_3V3`
+        // + `SPI1` `AF5` (`SPI Mode 3`) up cleanly.
+        let mut cs = Flex::new(pins.cs);
+        cs.set_as_input(Pull::Down);
+        let drdy = ExtiInput::new(pins.drdy, pins.exti2, Pull::Down, ArkIrqs);
+        let sensor_pwr_en = Output::new(pins.pwr_en, Level::Low, Speed::Low);
+
+        let mut bus = ArkSpi1Bus {
+            sensor_pwr_en,
+            spi1: pins.spi1,
+            sck: pins.sck,
+            miso: pins.miso,
+            mosi: pins.mosi,
+            tx_dma: pins.tx_dma,
+            rx_dma: pins.rx_dma,
+            driver: None,
+            cs,
+            drdy,
+            configured_hz: IMU_PROBE_SPI_HZ,
+        };
+        bus.park_pins_and_cut_rail();
+
+        Self {
+            bus,
+            session: ImuSession::new(),
+        }
+    }
+
+    /// Probes `SPI1` at `625 kHz` (`PLL1_Q / 256 <= 1 MHz`) across a bounded `44 ms` post-POR
+    /// window (`>= 30 ms` `ST AN6016 §5.7`), configures & readback-verifies `1 kHz` UI `DRDY` mode,
+    /// and steps `SPI1` up to `20 MHz` (`IIM-42653`) or `10 MHz` (`LSM6DSV32X`).
+    pub async fn probe_and_init(&mut self, rotation: BoardRotation) -> Option<ImuVariant> {
+        match self.session.probe_and_init(&mut self.bus, rotation).await {
+            Some(ImuVariant::Iim42653) => {
+                defmt::info!("ark_h7 spi1: IIM-42653 online at 20MHz (1kHz DRDY, verified)");
+                Some(ImuVariant::Iim42653)
+            }
+            Some(ImuVariant::Lsm6dsv32x) => {
+                defmt::info!("ark_h7 spi1: LSM6DSV32X online at 10MHz (1kHz HAODR DRDY, verified)");
+                Some(ImuVariant::Lsm6dsv32x)
+            }
+            None => {
+                defmt::warn!("ark_h7 spi1: no supported IMU responded within 44ms POR window");
+                None
+            }
+        }
+    }
+
+    /// Waits for a `PF2` `DRDY` rising edge (`2 ms` bounded fallback gated by hardware fresh-data
+    /// status registers so frozen/disconnected sensors never publish stale samples) and executes a
+    /// single `15`-byte `SPI1` DMA burst read into AXI SRAM.
+    pub async fn sample_1khz(&mut self, cal: &ParamBlock) -> Option<ImuSample> {
+        self.session.sample_1khz(&mut self.bus, cal).await
+    }
+}
+
+/// Bank 2 NOR-flash error wrapper distinguishing localized uncorrectable `32`-byte flashword ECC
+/// errors (`FLASH_SR2.DBECCERR2`, e.g. from a brownout/power-cut mid-program) from underlying
+/// `embassy-stm32` driver or bus errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bank2FlashError {
+    Flash(FlashError),
+    UncorrectableEcc,
+    BusFault,
+    OutOfBounds,
+    NotAligned,
+}
+
+pub type ParamFlashError = Bank2FlashError;
+
+impl NorFlashError for Bank2FlashError {
+    fn kind(&self) -> NorFlashErrorKind {
+        match self {
+            Self::Flash(err) => err.kind(),
+            Self::UncorrectableEcc | Self::BusFault => NorFlashErrorKind::Other,
+            Self::OutOfBounds => NorFlashErrorKind::OutOfBounds,
+            Self::NotAligned => NorFlashErrorKind::NotAligned,
+        }
+    }
+}
+
+/// Fault-masked `STM32H743` Bank 2 (`0x0810_0000..0x0820_0000`) `NorFlash` + [`SlotReadFlash`]
+/// adapter.
+///
+/// Why this wrapper is required on `STM32H7`:
+/// `Bank2Region::read` in `embassy-stm32` performs a raw `core::slice::from_raw_parts` `memcpy`
+/// over memory-mapped AXI Flash. Per `RM0433 §4.3.9`, reading a `256`-bit (`32`-byte) flashword
+/// whose `9`-bit ECC syndrome was left corrupt by a power-cut write raises `FLASH_SR2.DBECCERR2`
+/// and a synchronous Cortex-M7 precise `BusFault` (escalating to `HardFault` at boot before
+/// `ParamStore` can inspect `CRC-32C`). [`Bank2EccFlash`] probes each `32`-byte flashword under
+/// `FAULTMASK = 1` + `SCB->CCR.BFHFNMIGN = 1`, synchronizes AXI loads with `DSB`/`ISB` before
+/// re-enabling faults, inspects `FLASH_SR2` / `FLASH_ECC_FA2R` / `SCB->CFSR`, clears sticky fault
+/// flags, and converts localized `DBECCERR2` into [`Bank2FlashError::UncorrectableEcc`] so
+/// [`ParamStore`] skips the torn slot and recovers the highest-generation valid record.
+struct Bank2EccFlash {
+    inner: Bank2Region<'static, FlashBlocking>,
+}
+
+impl Bank2EccFlash {
+    const fn new(inner: Bank2Region<'static, FlashBlocking>) -> Self {
+        Self { inner }
+    }
+
+    fn read_flashword_guarded(
+        bank2_offset: u32,
+        dst: &mut [u8; FLASHWORD_BYTES],
+    ) -> Result<(), Bank2FlashError> {
+        if !(bank2_offset as usize).is_multiple_of(FLASHWORD_BYTES) {
+            return Err(Bank2FlashError::NotAligned);
+        }
+        let end = bank2_offset
+            .checked_add(FLASHWORD_BYTES as u32)
+            .ok_or(Bank2FlashError::OutOfBounds)?;
+        if end > BANK2_SIZE_BYTES {
+            return Err(Bank2FlashError::OutOfBounds);
+        }
+
+        let flashword_addr = BANK2_BASE_ADDR + bank2_offset;
+        let word_addr = flashword_addr as *const u32;
+        let expected_fw_index = bank2_offset >> 5;
+        let mut words = [0u32; 8];
+
+        // SAFETY:
+        // 1. `bank2_offset` is verified 32-byte aligned and strictly within Bank 2 (`0x0810_0000..0x0820_0000`).
+        // 2. `PRIMASK` and `FAULTMASK` are saved and set (`cpsid i`, `cpsid f`), followed immediately by
+        //    `dsb(); isb();` so any in-flight store-buffer fault (`IMPRECISERR`) drains into `SCB->CFSR`
+        //    before `stm32h7_can_start_flashword_probe` inspects pre-probe fault state.
+        // 3. If any prior `DBECCERR`, `SCB->CFSR` `BFSR` bit, or `BUSFAULTPENDED` is already pending,
+        //    we restore `FAULTMASK`/`PRIMASK` and abort WITHOUT clearing `CCR2`/`CFSR`/`SHCSR`, never
+        //    swallowing an unrelated processor fault.
+        // 4. Otherwise `SCB->CCR.BFHFNMIGN` (`bit 8`) masks synchronous data `BusFault`s on the 8
+        //    volatile `u32` AXI Flash loads (`ARMv7-M §B1.5.6`), `evaluate_stm32h7_flashword_probe`
+        //    validates `FLASH_SR2`, `FLASH_ECC_FA2R`, `SCB->CFSR`, `SCB->BFAR`, and `SCB->SHCSR`, and
+        //    ONLY fault bits strictly attributed to this flashword's `DBECCERR`/`SNECCERR` are cleared.
+        let outcome = unsafe {
+            let primask: u32;
+            let faultmask: u32;
+            core::arch::asm!(
+                "mrs {primask}, PRIMASK",
+                "mrs {faultmask}, FAULTMASK",
+                "cpsid i",
+                "cpsid f",
+                primask = out(reg) primask,
+                faultmask = out(reg) faultmask,
+                options(nomem, nostack, preserves_flags),
+            );
+            cortex_m::asm::dsb();
+            cortex_m::asm::isb();
+
+            let ccr_ptr = CORTEX_M7_SCB_CCR_ADDR as *mut u32;
+            let cfsr_ptr = CORTEX_M7_SCB_CFSR_ADDR as *mut u32;
+            let bfar_ptr = CORTEX_M7_SCB_BFAR_ADDR as *const u32;
+            let shcsr_ptr = CORTEX_M7_SCB_SHCSR_ADDR as *mut u32;
+            let sr2_ptr = STM32H7_FLASH_SR2_ADDR as *const u32;
+            let ccr2_ptr = STM32H7_FLASH_CCR2_ADDR as *mut u32;
+            let fa2r_ptr = STM32H7_FLASH_ECC_FA2R_ADDR as *const u32;
+
+            let pre_sr2 = core::ptr::read_volatile(sr2_ptr);
+            let pre_cfsr = core::ptr::read_volatile(cfsr_ptr);
+            let pre_shcsr = core::ptr::read_volatile(shcsr_ptr);
+
+            let probe_outcome = if !stm32h7_can_start_flashword_probe(pre_sr2, pre_cfsr, pre_shcsr)
+            {
+                Stm32h7FlashwordReadOutcome::UnrelatedBusFault
+            } else {
+                if (pre_sr2 & STM32H7_FLASH_SR_SNECCERR) != 0 {
+                    core::ptr::write_volatile(ccr2_ptr, STM32H7_FLASH_SR_SNECCERR);
+                }
+
+                let orig_ccr = core::ptr::read_volatile(ccr_ptr);
+                core::ptr::write_volatile(ccr_ptr, orig_ccr | CORTEX_M7_SCB_CCR_BFHFNMIGN);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
+
+                let mut idx = 0;
+                while idx < 8 {
+                    words[idx] = core::ptr::read_volatile(word_addr.add(idx));
+                    idx += 1;
+                }
+
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
+
+                let sr2 = core::ptr::read_volatile(sr2_ptr);
+                let far2 = core::ptr::read_volatile(fa2r_ptr);
+                let cfsr = core::ptr::read_volatile(cfsr_ptr);
+                let bfar = core::ptr::read_volatile(bfar_ptr);
+                let shcsr = core::ptr::read_volatile(shcsr_ptr);
+
+                let decision = evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                    flashword_addr,
+                    expected_flashword_index: expected_fw_index,
+                    flash_sr: sr2,
+                    flash_ecc_far: far2,
+                    scb_cfsr: cfsr,
+                    scb_bfar: bfar,
+                    scb_shcsr: shcsr,
+                });
+
+                if decision.flash_ccr_clear_mask != 0 {
+                    core::ptr::write_volatile(ccr2_ptr, decision.flash_ccr_clear_mask);
+                }
+                if decision.scb_cfsr_clear_mask != 0 {
+                    core::ptr::write_volatile(cfsr_ptr, decision.scb_cfsr_clear_mask);
+                }
+                if decision.clear_busfault_pended {
+                    core::ptr::write_volatile(shcsr_ptr, shcsr & !STM32H7_SCB_SHCSR_BUSFAULTPENDED);
+                }
+
+                core::ptr::write_volatile(ccr_ptr, orig_ccr);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
+
+                decision.outcome
+            };
+
+            core::arch::asm!(
+                "msr FAULTMASK, {faultmask}",
+                "isb",
+                "msr PRIMASK, {primask}",
+                faultmask = in(reg) faultmask,
+                primask = in(reg) primask,
+                options(nomem, nostack, preserves_flags),
+            );
+
+            probe_outcome
+        };
+
+        match outcome {
+            Stm32h7FlashwordReadOutcome::Clean
+            | Stm32h7FlashwordReadOutcome::SingleBitCorrected => {
+                for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+                    *chunk = word.to_le_bytes();
+                }
+                Ok(())
+            }
+            Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc => {
+                Err(Bank2FlashError::UncorrectableEcc)
+            }
+            Stm32h7FlashwordReadOutcome::UnrelatedBusFault => Err(Bank2FlashError::BusFault),
+        }
+    }
+}
+
+impl NorFlashErrorType for Bank2EccFlash {
+    type Error = Bank2FlashError;
+}
+
+impl ReadNorFlash for Bank2EccFlash {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        let len_u32 = u32::try_from(bytes.len()).map_err(|_| Bank2FlashError::OutOfBounds)?;
+        let end = offset
+            .checked_add(len_u32)
+            .ok_or(Bank2FlashError::OutOfBounds)?;
+        if end > BANK2_SIZE_BYTES {
+            return Err(Bank2FlashError::OutOfBounds);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let mut pos = offset;
+        let mut out_idx = 0usize;
+        let mut fw_buf = [0u8; FLASHWORD_BYTES];
+        while pos < end {
+            let aligned_base = pos & !((FLASHWORD_BYTES as u32) - 1);
+            Self::read_flashword_guarded(aligned_base, &mut fw_buf)?;
+            let in_fw_start = (pos - aligned_base) as usize;
+            let copy_len = (FLASHWORD_BYTES - in_fw_start).min(bytes.len() - out_idx);
+            bytes[out_idx..out_idx + copy_len]
+                .copy_from_slice(&fw_buf[in_fw_start..in_fw_start + copy_len]);
+            pos += copy_len as u32;
+            out_idx += copy_len;
+        }
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+}
+
+impl NorFlash for Bank2EccFlash {
+    const WRITE_SIZE: usize = <Bank2Region<'static, FlashBlocking> as NorFlash>::WRITE_SIZE;
+    const ERASE_SIZE: usize = <Bank2Region<'static, FlashBlocking> as NorFlash>::ERASE_SIZE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        self.inner.erase(from, to).map_err(Bank2FlashError::Flash)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.inner
+            .write(offset, bytes)
+            .map_err(Bank2FlashError::Flash)
+    }
+}
+
+impl SlotReadFlash for Bank2EccFlash {
+    fn is_uncorrectable_slot_error(err: &Self::Error) -> bool {
+        matches!(err, Bank2FlashError::UncorrectableEcc)
+    }
+}
+
+/// Internal `STM32H743` Bank 2 (`0x081C_0000..0x0820_0000`) `CRC-32C` parameter storage handle.
+pub struct Bank2ParamStorage {
+    bank2: Bank2EccFlash,
+    store: ParamStore,
+    active_params: ParamBlock,
+}
+
+impl Bank2ParamStorage {
+    fn init_bank2(flash_peri: Peri<'static, peripherals::FLASH>) -> Self {
+        let layout = Flash::new_blocking(flash_peri).into_blocking_regions();
+        let mut bank2 = Bank2EccFlash::new(layout.bank2_region);
+        let mut store = ParamStore::new(
+            PARAM_SECTOR_A_OFFSET,
+            PARAM_SECTOR_B_OFFSET,
+            PARAM_SECTOR_SIZE,
+        )
+        .expect("valid STM32H7 Bank 2 sector geometry");
+        let defaults = ParamBlock::ark_fpv_default();
+
+        let active_params = match store.load_or_init_ecc(&mut bank2, &defaults) {
+            Ok(ParamLoadOutcome {
+                params,
+                generation,
+                formatted_fresh,
+                corrupt_slots_skipped,
+            }) => {
+                defmt::info!(
+                    "ark_h7 param: Bank2 CRC32C store ok (gen={}, fresh={}, skipped={})",
+                    generation,
+                    formatted_fresh,
+                    corrupt_slots_skipped,
+                );
+                params
+            }
+            Err(ParamStoreError::CorruptNoFallback) => {
+                defmt::warn!("ark_h7 param: Bank2 unformatted/corrupt, formatting defaults");
+                match store.format_with_defaults_ecc(&mut bank2, &defaults) {
+                    Ok(out) => out.params,
+                    Err(_) => defaults,
+                }
+            }
+            Err(_) => {
+                defmt::warn!("ark_h7 param: Bank2 Flash error, using RAM defaults");
+                defaults
+            }
+        };
+
+        Self {
+            bank2,
+            store,
+            active_params,
+        }
+    }
+
+    pub fn save_if_changed(
+        &mut self,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
+        let changed = self.store.save_if_changed_ecc(&mut self.bank2, params)?;
+        self.active_params = *params;
+        Ok(changed)
+    }
+}
+
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
-/// [`PreloadArmSequencer`], and the 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks.
+/// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU, and
+/// Bank 2 `CRC-32C` parameter storage.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     actuators: ActuatorOutputs,
+    imu: ArkSpiImu,
+    params: Bank2ParamStorage,
 }
 
 impl Board {
@@ -414,6 +1060,48 @@ impl Board {
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.arm.is_driven_low()
+    }
+
+    #[must_use]
+    pub const fn params(&self) -> &ParamBlock {
+        &self.params.active_params
+    }
+
+    #[must_use]
+    pub const fn param_generation(&self) -> u32 {
+        self.params.store.generation()
+    }
+
+    #[must_use]
+    pub const fn imu_health(&self) -> ImuHealth {
+        self.imu.session.health()
+    }
+
+    #[must_use]
+    pub const fn last_imu_sample(&self) -> Option<ImuSample> {
+        self.imu.session.last_sample()
+    }
+
+    pub fn save_params_if_changed(
+        &mut self,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<ParamFlashError>> {
+        self.params.save_if_changed(params)
+    }
+
+    /// Probes `SPI1` (`IIM-42653` / `LSM6DSV32X`) while holding `PE6` (`nARMED`) disarmed.
+    pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {
+        self.enforce_disarmed();
+        let rotation = self.params.active_params.imu_rotation;
+        let variant = self.imu.probe_and_init(rotation).await;
+        self.leds.set_red(variant.is_none());
+        variant
+    }
+
+    /// Performs one `1 kHz` `DRDY`-paced `SPI1` DMA inertial read with active parameter calibration.
+    pub async fn step_imu_1khz(&mut self) -> Option<ImuSample> {
+        let cal = self.params.active_params;
+        self.imu.sample_1khz(&cal).await
     }
 
     /// Stages normalized actuator setpoints without exposing stale pre-disarm or superseded active
@@ -466,15 +1154,14 @@ impl Board {
     }
 }
 
-/// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO),
-/// locks `PE6` (`nARMED`) in high-Z disarmed mode, turns status LEDs off, and latches disarmed
-/// pulse widths into active shadow registers with `CNT = ARR` (inactive LOW) across outputs 1–9
-/// before enabling timer channels.
+/// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO,
+/// `PLL1_Q = 160 MHz`), locks `PE6` (`nARMED`) in high-Z disarmed mode, latches disarmed PWM pulse
+/// widths across outputs 1–9, loads/initializes `Bank2Region` `CRC-32C` parameters, and powers `SPI1`.
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
 
-    // 1. Lock hardware arming line high-Z (DISARMED) before touching any actuator pin.
+    // 1. Lock hardware arming line high-Z (DISARMED) before touching any actuator or sensor pin.
     let arm = ArmInterlock::new_disarmed(p.PE6);
     let leds = StatusLeds::new_off(p.PE3, p.PE4, p.PE5);
 
@@ -496,12 +1183,30 @@ pub fn init() -> Board {
         p.PD12,
     );
 
+    // 3. Load or initialize Bank 2 CRC-32C non-volatile parameters (zero Flash writes on clean boot).
+    let params = Bank2ParamStorage::init_bank2(p.FLASH);
+
+    // 4. Enable `PI11` (`VDD_3V3_SENSORS1_EN`) and bind `SPI1` DMA (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` DRDY).
+    let imu = ArkSpiImu::new_powered(ArkSpi1Pins {
+        pwr_en: p.PI11,
+        spi1: p.SPI1,
+        sck: p.PA5,
+        mosi: p.PB5,
+        miso: p.PG9,
+        cs: p.PI9,
+        drdy: p.PF2,
+        exti2: p.EXTI2,
+        tx_dma: p.DMA1_CH0,
+        rx_dma: p.DMA1_CH1,
+    });
+
     defmt::info!(
-        "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}]",
+        "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}",
         bbcore::actuator::DEFAULT_DISARMED_MOTOR_US,
         actuators.max_duties()[0],
         actuators.max_duties()[4],
         actuators.max_duties()[8],
+        params.store.generation(),
     );
 
     Board {
@@ -509,5 +1214,7 @@ pub fn init() -> Board {
         arm,
         sequencer: PreloadArmSequencer::new_disarmed(),
         actuators,
+        imu,
+        params,
     }
 }
