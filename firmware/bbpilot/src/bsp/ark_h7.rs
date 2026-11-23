@@ -16,8 +16,9 @@ use bbcore::imu::{
 };
 use bbcore::param::{
     FLASHWORD_BYTES, ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError,
-    STM32H7_FLASH_SR_DBECCERR, STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_CFSR_BUSFAULT_MASK,
-    SlotReadFlash, Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe,
+    STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
+    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, evaluate_stm32h7_flashword_probe,
+    stm32h7_can_start_flashword_probe,
 };
 use embassy_futures::select::{Either, select};
 use embassy_stm32::exti::{self, ExtiInput};
@@ -64,9 +65,10 @@ const CORTEX_M7_SCB_CCR_ADDR: usize = 0xE000_ED14;
 const CORTEX_M7_SCB_CCR_BFHFNMIGN: u32 = 1 << 8;
 /// Cortex-M7 `SCB->SHCSR` System Handler Control and State Register (`BUSFAULTPENDED = bit 14`).
 const CORTEX_M7_SCB_SHCSR_ADDR: usize = 0xE000_ED24;
-const CORTEX_M7_SCB_SHCSR_BUSFAULTPENDED: u32 = 1 << 14;
 /// Cortex-M7 `SCB->CFSR` Configurable Fault Status Register (`BFSR = bits 15:8`, W1C).
 const CORTEX_M7_SCB_CFSR_ADDR: usize = 0xE000_ED28;
+/// Cortex-M7 `SCB->BFAR` BusFault Address Register (`ARMv7-M §B3.2.2`).
+const CORTEX_M7_SCB_BFAR_ADDR: usize = 0xE000_ED38;
 
 /// Bank 2 Sector 6 offset (`0x000C_0000` relative to `0x0810_0000` = `0x081C_0000`).
 pub const PARAM_SECTOR_A_OFFSET: u32 = 0x000C_0000;
@@ -650,23 +652,24 @@ impl Bank2EccFlash {
             return Err(Bank2FlashError::OutOfBounds);
         }
 
-        let word_addr = (BANK2_BASE_ADDR + bank2_offset) as *const u32;
+        let flashword_addr = BANK2_BASE_ADDR + bank2_offset;
+        let word_addr = flashword_addr as *const u32;
         let expected_fw_index = bank2_offset >> 5;
-        let ecc_clear_mask = STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR;
         let mut words = [0u32; 8];
 
         // SAFETY:
         // 1. `bank2_offset` is verified 32-byte aligned and strictly within Bank 2 (`0x0810_0000..0x0820_0000`).
-        // 2. `PRIMASK` and `FAULTMASK` are saved and set (`cpsid i`, `cpsid f`) so execution runs at
-        //    effective priority `-1` with all maskable interrupts and configurable fault handlers masked.
-        // 3. Setting `SCB->CCR.BFHFNMIGN` (`bit 8`) causes Cortex-M7 to ignore synchronous data
-        //    `BusFault`s while `FAULTMASK == 1` (`ARMv7-M Architecture Reference Manual §B1.5.6`),
-        //    recording the event in `SCB->CFSR` (`BFSR`) and `FLASH_SR2.DBECCERR2` instead of escalating
-        //    to `HardFault`.
-        // 4. `dsb(); isb();` barriers bracket both the `BFHFNMIGN` enable and the 8 volatile `u32` AXI
-        //    Flash loads BEFORE clearing `BFHFNMIGN` or restoring `FAULTMASK`/`PRIMASK`, ensuring no
-        //    delayed fault or pended `BusFault` (`SCB->SHCSR.BUSFAULTPENDED`) leaks after exit.
-        let (sr2, far2, cfsr) = unsafe {
+        // 2. `PRIMASK` and `FAULTMASK` are saved and set (`cpsid i`, `cpsid f`), followed immediately by
+        //    `dsb(); isb();` so any in-flight store-buffer fault (`IMPRECISERR`) drains into `SCB->CFSR`
+        //    before `stm32h7_can_start_flashword_probe` inspects pre-probe fault state.
+        // 3. If any prior `DBECCERR`, `SCB->CFSR` `BFSR` bit, or `BUSFAULTPENDED` is already pending,
+        //    we restore `FAULTMASK`/`PRIMASK` and abort WITHOUT clearing `CCR2`/`CFSR`/`SHCSR`, never
+        //    swallowing an unrelated processor fault.
+        // 4. Otherwise `SCB->CCR.BFHFNMIGN` (`bit 8`) masks synchronous data `BusFault`s on the 8
+        //    volatile `u32` AXI Flash loads (`ARMv7-M §B1.5.6`), `evaluate_stm32h7_flashword_probe`
+        //    validates `FLASH_SR2`, `FLASH_ECC_FA2R`, `SCB->CFSR`, `SCB->BFAR`, and `SCB->SHCSR`, and
+        //    ONLY fault bits strictly attributed to this flashword's `DBECCERR`/`SNECCERR` are cleared.
+        let outcome = unsafe {
             let primask: u32;
             let faultmask: u32;
             core::arch::asm!(
@@ -678,45 +681,75 @@ impl Bank2EccFlash {
                 faultmask = out(reg) faultmask,
                 options(nomem, nostack, preserves_flags),
             );
+            cortex_m::asm::dsb();
+            cortex_m::asm::isb();
 
             let ccr_ptr = CORTEX_M7_SCB_CCR_ADDR as *mut u32;
             let cfsr_ptr = CORTEX_M7_SCB_CFSR_ADDR as *mut u32;
+            let bfar_ptr = CORTEX_M7_SCB_BFAR_ADDR as *const u32;
             let shcsr_ptr = CORTEX_M7_SCB_SHCSR_ADDR as *mut u32;
             let sr2_ptr = STM32H7_FLASH_SR2_ADDR as *const u32;
             let ccr2_ptr = STM32H7_FLASH_CCR2_ADDR as *mut u32;
             let fa2r_ptr = STM32H7_FLASH_ECC_FA2R_ADDR as *const u32;
 
-            core::ptr::write_volatile(ccr2_ptr, ecc_clear_mask);
-            core::ptr::write_volatile(cfsr_ptr, STM32H7_SCB_CFSR_BUSFAULT_MASK);
+            let pre_sr2 = core::ptr::read_volatile(sr2_ptr);
+            let pre_cfsr = core::ptr::read_volatile(cfsr_ptr);
+            let pre_shcsr = core::ptr::read_volatile(shcsr_ptr);
 
-            let orig_ccr = core::ptr::read_volatile(ccr_ptr);
-            core::ptr::write_volatile(ccr_ptr, orig_ccr | CORTEX_M7_SCB_CCR_BFHFNMIGN);
-            cortex_m::asm::dsb();
-            cortex_m::asm::isb();
+            let probe_outcome = if !stm32h7_can_start_flashword_probe(pre_sr2, pre_cfsr, pre_shcsr)
+            {
+                Stm32h7FlashwordReadOutcome::UnrelatedBusFault
+            } else {
+                if (pre_sr2 & STM32H7_FLASH_SR_SNECCERR) != 0 {
+                    core::ptr::write_volatile(ccr2_ptr, STM32H7_FLASH_SR_SNECCERR);
+                }
 
-            let mut idx = 0;
-            while idx < 8 {
-                words[idx] = core::ptr::read_volatile(word_addr.add(idx));
-                idx += 1;
-            }
+                let orig_ccr = core::ptr::read_volatile(ccr_ptr);
+                core::ptr::write_volatile(ccr_ptr, orig_ccr | CORTEX_M7_SCB_CCR_BFHFNMIGN);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
 
-            cortex_m::asm::dsb();
-            cortex_m::asm::isb();
+                let mut idx = 0;
+                while idx < 8 {
+                    words[idx] = core::ptr::read_volatile(word_addr.add(idx));
+                    idx += 1;
+                }
 
-            let sr2 = core::ptr::read_volatile(sr2_ptr);
-            let far2 = core::ptr::read_volatile(fa2r_ptr);
-            let cfsr = core::ptr::read_volatile(cfsr_ptr);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
 
-            core::ptr::write_volatile(ccr2_ptr, ecc_clear_mask);
-            core::ptr::write_volatile(cfsr_ptr, STM32H7_SCB_CFSR_BUSFAULT_MASK);
-            let shcsr = core::ptr::read_volatile(shcsr_ptr);
-            if (shcsr & CORTEX_M7_SCB_SHCSR_BUSFAULTPENDED) != 0 {
-                core::ptr::write_volatile(shcsr_ptr, shcsr & !CORTEX_M7_SCB_SHCSR_BUSFAULTPENDED);
-            }
+                let sr2 = core::ptr::read_volatile(sr2_ptr);
+                let far2 = core::ptr::read_volatile(fa2r_ptr);
+                let cfsr = core::ptr::read_volatile(cfsr_ptr);
+                let bfar = core::ptr::read_volatile(bfar_ptr);
+                let shcsr = core::ptr::read_volatile(shcsr_ptr);
 
-            core::ptr::write_volatile(ccr_ptr, orig_ccr);
-            cortex_m::asm::dsb();
-            cortex_m::asm::isb();
+                let decision = evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                    flashword_addr,
+                    expected_flashword_index: expected_fw_index,
+                    flash_sr: sr2,
+                    flash_ecc_far: far2,
+                    scb_cfsr: cfsr,
+                    scb_bfar: bfar,
+                    scb_shcsr: shcsr,
+                });
+
+                if decision.flash_ccr_clear_mask != 0 {
+                    core::ptr::write_volatile(ccr2_ptr, decision.flash_ccr_clear_mask);
+                }
+                if decision.scb_cfsr_clear_mask != 0 {
+                    core::ptr::write_volatile(cfsr_ptr, decision.scb_cfsr_clear_mask);
+                }
+                if decision.clear_busfault_pended {
+                    core::ptr::write_volatile(shcsr_ptr, shcsr & !STM32H7_SCB_SHCSR_BUSFAULTPENDED);
+                }
+
+                core::ptr::write_volatile(ccr_ptr, orig_ccr);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
+
+                decision.outcome
+            };
 
             core::arch::asm!(
                 "msr FAULTMASK, {faultmask}",
@@ -727,10 +760,10 @@ impl Bank2EccFlash {
                 options(nomem, nostack, preserves_flags),
             );
 
-            (sr2, far2, cfsr)
+            probe_outcome
         };
 
-        match classify_stm32h7_flashword_probe(expected_fw_index, sr2, far2, cfsr) {
+        match outcome {
             Stm32h7FlashwordReadOutcome::Clean
             | Stm32h7FlashwordReadOutcome::SingleBitCorrected => {
                 for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
@@ -826,7 +859,7 @@ impl Bank2ParamStorage {
         .expect("valid STM32H7 Bank 2 sector geometry");
         let defaults = ParamBlock::ark_fpv_default();
 
-        let active_params = match store.load_or_init(&mut bank2, &defaults) {
+        let active_params = match store.load_or_init_ecc(&mut bank2, &defaults) {
             Ok(ParamLoadOutcome {
                 params,
                 generation,
@@ -843,7 +876,7 @@ impl Bank2ParamStorage {
             }
             Err(ParamStoreError::CorruptNoFallback) => {
                 defmt::warn!("ark_h7 param: Bank2 unformatted/corrupt, formatting defaults");
-                match store.format_with_defaults(&mut bank2, &defaults) {
+                match store.format_with_defaults_ecc(&mut bank2, &defaults) {
                     Ok(out) => out.params,
                     Err(_) => defaults,
                 }
@@ -865,7 +898,7 @@ impl Bank2ParamStorage {
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
-        let changed = self.store.save_if_changed(&mut self.bank2, params)?;
+        let changed = self.store.save_if_changed_ecc(&mut self.bank2, params)?;
         self.active_params = *params;
         Ok(changed)
     }

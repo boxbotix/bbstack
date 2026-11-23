@@ -306,6 +306,11 @@ pub mod iim42653_regs {
     /// `INT_STATUS`: `RESET_DONE_INT` (`bit 4`) and `DATA_RDY_INT` (`bit 3`).
     pub const RESET_DONE_INT: u8 = 1 << 4;
     pub const DATA_RDY_INT: u8 = 1 << 3;
+    /// `INT_STATUS` `bit 7` is reserved `0` (`DS-000529 §14.23`), and `RESET_DONE_INT` (`bit 4`) is
+    /// `0` after bring-up unless an unexpected reset wiped runtime configuration; stuck-high `0xFF`
+    /// MISO reads from a disconnected bus set both bits (`0x90`).
+    pub const INT_STATUS_RESERVED_BIT7: u8 = 1 << 7;
+    pub const INT_STATUS_INVALID_RUNTIME_MASK: u8 = INT_STATUS_RESERVED_BIT7 | RESET_DONE_INT;
     /// `INTF_CONFIG0` (`0x4C`, reset `0x30`, `DS-000529` Bank 0):
     /// - `bit 7` `FIFO_HOLD_LAST_DATA_EN = 0` (preserves `-32768` / `0x8000` invalid-sample sentinel)
     /// - `bit 6` `FIFO_COUNT_REC = 0` (byte count)
@@ -578,6 +583,11 @@ pub mod lsm6dsv32x_regs {
     pub const STATUS_XLDA: u8 = 1 << 0;
     pub const STATUS_GDA: u8 = 1 << 1;
     pub const STATUS_GDA_XLDA: u8 = STATUS_GDA | STATUS_XLDA;
+    /// `STATUS_REG` (`0x1E`, `ST DS13511` Table 82): `bit 6` is reserved `0`, and `bits 5:3`
+    /// (`OIS_DRDY`, `GDA_EIS`, `AH_QVARDA`) are `0` in standard UI mode (`TDA` `bit 2` may be `1`);
+    /// stuck-high `0xFF` MISO reads from a disconnected bus set all four bits (`0x78`).
+    pub const STATUS_RESERVED_BIT6: u8 = 1 << 6;
+    pub const STATUS_INVALID_UI_MASK: u8 = STATUS_RESERVED_BIT6 | 0x38;
 
     pub const TEMP_SENSITIVITY_LSB_PER_C: f32 = 256.0;
     pub const TEMP_OFFSET_C: f32 = 25.0;
@@ -970,33 +980,45 @@ impl ImuSession {
         bus.delay_ms(IMU_POR_SETTLE_MS).await;
 
         for attempt in 0..IMU_PROBE_MAX_POLLS {
-            let _ = bus
-                .write_reg(iim42653_regs::REG_BANK_SEL, iim42653_regs::BANK_SEL_0)
-                .await;
-            if let Ok(who) = bus.read_reg(iim42653_regs::WHO_AM_I).await
-                && Iim42653Config::validate_who_am_i(who).is_ok()
-            {
-                return match self.init_iim42653(bus, rotation).await {
-                    Ok(()) => Some(ImuVariant::Iim42653),
-                    Err(err) => {
-                        self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-                        self.last_init_error = Some(err);
-                        None
-                    }
-                };
-            }
-
+            // Probe ST `LSM6DSV32X` (`0x0F == 0x70`) read-only FIRST before any `IIM-42653` check:
+            // on `LSM6DSV32X`, `0x75` (`IIM-42653`'s `WHO_AM_I`) is writable `Z_OFS_USR`, which may
+            // legitimately equal `0x56` across a warm MCU reset.
             if let Ok(who) = bus.read_reg(lsm6dsv32x_regs::WHO_AM_I).await
                 && who == lsm6dsv32x_regs::WHO_AM_I_VALUE
             {
-                return match self.init_lsm6dsv32x(bus, who, rotation).await {
-                    Ok(()) => Some(ImuVariant::Lsm6dsv32x),
-                    Err(err) => {
-                        self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-                        self.last_init_error = Some(err);
-                        None
-                    }
-                };
+                return self.finish_lsm6dsv32x_probe(bus, who, rotation).await;
+            }
+
+            if let Ok(who) = bus.read_reg(iim42653_regs::WHO_AM_I).await
+                && Iim42653Config::validate_who_am_i(who).is_ok()
+            {
+                // Guard against an `LSM6DSV32X` with `Z_OFS_USR == 0x56` finishing POR right between
+                // the `0x0F` read above and the `0x75` read.
+                if let Ok(st_who) = bus.read_reg(lsm6dsv32x_regs::WHO_AM_I).await
+                    && st_who == lsm6dsv32x_regs::WHO_AM_I_VALUE
+                {
+                    return self.finish_lsm6dsv32x_probe(bus, st_who, rotation).await;
+                }
+                return self.finish_iim42653_probe(bus, rotation).await;
+            }
+
+            // Recover a warm `IIM-42653` left in Bank `1..=4` across an MCU warm reset without
+            // touching `0x76` when an `LSM6DSV32X` (`0x0F == 0x70`) or unpowered bus (`0x00`/`0xFF`)
+            // is present.
+            if let Ok(bank) = bus.read_reg(iim42653_regs::REG_BANK_SEL).await
+                && (1..=4).contains(&bank)
+                && !matches!(
+                    bus.read_reg(lsm6dsv32x_regs::WHO_AM_I).await,
+                    Ok(lsm6dsv32x_regs::WHO_AM_I_VALUE)
+                )
+                && bus
+                    .write_reg(iim42653_regs::REG_BANK_SEL, iim42653_regs::BANK_SEL_0)
+                    .await
+                    .is_ok()
+                && let Ok(who) = bus.read_reg(iim42653_regs::WHO_AM_I).await
+                && Iim42653Config::validate_who_am_i(who).is_ok()
+            {
+                return self.finish_iim42653_probe(bus, rotation).await;
             }
 
             if attempt + 1 < IMU_PROBE_MAX_POLLS {
@@ -1005,6 +1027,37 @@ impl ImuSession {
         }
 
         None
+    }
+
+    async fn finish_iim42653_probe<B: ImuBus>(
+        &mut self,
+        bus: &mut B,
+        rotation: BoardRotation,
+    ) -> Option<ImuVariant> {
+        match self.init_iim42653(bus, rotation).await {
+            Ok(()) => Some(ImuVariant::Iim42653),
+            Err(err) => {
+                self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                self.last_init_error = Some(err);
+                None
+            }
+        }
+    }
+
+    async fn finish_lsm6dsv32x_probe<B: ImuBus>(
+        &mut self,
+        bus: &mut B,
+        who_am_i: u8,
+        rotation: BoardRotation,
+    ) -> Option<ImuVariant> {
+        match self.init_lsm6dsv32x(bus, who_am_i, rotation).await {
+            Ok(()) => Some(ImuVariant::Lsm6dsv32x),
+            Err(err) => {
+                self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                self.last_init_error = Some(err);
+                None
+            }
+        }
     }
 
     async fn init_iim42653<B: ImuBus>(
@@ -1123,32 +1176,62 @@ impl ImuSession {
         variant: ImuVariant,
     ) -> bool {
         match variant {
-            ImuVariant::Iim42653 => match bus.read_reg(iim42653_regs::INT_STATUS).await {
-                Ok(status) => (status & iim42653_regs::DATA_RDY_INT) != 0,
-                Err(_) => {
-                    self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-                    false
+            ImuVariant::Iim42653 => {
+                // Re-verify `WHO_AM_I == 0x56` AND valid Bank 0 runtime `INT_STATUS` before accepting
+                // a timeout burst so a disconnected/unpowered MISO line (`0xFF` or `0x00`) can never
+                // masquerade as `DATA_RDY_INT == 1` with `-1` LSB (`0xFFFF`) inertial data.
+                match bus.read_reg(iim42653_regs::WHO_AM_I).await {
+                    Ok(iim42653_regs::WHO_AM_I_VALUE) => {}
+                    _ => {
+                        self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                        return false;
+                    }
                 }
-            },
-            ImuVariant::Lsm6dsv32x => match bus.read_reg(lsm6dsv32x_regs::STATUS_REG).await {
-                Ok(status) => {
-                    (status & lsm6dsv32x_regs::STATUS_GDA_XLDA) == lsm6dsv32x_regs::STATUS_GDA_XLDA
+                match bus.read_reg(iim42653_regs::INT_STATUS).await {
+                    Ok(status)
+                        if (status & iim42653_regs::INT_STATUS_INVALID_RUNTIME_MASK) == 0 =>
+                    {
+                        (status & iim42653_regs::DATA_RDY_INT) != 0
+                    }
+                    _ => {
+                        self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                        false
+                    }
                 }
-                Err(_) => {
-                    self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-                    false
+            }
+            ImuVariant::Lsm6dsv32x => {
+                // Re-verify `WHO_AM_I == 0x70` AND valid UI `STATUS_REG` (`bits 6:3 == 0`) before
+                // accepting a timeout burst so a disconnected MISO line (`0xFF`) is rejected while
+                // connected `-1` LSB (`0xFFFF`) bursts remain valid.
+                match bus.read_reg(lsm6dsv32x_regs::WHO_AM_I).await {
+                    Ok(lsm6dsv32x_regs::WHO_AM_I_VALUE) => {}
+                    _ => {
+                        self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                        return false;
+                    }
                 }
-            },
+                match bus.read_reg(lsm6dsv32x_regs::STATUS_REG).await {
+                    Ok(status) if (status & lsm6dsv32x_regs::STATUS_INVALID_UI_MASK) == 0 => {
+                        (status & lsm6dsv32x_regs::STATUS_GDA_XLDA)
+                            == lsm6dsv32x_regs::STATUS_GDA_XLDA
+                    }
+                    _ => {
+                        self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                        false
+                    }
+                }
+            }
         }
     }
 
     /// Waits for a `PF2` `DRDY` rising edge (up to `2 ms` bounded fallback) and executes a `15`-byte
     /// `SPI1` DMA burst read.
     ///
-    /// If the `DRDY` wait times out (e.g. a missed `EXTI` edge vs a frozen sensor), requires fresh
-    /// hardware data-ready status (`INT_STATUS.DATA_RDY_INT` on `IIM-42653` or
-    /// `STATUS_REG.(GDA | XLDA)` on `LSM6DSV32X`) before reading and publishing a sample, preventing
-    /// stale output registers from being republished as new valid inertial measurements.
+    /// If the `DRDY` wait times out (e.g. a missed `EXTI` edge vs a frozen or disconnected sensor),
+    /// confirms expected `WHO_AM_I` identity AND valid fresh hardware data-ready status
+    /// (`INT_STATUS.DATA_RDY_INT` on `IIM-42653` or `STATUS_REG.(GDA | XLDA)` on `LSM6DSV32X`) before
+    /// reading and publishing a sample, preventing both stale output registers and disconnected-MISO
+    /// `0xFF` bursts (`-1` LSB) from being published as valid inertial measurements.
     pub async fn sample_1khz<B: ImuBus>(
         &mut self,
         bus: &mut B,
@@ -1175,10 +1258,14 @@ impl ImuSession {
 
         if wait_outcome == DrdyWaitOutcome::RisingEdge && codec.variant() == ImuVariant::Iim42653 {
             // Ensure `INT_STATUS.DATA_RDY_INT` (`R/C`) is cleared alongside `UI_DRDY_INT_CLEAR`
-            // so any subsequent `DRDY` timeout only sees `DATA_RDY_INT == 1` on genuinely fresh data.
-            if bus.read_reg(iim42653_regs::INT_STATUS).await.is_err() {
-                self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-                return None;
+            // so any subsequent `DRDY` timeout only sees `DATA_RDY_INT == 1` on genuinely fresh data,
+            // and reject impossible `INT_STATUS` bytes (`0xFF` / unexpected reset).
+            match bus.read_reg(iim42653_regs::INT_STATUS).await {
+                Ok(status) if (status & iim42653_regs::INT_STATUS_INVALID_RUNTIME_MASK) == 0 => {}
+                _ => {
+                    self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                    return None;
+                }
             }
         }
 
@@ -1656,15 +1743,19 @@ mod tests {
     struct MockImuBus {
         chip: MockChip,
         boot_ready_at_ms: u32,
+        boot_ready_at_read_count: Option<u32>,
         elapsed_ms: u32,
         kernel_hz: u32,
         force_probe_overclock: bool,
         corrupt_readback_reg: Option<u8>,
+        disconnected_miso_byte: Option<u8>,
         regs: [u8; 256],
         burst_payload: [u8; IMU_BURST14_LEN],
         drdy_outcome: DrdyWaitOutcome,
         spi_freq_history: Vec<u32>,
+        write_history: Vec<(u8, u8)>,
         fail_next_burst: bool,
+        fail_next_reg_read: bool,
         suppress_iim_reset_done: bool,
         reg_reads: u32,
     }
@@ -1689,15 +1780,19 @@ mod tests {
             Self {
                 chip,
                 boot_ready_at_ms,
+                boot_ready_at_read_count: None,
                 elapsed_ms: 0,
                 kernel_hz: STM32H7_SPI1_KERNEL_HZ,
                 force_probe_overclock: false,
                 corrupt_readback_reg: None,
+                disconnected_miso_byte: None,
                 regs,
                 burst_payload: [0u8; IMU_BURST14_LEN],
                 drdy_outcome: DrdyWaitOutcome::RisingEdge,
                 spi_freq_history: Vec::new(),
+                write_history: Vec::new(),
                 fail_next_burst: false,
+                fail_next_reg_read: false,
                 suppress_iim_reset_done: false,
                 reg_reads: 0,
             }
@@ -1719,11 +1814,30 @@ mod tests {
 
         async fn read_reg(&mut self, reg: u8) -> Result<u8, Self::Error> {
             self.reg_reads = self.reg_reads.saturating_add(1);
+            if self.fail_next_reg_read {
+                self.fail_next_reg_read = false;
+                return Err(());
+            }
+            if let Some(miso) = self.disconnected_miso_byte {
+                return Ok(miso);
+            }
             if self.elapsed_ms < self.boot_ready_at_ms {
+                return Ok(0xFF);
+            }
+            if let Some(ready_read) = self.boot_ready_at_read_count
+                && self.reg_reads < ready_read
+            {
                 return Ok(0xFF);
             }
             if matches!(self.chip, MockChip::None) {
                 return Ok(0xFF);
+            }
+            // On IIM-42653, WHO_AM_I (`0x75`) is Bank 0 only; REG_BANK_SEL (`0x76`) is global.
+            if matches!(self.chip, MockChip::Iim42653)
+                && reg != iim42653_regs::REG_BANK_SEL
+                && self.regs[iim42653_regs::REG_BANK_SEL as usize] != iim42653_regs::BANK_SEL_0
+            {
+                return Ok(0x00);
             }
             let mut val = self.regs[reg as usize];
             if self.corrupt_readback_reg == Some(reg) {
@@ -1737,7 +1851,14 @@ mod tests {
         }
 
         async fn write_reg(&mut self, reg: u8, value: u8) -> Result<(), Self::Error> {
-            if self.elapsed_ms < self.boot_ready_at_ms || matches!(self.chip, MockChip::None) {
+            self.write_history.push((reg, value));
+            if self.disconnected_miso_byte.is_some()
+                || self.elapsed_ms < self.boot_ready_at_ms
+                || self
+                    .boot_ready_at_read_count
+                    .is_some_and(|ready_read| self.reg_reads < ready_read)
+                || matches!(self.chip, MockChip::None)
+            {
                 return Ok(());
             }
             self.regs[reg as usize] = value;
@@ -1746,6 +1867,7 @@ mod tests {
                     if reg == iim42653_regs::DEVICE_CONFIG
                         && (value & iim42653_regs::SOFT_RESET_CONFIG) != 0
                     {
+                        self.regs[iim42653_regs::REG_BANK_SEL as usize] = 0x00;
                         self.regs[iim42653_regs::DEVICE_CONFIG as usize] = 0x00;
                         self.regs[iim42653_regs::INT_STATUS as usize] =
                             if self.suppress_iim_reset_done {
@@ -1779,6 +1901,9 @@ mod tests {
             if self.fail_next_burst {
                 self.fail_next_burst = false;
                 return Err(());
+            }
+            if let Some(miso) = self.disconnected_miso_byte {
+                return Ok([miso; IMU_DMA_FRAME_LEN]);
             }
             // On LSM6DSV32X, reading gyro+accel output registers clears STATUS_REG.GDA | XLDA:
             if matches!(self.chip, MockChip::Lsm6dsv32x { .. }) {
@@ -1944,7 +2069,7 @@ mod tests {
             })
         );
 
-        // 5. Missing IMU terminates after bounded 44 ms window (`10 + 17 * 2 ms`):
+        // 5. Missing IMU terminates after bounded 44 ms window (`10 + 17 * 2 ms`) with ZERO bus writes:
         let mut empty_bus = MockImuBus::new(MockChip::None, 0);
         let mut empty_session = ImuSession::new();
         assert_eq!(
@@ -1954,5 +2079,203 @@ mod tests {
             None
         );
         assert_eq!(empty_bus.elapsed_ms, 44);
+        assert!(empty_bus.write_history.is_empty());
+    }
+
+    // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
+    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    #[test]
+    fn post_init_disconnection_rejects_miso_0xff_and_0x00_timeouts_while_allowing_connected_minus_one_lsb()
+     {
+        let cal = ParamBlock::ark_fpv_default();
+
+        // 1. IIM-42653: post-init disconnection (`MISO` stuck `0xFF` or `0x00`) and invalid runtime
+        // `INT_STATUS` bits (`0x88` reserved bit 7, `0x18` unexpected `RESET_DONE_INT`) MUST return `None`
+        // and increment `spi_errors` without advancing `valid_samples`, whereas a connected sensor
+        // producing all-`0xFF` (`-1` LSB) payload with valid `WHO_AM_I == 0x56` + `DATA_RDY_INT` succeeds!
+        let mut iim_bus = MockImuBus::new(MockChip::Iim42653, 0);
+        let mut iim_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(iim_session.probe_and_init(&mut iim_bus, BoardRotation::Roll180Yaw270)),
+            Some(ImuVariant::Iim42653)
+        );
+
+        iim_bus.drdy_outcome = DrdyWaitOutcome::TimedOut;
+        for stuck_miso in [0xFF_u8, 0x00_u8] {
+            iim_bus.disconnected_miso_byte = Some(stuck_miso);
+            assert_eq!(
+                block_on_ready(iim_session.sample_1khz(&mut iim_bus, &cal)),
+                None
+            );
+            assert_eq!(iim_session.health().valid_samples, 0);
+        }
+        assert_eq!(iim_session.health().spi_errors, 2);
+
+        // Even on a spurious `PF2` `RisingEdge` while disconnected (`MISO = 0xFF`), `INT_STATUS` `0xFF`
+        // is rejected before publishing!
+        iim_bus.drdy_outcome = DrdyWaitOutcome::RisingEdge;
+        iim_bus.disconnected_miso_byte = Some(0xFF);
+        assert_eq!(
+            block_on_ready(iim_session.sample_1khz(&mut iim_bus, &cal)),
+            None
+        );
+        assert_eq!(iim_session.health().valid_samples, 0);
+        assert_eq!(iim_session.health().spi_errors, 3);
+
+        // Reconnected bus, but impossible runtime `INT_STATUS` (`0x88` reserved bit 7, `0x18` reset-done)
+        // or bus read error on `WHO_AM_I` / `INT_STATUS`:
+        iim_bus.disconnected_miso_byte = None;
+        iim_bus.drdy_outcome = DrdyWaitOutcome::TimedOut;
+        for bad_status in [
+            iim42653_regs::INT_STATUS_RESERVED_BIT7 | iim42653_regs::DATA_RDY_INT,
+            iim42653_regs::RESET_DONE_INT | iim42653_regs::DATA_RDY_INT,
+        ] {
+            iim_bus.regs[iim42653_regs::INT_STATUS as usize] = bad_status;
+            assert_eq!(
+                block_on_ready(iim_session.sample_1khz(&mut iim_bus, &cal)),
+                None
+            );
+            assert_eq!(iim_session.health().valid_samples, 0);
+        }
+        assert_eq!(iim_session.health().spi_errors, 5);
+
+        iim_bus.fail_next_reg_read = true;
+        iim_bus.regs[iim42653_regs::INT_STATUS as usize] = iim42653_regs::DATA_RDY_INT;
+        assert_eq!(
+            block_on_ready(iim_session.sample_1khz(&mut iim_bus, &cal)),
+            None
+        );
+        assert_eq!(iim_session.health().spi_errors, 6);
+
+        // Connected IIM-42653 with legitimate all-`0xFF` (`-1` LSB across temp/accel/gyro) AND valid
+        // `PLL_RDY_INT | DATA_RDY_INT` (`0x28`) on missed-edge timeout MUST publish cleanly!
+        iim_bus.burst_payload = [0xFF; IMU_BURST14_LEN];
+        iim_bus.regs[iim42653_regs::INT_STATUS as usize] = 0x20 | iim42653_regs::DATA_RDY_INT;
+        let iim_minus_one = block_on_ready(iim_session.sample_1khz(&mut iim_bus, &cal)).unwrap();
+        assert_eq!(iim_session.health().valid_samples, 1);
+        assert!((iim_minus_one.temp_c - (25.0 - 1.0 / 132.48)).abs() <= EPS);
+
+        // 2. LSM6DSV32X: post-init disconnection (`MISO` stuck `0xFF` or `0x00`) and invalid UI
+        // `STATUS_REG` bits (`0x43`, `0x23`, `0x13`, `0x0B`) MUST return `None` without advancing
+        // `valid_samples`, whereas connected `-1` LSB (`0xFF`) with `TDA | GDA | XLDA` (`0x07`) succeeds!
+        let mut lsm_bus = MockImuBus::new(MockChip::Lsm6dsv32x { is_32x: true }, 0);
+        let mut lsm_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(lsm_session.probe_and_init(&mut lsm_bus, BoardRotation::Roll180Yaw270)),
+            Some(ImuVariant::Lsm6dsv32x)
+        );
+
+        lsm_bus.drdy_outcome = DrdyWaitOutcome::TimedOut;
+        for stuck_miso in [0xFF_u8, 0x00_u8] {
+            lsm_bus.disconnected_miso_byte = Some(stuck_miso);
+            assert_eq!(
+                block_on_ready(lsm_session.sample_1khz(&mut lsm_bus, &cal)),
+                None
+            );
+            assert_eq!(lsm_session.health().valid_samples, 0);
+        }
+        assert_eq!(lsm_session.health().spi_errors, 2);
+
+        lsm_bus.disconnected_miso_byte = None;
+        for bad_ui_status in [0x43_u8, 0x23_u8, 0x13_u8, 0x0B_u8] {
+            lsm_bus.regs[lsm6dsv32x_regs::STATUS_REG as usize] = bad_ui_status;
+            assert_eq!(
+                block_on_ready(lsm_session.sample_1khz(&mut lsm_bus, &cal)),
+                None
+            );
+            assert_eq!(lsm_session.health().valid_samples, 0);
+        }
+        assert_eq!(lsm_session.health().spi_errors, 6);
+
+        lsm_bus.fail_next_reg_read = true;
+        lsm_bus.regs[lsm6dsv32x_regs::STATUS_REG as usize] = lsm6dsv32x_regs::STATUS_GDA_XLDA;
+        assert_eq!(
+            block_on_ready(lsm_session.sample_1khz(&mut lsm_bus, &cal)),
+            None
+        );
+        assert_eq!(lsm_session.health().spi_errors, 7);
+
+        // Connected LSM6DSV32X with `TDA | GDA | XLDA` (`0x07`) and all-`0xFF` (`-1` LSB) burst succeeds!
+        lsm_bus.burst_payload = [0xFF; IMU_BURST14_LEN];
+        lsm_bus.regs[lsm6dsv32x_regs::STATUS_REG as usize] =
+            0x04 | lsm6dsv32x_regs::STATUS_GDA_XLDA;
+        let lsm_minus_one = block_on_ready(lsm_session.sample_1khz(&mut lsm_bus, &cal)).unwrap();
+        assert_eq!(lsm_session.health().valid_samples, 1);
+        assert!((lsm_minus_one.temp_c - (25.0 - 1.0 / 256.0)).abs() <= EPS);
+    }
+
+    // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
+    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    #[test]
+    fn warm_lsm6dsv32x_with_z_ofs_usr_0x56_initializes_without_wrong_device_writes_and_warm_banked_iim_recovers()
+     {
+        // 1. Warm ST `LSM6DSV32X` with `Z_OFS_USR` (`0x75`) == `0x56` (`IIM-42653`'s `WHO_AM_I`) AND
+        // `0x76 == 0x02`: must identify as `LSM6DSV32X` on the first read (`0x0F == 0x70`) and issue
+        // ZERO writes to `IIM-42653` registers (`0x76`, `0x11`, `0x4C..0x65`)!
+        let mut warm_st_bus = MockImuBus::new(MockChip::Lsm6dsv32x { is_32x: true }, 0);
+        warm_st_bus.regs[iim42653_regs::WHO_AM_I as usize] = iim42653_regs::WHO_AM_I_VALUE; // 0x75 = 0x56 (`Z_OFS_USR`)
+        warm_st_bus.regs[iim42653_regs::REG_BANK_SEL as usize] = 0x02;
+        let mut warm_st_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(
+                warm_st_session.probe_and_init(&mut warm_st_bus, BoardRotation::Roll180Yaw270)
+            ),
+            Some(ImuVariant::Lsm6dsv32x)
+        );
+        let valid_st_regs = [
+            lsm6dsv32x_regs::CTRL1,
+            lsm6dsv32x_regs::CTRL2,
+            lsm6dsv32x_regs::CTRL3,
+            lsm6dsv32x_regs::IF_CFG,
+            lsm6dsv32x_regs::HAODR_CFG,
+            lsm6dsv32x_regs::CTRL6,
+            lsm6dsv32x_regs::CTRL8,
+            lsm6dsv32x_regs::CTRL9,
+            lsm6dsv32x_regs::CTRL4,
+            lsm6dsv32x_regs::INT1_CTRL,
+        ];
+        assert_eq!(warm_st_bus.write_history[0], (lsm6dsv32x_regs::CTRL1, 0x00));
+        assert!(
+            warm_st_bus
+                .write_history
+                .iter()
+                .all(|&(reg, _)| valid_st_regs.contains(&reg)),
+            "unexpected non-LSM6DSV32X register writes sent to ST LSM6DSV32X: {:?}",
+            warm_st_bus.write_history
+        );
+
+        // 2. Mid-poll POR race: ST `LSM6DSV32X` with `Z_OFS_USR == 0x56` finishes POR on read #2
+        // (right after the first `0x0F` read returned `0xFF`, right as `0x75` is read): the re-read
+        // of `0x0F` catches `0x70` and routes to `init_lsm6dsv32x` with zero `IIM-42653` writes!
+        let mut race_st_bus = MockImuBus::new(MockChip::Lsm6dsv32x { is_32x: true }, 0);
+        race_st_bus.regs[iim42653_regs::WHO_AM_I as usize] = iim42653_regs::WHO_AM_I_VALUE;
+        race_st_bus.boot_ready_at_read_count = Some(2);
+        let mut race_st_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(
+                race_st_session.probe_and_init(&mut race_st_bus, BoardRotation::Roll180Yaw270)
+            ),
+            Some(ImuVariant::Lsm6dsv32x)
+        );
+        assert_eq!(race_st_bus.write_history[0], (lsm6dsv32x_regs::CTRL1, 0x00));
+        assert!(
+            race_st_bus
+                .write_history
+                .iter()
+                .all(|&(reg, _)| valid_st_regs.contains(&reg))
+        );
+
+        // 3. Warm `IIM-42653` left in Bank `2` (`REG_BANK_SEL == 2`) across a warm MCU reset switches
+        // back to Bank `0` and initializes cleanly as `Iim42653`:
+        let mut banked_iim_bus = MockImuBus::new(MockChip::Iim42653, 0);
+        banked_iim_bus.regs[iim42653_regs::REG_BANK_SEL as usize] = 2;
+        let mut banked_iim_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(
+                banked_iim_session
+                    .probe_and_init(&mut banked_iim_bus, BoardRotation::Roll180Yaw270)
+            ),
+            Some(ImuVariant::Iim42653)
+        );
     }
 }

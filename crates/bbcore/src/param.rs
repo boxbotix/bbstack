@@ -15,7 +15,7 @@
 
 use crate::imu::BoardRotation;
 use crc::{CRC_32_ISCSI, Crc};
-use embedded_storage::nor_flash::NorFlash;
+use embedded_storage::nor_flash::{ErrorType as NorFlashErrorType, NorFlash, ReadNorFlash};
 
 /// STM32H7 ECC flashword alignment boundary (`32` bytes = `256` bits).
 pub const FLASHWORD_BYTES: usize = 32;
@@ -223,6 +223,9 @@ pub enum ParamStoreError<E> {
     /// Caller attempted [`ParamStore::save`] or [`ParamStore::save_if_changed`] before a successful
     /// [`ParamStore::load_or_init`] or [`ParamStore::format_with_defaults`].
     NotMounted,
+    /// Underlying Flash sectors were modified behind this [`ParamStore`] handle's back by another
+    /// writer; handle was unmounted with zero Flash writes or erases to prevent double-programming.
+    StaleWriter,
     /// Non-blank flash contained corrupt/torn bytes in every slot with no valid fallback generation.
     CorruptNoFallback,
     /// Written `64`-byte record failed immediate readback `CRC-32C` verification.
@@ -252,6 +255,42 @@ impl<T: SlotReadFlash> SlotReadFlash for &mut T {
     }
 }
 
+/// Conservative [`SlotReadFlash`] adapter wrapping any third-party [`NorFlash`] implementation
+/// (`is_uncorrectable_slot_error == false`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PlainNorFlash<F>(pub F);
+
+impl<F: NorFlashErrorType> NorFlashErrorType for PlainNorFlash<F> {
+    type Error = F::Error;
+}
+
+impl<F: ReadNorFlash> ReadNorFlash for PlainNorFlash<F> {
+    const READ_SIZE: usize = F::READ_SIZE;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl<F: NorFlash> NorFlash for PlainNorFlash<F> {
+    const WRITE_SIZE: usize = F::WRITE_SIZE;
+    const ERASE_SIZE: usize = F::ERASE_SIZE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        self.0.erase(from, to)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.0.write(offset, bytes)
+    }
+}
+
+impl<F: NorFlash> SlotReadFlash for PlainNorFlash<F> {}
+
 /// `STM32H7` `FLASH_SR1` / `FLASH_SR2` single-bit ECC correction flag (`bit 25`).
 pub const STM32H7_FLASH_SR_SNECCERR: u32 = 1 << 25;
 
@@ -264,6 +303,23 @@ pub const STM32H7_FLASH_ECC_FAR_MASK: u32 = 0x7FFF;
 /// Cortex-M7 `SCB->CFSR` BusFault Status Register byte mask (`BFSR`, `bits 15:8`).
 pub const STM32H7_SCB_CFSR_BUSFAULT_MASK: u32 = 0x0000_FF00;
 
+/// Cortex-M7 `SCB->CFSR` synchronous precise data BusFault flag (`PRECISERR`, `bit 9`).
+pub const STM32H7_SCB_CFSR_PRECISERR: u32 = 1 << 9;
+
+/// Cortex-M7 `SCB->CFSR` asynchronous imprecise data BusFault flag (`IMPRECISERR`, `bit 10`).
+pub const STM32H7_SCB_CFSR_IMPRECISERR: u32 = 1 << 10;
+
+/// Cortex-M7 `SCB->CFSR` BusFault Address Register valid flag (`BFARVALID`, `bit 15`).
+pub const STM32H7_SCB_CFSR_BFARVALID: u32 = 1 << 15;
+
+/// Cortex-M7 `SCB->CFSR` `BFSR` bits that can NEVER be raised by a synchronous `32`-byte Flash
+/// data load (`IBUSERR | IMPRECISERR | UNSTKERR | STKERR | LSPERR | bit14 = 0x0000_7D00`).
+pub const STM32H7_SCB_CFSR_NON_PRECISE_BUSFAULT_MASK: u32 =
+    STM32H7_SCB_CFSR_BUSFAULT_MASK & !(STM32H7_SCB_CFSR_PRECISERR | STM32H7_SCB_CFSR_BFARVALID);
+
+/// Cortex-M7 `SCB->SHCSR` pended BusFault flag (`BUSFAULTPENDED`, `bit 14`).
+pub const STM32H7_SCB_SHCSR_BUSFAULTPENDED: u32 = 1 << 14;
+
 /// Classification of a guarded `STM32H7` `32`-byte (`256`-bit) flashword read probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stm32h7FlashwordReadOutcome {
@@ -271,10 +327,109 @@ pub enum Stm32h7FlashwordReadOutcome {
     Clean,
     /// Single-bit ECC error (`SNECCERR`) was hardware-corrected in-place.
     SingleBitCorrected,
-    /// Double-bit ECC error (`DBECCERR`) matched `expected_flashword_index` in `FLASH_ECC_FAxR`.
+    /// Double-bit ECC error (`DBECCERR`) matched `expected_flashword_index` in `FLASH_ECC_FAxR`
+    /// with no unrelated processor `BusFault` bits present.
     UncorrectableSlotEcc,
-    /// Synchronous/asynchronous `BusFault` occurred without a matching bank `DBECCERR` address.
+    /// Synchronous/asynchronous `BusFault` or unattributed `DBECCERR` occurred; caller MUST NOT
+    /// clear unrelated processor fault state.
     UnrelatedBusFault,
+}
+
+/// Hardware register snapshot captured immediately after a guarded `STM32H7` `32`-byte flashword probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stm32h7FlashwordProbeSnapshot {
+    pub flashword_addr: u32,
+    pub expected_flashword_index: u32,
+    pub flash_sr: u32,
+    pub flash_ecc_far: u32,
+    pub scb_cfsr: u32,
+    pub scb_bfar: u32,
+    pub scb_shcsr: u32,
+}
+
+/// Outcome and selective register-clear decision for a guarded `STM32H7` `32`-byte flashword probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stm32h7FlashwordProbeDecision {
+    pub outcome: Stm32h7FlashwordReadOutcome,
+    /// Exact `FLASH_CCR1`/`FLASH_CCR2` write-1-to-clear mask authorized to clear (`0` on unrelated faults).
+    pub flash_ccr_clear_mask: u32,
+    /// Exact `SCB->CFSR` write-1-to-clear mask authorized to clear (`0` on unrelated faults).
+    pub scb_cfsr_clear_mask: u32,
+    /// `true` ONLY when `SCB->SHCSR.BUSFAULTPENDED` is attributable to this isolated `DBECCERR` probe.
+    pub clear_busfault_pended: bool,
+}
+
+/// Returns `true` ONLY when no prior uncorrectable `DBECCERR`, `SCB->CFSR` `BusFault` (`BFSR`), or
+/// `SCB->SHCSR.BUSFAULTPENDED` is already pending before entering a guarded flashword probe.
+///
+/// If `false`, the BSP MUST abort without clearing any `FLASH_CCRx` / `CFSR` / `SHCSR` bits so
+/// pre-existing processor faults (such as an asynchronous `IMPRECISERR` buffered write fault) are
+/// never swallowed.
+#[must_use]
+pub const fn stm32h7_can_start_flashword_probe(
+    pre_flash_sr: u32,
+    pre_scb_cfsr: u32,
+    pre_scb_shcsr: u32,
+) -> bool {
+    (pre_flash_sr & STM32H7_FLASH_SR_DBECCERR) == 0
+        && (pre_scb_cfsr & STM32H7_SCB_CFSR_BUSFAULT_MASK) == 0
+        && (pre_scb_shcsr & STM32H7_SCB_SHCSR_BUSFAULTPENDED) == 0
+}
+
+/// Evaluates post-probe `STM32H7` `FLASH_SRx`/`FLASH_ECC_FAxR` and Cortex-M7 `SCB->CFSR`/`BFAR`/`SHCSR`
+/// registers and computes the exact non-destructive clear masks.
+#[must_use]
+pub const fn evaluate_stm32h7_flashword_probe(
+    snap: Stm32h7FlashwordProbeSnapshot,
+) -> Stm32h7FlashwordProbeDecision {
+    let flashword_base_mask: u32 = !((FLASHWORD_BYTES as u32) - 1);
+    let dbecc = (snap.flash_sr & STM32H7_FLASH_SR_DBECCERR) != 0;
+    let snecc = (snap.flash_sr & STM32H7_FLASH_SR_SNECCERR) != 0;
+    let far_matches = (snap.flash_ecc_far & STM32H7_FLASH_ECC_FAR_MASK)
+        == (snap.expected_flashword_index & STM32H7_FLASH_ECC_FAR_MASK);
+    let bfsr = snap.scb_cfsr & STM32H7_SCB_CFSR_BUSFAULT_MASK;
+    let pended = (snap.scb_shcsr & STM32H7_SCB_SHCSR_BUSFAULTPENDED) != 0;
+
+    let bfsr_matches_probe = if bfsr == 0 {
+        !pended
+    } else {
+        let only_precise_bits = (bfsr & STM32H7_SCB_CFSR_NON_PRECISE_BUSFAULT_MASK) == 0
+            && (bfsr & STM32H7_SCB_CFSR_PRECISERR) != 0;
+        let bfar_matches = (bfsr & STM32H7_SCB_CFSR_BFARVALID) == 0
+            || (snap.scb_bfar & flashword_base_mask) == (snap.flashword_addr & flashword_base_mask);
+        only_precise_bits && bfar_matches
+    };
+
+    if dbecc && far_matches && bfsr_matches_probe {
+        Stm32h7FlashwordProbeDecision {
+            outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
+            flash_ccr_clear_mask: snap.flash_sr
+                & (STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR),
+            scb_cfsr_clear_mask: bfsr,
+            clear_busfault_pended: pended,
+        }
+    } else if dbecc || bfsr != 0 || pended {
+        Stm32h7FlashwordProbeDecision {
+            outcome: Stm32h7FlashwordReadOutcome::UnrelatedBusFault,
+            flash_ccr_clear_mask: 0,
+            scb_cfsr_clear_mask: 0,
+            clear_busfault_pended: false,
+        }
+    } else if snecc {
+        Stm32h7FlashwordProbeDecision {
+            outcome: Stm32h7FlashwordReadOutcome::SingleBitCorrected,
+            flash_ccr_clear_mask: STM32H7_FLASH_SR_SNECCERR,
+            scb_cfsr_clear_mask: 0,
+            clear_busfault_pended: false,
+        }
+    } else {
+        Stm32h7FlashwordProbeDecision {
+            outcome: Stm32h7FlashwordReadOutcome::Clean,
+            flash_ccr_clear_mask: 0,
+            scb_cfsr_clear_mask: 0,
+            clear_busfault_pended: false,
+        }
+    }
 }
 
 /// Classifies the `STM32H7` `FLASH_SRx`, `FLASH_ECC_FAxR`, and Cortex-M7 `SCB->CFSR` registers
@@ -286,21 +441,16 @@ pub const fn classify_stm32h7_flashword_probe(
     flash_ecc_far: u32,
     scb_cfsr: u32,
 ) -> Stm32h7FlashwordReadOutcome {
-    if (flash_sr & STM32H7_FLASH_SR_DBECCERR) != 0 {
-        if (flash_ecc_far & STM32H7_FLASH_ECC_FAR_MASK)
-            == (expected_flashword_index & STM32H7_FLASH_ECC_FAR_MASK)
-        {
-            Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc
-        } else {
-            Stm32h7FlashwordReadOutcome::UnrelatedBusFault
-        }
-    } else if (scb_cfsr & STM32H7_SCB_CFSR_BUSFAULT_MASK) != 0 {
-        Stm32h7FlashwordReadOutcome::UnrelatedBusFault
-    } else if (flash_sr & STM32H7_FLASH_SR_SNECCERR) != 0 {
-        Stm32h7FlashwordReadOutcome::SingleBitCorrected
-    } else {
-        Stm32h7FlashwordReadOutcome::Clean
-    }
+    evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+        flashword_addr: 0,
+        expected_flashword_index,
+        flash_sr,
+        flash_ecc_far,
+        scb_cfsr,
+        scb_bfar: 0,
+        scb_shcsr: 0,
+    })
+    .outcome
 }
 
 /// Outcome of [`ParamStore::load_or_init`] for boot telemetry and health reporting.
@@ -316,20 +466,34 @@ pub struct ParamLoadOutcome {
 
 #[derive(Debug, Clone, Copy)]
 struct SectorScan {
-    best: Option<(u32, ParamBlock)>,
+    best: Option<(u32, usize, ParamBlock)>,
     next_erased_slot: Option<usize>,
     all_erased: bool,
     corrupt_slots: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotFingerprint {
+    Unmounted,
+    Readable { crc64: u32, generation_le: u32 },
+    UncorrectableEcc,
+}
+
 /// Dual-sector (`A`/`B`) append-only `CRC-32C` NOR-flash parameter store.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Intentionally neither [`Copy`] nor [`Clone`]: a mounted [`ParamStore`] owns mutable write-cursor
+/// state (`active_sector`, `last_valid_slot`, `next_slot_index`) for its two erase sectors and
+/// verifies that cursor against the underlying medium before every write so stale handles never
+/// double-program an `STM32H7` `32`-byte ECC flashword.
+#[derive(Debug, PartialEq)]
 pub struct ParamStore {
     sector_a_offset: u32,
     sector_b_offset: u32,
     sector_size: u32,
     active_sector: u8,
+    last_valid_slot: usize,
     next_slot_index: usize,
+    alt_slot0_fp: SlotFingerprint,
     generation: u32,
     cached: Option<ParamBlock>,
     mounted: bool,
@@ -367,7 +531,9 @@ impl ParamStore {
             sector_b_offset,
             sector_size,
             active_sector: 0,
+            last_valid_slot: 0,
             next_slot_index: 0,
+            alt_slot0_fp: SlotFingerprint::Unmounted,
             generation: 0,
             cached: None,
             mounted: false,
@@ -397,7 +563,9 @@ impl ParamStore {
 
     const fn mark_unmounted(&mut self) {
         self.active_sector = 0;
+        self.last_valid_slot = 0;
         self.next_slot_index = 0;
+        self.alt_slot0_fp = SlotFingerprint::Unmounted;
         self.generation = 0;
         self.cached = None;
         self.mounted = false;
@@ -410,6 +578,10 @@ impl ParamStore {
         } else {
             self.sector_b_offset
         }
+    }
+
+    fn slot_addr(&self, sector_idx: u8, slot_idx: usize) -> u32 {
+        self.sector_offset(sector_idx) + (slot_idx * PARAM_RECORD_SIZE) as u32
     }
 
     fn validate_flash_caps<F: NorFlash>(&self, flash: &F) -> Result<(), ParamStoreError<F::Error>> {
@@ -432,14 +604,89 @@ impl ParamStore {
         Ok(())
     }
 
+    fn read_slot_fingerprint<F: SlotReadFlash>(
+        &self,
+        flash: &mut F,
+        sector_idx: u8,
+        slot_idx: usize,
+    ) -> Result<SlotFingerprint, ParamStoreError<F::Error>> {
+        let mut buf = [0u8; PARAM_RECORD_SIZE];
+        match flash.read(self.slot_addr(sector_idx, slot_idx), &mut buf) {
+            Ok(()) => Ok(SlotFingerprint::Readable {
+                crc64: CRC32C.checksum(&buf),
+                generation_le: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            }),
+            Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                Ok(SlotFingerprint::UncorrectableEcc)
+            }
+            Err(err) => Err(ParamStoreError::Flash(err)),
+        }
+    }
+
+    /// Verifies in `O(1)` (`<= 3` slot reads) that no external [`ParamStore`] handle mutated the
+    /// active record, next target slot, or alternate sector header since this handle mounted.
+    fn verify_cursor_current<F: SlotReadFlash>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), ParamStoreError<F::Error>> {
+        let Some(expected_cached) = self.cached else {
+            self.mark_unmounted();
+            return Err(ParamStoreError::NotMounted);
+        };
+
+        let mut buf = [0u8; PARAM_RECORD_SIZE];
+        match flash.read(
+            self.slot_addr(self.active_sector, self.last_valid_slot),
+            &mut buf,
+        ) {
+            Ok(()) => match decode_record(&buf) {
+                Ok((rec_gen, block)) if rec_gen == self.generation && block == expected_cached => {}
+                _ => {
+                    self.mark_unmounted();
+                    return Err(ParamStoreError::StaleWriter);
+                }
+            },
+            Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                self.mark_unmounted();
+                return Err(ParamStoreError::StaleWriter);
+            }
+            Err(err) => return Err(ParamStoreError::Flash(err)),
+        }
+
+        if self.next_slot_index < self.slots_per_sector() {
+            match flash.read(
+                self.slot_addr(self.active_sector, self.next_slot_index),
+                &mut buf,
+            ) {
+                Ok(()) if buf.iter().all(|&b| b == 0xFF) => {}
+                Ok(()) => {
+                    self.mark_unmounted();
+                    return Err(ParamStoreError::StaleWriter);
+                }
+                Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                    self.mark_unmounted();
+                    return Err(ParamStoreError::StaleWriter);
+                }
+                Err(err) => return Err(ParamStoreError::Flash(err)),
+            }
+        }
+
+        let current_alt_fp = self.read_slot_fingerprint(flash, self.active_sector ^ 1, 0)?;
+        if current_alt_fp != self.alt_slot0_fp {
+            self.mark_unmounted();
+            return Err(ParamStoreError::StaleWriter);
+        }
+
+        Ok(())
+    }
+
     fn scan_sector<F: SlotReadFlash>(
         &self,
         flash: &mut F,
         sector_idx: u8,
     ) -> Result<SectorScan, ParamStoreError<F::Error>> {
-        let base = self.sector_offset(sector_idx);
         let slots = self.slots_per_sector();
-        let mut best: Option<(u32, ParamBlock)> = None;
+        let mut best: Option<(u32, usize, ParamBlock)> = None;
         let mut all_erased = true;
         let mut corrupt_slots = 0u32;
         // Track the first slot after which EVERY remaining slot in the sector is completely erased (0xFF),
@@ -448,7 +695,7 @@ impl ParamStore {
 
         let mut buf = [0u8; PARAM_RECORD_SIZE];
         for slot in 0..slots {
-            let addr = base + (slot * PARAM_RECORD_SIZE) as u32;
+            let addr = self.slot_addr(sector_idx, slot);
             if let Err(err) = flash.read(addr, &mut buf) {
                 if F::is_uncorrectable_slot_error(&err) {
                     all_erased = false;
@@ -463,8 +710,8 @@ impl ParamStore {
                 Ok((rec_gen, block)) => {
                     all_erased = false;
                     trailing_erased_start = Some(slot + 1);
-                    if best.is_none_or(|(best_gen, _)| rec_gen > best_gen) {
-                        best = Some((rec_gen, block));
+                    if best.is_none_or(|(best_gen, _, _)| rec_gen > best_gen) {
+                        best = Some((rec_gen, slot, block));
                     }
                 }
                 Err(ParamRecordError::ErasedSlot) => {
@@ -490,17 +737,17 @@ impl ParamStore {
     fn select_latest(
         scan_a: &SectorScan,
         scan_b: &SectorScan,
-    ) -> Option<(u8, u32, ParamBlock, Option<usize>)> {
+    ) -> Option<(u8, u32, usize, ParamBlock, Option<usize>)> {
         match (scan_a.best, scan_b.best) {
-            (Some((ga, pa)), Some((gb, pb))) => {
+            (Some((ga, sa, pa)), Some((gb, sb, pb))) => {
                 if gb > ga {
-                    Some((1u8, gb, pb, scan_b.next_erased_slot))
+                    Some((1u8, gb, sb, pb, scan_b.next_erased_slot))
                 } else {
-                    Some((0u8, ga, pa, scan_a.next_erased_slot))
+                    Some((0u8, ga, sa, pa, scan_a.next_erased_slot))
                 }
             }
-            (Some((ga, pa)), None) => Some((0u8, ga, pa, scan_a.next_erased_slot)),
-            (None, Some((gb, pb))) => Some((1u8, gb, pb, scan_b.next_erased_slot)),
+            (Some((ga, sa, pa)), None) => Some((0u8, ga, sa, pa, scan_a.next_erased_slot)),
+            (None, Some((gb, sb, pb))) => Some((1u8, gb, sb, pb, scan_b.next_erased_slot)),
             (None, None) => None,
         }
     }
@@ -514,10 +761,14 @@ impl ParamStore {
     ) -> Result<(), ParamStoreError<F::Error>> {
         let scan_a = self.scan_sector(flash, 0)?;
         let scan_b = self.scan_sector(flash, 1)?;
-        if let Some((sector, rec_gen, params, next_erased)) = Self::select_latest(&scan_a, &scan_b)
+        if let Some((sector, rec_gen, valid_slot, params, next_erased)) =
+            Self::select_latest(&scan_a, &scan_b)
         {
+            let alt_fp = self.read_slot_fingerprint(flash, sector ^ 1, 0)?;
             self.active_sector = sector;
+            self.last_valid_slot = valid_slot;
             self.next_slot_index = next_erased.unwrap_or_else(|| self.slots_per_sector());
+            self.alt_slot0_fp = alt_fp;
             self.generation = rec_gen;
             self.cached = Some(params);
             self.needs_rescan = false;
@@ -528,7 +779,18 @@ impl ParamStore {
         }
     }
 
-    /// Scans both sectors without writing when valid state exists.
+    /// Scans both sectors over any [`NorFlash`] (`WRITE_SIZE <= 32`) without writing when valid
+    /// state exists; see [`Self::load_or_init_ecc`] for ECC-aware `STM32H7` Flash wrappers.
+    pub fn load_or_init<F: NorFlash>(
+        &mut self,
+        flash: &mut F,
+        defaults: &ParamBlock,
+    ) -> Result<ParamLoadOutcome, ParamStoreError<F::Error>> {
+        let mut plain = PlainNorFlash(flash);
+        self.load_or_init_ecc(&mut plain, defaults)
+    }
+
+    /// ECC-aware variant of [`Self::load_or_init`] over [`SlotReadFlash`].
     ///
     /// - If valid record(s) exist across `Sector A` / `Sector B`, selects the highest `generation`
     ///   and performs **zero** Flash writes or erases.
@@ -537,7 +799,7 @@ impl ParamStore {
     /// - If non-blank corruption exists in every slot with no valid fallback, leaves the store
     ///   unmounted and returns `Err(ParamStoreError::CorruptNoFallback)` unless the caller explicitly
     ///   invokes [`Self::format_with_defaults`].
-    pub fn load_or_init<F: SlotReadFlash>(
+    pub fn load_or_init_ecc<F: SlotReadFlash>(
         &mut self,
         flash: &mut F,
         defaults: &ParamBlock,
@@ -552,10 +814,14 @@ impl ParamStore {
         let scan_b = self.scan_sector(flash, 1)?;
         let corrupt_slots_skipped = scan_a.corrupt_slots.saturating_add(scan_b.corrupt_slots);
 
-        if let Some((sector, rec_gen, params, next_erased)) = Self::select_latest(&scan_a, &scan_b)
+        if let Some((sector, rec_gen, valid_slot, params, next_erased)) =
+            Self::select_latest(&scan_a, &scan_b)
         {
+            let alt_fp = self.read_slot_fingerprint(flash, sector ^ 1, 0)?;
             self.active_sector = sector;
+            self.last_valid_slot = valid_slot;
             self.next_slot_index = next_erased.unwrap_or_else(|| self.slots_per_sector());
+            self.alt_slot0_fp = alt_fp;
             self.generation = rec_gen;
             self.cached = Some(params);
             self.mounted = true;
@@ -570,8 +836,11 @@ impl ParamStore {
 
         if scan_a.all_erased && scan_b.all_erased {
             self.write_slot_verified(flash, 0, 0, 1, defaults)?;
+            let alt_fp = self.read_slot_fingerprint(flash, 1, 0)?;
             self.active_sector = 0;
+            self.last_valid_slot = 0;
             self.next_slot_index = 1;
+            self.alt_slot0_fp = alt_fp;
             self.generation = 1;
             self.cached = Some(*defaults);
             self.mounted = true;
@@ -587,8 +856,19 @@ impl ParamStore {
         Err(ParamStoreError::CorruptNoFallback)
     }
 
-    /// Explicitly erases `Sector A` and `Sector B` and writes `defaults` at `generation = 1`.
-    pub fn format_with_defaults<F: SlotReadFlash>(
+    /// Explicitly erases `Sector A` and `Sector B` and writes `defaults` at `generation = 1` over
+    /// any [`NorFlash`] (`WRITE_SIZE <= 32`).
+    pub fn format_with_defaults<F: NorFlash>(
+        &mut self,
+        flash: &mut F,
+        defaults: &ParamBlock,
+    ) -> Result<ParamLoadOutcome, ParamStoreError<F::Error>> {
+        let mut plain = PlainNorFlash(flash);
+        self.format_with_defaults_ecc(&mut plain, defaults)
+    }
+
+    /// ECC-aware variant of [`Self::format_with_defaults`] over [`SlotReadFlash`].
+    pub fn format_with_defaults_ecc<F: SlotReadFlash>(
         &mut self,
         flash: &mut F,
         defaults: &ParamBlock,
@@ -601,8 +881,11 @@ impl ParamStore {
         self.erase_sector(flash, 0)?;
         self.erase_sector(flash, 1)?;
         self.write_slot_verified(flash, 0, 0, 1, defaults)?;
+        let alt_fp = self.read_slot_fingerprint(flash, 1, 0)?;
         self.active_sector = 0;
+        self.last_valid_slot = 0;
         self.next_slot_index = 1;
+        self.alt_slot0_fp = alt_fp;
         self.generation = 1;
         self.cached = Some(*defaults);
         self.mounted = true;
@@ -615,9 +898,19 @@ impl ParamStore {
         })
     }
 
-    /// Appends `params` only if its serialized payload differs from the currently cached block,
-    /// returning `Ok(true)` if a new generation was written or `Ok(false)` if skipped.
-    pub fn save_if_changed<F: SlotReadFlash>(
+    /// Appends `params` over any [`NorFlash`] only if its serialized payload differs from the
+    /// currently persisted block, returning `Ok(true)` if written or `Ok(false)` if unchanged.
+    pub fn save_if_changed<F: NorFlash>(
+        &mut self,
+        flash: &mut F,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<F::Error>> {
+        let mut plain = PlainNorFlash(flash);
+        self.save_if_changed_ecc(&mut plain, params)
+    }
+
+    /// ECC-aware variant of [`Self::save_if_changed`] over [`SlotReadFlash`].
+    pub fn save_if_changed_ecc<F: SlotReadFlash>(
         &mut self,
         flash: &mut F,
         params: &ParamBlock,
@@ -631,19 +924,31 @@ impl ParamStore {
         }
         if self.needs_rescan {
             self.rescan_mounted(flash)?;
+        } else {
+            self.verify_cursor_current(flash)?;
         }
         if let Some(current) = &self.cached
             && current.payload_eq(params)
         {
             return Ok(false);
         }
-        self.save(flash, params)?;
+        self.save_verified_cursor(flash, params)?;
         Ok(true)
     }
 
-    /// Unconditionally persists a new `generation + 1` slot, compacting into the alternate sector
-    /// before erasing the old sector if the active sector has no remaining erased tail slots.
-    pub fn save<F: SlotReadFlash>(
+    /// Unconditionally persists a new `generation + 1` slot over any [`NorFlash`], compacting into
+    /// the alternate sector before erasing the old sector if the active sector is full.
+    pub fn save<F: NorFlash>(
+        &mut self,
+        flash: &mut F,
+        params: &ParamBlock,
+    ) -> Result<u32, ParamStoreError<F::Error>> {
+        let mut plain = PlainNorFlash(flash);
+        self.save_ecc(&mut plain, params)
+    }
+
+    /// ECC-aware variant of [`Self::save`] over [`SlotReadFlash`].
+    pub fn save_ecc<F: SlotReadFlash>(
         &mut self,
         flash: &mut F,
         params: &ParamBlock,
@@ -657,22 +962,28 @@ impl ParamStore {
         }
         if self.needs_rescan {
             self.rescan_mounted(flash)?;
+        } else {
+            self.verify_cursor_current(flash)?;
         }
+        self.save_verified_cursor(flash, params)
+    }
+
+    fn save_verified_cursor<F: SlotReadFlash>(
+        &mut self,
+        flash: &mut F,
+        params: &ParamBlock,
+    ) -> Result<u32, ParamStoreError<F::Error>> {
         if self.generation >= u32::MAX - 1 {
             return Err(ParamStoreError::GenerationOverflow);
         }
         let next_gen = self.generation + 1;
 
         if self.next_slot_index < self.slots_per_sector() {
+            let target_slot = self.next_slot_index;
             self.needs_rescan = true;
-            self.write_slot_verified(
-                flash,
-                self.active_sector,
-                self.next_slot_index,
-                next_gen,
-                params,
-            )?;
-            self.next_slot_index += 1;
+            self.write_slot_verified(flash, self.active_sector, target_slot, next_gen, params)?;
+            self.last_valid_slot = target_slot;
+            self.next_slot_index = target_slot + 1;
             self.generation = next_gen;
             self.cached = Some(*params);
             self.needs_rescan = false;
@@ -686,8 +997,11 @@ impl ParamStore {
         self.needs_rescan = true;
         self.erase_sector(flash, target_sector)?;
         self.write_slot_verified(flash, target_sector, 0, next_gen, params)?;
+        let alt_fp = self.read_slot_fingerprint(flash, target_sector ^ 1, 0)?;
         self.active_sector = target_sector;
+        self.last_valid_slot = 0;
         self.next_slot_index = 1;
+        self.alt_slot0_fp = alt_fp;
         self.generation = next_gen;
         self.cached = Some(*params);
         self.needs_rescan = false;
@@ -712,7 +1026,7 @@ impl ParamStore {
         generation: u32,
         params: &ParamBlock,
     ) -> Result<(), ParamStoreError<F::Error>> {
-        let addr = self.sector_offset(sector_idx) + (slot_idx * PARAM_RECORD_SIZE) as u32;
+        let addr = self.slot_addr(sector_idx, slot_idx);
         let rec = encode_record(generation, params);
         flash.write(addr, &rec).map_err(ParamStoreError::Flash)?;
 
@@ -749,6 +1063,7 @@ mod tests {
         device_bus_fault_offset: Option<u32>,
         corrupt_readback_once: bool,
         fail_readback_err_once: bool,
+        post_write_readback_pending: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,6 +1110,7 @@ mod tests {
                 device_bus_fault_offset: None,
                 corrupt_readback_once: false,
                 fail_readback_err_once: false,
+                post_write_readback_pending: false,
             }
         }
     }
@@ -803,6 +1119,9 @@ mod tests {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            let is_post_write_readback = self.post_write_readback_pending;
+            self.post_write_readback_pending = false;
+
             let start = offset as usize;
             let end = start
                 .checked_add(bytes.len())
@@ -813,7 +1132,7 @@ mod tests {
             if self.device_bus_fault_offset == Some(offset) {
                 return Err(SimFlashErr::DeviceBusFault);
             }
-            if self.fail_readback_err_once {
+            if is_post_write_readback && self.fail_readback_err_once {
                 self.fail_readback_err_once = false;
                 return Err(SimFlashErr::DeviceBusFault);
             }
@@ -827,7 +1146,7 @@ mod tests {
                 }
             }
             bytes.copy_from_slice(&self.bytes[start..end]);
-            if self.corrupt_readback_once && !bytes.is_empty() {
+            if is_post_write_readback && self.corrupt_readback_once && !bytes.is_empty() {
                 self.corrupt_readback_once = false;
                 bytes[0] ^= 0x80;
             }
@@ -899,6 +1218,7 @@ mod tests {
                 dst_word.copy_from_slice(src_word);
             }
             self.write_calls += 1;
+            self.post_write_readback_pending = true;
             Ok(())
         }
     }
@@ -1142,41 +1462,218 @@ mod tests {
 
     // spec: openspec/specs/param-store/spec.md#Requirement: Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
     #[test]
-    fn uncorrectable_ecc_flashwords_skip_to_predecessor_while_unrelated_bus_errors_propagate() {
-        // 1. Verify STM32H7 hardware ECC register probe classifier across all 4 hardware outcomes:
+    fn uncorrectable_ecc_flashwords_skip_to_predecessor_and_preserve_unrelated_processor_faults() {
+        // 1. Pre-probe entry guard: ONLY clean registers (or benign `SNECCERR`) may enter a probe;
+        // any pre-existing `DBECCERR`, `IMPRECISERR`, `PRECISERR`, or `BUSFAULTPENDED` aborts before
+        // touching `FLASH_CCR2` / `SCB->CFSR` / `SCB->SHCSR`!
+        assert!(stm32h7_can_start_flashword_probe(0, 0, 0));
+        assert!(stm32h7_can_start_flashword_probe(
+            STM32H7_FLASH_SR_SNECCERR,
+            0x0001_0001, // unrelated MMFSR / UFSR bits outside BFSR do not falsely block or get cleared
+            0,
+        ));
+        assert!(!stm32h7_can_start_flashword_probe(
+            STM32H7_FLASH_SR_DBECCERR,
+            0,
+            0
+        ));
+        assert!(!stm32h7_can_start_flashword_probe(
+            0,
+            STM32H7_SCB_CFSR_IMPRECISERR,
+            0
+        ));
+        assert!(!stm32h7_can_start_flashword_probe(
+            0,
+            STM32H7_SCB_CFSR_PRECISERR,
+            0
+        ));
+        assert!(!stm32h7_can_start_flashword_probe(
+            0,
+            0,
+            STM32H7_SCB_SHCSR_BUSFAULTPENDED
+        ));
+
+        // 2. Post-probe classifier & selective clear masks:
+        let probed_addr = 0x081C_0060_u32; // Bank 2 offset 0x000C_0060 -> fw_index = 0x6003
+        let probed_fw = 0x6003_u32;
+
+        // Clean read:
         assert_eq!(
-            classify_stm32h7_flashword_probe(0x6003, 0, 0, 0),
-            Stm32h7FlashwordReadOutcome::Clean
-        );
-        assert_eq!(
-            classify_stm32h7_flashword_probe(0x6003, STM32H7_FLASH_SR_SNECCERR, 0x6003, 0),
-            Stm32h7FlashwordReadOutcome::SingleBitCorrected
-        );
-        assert_eq!(
-            classify_stm32h7_flashword_probe(
-                0x6003,
-                STM32H7_FLASH_SR_DBECCERR,
-                0x8000 | 0x6003, // upper reserved bit ignored, 15-bit index matches
-                0x0000_8200,     // BFARVALID | PRECISERR accompanying DBECCERR
-            ),
-            Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc
-        );
-        // DBECCERR on a DIFFERENT flashword index or BusFault without DBECCERR is an unrelated fault:
-        assert_eq!(
-            classify_stm32h7_flashword_probe(
-                0x6003,
-                STM32H7_FLASH_SR_DBECCERR,
-                0x6004,
-                0x0000_8200
-            ),
-            Stm32h7FlashwordReadOutcome::UnrelatedBusFault
-        );
-        assert_eq!(
-            classify_stm32h7_flashword_probe(0x6003, 0, 0x6003, 0x0000_0200),
-            Stm32h7FlashwordReadOutcome::UnrelatedBusFault
+            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: 0,
+                flash_ecc_far: 0,
+                scb_cfsr: 0,
+                scb_bfar: 0,
+                scb_shcsr: 0,
+            }),
+            Stm32h7FlashwordProbeDecision {
+                outcome: Stm32h7FlashwordReadOutcome::Clean,
+                flash_ccr_clear_mask: 0,
+                scb_cfsr_clear_mask: 0,
+                clear_busfault_pended: false,
+            }
         );
 
-        // 2. Unreadable newest slot in the SAME sector (`Sector A` slot 1 has DBECCERR on 2nd 32B flashword):
+        // Single-bit ECC corrected: clears ONLY `SNECCERR`:
+        assert_eq!(
+            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_SNECCERR,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: 0,
+                scb_bfar: 0,
+                scb_shcsr: 0,
+            }),
+            Stm32h7FlashwordProbeDecision {
+                outcome: Stm32h7FlashwordReadOutcome::SingleBitCorrected,
+                flash_ccr_clear_mask: STM32H7_FLASH_SR_SNECCERR,
+                scb_cfsr_clear_mask: 0,
+                clear_busfault_pended: false,
+            }
+        );
+
+        // Isolated flashword `DBECCERR` (both `BFSR == 0` under `BFHFNMIGN` and `BFARVALID | PRECISERR`
+        // pointing at word `+28` inside the same 32B flashword): clears ONLY `DBECCERR` and `0x8200`!
+        assert_eq!(
+            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: 0x8000 | probed_fw,
+                scb_cfsr: 0,
+                scb_bfar: 0,
+                scb_shcsr: 0,
+            }),
+            Stm32h7FlashwordProbeDecision {
+                outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
+                flash_ccr_clear_mask: STM32H7_FLASH_SR_DBECCERR,
+                scb_cfsr_clear_mask: 0,
+                clear_busfault_pended: false,
+            }
+        );
+        assert_eq!(
+            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR,
+                flash_ecc_far: 0x8000 | probed_fw,
+                scb_cfsr: 0x0001_0000 | STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
+                scb_bfar: probed_addr + 28,
+                scb_shcsr: STM32H7_SCB_SHCSR_BUSFAULTPENDED,
+            }),
+            Stm32h7FlashwordProbeDecision {
+                outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
+                flash_ccr_clear_mask: STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR,
+                // Preserves UFSR bit 16 (`0x0001_0000`) while clearing only `BFARVALID | PRECISERR`:
+                scb_cfsr_clear_mask: STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
+                clear_busfault_pended: true,
+            }
+        );
+        // `PRECISERR` without `BFARVALID` (`0x0200`) ignores stale `SCB->BFAR` when `DBECCERR` + `ECC_FAR` match:
+        assert_eq!(
+            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: STM32H7_SCB_CFSR_PRECISERR,
+                scb_bfar: 0xDEAD_BEE0,
+                scb_shcsr: 0,
+            }),
+            Stm32h7FlashwordProbeDecision {
+                outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
+                flash_ccr_clear_mask: STM32H7_FLASH_SR_DBECCERR,
+                scb_cfsr_clear_mask: STM32H7_SCB_CFSR_PRECISERR,
+                clear_busfault_pended: false,
+            }
+        );
+
+        // Regression proof for Finding 2: mixed `CFSR = 0x8600` (`BFARVALID | PRECISERR | IMPRECISERR`),
+        // `BFAR` in another flashword (`probed_addr + 32`), `BFARVALID` without `PRECISERR`, pended
+        // fault with `BFSR == 0`, mismatched `ECC_FA2R`, or `PRECISERR` without `DBECCERR` MUST ALL
+        // classify as `UnrelatedBusFault` with ZERO register clear masks!
+        assert_eq!(
+            classify_stm32h7_flashword_probe(
+                probed_fw,
+                STM32H7_FLASH_SR_DBECCERR,
+                probed_fw,
+                0x0000_8600, // BFARVALID | PRECISERR | IMPRECISERR
+            ),
+            Stm32h7FlashwordReadOutcome::UnrelatedBusFault
+        );
+        for unrelated_snap in [
+            // Matching DBECCERR + matching BFAR, but asynchronous IMPRECISERR also latched (`0x8600`):
+            Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: 0x0000_8600,
+                scb_bfar: probed_addr,
+                scb_shcsr: STM32H7_SCB_SHCSR_BUSFAULTPENDED,
+            },
+            // Matching DBECCERR, but SCB->BFAR points to a DIFFERENT flashword (`probed_addr + 32`):
+            Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
+                scb_bfar: probed_addr + 32,
+                scb_shcsr: 0,
+            },
+            // Matching DBECCERR, but BFARVALID set without PRECISERR (`0x8000`):
+            Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: STM32H7_SCB_CFSR_BFARVALID,
+                scb_bfar: probed_addr,
+                scb_shcsr: 0,
+            },
+            // Matching DBECCERR, BFSR == 0, but BUSFAULTPENDED was pended externally:
+            Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: 0,
+                scb_bfar: 0,
+                scb_shcsr: STM32H7_SCB_SHCSR_BUSFAULTPENDED,
+            },
+            // DBECCERR on a DIFFERENT flashword index (`0x6004`):
+            Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: STM32H7_FLASH_SR_DBECCERR,
+                flash_ecc_far: probed_fw + 1,
+                scb_cfsr: STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
+                scb_bfar: probed_addr,
+                scb_shcsr: 0,
+            },
+            // BusFault (`PRECISERR`) without `DBECCERR`:
+            Stm32h7FlashwordProbeSnapshot {
+                flashword_addr: probed_addr,
+                expected_flashword_index: probed_fw,
+                flash_sr: 0,
+                flash_ecc_far: probed_fw,
+                scb_cfsr: STM32H7_SCB_CFSR_PRECISERR,
+                scb_bfar: probed_addr,
+                scb_shcsr: 0,
+            },
+        ] {
+            let dec = evaluate_stm32h7_flashword_probe(unrelated_snap);
+            assert_eq!(dec.outcome, Stm32h7FlashwordReadOutcome::UnrelatedBusFault);
+            assert_eq!(dec.flash_ccr_clear_mask, 0);
+            assert_eq!(dec.scb_cfsr_clear_mask, 0);
+            assert!(!dec.clear_busfault_pended);
+        }
+
+        // 3. Unreadable newest slot in the SAME sector (`Sector A` slot 1 has DBECCERR on 2nd 32B flashword):
         let mut flash = StrictH7SimFlash::new(512);
         let p1 = ParamBlock::ark_fpv_default();
         let mut p2 = p1;
@@ -1185,43 +1682,42 @@ mod tests {
         p3.actuator_pwm_hz = 440;
 
         let mut store = ParamStore::new(0, 256, 256).unwrap();
-        store.load_or_init(&mut flash, &p1).unwrap(); // gen 1 in Sector A slot 0 (fw 0, 1)
-        store.save(&mut flash, &p2).unwrap(); // gen 2 in Sector A slot 1 (fw 2, 3)
+        store.load_or_init_ecc(&mut flash, &p1).unwrap(); // gen 1 in Sector A slot 0 (fw 0, 1)
+        store.save_ecc(&mut flash, &p2).unwrap(); // gen 2 in Sector A slot 1 (fw 2, 3)
 
         // Mark second flashword of slot 1 (`fw = 3`) with uncorrectable ECC:
         flash.uncorrectable_ecc_flashwords.push(3);
         let mut reboot_same = ParamStore::new(0, 256, 256).unwrap();
-        let recovered_same = reboot_same.load_or_init(&mut flash, &p1).unwrap();
+        let recovered_same = reboot_same.load_or_init_ecc(&mut flash, &p1).unwrap();
         assert_eq!(recovered_same.generation, 1);
         assert_eq!(recovered_same.params, p1);
         assert_eq!(recovered_same.corrupt_slots_skipped, 1);
 
         // Subsequent save skips ECC-damaged slot 1 and writes cleanly into erased slot 2 (`fw 4, 5`)!
-        assert_eq!(reboot_same.save(&mut flash, &p3).unwrap(), 2);
+        assert_eq!(reboot_same.save_ecc(&mut flash, &p3).unwrap(), 2);
 
-        // 3. Unreadable newest slot in the ALTERNATE sector (`Sector B` slot 0 has DBECCERR after rollover):
+        // 4. Unreadable newest slot in the ALTERNATE sector (`Sector B` slot 0 has DBECCERR after rollover):
         let mut p4 = p3;
         p4.actuator_pwm_hz = 460;
         let mut p5 = p4;
         p5.actuator_pwm_hz = 480;
-        assert_eq!(reboot_same.save(&mut flash, &p4).unwrap(), 3); // Sector A slot 3 (Sector A now full)
-        assert_eq!(reboot_same.save(&mut flash, &p5).unwrap(), 4); // Compacts to Sector B slot 0 (`fw 8, 9`)
+        assert_eq!(reboot_same.save_ecc(&mut flash, &p4).unwrap(), 3); // Sector A slot 3 (Sector A now full)
+        assert_eq!(reboot_same.save_ecc(&mut flash, &p5).unwrap(), 4); // Compacts to Sector B slot 0 (`fw 8, 9`)
 
         // Mark Sector B slot 0 (`fw = 8`) with uncorrectable ECC (e.g. power cut during compaction write):
         flash.uncorrectable_ecc_flashwords.push(8);
         let mut reboot_alt = ParamStore::new(0, 256, 256).unwrap();
-        let recovered_alt = reboot_alt.load_or_init(&mut flash, &p1).unwrap();
+        let recovered_alt = reboot_alt.load_or_init_ecc(&mut flash, &p1).unwrap();
         assert_eq!(recovered_alt.generation, 3);
         assert_eq!(recovered_alt.params, p4);
         assert_eq!(recovered_alt.corrupt_slots_skipped, 2);
 
         // Saving now erases Sector B (clearing the ECC-damaged flashword `fw = 8`!) and writes gen 4 cleanly:
-        assert_eq!(reboot_alt.save(&mut flash, &p5).unwrap(), 4);
+        assert_eq!(reboot_alt.save_ecc(&mut flash, &p5).unwrap(), 4);
         assert!(!flash.uncorrectable_ecc_flashwords.contains(&8));
 
-        // 4. Unrelated device/bus read error (`DeviceBusFault`, `is_uncorrectable_slot_error == false`)
-        // MUST NOT be swallowed as a corrupt slot — it propagates immediately! Also verify `&mut F`
-        // forwarding and conservative default `SlotReadFlash::is_uncorrectable_slot_error == false`:
+        // 5. Unrelated device/bus read error (`DeviceBusFault`, `is_uncorrectable_slot_error == false`)
+        // MUST NOT be swallowed as a corrupt slot — it propagates immediately!
         assert!(
             <&mut StrictH7SimFlash as SlotReadFlash>::is_uncorrectable_slot_error(
                 &SimFlashErr::UncorrectableEcc
@@ -1233,38 +1729,10 @@ mod tests {
             )
         );
 
-        struct DefaultTraitFlash(StrictH7SimFlash);
-        impl embedded_storage::nor_flash::ErrorType for DefaultTraitFlash {
-            type Error = SimFlashErr;
-        }
-        impl ReadNorFlash for DefaultTraitFlash {
-            const READ_SIZE: usize = 1;
-            fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-                self.0.read(offset, bytes)
-            }
-            fn capacity(&self) -> usize {
-                self.0.capacity()
-            }
-        }
-        impl NorFlash for DefaultTraitFlash {
-            const WRITE_SIZE: usize = FLASHWORD_BYTES;
-            const ERASE_SIZE: usize = 256;
-            fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-                self.0.erase(from, to)
-            }
-            fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-                self.0.write(offset, bytes)
-            }
-        }
-        impl SlotReadFlash for DefaultTraitFlash {}
-        assert!(!DefaultTraitFlash::is_uncorrectable_slot_error(
-            &SimFlashErr::UncorrectableEcc
-        ));
-
         flash.device_bus_fault_offset = Some(64);
         let mut bus_err_store = ParamStore::new(0, 256, 256).unwrap();
         assert_eq!(
-            bus_err_store.load_or_init(&mut flash, &p1),
+            bus_err_store.load_or_init_ecc(&mut flash, &p1),
             Err(ParamStoreError::Flash(SimFlashErr::DeviceBusFault))
         );
         assert!(!bus_err_store.is_mounted());
@@ -1365,5 +1833,189 @@ mod tests {
         assert_eq!(store.save(&mut retry_flash, &v5), Ok(5));
         assert_eq!(store.generation(), 5);
         assert_eq!(store.cached(), Some(&v5));
+    }
+
+    // spec: openspec/specs/param-store/spec.md#Requirement: Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
+    #[test]
+    fn stale_mounted_writer_fails_closed_without_double_writing_and_plain_norflash_drivers_work() {
+        let p1 = ParamBlock::ark_fpv_default();
+        let mut p2 = p1;
+        p2.actuator_pwm_hz = 420;
+        let mut p3 = p2;
+        p3.actuator_pwm_hz = 440;
+
+        // 1. Finding 4: Two separate `ParamStore` handles mounted over the same sectors (`ParamStore`
+        // is non-`Copy` / non-`Clone`): once `writer_1` appends or compacts, `writer_2` MUST fail
+        // closed with `Err(ParamStoreError::StaleWriter)` and ZERO Flash writes/erases (never
+        // attempting `DoubleWriteWithoutErase` or falsely returning `Ok(false)` on `save_if_changed`)!
+        let mut flash = StrictH7SimFlash::new(512);
+        let mut writer_1 = ParamStore::new(0, 256, 256).unwrap();
+        writer_1.load_or_init(&mut flash, &p1).unwrap(); // gen 1 in Sector A slot 0
+
+        let mut writer_2 = ParamStore::new(0, 256, 256).unwrap();
+        let mut writer_3 = ParamStore::new(0, 256, 256).unwrap();
+        writer_2.load_or_init(&mut flash, &p1).unwrap();
+        writer_3.load_or_init(&mut flash, &p1).unwrap();
+
+        // `writer_1` appends gen 2 into Sector A slot 1:
+        assert_eq!(writer_1.save(&mut flash, &p2), Ok(2));
+        let writes_after_w1 = flash.write_calls;
+        let erases_after_w1 = flash.erase_calls;
+
+        // `writer_2.save` and `writer_3.save_if_changed(&p1)` both detect the occupied next slot,
+        // unmount themselves, and perform zero writes/erases!
+        assert_eq!(
+            writer_2.save(&mut flash, &p3),
+            Err(ParamStoreError::StaleWriter)
+        );
+        assert!(!writer_2.is_mounted());
+        assert_eq!(
+            writer_3.save_if_changed(&mut flash, &p1),
+            Err(ParamStoreError::StaleWriter)
+        );
+        assert!(!writer_3.is_mounted());
+        assert_eq!(flash.write_calls, writes_after_w1);
+        assert_eq!(flash.erase_calls, erases_after_w1);
+
+        // Also verify stale-writer detection across full-sector compaction (`next_slot_index == 4`):
+        assert_eq!(writer_1.save(&mut flash, &p3), Ok(3)); // Sector A slot 2
+        assert_eq!(writer_1.save(&mut flash, &p2), Ok(4)); // Sector A slot 3 (Sector A now full)
+        let mut full_sector_stale = ParamStore::new(0, 256, 256).unwrap();
+        full_sector_stale.load_or_init(&mut flash, &p1).unwrap();
+        assert_eq!(full_sector_stale.generation(), 4);
+
+        // `writer_1` compacts gen 5 into Sector B slot 0 while leaving Sector A intact:
+        assert_eq!(writer_1.save(&mut flash, &p3), Ok(5));
+        let writes_after_compact = flash.write_calls;
+        let erases_after_compact = flash.erase_calls;
+        assert_eq!(
+            full_sector_stale.save(&mut flash, &p1),
+            Err(ParamStoreError::StaleWriter)
+        );
+        assert!(!full_sector_stale.is_mounted());
+        assert_eq!(flash.write_calls, writes_after_compact);
+        assert_eq!(flash.erase_calls, erases_after_compact);
+
+        // Sector B (`sector == 1`) is now active (`alt_sector == 1 ^ 1 == 0`): verify both
+        // `load_or_init_ecc` and `rescan_mounted` capture `Sector A` slot `0`'s fingerprint (`0 ^ 1`
+        // vs `1 ^ 1`), and verify `DeviceBusFault` vs `UncorrectableEcc` across all 3 cursor reads!
+        let mut sec_b_store = ParamStore::new(0, 256, 256).unwrap();
+        sec_b_store.load_or_init_ecc(&mut flash, &p1).unwrap();
+        assert_eq!(sec_b_store.generation(), 5);
+
+        // Trigger `rescan_mounted` while `Sector B` (`sector == 1`) is active:
+        flash.corrupt_readback_once = true;
+        assert_eq!(
+            sec_b_store.save_ecc(&mut flash, &p2),
+            Err(ParamStoreError::ReadbackVerifyFailed)
+        );
+        // `sec_b_store.save_if_changed_ecc(&p2)` runs `rescan_mounted` (mounting `Sector B` slot 1, gen 6),
+        // and a second call with `needs_rescan == false` exercises `verify_cursor_current` against `1 ^ 1 == 0`:
+        assert_eq!(sec_b_store.save_if_changed_ecc(&mut flash, &p2), Ok(false));
+        assert_eq!(sec_b_store.save_if_changed_ecc(&mut flash, &p2), Ok(false));
+        assert_eq!(sec_b_store.generation(), 6);
+
+        // Hard `DeviceBusFault` on `alt_slot0` (`offset = 0`), active slot (`256 + 64 = 320`), and
+        // `next_slot_index` (`256 + 128 = 384`) propagates `Flash(DeviceBusFault)` (NOT `StaleWriter`):
+        for fault_offset in [0_u32, 320_u32, 384_u32] {
+            flash.device_bus_fault_offset = Some(fault_offset);
+            assert_eq!(
+                sec_b_store.save_ecc(&mut flash, &p1),
+                Err(ParamStoreError::Flash(SimFlashErr::DeviceBusFault))
+            );
+        }
+        flash.device_bus_fault_offset = None;
+
+        // Mutating `Sector A` slot `0` (`offset 0..64`) after `rescan_mounted` on `Sector B` MUST trip
+        // `StaleWriter` on `sec_b_store`, and `load_or_init_ecc` + `Sector A` slot `0` ECC fault MUST also trip:
+        let saved_sec_a_slot0 = flash.bytes[0..64].to_vec();
+        flash.bytes[0..64].fill(0xFF);
+        assert_eq!(
+            sec_b_store.save_ecc(&mut flash, &p1),
+            Err(ParamStoreError::StaleWriter)
+        );
+        flash.bytes[0..64].copy_from_slice(&saved_sec_a_slot0);
+
+        let mut sec_b_ecc_alt = ParamStore::new(0, 256, 256).unwrap();
+        sec_b_ecc_alt.load_or_init_ecc(&mut flash, &p1).unwrap();
+        flash.uncorrectable_ecc_flashwords.push(0); // ECC fault on Sector A slot 0 (`alt_slot0`)
+        assert_eq!(
+            sec_b_ecc_alt.save_ecc(&mut flash, &p1),
+            Err(ParamStoreError::StaleWriter)
+        );
+        flash.uncorrectable_ecc_flashwords.clear();
+
+        // Active-slot ECC (`fw = 10` = offset `320`) and next-slot ECC (`fw = 12` = offset `384`)
+        // MUST return `StaleWriter`:
+        for ecc_fw in [10_usize, 12_usize] {
+            let mut s = ParamStore::new(0, 256, 256).unwrap();
+            s.load_or_init_ecc(&mut flash, &p1).unwrap();
+            flash.uncorrectable_ecc_flashwords.push(ecc_fw);
+            assert_eq!(
+                s.save_ecc(&mut flash, &p1),
+                Err(ParamStoreError::StaleWriter)
+            );
+            flash.uncorrectable_ecc_flashwords.clear();
+        }
+
+        // Active-slot overwritten with valid CRC record having (a) SAME generation (`6`) + DIFFERENT
+        // params (`p3`), or (b) DIFFERENT generation (`7`) + SAME params (`p2`) MUST return `StaleWriter`:
+        for replacement_rec in [encode_record(6, &p3), encode_record(7, &p2)] {
+            let mut s = ParamStore::new(0, 256, 256).unwrap();
+            s.load_or_init_ecc(&mut flash, &p1).unwrap();
+            flash.bytes[320..384].copy_from_slice(&replacement_rec);
+            assert_eq!(
+                s.save_ecc(&mut flash, &p1),
+                Err(ParamStoreError::StaleWriter)
+            );
+        }
+
+        // Equal-generation deterministic tie-breaking (`>` not `>=`):
+        // - Within a sector, slot `0` (`p1`, gen `1`) beats duplicate gen `1` (`p2`) in slot `1`.
+        // - Across sectors, `Sector A` (`p1`, gen `1`) beats duplicate gen `1` (`p3`) in `Sector B`.
+        let mut tie_flash = StrictH7SimFlash::new(512);
+        tie_flash.bytes[0..64].copy_from_slice(&encode_record(1, &p1));
+        tie_flash.bytes[64..128].copy_from_slice(&encode_record(1, &p2));
+        tie_flash.bytes[256..320].copy_from_slice(&encode_record(1, &p3));
+        let mut tie_store = ParamStore::new(0, 256, 256).unwrap();
+        let tie_out = tie_store.load_or_init_ecc(&mut tie_flash, &p1).unwrap();
+        assert_eq!(tie_out.generation, 1);
+        assert_eq!(tie_out.params, p1);
+
+        // 2. Finding 5: Third-party driver implementing ONLY `ErrorType + ReadNorFlash + NorFlash`
+        // (NO `SlotReadFlash` implementation!) works directly with `ParamStore` primary methods:
+        struct ExternalNorFlashOnly(StrictH7SimFlash);
+        impl ErrorType for ExternalNorFlashOnly {
+            type Error = SimFlashErr;
+        }
+        impl ReadNorFlash for ExternalNorFlashOnly {
+            const READ_SIZE: usize = 1;
+            fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+                self.0.read(offset, bytes)
+            }
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+        }
+        impl NorFlash for ExternalNorFlashOnly {
+            const WRITE_SIZE: usize = 32;
+            const ERASE_SIZE: usize = 256;
+            fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+                self.0.erase(from, to)
+            }
+            fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+                self.0.write(offset, bytes)
+            }
+        }
+
+        let mut ext_flash = ExternalNorFlashOnly(StrictH7SimFlash::new(512));
+        let mut ext_store = ParamStore::new(0, 256, 256).unwrap();
+        let init_out = ext_store.load_or_init(&mut ext_flash, &p1).unwrap();
+        assert_eq!(init_out.generation, 1);
+        assert!(ext_store.save_if_changed(&mut ext_flash, &p2).unwrap());
+        assert!(!ext_store.save_if_changed(&mut ext_flash, &p2).unwrap());
+        assert_eq!(ext_store.save(&mut ext_flash, &p3).unwrap(), 3);
+        let fmt_out = ext_store.format_with_defaults(&mut ext_flash, &p1).unwrap();
+        assert_eq!(fmt_out.generation, 1);
     }
 }
