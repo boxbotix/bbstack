@@ -11,12 +11,12 @@ compile_error!("Enable one board feature: `bsp-ark-h7` (default) or `bsp-lucid-h
 #[cfg(feature = "bsp-ark-h7")]
 pub mod ark_h7;
 #[cfg(feature = "bsp-ark-h7")]
-pub use ark_h7::{BOARD_NAME, Board, ImuHealth, init};
+pub use ark_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, init};
 
 #[cfg(feature = "bsp-lucid-h7")]
 pub mod lucid_h7;
 #[cfg(feature = "bsp-lucid-h7")]
-pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, init};
+pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, init};
 
 /// Shared `STM32H743` `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`VOS0`)
 /// clock configuration driven by an external `HSE` crystal oscillator.

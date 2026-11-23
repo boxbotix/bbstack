@@ -9,6 +9,13 @@ use embassy_executor::Spawner;
 use embassy_time::Timer;
 use {bbcrsf as _, bbwire as _, defmt_rtt as _, panic_probe as _};
 
+// Compile-time verification probe (`RUSTFLAGS="--cfg bbpilot_link_overflow_probe"`) proving that a
+// firmware image exceeding the 1792 KB `0x0800_0000..0x081C_0000` ceiling fails to link rather than
+// spilling into Bank 2 Sectors 6 & 7 (`0x081C_0000..0x0820_0000`).
+#[cfg(bbpilot_link_overflow_probe)]
+#[used]
+static FLASH_OVERFLOW_PROBE: [u8; 1792 * 1024] = [0xA5; 1792 * 1024];
+
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let mut board = bsp::init();

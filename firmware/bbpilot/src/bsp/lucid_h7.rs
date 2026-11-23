@@ -8,11 +8,14 @@
 use bbcore::actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
 };
+pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{ImuSample, ImuVariant};
 use bbcore::param::{ParamBlock, ParamStoreError};
 use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
 use embassy_time::Timer;
+
+pub type ParamFlashError = FlashError;
 
 pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
 
@@ -20,15 +23,6 @@ pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
 pub const HSE_FREQ_HZ: u32 = 8_000_000;
 
 const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ImuHealth {
-    pub variant: Option<ImuVariant>,
-    pub valid_samples: u32,
-    pub invalid_samples: u32,
-    pub spi_errors: u32,
-    pub drdy_timeouts: u32,
-}
 
 // shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
 pub struct Board {
@@ -78,7 +72,7 @@ impl Board {
     pub fn save_params_if_changed(
         &mut self,
         params: &ParamBlock,
-    ) -> Result<bool, ParamStoreError<FlashError>> {
+    ) -> Result<bool, ParamStoreError<ParamFlashError>> {
         if !params.is_valid() {
             return Err(ParamStoreError::InvalidParamBlock);
         }
