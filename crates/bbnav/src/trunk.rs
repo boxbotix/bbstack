@@ -368,8 +368,9 @@ impl CompanionTrunkCore {
     }
 
     /// Encodes a COBS-framed `CompanionCommand` stamped in the MCU monotonic clock domain,
-    /// returning `Ok(None)` if the session is closed/stale, `ClockSync` has not locked, or `mode`
-    /// contains non-finite (`NaN` / `Inf`) setpoints.
+    /// returning `Ok(None)` if the session is closed/stale, `ClockSync` has not locked,
+    /// `source_companion_us > now_companion_us`, or `mode` contains non-finite (`NaN` / `Inf`)
+    /// setpoints.
     ///
     /// For [`CompanionMode::TeleopVelocity`], `source_companion_us` (when the teleop setpoint was
     /// last supplied) is preserved across periodic sends so [`bbcore::CommandMux`] enforces its
@@ -383,7 +384,7 @@ impl CompanionTrunkCore {
         out: &'a mut [u8],
     ) -> Result<Option<&'a [u8]>, EncodeError> {
         self.expire_if_stale(now_companion_us);
-        if self.stream_closed || !mode_is_finite(&mode) {
+        if self.stream_closed || !mode_is_finite(&mode) || source_companion_us > now_companion_us {
             return Ok(None);
         }
         let Some(now_mcu_us) = self.clock_sync.companion_to_mcu_us(now_companion_us) else {
@@ -392,7 +393,7 @@ impl CompanionTrunkCore {
 
         let (cmd_timestamp_us, effective_mode) = match mode {
             CompanionMode::TeleopVelocity { .. } => {
-                let age_us = now_companion_us.saturating_sub(source_companion_us);
+                let age_us = now_companion_us - source_companion_us;
                 if let Some(src_mcu_us) = now_mcu_us.checked_sub(age_us) {
                     (src_mcu_us, mode)
                 } else if age_us <= TELEOP_DEADMAN_US || now_mcu_us > TELEOP_DEADMAN_US {
@@ -627,32 +628,69 @@ pub fn open_serial_trunk(cfg: &TrunkConfig) -> Result<SerialStream, TrunkError> 
     Ok(stream)
 }
 
+/// Drop guard signaling reader and writer tasks to exit whenever [`CompanionTrunkHandle`] is
+/// dropped (e.g. when an owning CLI driver or caller cancels without awaiting
+/// [`CompanionTrunkHandle::shutdown`]).
+struct ShutdownOnDrop(watch::Sender<bool>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// Handle to the running companion trunk reader and writer tasks.
+///
+/// Dropping this handle automatically signals both background tasks to stop and release the
+/// underlying serial stream; call [`Self::shutdown`] to also await task completion and inspect the
+/// final [`TrunkHealthSnapshot`].
 pub struct CompanionTrunkHandle {
     boot: Instant,
     mode_tx: watch::Sender<Option<StagedCommand>>,
     telemetry_rx: watch::Receiver<Option<McuTelemetry>>,
     health_rx: watch::Receiver<TrunkHealthSnapshot>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_guard: ShutdownOnDrop,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
 }
 
 impl CompanionTrunkHandle {
+    /// Returns the current timestamp in this trunk's companion monotonic microsecond domain (the
+    /// time origin expected by [`Self::set_command_mode_at`]).
+    #[must_use]
+    pub fn now_companion_us(&self) -> u64 {
+        elapsed_us(self.boot)
+    }
+
+    /// Converts a Tokio [`Instant`] captured at or after trunk creation into this trunk's
+    /// companion monotonic microsecond domain, returning `None` if `instant` precedes trunk
+    /// creation.
+    #[must_use]
+    pub fn companion_us_at(&self, instant: Instant) -> Option<u64> {
+        instant
+            .checked_duration_since(self.boot)
+            .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    }
+
     /// Updates the `50 Hz` [`CompanionMode`] setpoint streamed once `ClockSync::is_locked()`,
-    /// stamping `source_companion_us` at the current companion monotonic time so
+    /// stamping `source_companion_us` at [`Self::now_companion_us`] so
     /// [`CompanionMode::TeleopVelocity`] preserves its input age across periodic retransmissions.
     ///
     /// Rejects non-finite (`NaN` / `Inf`) velocity setpoints at the companion boundary and returns
     /// `false` without overwriting the previous valid setpoint.
     pub fn set_command_mode(&self, mode: CompanionMode) -> bool {
-        self.set_command_mode_at(elapsed_us(self.boot), mode)
+        self.set_command_mode_at(self.now_companion_us(), mode)
     }
 
-    /// Updates the `50 Hz` [`CompanionMode`] setpoint with an explicit companion-domain source
-    /// timestamp `source_companion_us` (e.g. when relaying an earlier mesh teleop packet).
+    /// Updates the `50 Hz` [`CompanionMode`] setpoint with an explicit trunk-domain source
+    /// timestamp `source_companion_us` (obtained from [`Self::now_companion_us`] or
+    /// [`Self::companion_us_at`] when a relay received the operator packet).
+    ///
+    /// Rejects non-finite (`NaN` / `Inf`) setpoints and future timestamps
+    /// (`source_companion_us > self.now_companion_us()`), returning `false` without overwriting
+    /// the previous valid setpoint.
     pub fn set_command_mode_at(&self, source_companion_us: u64, mode: CompanionMode) -> bool {
-        if !mode_is_finite(&mode) {
+        if !mode_is_finite(&mode) || source_companion_us > self.now_companion_us() {
             return false;
         }
         let _ = self.mode_tx.send(Some(StagedCommand {
@@ -694,11 +732,19 @@ impl CompanionTrunkHandle {
     /// Signals both reader and writer tasks to stop, awaits their completion, and returns the
     /// final [`TrunkHealthSnapshot`].
     pub async fn shutdown(self) -> TrunkHealthSnapshot {
-        let _ = self.shutdown_tx.send(true);
-        drop(self.shutdown_tx);
-        let _ = self.reader_task.await;
-        let _ = self.writer_task.await;
-        *self.health_rx.borrow()
+        let Self {
+            boot: _,
+            mode_tx: _,
+            telemetry_rx: _,
+            health_rx,
+            shutdown_guard,
+            reader_task,
+            writer_task,
+        } = self;
+        drop(shutdown_guard);
+        let _ = reader_task.await;
+        let _ = writer_task.await;
+        *health_rx.borrow()
     }
 }
 
@@ -762,30 +808,32 @@ where
                     match read_res {
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                         Ok(0) | Err(_) => {
-                            let snap = {
+                            {
                                 let mut guard = reader_core
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.note_stream_closed();
-                                guard.snapshot(now_us)
-                            };
-                            let _ = reader_health_tx.send(snap);
+                                let _ = reader_health_tx.send(guard.snapshot(now_us));
+                            }
                             let _ = reader_stop_tx.send(true);
                             break;
                         }
                         Ok(n) => {
-                            let (maybe_telem, snap) = {
+                            let maybe_telem = {
                                 let mut guard = reader_core
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let telem = guard.ingest_rx_bytes(now_us, &rx_buf[..n]);
-                                let snap = guard.snapshot(now_us);
-                                (telem, snap)
+                                guard.ingest_rx_bytes(now_us, &rx_buf[..n])
                             };
                             if let Some(telem) = maybe_telem {
                                 let _ = telemetry_tx.send(Some(telem));
                             }
-                            let _ = reader_health_tx.send(snap);
+                            {
+                                let guard = reader_core
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let _ = reader_health_tx.send(guard.snapshot(elapsed_us(boot)));
+                            }
                         }
                     }
                 }
@@ -868,15 +916,14 @@ where
                         }
                         WriteOutcome::FatalIo => {
                             let now_err_us = elapsed_us(boot);
-                            let snap = {
+                            {
                                 let mut guard = writer_core
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.abort_last_ping();
                                 guard.note_stream_closed();
-                                guard.snapshot(now_err_us)
-                            };
-                            let _ = health_tx.send(snap);
+                                let _ = health_tx.send(guard.snapshot(now_err_us));
+                            }
                             let _ = writer_stop_tx.send(true);
                             break;
                         }
@@ -934,14 +981,13 @@ where
                             }
                             WriteOutcome::FatalIo => {
                                 let now_err_us = elapsed_us(boot);
-                                let snap = {
+                                {
                                     let mut guard = writer_core
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     guard.note_stream_closed();
-                                    guard.snapshot(now_err_us)
-                                };
-                                let _ = health_tx.send(snap);
+                                    let _ = health_tx.send(guard.snapshot(now_err_us));
+                                }
                                 let _ = writer_stop_tx.send(true);
                                 break;
                             }
@@ -952,14 +998,13 @@ where
             }
 
             let now_us = elapsed_us(boot);
-            let snap = {
+            {
                 let mut guard = writer_core
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.expire_if_stale(now_us);
-                guard.snapshot(now_us)
-            };
-            let _ = health_tx.send(snap);
+                let _ = health_tx.send(guard.snapshot(now_us));
+            }
         }
     });
 
@@ -968,7 +1013,7 @@ where
         mode_tx,
         telemetry_rx,
         health_rx,
-        shutdown_tx,
+        shutdown_guard: ShutdownOnDrop(shutdown_tx),
         reader_task,
         writer_task,
     })
@@ -1775,7 +1820,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(25)).await;
         tokio::task::yield_now().await;
 
-        let final_snap = handle.shutdown().await;
+        let final_snap = tokio::time::timeout(Duration::from_millis(20), handle.shutdown())
+            .await
+            .expect("shutdown must terminate PendingReader and writer promptly");
         assert_eq!(final_snap.tx_write_timeouts, 1);
         assert_eq!(final_snap.tx_pings_sent, 1);
 
@@ -2380,7 +2427,12 @@ mod tests {
             let (comp_rx, comp_tx) = tokio::io::split(comp_side);
             let handle =
                 spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
-            let outcome = drive_trunk_until_exit(handle, Some(60)).await;
+            let outcome = tokio::time::timeout(
+                Duration::from_millis(100),
+                drive_trunk_until_exit(handle, Some(60)),
+            )
+            .await
+            .expect("bounded duration CLI run must exit promptly");
             assert!(!outcome.healthy);
             assert!(!outcome.snapshot.transport_closed);
             assert_eq!(outcome.snapshot.state, LinkHealthState::Connecting);
@@ -2432,7 +2484,12 @@ mod tests {
                 }
             });
 
-            let outcome = drive_trunk_until_exit(handle, Some(450)).await;
+            let outcome = tokio::time::timeout(
+                Duration::from_millis(520),
+                drive_trunk_until_exit(handle, Some(450)),
+            )
+            .await
+            .expect("transient-silence recovery run must finish on duration_ms");
             let _ = mcu_stop_tx.send(true);
             peer.await.unwrap();
             assert!(outcome.healthy);
@@ -2440,5 +2497,396 @@ mod tests {
             assert!(!outcome.snapshot.transport_closed);
             assert!(outcome.snapshot.clock_locked);
         }
+    }
+
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(start_paused = true)]
+    async fn future_source_timestamp_cannot_defeat_300ms_teleop_deadman_and_relay_origin_ages_setpoints()
+     {
+        // 1. Unit boundary checks on `CompanionTrunkCore::encode_command_with_source`:
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut rx_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            let _ = core.encode_ping(10_000, &mut out).unwrap();
+            let pong = encode_frame(
+                &WireEnvelope::new(
+                    1,
+                    110_050,
+                    WireFrame::Pong(PongFrame {
+                        ping_seq: 1,
+                        t1_companion_tx_us: 10_000,
+                        t2_mcu_rx_us: 110_040,
+                        t3_mcu_tx_us: 110_060,
+                    }),
+                ),
+                &mut rx_buf,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(10_100, pong);
+
+            let teleop = CompanionMode::TeleopVelocity {
+                vx_m_s: 1.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            };
+            // Exact `source == now` and past `source < now` are accepted; future `source > now` is rejected!
+            assert!(
+                core.encode_command_with_source(100_000, 100_000, teleop, &mut out)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                core.encode_command_with_source(100_000, 99_998, teleop, &mut out)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                core.encode_command_with_source(100_000, 100_002, teleop, &mut out)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 2. Public relay time-origin helpers & startup future-dated teleop probe (`60 s` ahead):
+        let t_before_trunk = Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let boot = Instant::now();
+        let true_mcu_offset_us: i64 = 250_000;
+        let (comp_side, mcu_side) = tokio::io::duplex(4096);
+        let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+        let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+        assert_eq!(handle.companion_us_at(t_before_trunk), None);
+        assert_eq!(handle.companion_us_at(boot), Some(0));
+        assert_eq!(handle.now_companion_us(), 0);
+
+        let future_teleop = CompanionMode::TeleopVelocity {
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+        // Staging a future-dated setpoint at startup (`60 s` or `+2 us`) MUST be rejected!
+        assert!(!handle.set_command_mode_at(60_000_000, future_teleop));
+        assert!(!handle.set_command_mode_at(2, future_teleop));
+
+        let mux_shared = Arc::new(Mutex::new(CommandMux::new()));
+        let mux_for_peer = Arc::clone(&mux_shared);
+        let (mcu_stop_tx, mut mcu_stop_rx) = watch::channel(false);
+
+        let mcu_peer = tokio::spawn(async move {
+            let mut ep = McuTrunkEndpoint::<8>::new();
+            let mut telem_ticker = tokio::time::interval(Duration::from_millis(4));
+            telem_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut rx_buf = [0u8; 128];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = mcu_stop_rx.changed() => break,
+                    read_res = mcu_rx.read(&mut rx_buf) => {
+                        let Ok(n) = read_res else { break; };
+                        if n == 0 { break; }
+                        let rx_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+                        let step = ep.ingest_rx_bytes(rx_mcu_us, &rx_buf[..n]);
+                        {
+                            let mut mux = mux_for_peer.lock().unwrap();
+                            if let Some((cmd_rx_us, cmd)) = step.latest_command {
+                                mux.update_companion_command(cmd_rx_us, cmd);
+                            } else if let Some(hb_us) = step.latest_heartbeat_mcu_us {
+                                mux.note_companion_heartbeat(hb_us);
+                            }
+                        }
+                        while ep.has_pending_pong() {
+                            let tx_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+                            let wire_len = ep.encode_next_pong(tx_mcu_us, &mut wire_buf).unwrap().unwrap().len();
+                            let _ = mcu_tx.write_all(&wire_buf[..wire_len]).await;
+                        }
+                    }
+                    _ = telem_ticker.tick() => {
+                        let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+                        let mux_out = mux_for_peer.lock().unwrap().step(now_mcu_us);
+                        let telem = sample_mcu_telemetry(now_mcu_us, mux_out.authority, 0, 0);
+                        let wire_len = ep.encode_telemetry(telem, &mut wire_buf).unwrap().len();
+                        let _ = mcu_tx.write_all(&wire_buf[..wire_len]).await;
+                    }
+                }
+            }
+        });
+
+        // Advance 15 ms: verify relay clock helpers and that rejected startup future teleop never activated.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(handle.now_companion_us(), 15_000);
+        assert_eq!(handle.companion_us_at(Instant::now()), Some(15_000));
+
+        // Relay receives packet at `t_packet = Instant::now()` (`15_000 us`), processes for 5 ms (`now = 20_000`),
+        // then stages using `companion_us_at(t_packet)` (`15_000 < 20_000`) and also verifies exact `now` (`20_000`):
+        let t_packet = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let relay_src_us = handle.companion_us_at(t_packet).unwrap();
+        assert_eq!(relay_src_us, 15_000);
+        let relay_teleop = CompanionMode::TeleopVelocity {
+            vx_m_s: 1.4,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+        assert!(handle.set_command_mode_at(handle.now_companion_us(), relay_teleop));
+        assert!(handle.set_command_mode_at(relay_src_us, relay_teleop));
+
+        // Attempting to stage a future-dated setpoint (`60 s` or `now + 2`) later MUST return `false`
+        // and MUST NOT extend the `300 ms` deadline of `relay_src_us = 15_000`!
+        let bogus_future = CompanionMode::TeleopVelocity {
+            vx_m_s: 9.9,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+        assert!(!handle.set_command_mode_at(handle.now_companion_us() + 2, bogus_future));
+        assert!(!handle.set_command_mode_at(60_000_000, bogus_future));
+        assert!(!handle.set_command_mode_at(
+            0,
+            CompanionMode::TeleopVelocity {
+                vx_m_s: f32::NAN,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }
+        ));
+
+        // At `t = 295 ms` (`age = 280 ms <= 300 ms` from `relay_src_us = 15_000`): still active (`vx = 1.4`).
+        tokio::time::sleep(Duration::from_millis(275)).await;
+        tokio::task::yield_now().await;
+        {
+            let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+            let out_280 = mux_shared.lock().unwrap().step(now_mcu_us);
+            assert!(!out_280.teleop_deadman_active);
+            assert_eq!(out_280.mode, relay_teleop);
+        }
+
+        // At `t = 355 ms` (`age = 340 ms > 300 ms` from `relay_src_us = 15_000`): deadman MUST fire!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        {
+            let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+            let out_340 = mux_shared.lock().unwrap().step(now_mcu_us);
+            assert!(out_340.teleop_deadman_active);
+            assert_eq!(
+                out_340.mode,
+                CompanionMode::TeleopVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                }
+            );
+        }
+
+        let _ = mcu_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(50), handle.shutdown())
+            .await
+            .unwrap();
+        mcu_peer.await.unwrap();
+    }
+
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(start_paused = true)]
+    async fn dropping_handle_or_cancelling_driver_stops_tasks_and_delivers_peer_eof() {
+        // 1. Dropping `CompanionTrunkHandle` directly on a live link stops both tasks and closes the
+        //    stream so the peer observes EOF within a bounded wait instead of receiving ongoing commands.
+        {
+            let boot = Instant::now();
+            let (comp_side, mcu_side) = tokio::io::duplex(4096);
+            let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+            let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+
+            let handle =
+                spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+            assert!(handle.set_command_mode(CompanionMode::AutonomousVelocity {
+                vx_m_s: 1.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }));
+
+            // Exchange one Ping/Pong so 50 Hz commands are actively transmitting before drop.
+            let mut rx_buf = [0u8; 256];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut ep = McuTrunkEndpoint::<8>::new();
+            let n = tokio::time::timeout(Duration::from_millis(10), mcu_rx.read(&mut rx_buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let now_us = elapsed_us(boot);
+            let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+            while ep.has_pending_pong() {
+                let len = ep
+                    .encode_next_pong(now_us, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                    .len();
+                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::task::yield_now().await;
+            assert!(handle.latest_health().tx_commands_sent >= 1);
+
+            // Drop the handle WITHOUT calling `.shutdown().await`, while keeping `mcu_tx` open!
+            drop(handle);
+
+            // Drain any bytes buffered prior to drop; peer MUST observe `Ok(0)` EOF within 15 ms!
+            tokio::time::timeout(Duration::from_millis(15), async {
+                loop {
+                    let read_n = mcu_rx.read(&mut rx_buf).await.unwrap();
+                    if read_n == 0 {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("dropping CompanionTrunkHandle must stop writer/reader tasks and deliver EOF");
+            drop(mcu_tx);
+        }
+
+        // 2. Cancelling `drive_trunk_until_exit(handle, None)` against an open peer also drops the
+        //    handle, stops both tasks, and delivers EOF within bounded time.
+        {
+            let (comp_side, mut mcu_side) = tokio::io::duplex(4096);
+            let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+            let handle =
+                spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+
+            let cancelled = tokio::time::timeout(
+                Duration::from_millis(35),
+                drive_trunk_until_exit(handle, None),
+            )
+            .await;
+            assert!(cancelled.is_err());
+
+            let mut rx_buf = [0u8; 256];
+            tokio::time::timeout(Duration::from_millis(15), async {
+                loop {
+                    let read_n = mcu_side.read(&mut rx_buf).await.unwrap();
+                    if read_n == 0 {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("cancelling drive_trunk_until_exit must release the transport and deliver EOF");
+        }
+    }
+
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_telemetry_borrow_and_fatal_write_preserve_terminal_closure_and_failure() {
+        let boot = Instant::now();
+        let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+        let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+
+        let cfg = TrunkConfig {
+            ping_interval_us: 2_000,
+            command_interval_us: 2_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, cfg).unwrap();
+
+        // 1. Bring link to `Healthy` (`clock_locked == true`, 1 telemetry frame received).
+        let mut ep = McuTrunkEndpoint::<8>::new();
+        let mut rx_buf = [0u8; 256];
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let n = tokio::time::timeout(Duration::from_millis(200), mcu_rx.read(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let now_us = elapsed_us(boot);
+        let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+        while ep.has_pending_pong() {
+            let len = ep
+                .encode_next_pong(now_us, &mut wire_buf)
+                .unwrap()
+                .unwrap()
+                .len();
+            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+        }
+        let telem1 = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
+        let len1 = ep.encode_telemetry(telem1, &mut wire_buf).unwrap().len();
+        mcu_tx.write_all(&wire_buf[..len1]).await.unwrap();
+
+        let mut health_rx = handle.health_receiver();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while health_rx.borrow_and_update().state != LinkHealthState::Healthy {
+                health_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("link must reach Healthy before interleaving probe");
+
+        // 2. Hold a `telemetry_rx.borrow()` read guard on a dedicated OS thread so `reader_task`
+        //    blocks inside `telemetry_tx.send(Some(telem))` right after ingesting telemetry #2.
+        let telem_rx_holder = handle.telemetry_receiver();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder_thread = std::thread::spawn(move || {
+            let _held_telem_ref = telem_rx_holder.borrow();
+            acquired_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        acquired_rx.recv().unwrap();
+
+        // 3. Emit telemetry #2 on the healthy link and wait until `writer_task`'s periodic health
+        //    update confirms `rx_telemetry_frames >= 2` (proving `reader_task` finished `ingest_rx_bytes`
+        //    and is parked in `telemetry_tx.send` ahead of its own health publication!).
+        let now2_us = elapsed_us(boot);
+        let telem2 = sample_mcu_telemetry(now2_us, ControlAuthority::McuFailsafe, 0, 0);
+        let len2 = ep.encode_telemetry(telem2, &mut wire_buf).unwrap().len();
+        mcu_tx.write_all(&wire_buf[..len2]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while health_rx.borrow_and_update().rx_telemetry_frames < 2 {
+                health_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("writer health tick must confirm reader ingested telemetry #2");
+
+        // 4. Start `drive_trunk_until_exit`, then drop `mcu_rx` so `writer_task` hits `BrokenPipe`
+        //    (`FatalIo`) and publishes `Stale` + `transport_closed = true` while reader is still parked.
+        let driver = tokio::spawn(drive_trunk_until_exit(handle, None));
+        drop(mcu_rx);
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while !health_rx.borrow_and_update().transport_closed {
+                health_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("writer FatalIo must publish transport_closed = true");
+        assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
+
+        // 5. Release `telemetry_rx.borrow()` so `reader_task` finishes `telemetry_tx.send` and runs
+        //    its post-telemetry health publication: it MUST NOT overwrite terminal closure!
+        release_tx.send(()).unwrap();
+        holder_thread.join().unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_millis(200), driver)
+            .await
+            .expect("drive_trunk_until_exit must finish promptly once reader unblocks")
+            .unwrap();
+        drop(mcu_tx);
+
+        assert!(!outcome.healthy);
+        assert!(outcome.snapshot.transport_closed);
+        assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
+        assert!(!outcome.snapshot.clock_locked);
+        assert!(health_rx.borrow().transport_closed);
+        assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
     }
 }
