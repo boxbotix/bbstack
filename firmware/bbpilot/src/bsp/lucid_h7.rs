@@ -10,7 +10,7 @@ use bbcore::actuator::{
 };
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{ImuSample, ImuVariant};
-use bbcore::param::{ParamBlock, ParamStoreError};
+use bbcore::param::{ParamBlock, ParamStoreError, RcReceiverMode};
 use embassy_executor::Spawner;
 use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
@@ -83,6 +83,10 @@ impl Board {
     }
 
     pub fn spawn_companion_trunk(&mut self, _spawner: Spawner, _baud_bps: u32) -> bool {
+        false
+    }
+
+    pub fn spawn_rc_receiver(&mut self, _spawner: Spawner, _mode: RcReceiverMode) -> bool {
         false
     }
 

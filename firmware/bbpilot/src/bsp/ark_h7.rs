@@ -15,11 +15,12 @@ use bbcore::imu::{
     ImuSession, ImuVariant, STM32H7_SPI1_KERNEL_HZ, encode_reg_read, encode_reg_write,
 };
 use bbcore::param::{
-    FLASHWORD_BYTES, ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError,
+    FLASHWORD_BYTES, ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError, RcReceiverMode,
     STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
     Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, evaluate_stm32h7_flashword_probe,
     stm32h7_can_start_flashword_probe,
 };
+use bbcrsf::{CRSF_BAUDRATE, RcPhysicalBus};
 use bbwire::{DEFAULT_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, is_valid_trunk_baud};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_executor::Spawner;
@@ -36,7 +37,9 @@ use embassy_stm32::timer::simple_pwm::PwmPin;
 use embassy_stm32::timer::{
     Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel, GeneralInstance32bit4Channel,
 };
-use embassy_stm32::usart::{self, RingBufferedUartRx, Uart, UartTx};
+use embassy_stm32::usart::{
+    self, HalfDuplexReadback, OutputConfig, RingBufferedUartRx, Uart, UartTx,
+};
 use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, peripherals};
 use embassy_time::{Duration, Instant, Timer as AsyncTimer};
 use embedded_storage::nor_flash::{
@@ -48,7 +51,10 @@ bind_interrupts!(struct ArkIrqs {
     DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
     DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
     DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
+    DMA1_STREAM4 => dma::InterruptHandler<peripherals::DMA1_CH4>;
+    DMA1_STREAM5 => dma::InterruptHandler<peripherals::DMA1_CH5>;
     UART7 => usart::InterruptHandler<peripherals::UART7>;
+    USART6 => usart::InterruptHandler<peripherals::USART6>;
     EXTI2 => exti::InterruptHandler<interrupt::typelevel::EXTI2>;
 });
 
@@ -1205,9 +1211,194 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
     }
 }
 
+/// `ARK FPV` `RC` (`USART6`) ring-buffered DMA RX capacity (`256` bytes = `4x CRSF_MAX_PACKET_LEN`)
+/// placed in DMA-reachable `D1 AXISRAM` (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`).
+pub const USART6_DMA_RX_RING_BYTES: usize = 256;
+
+/// Bounded idle poll interval (`50 ms`) inside `usart6_rc_rx_task` so passive `Auto` bus scanning
+/// (`250 ms` dwell) and lock-loss re-scan (`> 1_000 ms` silence) advance deterministically even
+/// when the currently selected pin carries zero UART edges.
+const USART6_IDLE_POLL_US: u64 = 50_000;
+
+struct AlignedUsart6DmaRxRing([u8; USART6_DMA_RX_RING_BYTES]);
+
+static mut USART6_RX_DMA_RING: AlignedUsart6DmaRxRing =
+    AlignedUsart6DmaRxRing([0u8; USART6_DMA_RX_RING_BYTES]);
+static USART6_RING_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+struct ArkUsart6Pins {
+    usart6: Peri<'static, peripherals::USART6>,
+    tx_pc6: Peri<'static, peripherals::PC6>,
+    rx_pc7: Peri<'static, peripherals::PC7>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH4>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH5>,
+}
+
+struct ActiveUsart6Driver {
+    // Keep `UartTx` alive alongside `RingBufferedUartRx` so `Uart` peripheral clocks and GPIO AF
+    // configurations stay owned for the exact lifetime of the active bus window, while passive RX
+    // never drives TX frames onto the wire until M2.2 telemetry sources exist.
+    _tx: UartTx<'static, Async>,
+    rx: RingBufferedUartRx<'static>,
+    // Holds the unused pin (`PC7` in `PC6` half-duplex, or `PC6` in `PC7` half-duplex) in clean
+    // `Input` + `Pull::Up` idle-mark state so floating traces cannot pick up RF/switching noise.
+    _unused_pin: Option<Flex<'static>>,
+}
+
+struct ArkUsart6RcBus {
+    pins: ArkUsart6Pins,
+    driver: Option<ActiveUsart6Driver>,
+}
+
+impl ArkUsart6RcBus {
+    fn new(pins: ArkUsart6Pins, initial_bus: RcPhysicalBus) -> Self {
+        let claimed = USART6_RING_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        assert!(claimed, "ARK FPV USART6 DMA RX ring buffer claimed twice");
+
+        let mut this = Self { pins, driver: None };
+        this.reconfigure(initial_bus);
+        this
+    }
+
+    fn reconfigure(&mut self, bus: RcPhysicalBus) {
+        // 1. Drop any active `RingBufferedUartRx`, `UartTx`, and `Flex` guard FIRST so `DMA1_CH5`
+        //    is stopped, `USART6` is disabled in `RCC`, and `PC6`/`PC7` are cleanly released before
+        //    re-binding `USART6_RX_DMA_RING` or reconfiguring GPIO alternate functions.
+        drop(self.driver.take());
+        cortex_m::asm::dsb();
+
+        let mut cfg = usart::Config::default();
+        cfg.baudrate = CRSF_BAUDRATE;
+        cfg.rx_pull = Pull::Up;
+        cfg.detect_previous_overrun = true;
+
+        // SAFETY: `ArkUsart6RcBus` is instantiated at most once (enforced by `USART6_RING_CLAIMED`
+        // and `self.usart6.take()`), and `self.driver` was dropped to `None` above, guaranteeing
+        // zero live borrows of `USART6`, `PC6`, `PC7`, `DMA1_CH4`, `DMA1_CH5`, or `USART6_RX_DMA_RING`.
+        let (uart, unused_pin) = unsafe {
+            match bus {
+                RcPhysicalBus::GhstHalfDuplexPc6 => {
+                    cfg.tx_config = OutputConfig::OpenDrainPullUp;
+                    let mut pc7_idle = Flex::new(self.pins.rx_pc7.clone_unchecked());
+                    pc7_idle.set_as_input(Pull::Up);
+                    let u = Uart::new_half_duplex(
+                        self.pins.usart6.clone_unchecked(),
+                        self.pins.tx_pc6.clone_unchecked(),
+                        self.pins.tx_dma.clone_unchecked(),
+                        self.pins.rx_dma.clone_unchecked(),
+                        ArkIrqs,
+                        cfg,
+                        HalfDuplexReadback::Readback,
+                    )
+                    .expect("valid ARK FPV USART6 PC6 1-wire GHST configuration");
+                    (u, Some(pc7_idle))
+                }
+                RcPhysicalBus::CrsfFullDuplexPc6Pc7 => {
+                    cfg.tx_config = OutputConfig::OpenDrainPullUp;
+                    let u = Uart::new(
+                        self.pins.usart6.clone_unchecked(),
+                        self.pins.rx_pc7.clone_unchecked(),
+                        self.pins.tx_pc6.clone_unchecked(),
+                        self.pins.tx_dma.clone_unchecked(),
+                        self.pins.rx_dma.clone_unchecked(),
+                        ArkIrqs,
+                        cfg,
+                    )
+                    .expect("valid ARK FPV USART6 PC6/PC7 2-wire CRSF configuration");
+                    (u, None)
+                }
+                RcPhysicalBus::GhstHalfDuplexPc7 => {
+                    cfg.tx_config = OutputConfig::OpenDrainPullUp;
+                    let mut pc6_idle = Flex::new(self.pins.tx_pc6.clone_unchecked());
+                    pc6_idle.set_as_input(Pull::Up);
+                    let u = Uart::new_half_duplex_on_rx(
+                        self.pins.usart6.clone_unchecked(),
+                        self.pins.rx_pc7.clone_unchecked(),
+                        self.pins.tx_dma.clone_unchecked(),
+                        self.pins.rx_dma.clone_unchecked(),
+                        ArkIrqs,
+                        cfg,
+                        HalfDuplexReadback::Readback,
+                    )
+                    .expect("valid ARK FPV USART6 PC7 swapped 1-wire GHST configuration");
+                    (u, Some(pc6_idle))
+                }
+            }
+        };
+
+        let (tx, rx) = uart.split();
+        // SAFETY: `self.driver` was `None` above, so `USART6_RX_DMA_RING` has zero active borrows
+        // and resides in DMA-reachable `D1 AXISRAM` (`0x2400_0000`).
+        let dma_ring: &'static mut [u8] =
+            unsafe { &mut (*core::ptr::addr_of_mut!(USART6_RX_DMA_RING)).0 };
+        let mut ring_rx = rx.into_ring_buffered(dma_ring);
+        ring_rx.start_uart();
+
+        self.driver = Some(ActiveUsart6Driver {
+            _tx: tx,
+            rx: ring_rx,
+            _unused_pin: unused_pin,
+        });
+    }
+}
+
+fn rc_bus_label(bus: RcPhysicalBus) -> &'static str {
+    match bus {
+        RcPhysicalBus::GhstHalfDuplexPc6 => "GHST_1W_PC6",
+        RcPhysicalBus::CrsfFullDuplexPc6Pc7 => "CRSF_2W_PC6_PC7",
+        RcPhysicalBus::GhstHalfDuplexPc7 => "GHST_1W_PC7_SWAP",
+    }
+}
+
+#[embassy_executor::task]
+async fn usart6_rc_rx_task(mut rc_bus: ArkUsart6RcBus) {
+    let mut chunk = [0u8; 64];
+    loop {
+        let rx_res = {
+            let active = rc_bus
+                .driver
+                .as_mut()
+                .expect("USART6 RC driver initialized");
+            select(
+                active.rx.read(&mut chunk),
+                AsyncTimer::after(Duration::from_micros(USART6_IDLE_POLL_US)),
+            )
+            .await
+        };
+
+        match rx_res {
+            Either::First(Ok(0)) => {}
+            Either::First(Ok(n)) => {
+                let rx_mcu_us = Instant::now().as_micros();
+                let _ = crate::rc::ingest_rc_rx_chunk(rx_mcu_us, &chunk[..n]);
+            }
+            Either::First(Err(_err)) => {
+                crate::rc::record_rc_uart_error();
+                if let Some(active) = rc_bus.driver.as_mut() {
+                    active.rx.start_uart();
+                }
+            }
+            Either::Second(()) => {}
+        }
+
+        let now_mcu_us = Instant::now().as_micros();
+        if let Some(next_bus) = crate::rc::poll_rc_bus_switch(now_mcu_us) {
+            rc_bus.reconfigure(next_bus);
+            defmt::debug!(
+                "ark_h7 usart6: RC auto-scan switched to {} ({} bps)",
+                rc_bus_label(next_bus),
+                CRSF_BAUDRATE,
+            );
+        }
+    }
+}
+
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
 /// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU,
-/// `UART7` `RTS`/`CTS` companion trunk pins, and Bank 2 `CRC-32C` parameter storage.
+/// `UART7` `RTS`/`CTS` companion trunk pins, `USART6` `GHST`/`CRSF` RC pins, and Bank 2 `CRC-32C`
+/// parameter storage.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
@@ -1215,6 +1406,7 @@ pub struct Board {
     actuators: ActuatorOutputs,
     imu: ArkSpiImu,
     uart7: Option<ArkUart7Pins>,
+    usart6: Option<ArkUsart6Pins>,
     params: Bank2ParamStorage,
 }
 
@@ -1272,6 +1464,27 @@ impl Board {
         let (tx, rx) = pins.into_split_trunk(baud_bps);
         spawner.spawn(uart7_trunk_rx_task(rx).expect("UART7 RX task slot available"));
         spawner.spawn(uart7_trunk_tx_task(tx).expect("UART7 TX task slot available"));
+        true
+    }
+
+    /// Configures `ARK FPV` `RC` (`USART6` at `420,000` baud uninverted: 1-wire `GHST` on Pin 3
+    /// `PC6` `USART6_TX` via `Uart::new_half_duplex`, 2-wire `CRSF` on `PC6` `TX` / `PC7` `RX` via
+    /// `Uart::new`, or swapped `PC7` `Uart::new_half_duplex_on_rx`) and spawns the ring-buffered
+    /// `DMA1_CH5` RC task feeding `crate::rc::RC_SNAPSHOT_WATCH`.
+    pub fn spawn_rc_receiver(&mut self, spawner: Spawner, mode: RcReceiverMode) -> bool {
+        let Some(pins) = self.usart6.take() else {
+            return false;
+        };
+        let initial_bus = crate::rc::configure_rc_endpoint(mode);
+        let rc_bus = ArkUsart6RcBus::new(pins, initial_bus);
+        defmt::info!(
+            "ark_h7 usart6: RC online at {} bps (mode={}, initial_bus={}, {}B DMA ring)",
+            CRSF_BAUDRATE,
+            mode.to_raw(),
+            rc_bus_label(initial_bus),
+            USART6_DMA_RX_RING_BYTES,
+        );
+        spawner.spawn(usart6_rc_rx_task(rc_bus).expect("USART6 RC task slot available"));
         true
     }
 
@@ -1343,7 +1556,7 @@ impl Board {
 /// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO,
 /// `PLL1_Q = 160 MHz`), locks `PE6` (`nARMED`) in high-Z disarmed mode, latches disarmed PWM pulse
 /// widths across outputs 1–9, loads/initializes `Bank2Region` `CRC-32C` parameters, powers `SPI1`,
-/// and captures `TELEM` (`UART7`) DMA/RTS/CTS resources.
+/// and captures `TELEM` (`UART7`) + `RC` (`USART6`) DMA resources.
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
@@ -1398,6 +1611,15 @@ pub fn init() -> Board {
         rx_dma: p.DMA1_CH3,
     });
 
+    // 6. Capture `RC` (`USART6`: `PC6` TX Pin 3, `PC7` RX Pin 2, `DMA1_CH4` TX, `DMA1_CH5` RX).
+    let usart6 = Some(ArkUsart6Pins {
+        usart6: p.USART6,
+        tx_pc6: p.PC6,
+        rx_pc7: p.PC7,
+        tx_dma: p.DMA1_CH4,
+        rx_dma: p.DMA1_CH5,
+    });
+
     defmt::info!(
         "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}",
         bbcore::actuator::DEFAULT_DISARMED_MOTOR_US,
@@ -1414,6 +1636,7 @@ pub fn init() -> Board {
         actuators,
         imu,
         uart7,
+        usart6,
         params,
     }
 }

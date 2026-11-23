@@ -30,7 +30,7 @@ pub use mux::{
 
 pub use param::{
     FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore,
-    ParamStoreError, PlainNorFlash, SlotReadFlash, Stm32h7FlashwordProbeDecision,
+    ParamStoreError, PlainNorFlash, RcReceiverMode, SlotReadFlash, Stm32h7FlashwordProbeDecision,
     Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe,
     evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
 };

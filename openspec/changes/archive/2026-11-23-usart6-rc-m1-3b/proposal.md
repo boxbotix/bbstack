@@ -3,7 +3,7 @@
 Track: `design` (touches `crsf-mux` and `firmware-bsp` specs, adds `#![no_std]` MCU RC endpoint surface in `crates/bbcrsf` + `RcReceiverMode` in `crates/bbcore`, and wires `USART6` DMA boot/runtime tasks in `firmware/bbpilot`)
 Addresses: #8 (Parent epic: #3 — Milestone `M1.3b`)
 Author: `gemini` (`gemini-3.1-pro`, `low`)
-Approved-by:
+Approved-by: coby (2026-11-23) sha256:e805b31ab1e0
 
 ## Why
 

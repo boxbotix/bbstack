@@ -35,6 +35,50 @@ const CRC_OFFSET: usize = 60;
 
 const CRC32C: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 
+/// Hardware RC receiver physical topology on `ARK FPV` `RC` (`USART6`, `420,000` baud uninverted).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RcReceiverMode {
+    /// Passively alternates `250 ms` listen windows across 1-wire `GHST` (`PC6` Pin 3) and 2-wire
+    /// `CRSF` (`PC6`/`PC7` Pins 2–3), locking onto whichever physical bus delivers a valid CRC-8
+    /// uplink frame and re-scanning only after `> 1_000 ms` of silence (`0x00` default, binary-compatible
+    /// with existing `BBPM` v1 Flash records).
+    #[default]
+    Auto,
+    /// Dedicated 1-wire half-duplex `GHST` on Pin 3 (`PC6` `USART6_TX`, Orqa / ImmersionRC Ghost Atto).
+    GhstHalfDuplexPc6,
+    /// Dedicated 2-wire full-duplex `CRSF` on Pin 3 (`PC6` `USART6_TX`) + Pin 2 (`PC7` `USART6_RX`).
+    CrsfFullDuplexPc6Pc7,
+    /// Single-wire half-duplex `GHST` remapped onto Pin 2 (`PC7` `USART6_RX` via `USART_CR2.SWAP`).
+    GhstHalfDuplexPc7,
+}
+
+impl RcReceiverMode {
+    /// Wire byte representation in [`ParamBlock`] payload byte `40` (`0..=3`).
+    #[inline]
+    #[must_use]
+    pub const fn to_raw(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::GhstHalfDuplexPc6 => 1,
+            Self::CrsfFullDuplexPc6Pc7 => 2,
+            Self::GhstHalfDuplexPc7 => 3,
+        }
+    }
+
+    /// Decodes [`RcReceiverMode`] from [`ParamBlock`] payload byte `40`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Auto),
+            1 => Some(Self::GhstHalfDuplexPc6),
+            2 => Some(Self::CrsfFullDuplexPc6Pc7),
+            3 => Some(Self::GhstHalfDuplexPc7),
+            _ => None,
+        }
+    }
+}
+
 /// Non-volatile flight-controller calibration and board configuration parameters (`48`-byte payload).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParamBlock {
@@ -50,6 +94,8 @@ pub struct ParamBlock {
     pub actuator_pwm_hz: u16,
     /// Configured vehicle airframe / domain ID (`0` = Quad, `1` = Rover, `2` = USV Boat).
     pub vehicle_domain: u8,
+    /// Configured `USART6` RC receiver topology (`Auto` = `0` default, backwards-compatible with v1).
+    pub rc_receiver_mode: RcReceiverMode,
 }
 
 impl Default for ParamBlock {
@@ -59,7 +105,7 @@ impl Default for ParamBlock {
 }
 
 impl ParamBlock {
-    /// Clean factory defaults for `ARK FPV` (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`).
+    /// Clean factory defaults for `ARK FPV` (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, `Auto` RC).
     #[must_use]
     pub const fn ark_fpv_default() -> Self {
         Self {
@@ -69,6 +115,7 @@ impl ParamBlock {
             imu_rotation: BoardRotation::Roll180Yaw270,
             actuator_pwm_hz: 400,
             vehicle_domain: 0,
+            rc_receiver_mode: RcReceiverMode::Auto,
         }
     }
 
@@ -110,7 +157,8 @@ impl ParamBlock {
         };
         buf[pos + 1] = self.vehicle_domain;
         buf[pos + 2..pos + 4].copy_from_slice(&self.actuator_pwm_hz.to_le_bytes());
-        // Remaining 8 bytes (`buf[40..48]`) stay deterministic `0x00` reserved padding.
+        buf[pos + 4] = self.rc_receiver_mode.to_raw();
+        // Remaining 7 bytes (`buf[41..48]`) stay deterministic `0x00` reserved padding.
         buf
     }
 
@@ -134,9 +182,10 @@ impl ParamBlock {
         };
         let vehicle_domain = buf[37];
         let actuator_pwm_hz = u16::from_le_bytes([buf[38], buf[39]]);
+        let rc_receiver_mode = RcReceiverMode::from_raw(buf[40])?;
 
-        // Reserved tail bytes must remain zeroed.
-        if buf[40..48].iter().any(|&b| b != 0) {
+        // Reserved tail bytes (`buf[41..48]`) must remain zeroed.
+        if buf[41..48].iter().any(|&b| b != 0) {
             return None;
         }
 
@@ -147,6 +196,7 @@ impl ParamBlock {
             imu_rotation,
             actuator_pwm_hz,
             vehicle_domain,
+            rc_receiver_mode,
         };
         block.is_valid().then_some(block)
     }
@@ -2017,5 +2067,61 @@ mod tests {
         assert_eq!(ext_store.save(&mut ext_flash, &p3).unwrap(), 3);
         let fmt_out = ext_store.format_with_defaults(&mut ext_flash, &p1).unwrap();
         assert_eq!(fmt_out.generation, 1);
+    }
+
+    // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and `< 2 ms` `1 kHz` `CommandMux` bridge
+    #[test]
+    fn rc_receiver_mode_roundtrip_and_bbpm_v1_zero_byte_compatibility() {
+        assert_eq!(RcReceiverMode::default(), RcReceiverMode::Auto);
+        for (raw, expected) in [
+            (0_u8, RcReceiverMode::Auto),
+            (1_u8, RcReceiverMode::GhstHalfDuplexPc6),
+            (2_u8, RcReceiverMode::CrsfFullDuplexPc6Pc7),
+            (3_u8, RcReceiverMode::GhstHalfDuplexPc7),
+        ] {
+            assert_eq!(expected.to_raw(), raw);
+            assert_eq!(RcReceiverMode::from_raw(raw), Some(expected));
+
+            let block = ParamBlock {
+                rc_receiver_mode: expected,
+                ..ParamBlock::ark_fpv_default()
+            };
+            let rec = encode_record(7, &block);
+            assert_eq!(rec[PAYLOAD_OFFSET + 40], raw);
+            assert_eq!(decode_record(&rec), Ok((7, block)));
+        }
+
+        // Legacy BBPM v1 record (payload byte 40 == 0, bytes 41..48 == 0) decodes identically to Auto:
+        let legacy_rec = encode_record(1, &ParamBlock::ark_fpv_default());
+        assert_eq!(
+            &legacy_rec[PAYLOAD_OFFSET + 40..PAYLOAD_OFFSET + 48],
+            &[0u8; 8]
+        );
+        let (_, decoded_legacy) = decode_record(&legacy_rec).unwrap();
+        assert_eq!(decoded_legacy.rc_receiver_mode, RcReceiverMode::Auto);
+
+        // Out-of-range raw RcReceiverMode values (`4..=255`) and non-zero reserved tail bytes (`41..48`) fail closed:
+        for bad_raw in [4_u8, 5_u8, 0xFF_u8] {
+            assert_eq!(RcReceiverMode::from_raw(bad_raw), None);
+            let mut bad_rec = legacy_rec;
+            bad_rec[PAYLOAD_OFFSET + 40] = bad_raw;
+            let crc = CRC32C.checksum(&bad_rec[..CRC_OFFSET]);
+            bad_rec[CRC_OFFSET..64].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                decode_record(&bad_rec),
+                Err(ParamRecordError::InvalidPayload)
+            );
+        }
+
+        for reserved_idx in 41..48 {
+            let mut bad_tail = legacy_rec;
+            bad_tail[PAYLOAD_OFFSET + reserved_idx] = 1;
+            let crc = CRC32C.checksum(&bad_tail[..CRC_OFFSET]);
+            bad_tail[CRC_OFFSET..64].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                decode_record(&bad_tail),
+                Err(ParamRecordError::InvalidPayload)
+            );
+        }
     }
 }

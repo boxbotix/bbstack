@@ -3,14 +3,16 @@
 #![no_main]
 
 pub mod bsp;
+pub mod rc;
 pub mod trunk;
 
 use bbcore::CommandMux;
 use bbcore::imu::ImuVariant;
+use bbcrsf::CRSF_BAUDRATE;
 use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
-use {bbcrsf as _, defmt_rtt as _, panic_probe as _};
+use {defmt_rtt as _, panic_probe as _};
 
 // Compile-time verification probe (`RUSTFLAGS="--cfg bbpilot_link_overflow_probe"`) proving that a
 // firmware image exceeding the 1792 KB `0x0800_0000..0x081C_0000` ceiling fails to link rather than
@@ -39,6 +41,11 @@ async fn main(spawner: Spawner) {
         None => "NONE",
     };
 
+    let rc_mode = board.params().rc_receiver_mode;
+    let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
+    let mut rc_rx = rc::subscribe_rc_snapshots()
+        .expect("RC_SNAPSHOT_WATCH receiver slot available for 1 kHz reflex loop");
+
     let trunk_online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
@@ -46,9 +53,11 @@ async fn main(spawner: Spawner) {
     let domain = decode_vehicle_domain(board.params().vehicle_domain);
 
     defmt::info!(
-        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, TELEM_UART7={}, baud={}, param_gen={}, SAFE_DISARMED)",
+        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, param_gen={}, SAFE_DISARMED)",
         bsp::BOARD_NAME,
         variant_name,
+        rc_online,
+        CRSF_BAUDRATE,
         trunk_online,
         DEFAULT_TRUNK_BAUD,
         board.param_generation(),
@@ -74,7 +83,12 @@ async fn main(spawner: Spawner) {
         last_step_mcu_us = Some(now_mcu_us);
         max_loop_dt_us = max_loop_dt_us.max(loop_dt_us);
 
-        // Drain freshest companion command & heartbeat from lock-free `UART7` watch/shared state.
+        // Drain freshest hardware RC (`USART6` `GHST`/`CRSF`, `< 2 ms` override) and companion
+        // (`UART7`) snapshots before stepping the `1 kHz` 4-state `CommandMux`.
+        if let Some(rc_snap) = rc_rx.try_changed() {
+            mux.update_crsf(rc::snapshot_to_crsf_input(&rc_snap));
+        }
+
         // Apply `update_companion_command` first and `note_companion_heartbeat` second so a `Ping`
         // arriving later in the same `1 ms` tick never has its fresher `hb_us` overwritten.
         if let Some(stamped) = cmd_rx.try_changed() {
@@ -86,14 +100,8 @@ async fn main(spawner: Spawner) {
 
         let mux_out = mux.step(now_mcu_us);
         let safe = mux_out.safe_envelope();
-        // Until M1.3b (`#8` USART6 CRSF/GHST hardware RC pre-arm) and M0.3 mixers land, `mux.step`
-        // keeps `safe.armed == false` without valid RC pre-arm; always enforce disarmed outputs
-        // whenever `!safe.armed`.
-        if !safe.armed {
-            board.enforce_disarmed();
-        } else {
-            let _ = board.poll_arm_latch();
-        }
+        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire board.apply_actuators once #22 (M0.3 domain mixers) maps SafeEnvelope onto stabilized actuator commands
+        board.enforce_disarmed();
 
         tick_1khz = tick_1khz.wrapping_add(1);
 
@@ -104,6 +112,8 @@ async fn main(spawner: Spawner) {
                 Some(s) => (s.gyro_rad_s, s.accel_m_s2),
                 None => ([0.0; 3], [0.0, 0.0, -9.806_65]),
             };
+            let total_crc_errors =
+                trunk::trunk_crc_error_count().saturating_add(rc::rc_rx_error_count());
             trunk::publish_mcu_telemetry(McuTelemetry {
                 uptime_us: now_mcu_us,
                 domain,
@@ -115,7 +125,7 @@ async fn main(spawner: Spawner) {
                 loop_dt_us,
                 max_loop_dt_us,
                 failsafe_count: mux.transitions().to_mcu_failsafe,
-                crc_error_count: trunk::trunk_crc_error_count(),
+                crc_error_count: total_crc_errors,
             });
         }
 
@@ -126,13 +136,18 @@ async fn main(spawner: Spawner) {
             && let Some(sample) = board.last_imu_sample()
         {
             let h = board.imu_health();
+            let (_rc_bus, rc_locked) = rc::rc_bus_status();
             defmt::debug!(
-                "imu 1kHz ok={} inv={} err={} to={} wire_crc={} gyro=[{}, {}, {}] accel=[{}, {}, {}] temp={}C",
+                "imu 1kHz ok={} inv={} err={} to={} wire_crc={} rc_ok={} rc_err={} rc_lock={} mux_armed={} gyro=[{}, {}, {}] accel=[{}, {}, {}] temp={}C",
                 h.valid_samples,
                 h.invalid_samples,
                 h.spi_errors,
                 h.drdy_timeouts,
                 trunk::trunk_crc_error_count(),
+                rc::rc_uplink_frames_ok(),
+                rc::rc_rx_error_count(),
+                rc_locked,
+                safe.armed,
                 sample.gyro_rad_s[0],
                 sample.gyro_rad_s[1],
                 sample.gyro_rad_s[2],
