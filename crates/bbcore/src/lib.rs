@@ -25,12 +25,12 @@ pub use imu::{
 pub use mux::{
     COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
     MuxOutput, MuxTransitions, SafeEnvelope, TELEOP_DEADMAN_US, arbitrate_authority,
-    mode_is_finite,
+    await_step_servicing_rc, mode_is_finite,
 };
 
 pub use param::{
     FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore,
-    ParamStoreError, PlainNorFlash, SlotReadFlash, Stm32h7FlashwordProbeDecision,
+    ParamStoreError, PlainNorFlash, RcReceiverMode, SlotReadFlash, Stm32h7FlashwordProbeDecision,
     Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe,
     evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
 };

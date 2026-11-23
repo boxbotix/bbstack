@@ -10,7 +10,7 @@ use bbcore::actuator::{
 };
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{ImuSample, ImuVariant};
-use bbcore::param::{ParamBlock, ParamStoreError};
+use bbcore::param::{ParamBlock, ParamStoreError, RcReceiverMode};
 use embassy_executor::Spawner;
 use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
@@ -86,6 +86,10 @@ impl Board {
         false
     }
 
+    pub fn spawn_rc_receiver(&mut self, _spawner: Spawner, _mode: RcReceiverMode) -> bool {
+        false
+    }
+
     pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {
         self.enforce_disarmed();
         None
@@ -93,6 +97,22 @@ impl Board {
 
     pub async fn step_imu_1khz(&mut self) -> Option<ImuSample> {
         Timer::after_millis(1).await;
+        None
+    }
+
+    pub async fn step_imu_1khz_servicing_rc<F>(&mut self, mut on_rc_wake: F) -> Option<ImuSample>
+    where
+        F: FnMut(),
+    {
+        bbcore::await_step_servicing_rc(
+            Timer::after_millis(1),
+            || crate::rc::RC_MUX_WAKE.wait(),
+            || {
+                on_rc_wake();
+                self.enforce_disarmed();
+            },
+        )
+        .await;
         None
     }
 

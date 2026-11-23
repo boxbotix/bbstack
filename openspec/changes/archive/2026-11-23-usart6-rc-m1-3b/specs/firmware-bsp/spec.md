@@ -1,0 +1,8 @@
+## ADDED Requirements
+
+### Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and `< 2 ms` `1 kHz` `CommandMux` bridge
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure the dedicated 4-pin JST-GH `RC` port (`USART6` at `420_000` baud uninverted: 1-wire half-duplex `GHST` on Pin 3 `PC6` `USART6_TX` via `Uart::new_half_duplex` with `OutputConfig::OpenDrainPullUp` — plus `PC7` `new_half_duplex_on_rx` pin-swap support — and 2-wire `CRSF` on `PC6` `TX` / `PC7` `RX` via `Uart::new` with `rx_pull = Pull::Up`) backed by `DMA1_CH4`/`DMA1_CH5` `RingBufferedUartRx` in DMA-reachable `D1 AXISRAM` (`0x2400_0000`), decode incoming RC bytes asynchronously via `bbcrsf::rc_link::McuRcEndpoint`, publish fresh normalized RC snapshots via non-blocking `embassy-sync` watch state into `main`'s `1 kHz` `CommandMux::update_crsf` loop for `< 2 ms` hardware-isolated `DirectCrsfOverride` preemption without perturbing `1 kHz` IMU/PWM execution, and preserve `BBPM` v1 `ParamBlock` compatibility (`RcReceiverMode`) and `bsp-lucid-h7` compile parity.
+
+#### Scenario: Dual-BSP firmware builds link cleanly with `USART6` DMA buffers in `AXI SRAM` and `< 2 ms` RC override bridge
+- **WHEN** `task verify` and `cargo build --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf` run for `--features bsp-ark-h7` and `--no-default-features --features bsp-lucid-h7`
+- **THEN** both targets compile and link cleanly with zero warnings, `USART6` DMA RX ring buffers reside in `D1 AXISRAM` (`0x2400_0000..0x2408_0000`), and `main` drains `USART6` RC snapshots into `CommandMux::update_crsf` on every `1 kHz` tick while preserving disarmed boot safety

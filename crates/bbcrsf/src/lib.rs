@@ -4,12 +4,19 @@
 
 pub mod ghst;
 pub mod parser;
+pub mod rc_link;
 pub mod telemetry;
 
 pub use parser::{
     BATTERY_SENSOR_PAYLOAD_LEN, CrsfError, CrsfPacket, CrsfParser, GPS_PAYLOAD_LEN,
     LINK_STATISTICS_PAYLOAD_LEN, LinkStatistics, RC_CHANNELS_PAYLOAD_LEN, decode_packet,
     unpack_rc_channels,
+};
+pub use rc_link::{
+    CRSF_LINK_STATS_TIMEOUT_US, CRSF_MAX_LINK_QUALITY, CRSF_RC_TIMEOUT_US, CrsfLinkTracker,
+    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RC_MAX_QUEUED_SNAPSHOTS,
+    RC_USART6_DMA_RING_BYTES, RcMuxSnapshot, RcPendingBridge, RcPendingDrain, RcPhysicalBus,
+    RcRxStep, RcWireProtocol,
 };
 pub use telemetry::{
     BatterySensor, EncodeError, FlightMode, GpsTelemetry, MAX_BATTERY_CAPACITY_MAH,
