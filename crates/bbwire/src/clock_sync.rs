@@ -159,3 +159,87 @@ impl ClockSync {
         u64::try_from(translated).ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: wire-link / Four-timestamp ping-pong microsecond clock synchronization
+    #[test]
+    fn is_locked_remains_false_until_first_valid_sample_locks_offset() {
+        let mut sync = ClockSync::default();
+        assert!(!sync.is_locked());
+        assert_eq!(sync.offset_us(), None);
+        assert_eq!(sync.last_rtt_us(), None);
+        assert_eq!(sync.valid_samples(), 0);
+        assert_eq!(sync.rejected_samples(), 0);
+
+        // A rejected sample before lock (rtt = 5_001 > DEFAULT_MAX_RTT_US = 5_000) must leave
+        // the synchronizer unlocked.
+        assert_eq!(
+            sync.observe(1_000, 11_000, 11_050, 6_051),
+            Err(ClockSyncReject::RttTooHigh {
+                rtt_us: 5_001,
+                max_rtt_us: DEFAULT_MAX_RTT_US,
+            })
+        );
+        assert!(!sync.is_locked());
+        assert_eq!(sync.offset_us(), None);
+        assert_eq!(sync.last_rtt_us(), None);
+        assert_eq!(sync.valid_samples(), 0);
+        assert_eq!(sync.rejected_samples(), 1);
+
+        // First valid sample (t1=10_000, t2=22_500, t3=22_550, t4=15_050):
+        // reference oracle: rtt = (15_050 - 10_000) - (22_550 - 22_500) = 5_000 us,
+        // offset = ((22_500 - 10_000) + (22_550 - 15_050)) / 2 = (12_500 + 7_500) / 2 = 10_000 us.
+        let sample = sync.observe(10_000, 22_500, 22_550, 15_050).unwrap();
+        assert!(sync.is_locked());
+        assert_eq!(
+            sample,
+            ClockSyncSample {
+                offset_us: 10_000,
+                rtt_us: DEFAULT_MAX_RTT_US,
+            }
+        );
+        assert_eq!(sync.offset_us(), Some(10_000));
+        assert_eq!(sync.last_rtt_us(), Some(DEFAULT_MAX_RTT_US));
+        assert_eq!(sync.valid_samples(), 1);
+        assert_eq!(sync.rejected_samples(), 1);
+    }
+
+    // spec: wire-link / Four-timestamp ping-pong microsecond clock synchronization
+    #[test]
+    fn observe_accepts_exact_max_rtt_boundary_and_rejects_one_microsecond_above() {
+        let max_rtt_us: u64 = 5_000;
+        let mut sync = ClockSync::new(max_rtt_us, 500);
+
+        // Exact inclusive upper bound: rtt_us == max_rtt_us (5_000 us) MUST be accepted.
+        // Reference values: true_offset = +30_000 us, d_fwd = 2_500 us, turnaround = 80 us, d_rev = 2_500 us
+        // -> t1 = 100_000, t2 = 132_500, t3 = 132_580, t4 = 105_080.
+        let at_limit = sync.observe(100_000, 132_500, 132_580, 105_080).unwrap();
+        assert_eq!(
+            at_limit,
+            ClockSyncSample {
+                offset_us: 30_000,
+                rtt_us: 5_000,
+            }
+        );
+        assert!(sync.is_locked());
+        assert_eq!(sync.last_rtt_us(), Some(5_000));
+        assert_eq!(sync.valid_samples(), 1);
+        assert_eq!(sync.rejected_samples(), 0);
+
+        // One microsecond past the bound: rtt_us == max_rtt_us + 1 (5_001 us) MUST be rejected.
+        assert_eq!(
+            sync.observe(200_000, 232_500, 232_580, 205_081),
+            Err(ClockSyncReject::RttTooHigh {
+                rtt_us: 5_001,
+                max_rtt_us: 5_000,
+            })
+        );
+        assert_eq!(sync.offset_us(), Some(30_000));
+        assert_eq!(sync.last_rtt_us(), Some(5_000));
+        assert_eq!(sync.valid_samples(), 1);
+        assert_eq!(sync.rejected_samples(), 1);
+    }
+}
