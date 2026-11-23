@@ -18,8 +18,7 @@ pub struct SoakRxChunk {
 }
 
 /// Byte-stream link seam between `bbnav` and the STM32 reflex controller (`bbpilot`).
-///
-/// // shortcut: in-process deterministic endpoint only in M1.4a, add `/dev/ttyAMA*` RTS/CTS OS serial implementation when #7 (`M1.2b`) lands for the 24-hour M1.4b HITL burn-in
+// shortcut: in-process deterministic endpoint only in M1.4a, add `/dev/ttyAMA*` RTS/CTS OS serial implementation when #7 (`M1.2b`) lands for the 24-hour M1.4b HITL burn-in
 pub trait SoakTransport {
     /// Advances the link to `companion_now_us`, transmitting `tx_bytes` sent at `companion_now_us`
     /// and appending any outbound MCU wire chunks that have arrived at or before `companion_now_us`
