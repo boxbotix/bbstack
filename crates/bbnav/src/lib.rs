@@ -10,6 +10,7 @@ pub use soak::{
 pub use trunk::{
     CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
     DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_WRITE_TIMEOUT_US, LinkHealthState,
-    MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError, TrunkHealthSnapshot, build_serial_port_builder,
-    open_serial_trunk, parse_trunk_args, spawn_companion_trunk_io, spawn_serial_trunk,
+    MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError, TrunkHealthSnapshot, TrunkRunOutcome,
+    build_serial_port_builder, drive_trunk_until_exit, open_serial_trunk, parse_trunk_args,
+    spawn_companion_trunk_io, spawn_serial_trunk,
 };

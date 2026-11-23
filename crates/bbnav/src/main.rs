@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use bbnav::{
-    LinkHealthState, SimulatedMcuEndpoint, TrunkConfig, parse_soak_args, parse_trunk_args,
+    SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit, parse_soak_args, parse_trunk_args,
     run_soak, spawn_serial_trunk,
 };
 use std::process::ExitCode;
-use std::time::Duration;
 
 fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -32,41 +31,26 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
             }
         };
 
-        if let Some(duration_ms) = cfg.duration_ms {
-            tokio::time::sleep(Duration::from_millis(duration_ms)).await;
-            let snap = handle.shutdown().await;
-            println!(
-                "bbnav trunk: port={} baud={} state={:?} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} tx_pings={} tx_cmds={} mcu_crc_err={} mcu_failsafes={}",
-                cfg.serial_port,
-                cfg.baud_rate,
-                snap.state,
-                snap.clock_locked,
-                snap.offset_us.unwrap_or(0),
-                snap.last_rtt_us.unwrap_or(0),
-                snap.rx_frames_ok,
-                snap.rx_telemetry_frames,
-                snap.rx_decode_errors,
-                snap.tx_pings_sent,
-                snap.tx_commands_sent,
-                snap.mcu_crc_error_count,
-                snap.mcu_failsafe_count,
-            );
-            return if snap.state == LinkHealthState::Healthy {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
-
-        let mut health_rx = handle.health_receiver();
-        while health_rx.changed().await.is_ok() {
-            let snap = *health_rx.borrow();
-            if snap.state == LinkHealthState::Stale && snap.rx_frames_ok == 0 {
-                break;
-            }
-        }
-        let snap = handle.shutdown().await;
-        if snap.state == LinkHealthState::Healthy {
+        let outcome = drive_trunk_until_exit(handle, cfg.duration_ms).await;
+        let snap = outcome.snapshot;
+        println!(
+            "bbnav trunk: port={} baud={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} tx_pings={} tx_cmds={} mcu_crc_err={} mcu_failsafes={}",
+            cfg.serial_port,
+            cfg.baud_rate,
+            snap.state,
+            snap.transport_closed,
+            snap.clock_locked,
+            snap.offset_us.unwrap_or(0),
+            snap.last_rtt_us.unwrap_or(0),
+            snap.rx_frames_ok,
+            snap.rx_telemetry_frames,
+            snap.rx_decode_errors,
+            snap.tx_pings_sent,
+            snap.tx_commands_sent,
+            snap.mcu_crc_error_count,
+            snap.mcu_failsafe_count,
+        );
+        if outcome.healthy {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
