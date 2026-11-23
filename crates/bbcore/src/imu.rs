@@ -862,11 +862,15 @@ pub enum DrdyWaitOutcome {
 pub trait ImuBus {
     type Error;
 
-    /// Controls the switched `3.3 V` sensor rail (`PI11` `VDD_3V3_SENSORS1_EN` on `ARK FPV`),
-    /// holding `CS`, `SCK`, and `MOSI` low when `powered == false` so I/O ESD clamp diodes cannot
-    /// back-power `VDDIO` during power-off discharge, and enabling `3.3 V` + idle-high `CS` +
-    /// `SPI Mode 3` when `powered == true`.
-    fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error>;
+    /// Controls the switched `3.3 V` sensor rail (`PI11` `VDD_3V3_SENSORS1_EN` on `ARK FPV`):
+    /// - `powered == false`: disables SPI peripheral outputs and parks `CS`, `SCK`, `MISO`, and
+    ///   `MOSI` (alongside `DRDY`) in GPIO `Input` + `Pull::Down` BEFORE driving the rail enable
+    ///   pin LOW so no push-pull SPI signal (such as `PB5` `MOSI`) can back-power sensor `VDDIO`
+    ///   through I/O protection diodes during the `10 ms` discharge interval.
+    /// - `powered == true`: enables the `3.3 V` rail, allows load-switch ramp settle, drives `CS`
+    ///   idle-HIGH, and restores `SPI Mode 3` (`CPOL = 1, CPHA = 1`) peripheral functions on
+    ///   `SCK`, `MISO`, and `MOSI`.
+    async fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error>;
 
     /// Configures the SPI master frequency toward `requested_hz` and returns the **effective**
     /// hardware bus clock in `Hz` (after MCU prescaler rounding).
@@ -981,6 +985,25 @@ impl ImuSession {
         self.health.variant = None;
         self.last_init_error = None;
 
+        // Cycle the switched 3.3V sensor rail (`IMU_RAIL_DISCHARGE_MS = 10 ms` off with `CS`,
+        // `SCK`, `MISO`, `MOSI`, and `DRDY` parked in `Input` + `Pull::Down`, matching PX4
+        // `board_spi_reset(10, 0xffff)` on `ARK FPV` `PI11`) so a warm `IIM-42653` in Bank 1
+        // (`GYRO_CONFIG_STATIC6` at `0x0F` == `0x70`, `DS-000529 §15.6`) resets `REG_BANK_SEL`
+        // (`0x76`) to Bank 0 (`0x0F` -> `0x00`, `0x75` -> `0x56`) and a warm `LSM6DSV32X` with
+        // `Z_OFS_USR` (`0x75`) == `0x56` resets `Z_OFS_USR` -> `0x00` (`0x0F` -> `0x70`),
+        // establishing an unambiguous identity before any chip-specific SPI write.
+        if bus.set_sensor_rail(false).await.is_err() {
+            self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+            self.last_init_error = Some(ImuError::BusTransfer);
+            return None;
+        }
+        bus.delay_ms(IMU_RAIL_DISCHARGE_MS).await;
+        if bus.set_sensor_rail(true).await.is_err() {
+            self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+            self.last_init_error = Some(ImuError::BusTransfer);
+            return None;
+        }
+
         let actual_probe_hz = match bus.set_spi_frequency_hz(IMU_PROBE_SPI_HZ) {
             Ok(hz) => hz,
             Err(_) => {
@@ -995,51 +1018,38 @@ impl ImuSession {
             return None;
         }
 
-        // Cycle the switched 3.3V sensor rail (`IMU_RAIL_DISCHARGE_MS = 10 ms` off with SPI lines
-        // held low, matching PX4 `board_spi_reset(10, 0xffff)` on `ARK FPV` `PI11`) so a warm
-        // `IIM-42653` in Bank 1 (`GYRO_CONFIG_STATIC6` at `0x0F` == `0x70`, `DS-000529 §15.6`)
-        // resets `REG_BANK_SEL` (`0x76`) to Bank 0 (`0x0F` -> `0x00`, `0x75` -> `0x56`) and a warm
-        // `LSM6DSV32X` with `Z_OFS_USR` (`0x75`) == `0x56` resets `Z_OFS_USR` -> `0x00` (`0x0F` ->
-        // `0x70`), establishing an unambiguous identity before any chip-specific SPI write.
-        if bus.set_sensor_rail(false).is_err() {
-            self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-            self.last_init_error = Some(ImuError::BusTransfer);
-            return None;
-        }
-        bus.delay_ms(IMU_RAIL_DISCHARGE_MS).await;
-        if bus.set_sensor_rail(true).is_err() {
-            self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-            self.last_init_error = Some(ImuError::BusTransfer);
-            return None;
-        }
-
         bus.delay_ms(IMU_POR_SETTLE_MS).await;
 
+        let mut last_poll_failed = false;
         for attempt in 0..IMU_PROBE_MAX_POLLS {
-            let st_match = matches!(
-                bus.read_reg(lsm6dsv32x_regs::WHO_AM_I).await,
-                Ok(lsm6dsv32x_regs::WHO_AM_I_VALUE)
-            );
-            let iim_match = matches!(
-                bus.read_reg(iim42653_regs::WHO_AM_I).await,
-                Ok(iim42653_regs::WHO_AM_I_VALUE)
-            );
+            let st_res = bus.read_reg(lsm6dsv32x_regs::WHO_AM_I).await;
+            let iim_res = bus.read_reg(iim42653_regs::WHO_AM_I).await;
 
-            match (st_match, iim_match) {
-                (true, false) => {
-                    return self
-                        .finish_lsm6dsv32x_probe(bus, lsm6dsv32x_regs::WHO_AM_I_VALUE, rotation)
-                        .await;
+            match (st_res, iim_res) {
+                (Ok(st_who), Ok(iim_who)) => {
+                    last_poll_failed = false;
+                    let st_match = st_who == lsm6dsv32x_regs::WHO_AM_I_VALUE;
+                    let iim_match = iim_who == iim42653_regs::WHO_AM_I_VALUE;
+                    match (st_match, iim_match) {
+                        (true, false) => {
+                            return self.finish_lsm6dsv32x_probe(bus, st_who, rotation).await;
+                        }
+                        (false, true) => {
+                            return self.finish_iim42653_probe(bus, rotation).await;
+                        }
+                        (true, true) => {
+                            self.health.spi_errors = self.health.spi_errors.saturating_add(1);
+                            self.last_init_error = Some(ImuError::AmbiguousWhoAmI);
+                            return None;
+                        }
+                        (false, false) => {}
+                    }
                 }
-                (false, true) => {
-                    return self.finish_iim42653_probe(bus, rotation).await;
+                (st_err, iim_err) => {
+                    last_poll_failed = true;
+                    let failed_reads = u32::from(st_err.is_err()) + u32::from(iim_err.is_err());
+                    self.health.spi_errors = self.health.spi_errors.saturating_add(failed_reads);
                 }
-                (true, true) => {
-                    self.health.spi_errors = self.health.spi_errors.saturating_add(1);
-                    self.last_init_error = Some(ImuError::AmbiguousWhoAmI);
-                    return None;
-                }
-                (false, false) => {}
             }
 
             if attempt + 1 < IMU_PROBE_MAX_POLLS {
@@ -1047,6 +1057,9 @@ impl ImuSession {
             }
         }
 
+        if last_poll_failed {
+            self.last_init_error = Some(ImuError::BusTransfer);
+        }
         None
     }
 
@@ -1770,6 +1783,7 @@ mod tests {
         boot_ready_at_read_count: Option<u32>,
         elapsed_ms: u32,
         rail_powered: bool,
+        spi_pins_parked_pulldown: bool,
         rail_off_ms: u32,
         ms_since_rail_on: u32,
         rail_history: Vec<bool>,
@@ -1789,6 +1803,8 @@ mod tests {
         write_history: Vec<(u8, u8)>,
         fail_next_burst: bool,
         fail_next_reg_read: bool,
+        fail_reg_read_indices: Vec<u32>,
+        fail_all_reg_reads: bool,
         suppress_iim_reset_done: bool,
         reg_reads: u32,
     }
@@ -1801,6 +1817,7 @@ mod tests {
                 boot_ready_at_read_count: None,
                 elapsed_ms: 0,
                 rail_powered: true,
+                spi_pins_parked_pulldown: false,
                 rail_off_ms: 0,
                 ms_since_rail_on: 0,
                 rail_history: Vec::new(),
@@ -1820,6 +1837,8 @@ mod tests {
                 write_history: Vec::new(),
                 fail_next_burst: false,
                 fail_next_reg_read: false,
+                fail_reg_read_indices: Vec::new(),
+                fail_all_reg_reads: false,
                 suppress_iim_reset_done: false,
                 reg_reads: 0,
             };
@@ -1859,7 +1878,7 @@ mod tests {
     impl ImuBus for MockImuBus {
         type Error = ();
 
-        fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error> {
+        async fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error> {
             if self.fail_rail_op == Some(powered) {
                 return Err(());
             }
@@ -1868,11 +1887,19 @@ mod tests {
                 if !self.rail_powered {
                     self.rail_powered = true;
                     self.ms_since_rail_on = 0;
-                    if !self.suppress_rail_por && self.rail_off_ms >= IMU_RAIL_DISCHARGE_MS {
+                    // True POR requires all SPI signal pins (`CS`, `SCK`, `MISO`, `MOSI`) to have
+                    // been parked in `Input` + `Pull::Down` (no ESD back-powering) across the full
+                    // `10 ms` discharge interval.
+                    if self.spi_pins_parked_pulldown
+                        && !self.suppress_rail_por
+                        && self.rail_off_ms >= IMU_RAIL_DISCHARGE_MS
+                    {
                         self.apply_por_reset();
                     }
                 }
+                self.spi_pins_parked_pulldown = false;
             } else {
+                self.spi_pins_parked_pulldown = true;
                 self.rail_powered = false;
                 self.rail_off_ms = 0;
             }
@@ -1880,7 +1907,7 @@ mod tests {
         }
 
         fn set_spi_frequency_hz(&mut self, requested_hz: u32) -> Result<u32, Self::Error> {
-            if self.fail_set_spi_freq {
+            if self.fail_set_spi_freq || !self.rail_powered || self.spi_pins_parked_pulldown {
                 return Err(());
             }
             let actual = if self.force_probe_overclock && requested_hz <= IMU_PROBE_MAX_SPI_HZ {
@@ -1893,9 +1920,15 @@ mod tests {
         }
 
         async fn read_reg(&mut self, reg: u8) -> Result<u8, Self::Error> {
+            if self.spi_pins_parked_pulldown {
+                return Err(());
+            }
             self.reg_reads = self.reg_reads.saturating_add(1);
             if self.fail_next_reg_read {
                 self.fail_next_reg_read = false;
+                return Err(());
+            }
+            if self.fail_all_reg_reads || self.fail_reg_read_indices.contains(&self.reg_reads) {
                 return Err(());
             }
             if !self.rail_powered {
@@ -1941,6 +1974,9 @@ mod tests {
         }
 
         async fn write_reg(&mut self, reg: u8, value: u8) -> Result<(), Self::Error> {
+            if self.spi_pins_parked_pulldown {
+                return Err(());
+            }
             self.write_history.push((reg, value));
             if !self.rail_powered
                 || self.disconnected_miso_byte.is_some()
@@ -2162,7 +2198,7 @@ mod tests {
             Some(ImuError::ResetTimeout)
         );
 
-        // 4. Probe SPI overclock (`1.25 MHz > 1 MHz`) and SPI freq error abort before touching the rail/bus:
+        // 4. Probe SPI overclock (`1.25 MHz > 1 MHz`) and SPI freq error abort before any SPI transfer:
         let mut overclock_bus = MockImuBus::new(MockChip::Iim42653, 0);
         overclock_bus.force_probe_overclock = true;
         let mut overclock_session = ImuSession::new();
@@ -2173,7 +2209,10 @@ mod tests {
             None
         );
         assert_eq!(overclock_session.health().spi_errors, 1);
-        assert!(overclock_bus.rail_history.is_empty());
+        assert_eq!(overclock_bus.rail_history.as_slice(), &[false, true]);
+        assert!(!overclock_bus.spi_pins_parked_pulldown);
+        assert_eq!(overclock_bus.reg_reads, 0);
+        assert!(overclock_bus.write_history.is_empty());
         assert_eq!(
             overclock_session.last_init_error(),
             Some(ImuError::SpiClockOutOfRange {
@@ -2192,13 +2231,16 @@ mod tests {
             None
         );
         assert_eq!(freq_err_session.health().spi_errors, 1);
+        assert_eq!(freq_err_bus.reg_reads, 0);
+        assert!(freq_err_bus.write_history.is_empty());
         assert_eq!(
             freq_err_session.last_init_error(),
             Some(ImuError::BusTransfer)
         );
 
         // 5. Missing IMU terminates after `10 ms` rail discharge + bounded `44 ms` post-rail window
-        // (`54 ms` total) with ZERO bus writes:
+        // (`54 ms` total) with ZERO bus writes, and a transient Poll-0 SPI read error followed by
+        // clean empty reads clears `last_init_error` to `None`:
         let mut empty_bus = MockImuBus::new(MockChip::None, 0);
         let mut empty_session = ImuSession::new();
         assert_eq!(
@@ -2211,7 +2253,22 @@ mod tests {
         assert_eq!(empty_bus.rail_off_ms, 10);
         assert_eq!(empty_bus.ms_since_rail_on, 44);
         assert_eq!(empty_bus.elapsed_ms, 54);
+        assert_eq!(empty_session.last_init_error(), None);
         assert!(empty_bus.write_history.is_empty());
+
+        let mut transient_empty_bus = MockImuBus::new(MockChip::None, 0);
+        transient_empty_bus.fail_next_reg_read = true;
+        let mut transient_empty_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(
+                transient_empty_session
+                    .probe_and_init(&mut transient_empty_bus, BoardRotation::Roll180Yaw270)
+            ),
+            None
+        );
+        assert_eq!(transient_empty_session.health().spi_errors, 1);
+        assert_eq!(transient_empty_session.last_init_error(), None);
+        assert!(transient_empty_bus.write_history.is_empty());
     }
 
     // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
@@ -2457,6 +2514,7 @@ mod tests {
             Some(ImuVariant::Iim42653)
         );
         assert_eq!(warm_bank1_iim.rail_history.as_slice(), &[false, true]);
+        assert!(!warm_bank1_iim.spi_pins_parked_pulldown);
         assert_eq!(warm_bank1_iim.rail_off_ms, IMU_RAIL_DISCHARGE_MS);
         assert_eq!(
             &warm_bank1_iim.write_history[..2],
@@ -2496,6 +2554,7 @@ mod tests {
             Some(ImuVariant::Lsm6dsv32x)
         );
         assert_eq!(warm_st_bus.rail_history.as_slice(), &[false, true]);
+        assert!(!warm_st_bus.spi_pins_parked_pulldown);
         assert_eq!(warm_st_bus.rail_off_ms, IMU_RAIL_DISCHARGE_MS);
         assert_eq!(
             &warm_st_bus.write_history[..3],
@@ -2515,25 +2574,83 @@ mod tests {
         );
 
         // 3. Broken/shorted rail switch (`suppress_rail_por = true`) leaving both `0x0F == 0x70` AND
-        // `0x75 == 0x56` simultaneously MUST fail closed (`ImuError::AmbiguousWhoAmI`) with ZERO writes:
-        let mut ambig_bus = MockImuBus::new(MockChip::Lsm6dsv32x { is_32x: true }, 0);
-        ambig_bus.suppress_rail_por = true;
-        ambig_bus.regs[iim42653_regs::WHO_AM_I as usize] = iim42653_regs::WHO_AM_I_VALUE;
-        let mut ambig_session = ImuSession::new();
+        // `0x75 == 0x56` simultaneously MUST fail closed (`ImuError::AmbiguousWhoAmI`) with ZERO writes,
+        // INCLUDING when Poll 0 encounters a transient SPI error on `0x0F`, `0x75`, or both reads!
+        for (fail_indices, expected_spi_errors) in [
+            (&[][..], 1_u32),  // Poll 0: `(Ok(0x70), Ok(0x56))` -> immediate `AmbiguousWhoAmI`
+            (&[1][..], 2_u32), // Poll 0: `0x0F` `Err(())` + `0x75` `Ok(0x56)` discarded; Poll 1 -> `AmbiguousWhoAmI`
+            (&[2][..], 2_u32), // Poll 0: `0x0F` `Ok(0x70)` + `0x75` `Err(())` discarded; Poll 1 -> `AmbiguousWhoAmI`
+            (&[1, 2][..], 3_u32), // Poll 0: both reads `Err(())` discarded; Poll 1 -> `AmbiguousWhoAmI`
+        ] {
+            let mut ambig_bus = MockImuBus::new(MockChip::Lsm6dsv32x { is_32x: true }, 0);
+            ambig_bus.suppress_rail_por = true;
+            ambig_bus.regs[iim42653_regs::WHO_AM_I as usize] = iim42653_regs::WHO_AM_I_VALUE;
+            ambig_bus.fail_reg_read_indices = fail_indices.to_vec();
+            let mut ambig_session = ImuSession::new();
+            assert_eq!(
+                block_on_ready(
+                    ambig_session.probe_and_init(&mut ambig_bus, BoardRotation::Roll180Yaw270)
+                ),
+                None,
+                "failed read indices {fail_indices:?} must not select either driver on ambiguous WHO_AM_I"
+            );
+            assert_eq!(ambig_session.health().spi_errors, expected_spi_errors);
+            assert_eq!(
+                ambig_session.last_init_error(),
+                Some(ImuError::AmbiguousWhoAmI)
+            );
+            assert!(
+                ambig_bus.write_history.is_empty(),
+                "unexpected register writes after failed poll {fail_indices:?}: {:?}",
+                ambig_bus.write_history
+            );
+        }
+
+        // Also explicitly exercise `fail_next_reg_read = true` on the warm ST (`0x75 == 0x56`,
+        // `suppress_rail_por = true`) fixture so `0x0F -> Err(())` + `0x75 -> Ok(0x56)` never enters
+        // `init_iim42653` (`76h <- 00`, `11h <- 01`):
+        let mut transient_ambig_st = MockImuBus::new(MockChip::Lsm6dsv32x { is_32x: true }, 0);
+        transient_ambig_st.suppress_rail_por = true;
+        transient_ambig_st.regs[iim42653_regs::WHO_AM_I as usize] = iim42653_regs::WHO_AM_I_VALUE;
+        transient_ambig_st.fail_next_reg_read = true;
+        let mut transient_ambig_session = ImuSession::new();
         assert_eq!(
             block_on_ready(
-                ambig_session.probe_and_init(&mut ambig_bus, BoardRotation::Roll180Yaw270)
+                transient_ambig_session
+                    .probe_and_init(&mut transient_ambig_st, BoardRotation::Roll180Yaw270)
             ),
             None
         );
-        assert_eq!(ambig_session.health().spi_errors, 1);
+        assert_eq!(transient_ambig_session.health().spi_errors, 2);
         assert_eq!(
-            ambig_session.last_init_error(),
+            transient_ambig_session.last_init_error(),
             Some(ImuError::AmbiguousWhoAmI)
         );
-        assert!(ambig_bus.write_history.is_empty());
+        assert!(transient_ambig_st.write_history.is_empty());
 
-        // 4. Rail-disable and rail-enable hardware failures fail closed (`ImuError::BusTransfer`) with
+        // 4. Persistent SPI read errors across all 18 probe polls fail closed with
+        // `ImuError::BusTransfer` and ZERO register writes:
+        let mut dead_spi_bus = MockImuBus::new(MockChip::Iim42653, 0);
+        dead_spi_bus.fail_all_reg_reads = true;
+        let mut dead_spi_session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(
+                dead_spi_session.probe_and_init(&mut dead_spi_bus, BoardRotation::Roll180Yaw270)
+            ),
+            None
+        );
+        assert_eq!(
+            dead_spi_session.health().spi_errors,
+            IMU_PROBE_MAX_POLLS * 2
+        );
+        assert_eq!(
+            dead_spi_session.last_init_error(),
+            Some(ImuError::BusTransfer)
+        );
+        assert_eq!(dead_spi_bus.ms_since_rail_on, 44);
+        assert!(dead_spi_bus.write_history.is_empty());
+
+        // 5. Rail-disable and rail-enable hardware failures fail closed (`ImuError::BusTransfer`) with
         // ZERO SPI register writes:
         for fail_state in [false, true] {
             let mut rail_err_bus = MockImuBus::new(MockChip::Iim42653, 0);

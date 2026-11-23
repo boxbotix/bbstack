@@ -12,7 +12,7 @@ use bbcore::actuator::{
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{
     BoardRotation, DrdyWaitOutcome, IMU_DMA_FRAME_LEN, IMU_PROBE_SPI_HZ, ImuBus, ImuSample,
-    ImuSession, ImuVariant, encode_reg_read, encode_reg_write,
+    ImuSession, ImuVariant, STM32H7_SPI1_KERNEL_HZ, encode_reg_read, encode_reg_write,
 };
 use bbcore::param::{
     FLASHWORD_BYTES, ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError,
@@ -26,7 +26,7 @@ use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as Flas
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
-use embassy_stm32::spi::{self, MODE_0, MODE_3, Spi};
+use embassy_stm32::spi::{self, MODE_3, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
 use embassy_stm32::timer::simple_pwm::PwmPin;
@@ -441,71 +441,168 @@ impl ActuatorOutputs {
     }
 }
 
+/// Mutually-exclusive ownership state for `SPI1` (`PA5` `SCK`, `PG9` `MISO`, `PB5` `MOSI`,
+/// `DMA1_CH0`, `DMA1_CH1`) across switched `3.3 V` sensor-rail (`PI11`) discharge and active DMA
+/// operation.
+enum ArkSpi1DriverState {
+    /// Rail de-energized: `SPI1` peripheral clock disabled (`Spi` dropped) and `PA5` (`SCK`),
+    /// `PG9` (`MISO`), and `PB5` (`MOSI`) held in GPIO `Input` + `Pull::Down` (`MODER = INPUT`,
+    /// `PUPDR = PULL_DOWN`, matching PX4 `board_spi_reset`) so no push-pull SPI output (such as
+    /// `PB5` `MOSI`) can back-power sensor `VDDIO` through I/O protection diodes during the
+    /// `10 ms` rail discharge.
+    Parked {
+        _sck: Flex<'static>,
+        _miso: Flex<'static>,
+        _mosi: Flex<'static>,
+    },
+    /// Rail energized: `Parked` `Flex` guards dropped first and `Spi::new` active in `SPI Mode 3`
+    /// (`CPOL = 1, CPHA = 1`), restoring `AF5` peripheral functions on `PA5` (`SCK`), `PG9`
+    /// (`MISO`), and `PB5` (`MOSI`).
+    Active(Spi<'static, Async, spi::mode::Master>),
+}
+
 struct ArkSpi1Bus {
     sensor_pwr_en: Output<'static>,
-    spi: Spi<'static, Async, spi::mode::Master>,
+    spi1: Peri<'static, peripherals::SPI1>,
+    sck: Peri<'static, peripherals::PA5>,
+    miso: Peri<'static, peripherals::PG9>,
+    mosi: Peri<'static, peripherals::PB5>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH0>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH1>,
+    driver: Option<ArkSpi1DriverState>,
     cs: Flex<'static>,
     drdy: ExtiInput<'static, Async>,
     configured_hz: u32,
-    rail_powered: bool,
 }
 
 impl ArkSpi1Bus {
-    fn reconfigure_spi(&mut self, mode: spi::Mode, hz: u32) -> Result<(), spi::Error> {
-        let mut cfg = spi::Config::default();
-        cfg.mode = mode;
-        cfg.frequency = Hertz(hz);
-        self.spi.set_config(&cfg).map_err(|()| spi::Error::Framing)
+    /// Disables `SPI1` (if active), parks `PI9` (`CS`), `PA5` (`SCK`), `PG9` (`MISO`), and `PB5`
+    /// (`MOSI`) in `Input` + `Pull::Down` (`PF2` `DRDY` is permanently `ExtiInput` `Pull::Down`),
+    /// and then drives `PI11` (`VDD_3V3_SENSORS1_EN`) LOW (`0.0 V`), matching PX4
+    /// `board_spi_reset(10, 0xffff)` (`platforms/nuttx/src/px4/stm/stm32_common/spi/spi.cpp:318-404`).
+    fn park_pins_and_cut_rail(&mut self) {
+        self.configured_hz = IMU_PROBE_SPI_HZ;
+        self.cs.set_as_input(Pull::Down);
+        // Drop any active `Spi` driver FIRST so `SPI1` clock is disabled in `RCC` and `Spi`'s
+        // internal `Flex` / DMA handles are released before parking `PA5`/`PG9`/`PB5`.
+        drop(self.driver.take());
+
+        // SAFETY: `ArkSpi1Bus` exclusively owns `self.sck` (`PA5`), `self.miso` (`PG9`), and
+        // `self.mosi` (`PB5`), and `self.driver` was cleared to `None` above (`Spi` dropped), so
+        // zero other handles to these pins exist.
+        let (mut sck, mut miso, mut mosi) = unsafe {
+            (
+                Flex::new(self.sck.clone_unchecked()),
+                Flex::new(self.miso.clone_unchecked()),
+                Flex::new(self.mosi.clone_unchecked()),
+            )
+        };
+        sck.set_as_input(Pull::Down);
+        miso.set_as_input(Pull::Down);
+        mosi.set_as_input(Pull::Down);
+        self.driver = Some(ArkSpi1DriverState::Parked {
+            _sck: sck,
+            _miso: miso,
+            _mosi: mosi,
+        });
+
+        // Ensure all GPIO `MODER`/`PUPDR` writes on `AHB4` retire before dropping `PI11`.
+        cortex_m::asm::dsb();
+        self.sensor_pwr_en.set_low();
+    }
+
+    /// Drives `PI11` (`VDD_3V3_SENSORS1_EN`) HIGH (`3.3 V`), waits `100 us` for load-switch ramp
+    /// (matching PX4 `board_spi_reset` `usleep(100)` at `spi.cpp:412`), restores `PI9` (`CS`)
+    /// idle-HIGH push-pull output, drops parked GPIO `Flex` guards, and restores `SPI1` `AF5`
+    /// peripheral functions (`SPI Mode 3`) on `PA5` (`SCK`), `PG9` (`MISO`), and `PB5` (`MOSI`).
+    async fn power_rail_and_restore_spi(&mut self) -> Result<(), spi::Error> {
+        if self.configured_hz == 0 || self.configured_hz > STM32H7_SPI1_KERNEL_HZ {
+            return Err(spi::Error::Framing);
+        }
+
+        self.sensor_pwr_en.set_high();
+        cortex_m::asm::dsb();
+        AsyncTimer::after_micros(100).await;
+
+        self.cs.set_high();
+        self.cs.set_as_output(Speed::VeryHigh);
+
+        // Drop `Parked` `Flex` guards FIRST so `Flex::drop` (`set_as_disconnected`) runs BEFORE
+        // `Spi::new` configures `AF5` on `PA5`, `PG9`, and `PB5`.
+        drop(self.driver.take());
+
+        let mut spi_cfg = spi::Config::default();
+        spi_cfg.mode = MODE_3;
+        spi_cfg.frequency = Hertz(self.configured_hz);
+
+        // SAFETY: `ArkSpi1Bus` exclusively owns `SPI1`, `PA5`, `PB5`, `PG9`, `DMA1_CH0`, and
+        // `DMA1_CH1`, and `self.driver` was cleared to `None` above (`Parked` guards dropped),
+        // guaranteeing unique ownership for the new `Spi` instance.
+        let spi = unsafe {
+            Spi::new(
+                self.spi1.clone_unchecked(),
+                self.sck.clone_unchecked(),
+                self.mosi.clone_unchecked(),
+                self.miso.clone_unchecked(),
+                self.tx_dma.clone_unchecked(),
+                self.rx_dma.clone_unchecked(),
+                ArkIrqs,
+                spi_cfg,
+            )
+        };
+        self.driver = Some(ArkSpi1DriverState::Active(spi));
+        Ok(())
     }
 }
 
 impl ImuBus for ArkSpi1Bus {
     type Error = spi::Error;
 
-    fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error> {
+    async fn set_sensor_rail(&mut self, powered: bool) -> Result<(), Self::Error> {
         if powered {
-            // Re-enable 3.3V sensor rail (`PI11 = HIGH`), drive `PI9` (`CS`) idle-HIGH, and restore
-            // `SPI Mode 3` (`CPOL = 1, CPHA = 1`) so both `IIM-42653` and `LSM6DSV32X` observe a
-            // clean SPI idle bus throughout power-on reset.
-            self.sensor_pwr_en.set_high();
-            self.cs.set_high();
-            self.cs.set_as_output(Speed::VeryHigh);
-            self.reconfigure_spi(MODE_3, self.configured_hz)?;
-            self.rail_powered = true;
+            self.power_rail_and_restore_spi().await
         } else {
-            // Switch `SPI1` to `MODE_0` (`CPOL = 0` -> `PA5` SCK & `PB5` MOSI idle LOW `0.0 V`) and
-            // pull `PI9` (`CS`) LOW before disabling `PI11` (`VDD_3V3_SENSORS1_EN = LOW`), matching
-            // PX4 `board_spi_reset` so I/O ESD clamp diodes cannot back-power `VDDIO` during discharge.
-            self.reconfigure_spi(MODE_0, self.configured_hz)?;
-            self.cs.set_as_input(Pull::Down);
-            self.sensor_pwr_en.set_low();
-            self.rail_powered = false;
+            self.park_pins_and_cut_rail();
+            Ok(())
         }
-        Ok(())
     }
 
     fn set_spi_frequency_hz(&mut self, requested_hz: u32) -> Result<u32, Self::Error> {
-        let mode = if self.rail_powered { MODE_3 } else { MODE_0 };
-        self.reconfigure_spi(mode, requested_hz)?;
+        if requested_hz == 0 || requested_hz > STM32H7_SPI1_KERNEL_HZ {
+            return Err(spi::Error::Framing);
+        }
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
+        let mut cfg = spi::Config::default();
+        cfg.mode = MODE_3;
+        cfg.frequency = Hertz(requested_hz);
+        spi.set_config(&cfg).map_err(|()| spi::Error::Framing)?;
         self.configured_hz = requested_hz;
-        Ok(self.spi.get_current_config().frequency.0)
+        Ok(spi.get_current_config().frequency.0)
     }
 
     async fn read_reg(&mut self, reg: u8) -> Result<u8, Self::Error> {
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
         let tx = encode_reg_read(reg);
         let mut rx = [0u8; 2];
         self.cs.set_low();
-        let res = self.spi.transfer(&mut rx, &tx).await;
+        let res = spi.transfer(&mut rx, &tx).await;
         self.cs.set_high();
         res?;
         Ok(rx[1])
     }
 
     async fn write_reg(&mut self, reg: u8, value: u8) -> Result<(), Self::Error> {
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
         let tx = encode_reg_write(reg, value);
         let mut rx = [0u8; 2];
         self.cs.set_low();
-        let res = self.spi.transfer(&mut rx, &tx).await;
+        let res = spi.transfer(&mut rx, &tx).await;
         self.cs.set_high();
         res
     }
@@ -514,9 +611,12 @@ impl ImuBus for ArkSpi1Bus {
         &mut self,
         tx: &[u8; IMU_DMA_FRAME_LEN],
     ) -> Result<[u8; IMU_DMA_FRAME_LEN], Self::Error> {
+        let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
+            return Err(spi::Error::Framing);
+        };
         let mut rx = [0u8; IMU_DMA_FRAME_LEN];
         self.cs.set_low();
-        let res = self.spi.transfer(&mut rx, tx).await;
+        let res = spi.transfer(&mut rx, tx).await;
         self.cs.set_high();
         res?;
         Ok(rx)
@@ -561,38 +661,32 @@ struct ArkSpi1Pins {
 
 impl ArkSpiImu {
     fn new_powered(pins: ArkSpi1Pins) -> Self {
-        // Hold `PI11` (`VDD_3V3_SENSORS1_EN`), `PI9` (`CS`), `PF2` (`DRDY`), and `SPI1` (`MODE_0`
-        // `CPOL = 0` idle-low `SCK`/`MOSI`) de-energized at boot until `ImuSession::probe_and_init`
-        // completes its `10 ms` rail discharge and brings the rail up cleanly into `SPI Mode 3`.
+        // Park `PI9` (`CS`), `PF2` (`DRDY`), `PA5` (`SCK`), `PG9` (`MISO`), and `PB5` (`MOSI`) in
+        // GPIO `Input` + `Pull::Down` with `PI11` (`VDD_3V3_SENSORS1_EN`) held LOW at boot until
+        // `ImuSession::probe_and_init` completes its `10 ms` rail discharge and brings `VDD_3V3`
+        // + `SPI1` `AF5` (`SPI Mode 3`) up cleanly.
         let mut cs = Flex::new(pins.cs);
         cs.set_as_input(Pull::Down);
-        let sensor_pwr_en = Output::new(pins.pwr_en, Level::Low, Speed::Low);
         let drdy = ExtiInput::new(pins.drdy, pins.exti2, Pull::Down, ArkIrqs);
+        let sensor_pwr_en = Output::new(pins.pwr_en, Level::Low, Speed::Low);
 
-        let mut spi_cfg = spi::Config::default();
-        spi_cfg.mode = MODE_0;
-        spi_cfg.frequency = Hertz(IMU_PROBE_SPI_HZ);
-
-        let spi = Spi::new(
-            pins.spi1,
-            pins.sck,
-            pins.mosi,
-            pins.miso,
-            pins.tx_dma,
-            pins.rx_dma,
-            ArkIrqs,
-            spi_cfg,
-        );
+        let mut bus = ArkSpi1Bus {
+            sensor_pwr_en,
+            spi1: pins.spi1,
+            sck: pins.sck,
+            miso: pins.miso,
+            mosi: pins.mosi,
+            tx_dma: pins.tx_dma,
+            rx_dma: pins.rx_dma,
+            driver: None,
+            cs,
+            drdy,
+            configured_hz: IMU_PROBE_SPI_HZ,
+        };
+        bus.park_pins_and_cut_rail();
 
         Self {
-            bus: ArkSpi1Bus {
-                sensor_pwr_en,
-                spi,
-                cs,
-                drdy,
-                configured_hz: IMU_PROBE_SPI_HZ,
-                rail_powered: false,
-            },
+            bus,
             session: ImuSession::new(),
         }
     }
