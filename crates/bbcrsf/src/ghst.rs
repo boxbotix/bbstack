@@ -374,7 +374,7 @@ fn decode_verified_ghst_body(
                     raw_aux: [arr[6], arr[7], arr[8], arr[9]],
                 })
             }
-            // shortcut: Ghost Raw-12-bit uplink frames (0x30..=0x3F, 0x800 stick center) return UnsupportedPacketType; add 0x800->992 stick rescaling if a bench radio requires Raw-12-bit mode.
+            // shortcut: Ghost Raw-12-bit uplink frames (0x30..=0x3F with 0x800 stick center) return UnsupportedPacketType, add 0x800->992 stick rescaling if a bench radio requires Raw-12-bit mode
             other => Err(GhstError::UnsupportedPacketType(other)),
         },
         GHST_ADDR_RX => match packet_type {

@@ -49,7 +49,7 @@ tasks:
       - ateam state spec-queue
 
   test:spec:
-    desc: Check test-to-spec citations (Rust tests are not scanned until C360Studio/ateam#384)
+    desc: Check test-to-spec citations across Rust, Go, and Vitest tests
     cmds:
       - ateam test-spec
 
