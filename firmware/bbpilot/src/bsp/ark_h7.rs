@@ -1211,10 +1211,11 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
     }
 }
 
-/// `ARK FPV` `RC` (`USART6`) ring-buffered DMA RX capacity (`64` bytes -> `32`-byte half-transfer
-/// / full-transfer IRQ stride = `762 us` at `420,000` baud 8N1) placed in DMA-reachable `D1 AXISRAM`
-/// (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`), bounding continuous-stream receive
-/// wakeup well inside `< 2 ms` without enabling per-byte `RXNE` interrupts (`eager_reads: None`).
+/// `ARK FPV` `RC` (`USART6`) ring-buffered DMA RX capacity (`32` bytes -> `16`-byte half-transfer
+/// / full-transfer IRQ stride = `381 us` at `420,000` baud 8N1) placed in DMA-reachable `D1 AXISRAM`
+/// (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`), bounding modeled wire-plus-DMA wakeup
+/// (`eager_reads: None`, zero per-byte `RXNE` interrupts) to `<= 1,881 us < 2,000 us` even for maximal
+/// `64`-byte extended `CRSF` frames, leaving `~119 us` headroom for on-board ISR/executor dispatch.
 pub const USART6_DMA_RX_RING_BYTES: usize = bbcrsf::RC_USART6_DMA_RING_BYTES;
 
 /// Bounded idle poll interval (`50 ms`) inside `usart6_rc_rx_task` so passive `Auto` bus scanning
@@ -1222,6 +1223,7 @@ pub const USART6_DMA_RX_RING_BYTES: usize = bbcrsf::RC_USART6_DMA_RING_BYTES;
 /// when the currently selected pin carries zero UART edges.
 const USART6_IDLE_POLL_US: u64 = 50_000;
 
+#[repr(align(32))]
 struct AlignedUsart6DmaRxRing([u8; USART6_DMA_RX_RING_BYTES]);
 
 static mut USART6_RX_DMA_RING: AlignedUsart6DmaRxRing =

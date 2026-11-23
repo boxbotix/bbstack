@@ -72,19 +72,13 @@ pub const fn snapshot_to_crsf_input(snap: &RcMuxSnapshot) -> CrsfInput {
     }
 }
 
-/// Applies an [`RcPendingDrain`] to `mux` in strict causal order (disconnect reset first, then
-/// recovered snapshot if any).
+/// Applies an [`RcPendingDrain`] to `mux` in strict wire and publication order (including any
+/// intermediate disconnect or fail-closed overflow reset).
 pub fn apply_drain_to_mux(mux: &mut CommandMux, drain: &RcPendingDrain) -> bool {
-    let mut updated = false;
-    if let Some(disc) = &drain.disconnect_snapshot {
-        mux.update_crsf(snapshot_to_crsf_input(disc));
-        updated = true;
-    }
-    if let Some(snap) = &drain.latest_snapshot {
+    for snap in drain.snapshots() {
         mux.update_crsf(snapshot_to_crsf_input(snap));
-        updated = true;
     }
-    updated
+    !drain.is_empty()
 }
 
 /// Atomically drains pending RC updates from [`RC_STATE`] and feeds them into `mux`.
@@ -173,33 +167,17 @@ pub fn poll_rc_bus_switch(now_mcu_us: u64) -> Option<RcPhysicalBus> {
     switched
 }
 
-/// Ingests received `420,000`-baud `USART6` bytes stamped at `rx_mcu_us`, preserving any
-/// intermediate disconnect in [`RcPendingBridge`] and signalling [`RC_MUX_WAKE`].
+/// Ingests received `420,000`-baud `USART6` bytes stamped at `rx_mcu_us`, preserving ordered
+/// pre-arm/disconnect snapshots in [`RcPendingBridge`] and signalling [`RC_MUX_WAKE`].
 pub fn ingest_rc_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> RcRxStep {
     let (step, wake_mux, watch_snap) = RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();
-        let proto = guard.endpoint.active_bus().protocol();
         let step = guard.endpoint.ingest_rx_bytes(rx_mcu_us, bytes);
-        if step.latest_snapshot.is_some() {
-            guard.ever_published_healthy = true;
-        } else if step.saw_disconnect {
-            guard.ever_published_healthy = false;
+        let watch_snap = step.last_snapshot();
+        if let Some(last) = watch_snap {
+            guard.ever_published_healthy = last.link_quality > 0;
         }
-        let changed = guard.bridge.record_step(proto, &step);
-        let watch_snap = step.latest_snapshot.or({
-            step.saw_disconnect.then_some(RcMuxSnapshot {
-                protocol: proto,
-                last_frame_us: step.disconnect_us,
-                link_quality: 0,
-                arm_switch_active: false,
-                override_switch_active: false,
-                roll_norm: 0.0,
-                pitch_norm: 0.0,
-                yaw_norm: 0.0,
-                throttle_norm: 0.0,
-                channels: [bbcrsf::CRSF_TICKS_MID; bbcrsf::CRSF_NUM_CHANNELS],
-            })
-        });
+        let changed = guard.bridge.record_step(&step);
         (step, changed, watch_snap)
     });
     if let Some(snapshot) = watch_snap {

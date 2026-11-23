@@ -112,6 +112,25 @@ pub struct RcMuxSnapshot {
 }
 
 impl RcMuxSnapshot {
+    /// Synthetic `link_quality == 0` disconnect/reset snapshot that clears `CommandMux`'s
+    /// `armed` and `seen_clean_disarm` latches at `last_frame_us`.
+    #[inline]
+    #[must_use]
+    pub const fn disconnect(protocol: RcWireProtocol, last_frame_us: u64) -> Self {
+        Self {
+            protocol,
+            last_frame_us,
+            link_quality: 0,
+            arm_switch_active: false,
+            override_switch_active: false,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+            channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
+        }
+    }
+
     /// Projects a [`GhstMuxSnapshot`] onto [`RcMuxSnapshot`].
     #[must_use]
     pub fn from_ghst(snap: &GhstMuxSnapshot) -> Self {
@@ -323,59 +342,152 @@ impl CrsfLinkTracker {
     }
 }
 
+/// Maximum ordered [`RcMuxSnapshot`] events buffered per [`RcRxStep`] or [`RcPendingBridge`]
+/// drain window (`16` snapshots; zero heap allocation).
+///
+/// On a `420,000`-baud `USART6` bus (`>= 10` bytes / `238 us` per valid RC frame), a `32`-byte DMA
+/// ring read (`<= 3` frames) and `< 2 ms` `CommandMux` drain interval (`<= 8` frames) remain well
+/// within `16` entries. If a burst or stalled consumer ever exceeds `16` snapshots before a drain,
+/// [`RcRxStep`] and [`RcPendingBridge`] fail closed (`overflowed = true`), collapsing the undrained
+/// window into a `link_quality == 0` reset snapshot so `CommandMux` disarms and requires a fresh
+/// post-drain clean disarm (`arm_switch_active == false` at idle throttle) before arming.
+pub const RC_MAX_QUEUED_SNAPSHOTS: usize = 16;
+
+const EMPTY_MUX_SNAPSHOT: RcMuxSnapshot = RcMuxSnapshot::disconnect(RcWireProtocol::Ghst, 0);
+
 /// Summary of a single UART byte chunk ingested by [`McuRcEndpoint::ingest_rx_bytes`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RcRxStep {
-    /// `true` if any packet inside this chunk broke link continuity (`link_quality == 0`,
-    /// backward-clock rollback, or `Auto` bus reset) BEFORE or without a subsequent healthy
-    /// snapshot, requiring the consumer (`CommandMux`) to reset its arm/pre-arm latch before
-    /// applying [`Self::latest_snapshot`].
-    pub saw_disconnect: bool,
-    /// Disconnect timestamp (`rx_mcu_us`) carried when [`Self::saw_disconnect`] is `true`.
-    pub disconnect_us: u64,
-    /// Latest pre-arm-safe [`RcMuxSnapshot`] produced during this chunk, if any.
-    pub latest_snapshot: Option<RcMuxSnapshot>,
+    snapshots: [RcMuxSnapshot; RC_MAX_QUEUED_SNAPSHOTS],
+    snapshot_len: usize,
+    /// `true` if more than [`RC_MAX_QUEUED_SNAPSHOTS`] snapshots were produced in this single
+    /// `ingest_rx_bytes` call, collapsing [`Self::snapshots`] into a single `link_quality == 0`
+    /// reset snapshot at the latest frame timestamp.
+    pub overflowed: bool,
     /// Number of valid uplink frames (`0x82` `GHST` or `0x14`/`0x16` `CRSF`) decoded in this chunk.
     pub valid_uplink_frames: u32,
     /// Number of framing, checksum, payload, or unsupported-packet errors observed in this chunk.
     pub decode_errors: u32,
 }
 
+impl Default for RcRxStep {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RcRxStep {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            snapshots: [EMPTY_MUX_SNAPSHOT; RC_MAX_QUEUED_SNAPSHOTS],
+            snapshot_len: 0,
+            overflowed: false,
+            valid_uplink_frames: 0,
+            decode_errors: 0,
+        }
+    }
+
+    /// Ordered [`RcMuxSnapshot`] sequence emitted during this chunk (or a single `link_quality == 0`
+    /// reset snapshot when [`Self::overflowed`] is `true`).
+    #[inline]
+    #[must_use]
+    pub fn snapshots(&self) -> &[RcMuxSnapshot] {
+        &self.snapshots[..self.snapshot_len]
+    }
+
+    /// `true` if any snapshot in this chunk carries `link_quality == 0` (including overflow reset).
+    #[inline]
+    #[must_use]
+    pub fn saw_disconnect(&self) -> bool {
+        self.snapshots().iter().any(|s| s.link_quality == 0)
+    }
+
+    /// Final [`RcMuxSnapshot`] emitted in this chunk (healthy or `link_quality == 0`), if any.
+    #[inline]
+    #[must_use]
+    pub fn last_snapshot(&self) -> Option<RcMuxSnapshot> {
+        self.snapshots().last().copied()
+    }
+
+    /// Final snapshot emitted in this chunk if and only if its `link_quality > 0`.
+    #[inline]
+    #[must_use]
+    pub fn latest_healthy_snapshot(&self) -> Option<RcMuxSnapshot> {
+        self.last_snapshot().filter(|s| s.link_quality > 0)
+    }
+
     #[inline]
     fn record_snapshot(&mut self, snap: RcMuxSnapshot) {
-        if snap.link_quality == 0 {
-            self.saw_disconnect = true;
-            self.disconnect_us = snap.last_frame_us;
-            self.latest_snapshot = None;
+        if self.overflowed {
+            self.snapshots[0] = RcMuxSnapshot::disconnect(snap.protocol, snap.last_frame_us);
+            return;
+        }
+        if self.snapshot_len < RC_MAX_QUEUED_SNAPSHOTS {
+            self.snapshots[self.snapshot_len] = snap;
+            self.snapshot_len += 1;
         } else {
-            self.latest_snapshot = Some(snap);
+            self.overflowed = true;
+            self.snapshots = [EMPTY_MUX_SNAPSHOT; RC_MAX_QUEUED_SNAPSHOTS];
+            self.snapshots[0] = RcMuxSnapshot::disconnect(snap.protocol, snap.last_frame_us);
+            self.snapshot_len = 1;
         }
     }
 }
 
-/// Coalesced RC update drained atomically by the `1 kHz` `CommandMux` consumer.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Ordered RC snapshot batch drained atomically by the `1 kHz` `CommandMux` consumer.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RcPendingDrain {
-    /// Disconnect snapshot (`link_quality == 0`) that MUST be fed into `CommandMux::update_crsf`
-    /// BEFORE [`Self::latest_snapshot`] whenever continuity was lost between consumer drains.
-    pub disconnect_snapshot: Option<RcMuxSnapshot>,
-    /// Latest healthy snapshot (`link_quality > 0`) received since the last drain, if any.
-    pub latest_snapshot: Option<RcMuxSnapshot>,
+    snapshots: [RcMuxSnapshot; RC_MAX_QUEUED_SNAPSHOTS],
+    len: usize,
+    /// `true` if bounded storage overflowed before this drain, collapsing [`Self::snapshots`] into
+    /// a single `link_quality == 0` reset so `CommandMux` requires a fresh clean disarm.
+    pub overflowed: bool,
 }
 
-/// Lossless inter-task bridge between the `USART6` DMA RX task and the `1 kHz` `CommandMux` loop.
+impl Default for RcPendingDrain {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl RcPendingDrain {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            snapshots: [EMPTY_MUX_SNAPSHOT; RC_MAX_QUEUED_SNAPSHOTS],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    /// Ordered [`RcMuxSnapshot`] slice to feed sequentially into `CommandMux::update_crsf`.
+    #[inline]
+    #[must_use]
+    pub fn snapshots(&self) -> &[RcMuxSnapshot] {
+        &self.snapshots[..self.len]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Lossless bounded inter-task bridge between the `USART6` DMA RX task and the `1 kHz` `CommandMux` loop.
 ///
-/// Unlike a plain overwrite-only `Watch<RcMuxSnapshot>`, [`RcPendingBridge`] latches any
-/// `link_quality == 0` disconnect (or `Auto` bus switch reset) into a sticky flag until the consumer
-/// drains it, guaranteeing that a rapid `lq == 0` -> `lq > 0` + `arm_high` recovery across either a
-/// single DMA read OR multiple `USART6` publications before the next `CommandMux` tick always resets
-/// `CommandMux`'s arm and pre-arm latches first.
+/// Preserves the exact wire and publication order of up to [`RC_MAX_QUEUED_SNAPSHOTS`] healthy and
+/// disconnect [`RcMuxSnapshot`] events so multi-frame DMA reads and multi-publication windows match
+/// per-frame `CommandMux::update_crsf` semantics (including raised-throttle arm rejection, brief
+/// disarm toggles, and `link_quality == 0` / `Auto` bus-reset disconnects). If more than
+/// [`RC_MAX_QUEUED_SNAPSHOTS`] snapshots accumulate before [`Self::drain`], the bridge fails closed
+/// into a `link_quality == 0` reset snapshot, requiring a new post-drain clean disarm cycle.
 #[derive(Debug, Clone)]
 pub struct RcPendingBridge {
-    pending_disconnect_us: Option<u64>,
-    disconnect_protocol: RcWireProtocol,
-    latest_healthy: Option<RcMuxSnapshot>,
+    snapshots: [RcMuxSnapshot; RC_MAX_QUEUED_SNAPSHOTS],
+    len: usize,
+    overflowed: bool,
 }
 
 impl Default for RcPendingBridge {
@@ -388,61 +500,80 @@ impl RcPendingBridge {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pending_disconnect_us: None,
-            disconnect_protocol: RcWireProtocol::Ghst,
-            latest_healthy: None,
+            snapshots: [EMPTY_MUX_SNAPSHOT; RC_MAX_QUEUED_SNAPSHOTS],
+            len: 0,
+            overflowed: false,
         }
     }
 
-    /// Publishes an [`RcRxStep`] into the bridge and returns `true` if new state awaits the mux.
-    pub fn record_step(&mut self, protocol: RcWireProtocol, step: &RcRxStep) -> bool {
-        if step.saw_disconnect {
-            self.pending_disconnect_us = Some(step.disconnect_us);
-            self.disconnect_protocol = protocol;
-            self.latest_healthy = None;
-        }
-        if let Some(snap) = step.latest_snapshot {
-            self.latest_healthy = Some(snap);
-        }
-        step.saw_disconnect || step.latest_snapshot.is_some()
+    fn latch_overflow(&mut self, protocol: RcWireProtocol, last_frame_us: u64) {
+        self.overflowed = true;
+        self.snapshots = [EMPTY_MUX_SNAPSHOT; RC_MAX_QUEUED_SNAPSHOTS];
+        self.snapshots[0] = RcMuxSnapshot::disconnect(protocol, last_frame_us);
+        self.len = 1;
     }
 
-    /// Latches an explicit link-continuity break (e.g. `Auto` bus switch) at `now_us`.
+    fn push_snapshot(&mut self, snap: RcMuxSnapshot) {
+        if self.overflowed {
+            self.snapshots[0] = RcMuxSnapshot::disconnect(snap.protocol, snap.last_frame_us);
+            return;
+        }
+        if self.len < RC_MAX_QUEUED_SNAPSHOTS {
+            self.snapshots[self.len] = snap;
+            self.len += 1;
+        } else {
+            self.latch_overflow(snap.protocol, snap.last_frame_us);
+        }
+    }
+
+    /// Appends an [`RcRxStep`]'s ordered snapshots into the bridge and returns `true` if new state
+    /// awaits `CommandMux`.
+    pub fn record_step(&mut self, step: &RcRxStep) -> bool {
+        let items = step.snapshots();
+        if items.is_empty() {
+            return false;
+        }
+        if step.overflowed {
+            let disc = items[0];
+            self.latch_overflow(disc.protocol, disc.last_frame_us);
+            return true;
+        }
+        for &snap in items {
+            self.push_snapshot(snap);
+        }
+        true
+    }
+
+    /// Appends an explicit link-continuity break (e.g. `Auto` bus switch) at `now_us`.
     pub fn record_bus_reset(&mut self, protocol: RcWireProtocol, now_us: u64) {
-        self.pending_disconnect_us = Some(now_us);
-        self.disconnect_protocol = protocol;
-        self.latest_healthy = None;
+        self.push_snapshot(RcMuxSnapshot::disconnect(protocol, now_us));
     }
 
-    /// Atomically drains any pending disconnect and/or healthy snapshot in strict causal order.
+    /// Atomically drains all pending ordered snapshots (or a single `link_quality == 0` reset if
+    /// bounded storage overflowed) and clears the bridge.
     #[must_use]
     pub fn drain(&mut self) -> RcPendingDrain {
-        let disconnect_snapshot = self.pending_disconnect_us.take().map(|us| RcMuxSnapshot {
-            protocol: self.disconnect_protocol,
-            last_frame_us: us,
-            link_quality: 0,
-            arm_switch_active: false,
-            override_switch_active: false,
-            roll_norm: 0.0,
-            pitch_norm: 0.0,
-            yaw_norm: 0.0,
-            throttle_norm: 0.0,
-            channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
-        });
-        let latest_snapshot = self.latest_healthy.take();
-        RcPendingDrain {
-            disconnect_snapshot,
-            latest_snapshot,
-        }
+        let out = RcPendingDrain {
+            snapshots: core::mem::replace(
+                &mut self.snapshots,
+                [EMPTY_MUX_SNAPSHOT; RC_MAX_QUEUED_SNAPSHOTS],
+            ),
+            len: self.len,
+            overflowed: self.overflowed,
+        };
+        self.len = 0;
+        self.overflowed = false;
+        out
     }
 }
 
-/// Circular DMA RX ring size (`64` bytes -> `32`-byte half-transfer / full-transfer IRQ stride =
-/// `762 us` at `420,000` baud 8N1) bounding continuous-stream `RingBufferedUartRx` wakeup latency
-/// without enabling per-byte `RXNE` interrupts (`eager_reads: None`), so complete `14`-byte `GHST`
-/// / `26`-byte `CRSF` override frames reach `CommandMux` well inside `< 2_000 us` even with zero
-/// inter-frame UART idle gaps.
-pub const RC_USART6_DMA_RING_BYTES: usize = 64;
+/// Circular DMA RX ring size (`32` bytes -> `16`-byte half-transfer / full-transfer IRQ stride =
+/// `381 us` at `420,000` baud 8N1) bounding modeled wire-plus-circular-DMA `RingBufferedUartRx`
+/// wakeup latency (`eager_reads: None`, zero per-byte `RXNE` interrupts) across all supported
+/// channel frame lengths (`10..=18`-byte `GHST` and `26..=64`-byte `CRSF`, worst modeled phase
+/// `64 + 15 = 79` bytes = `1,881 us < 2,000 us` from frame start, leaving `~119 us` margin for
+/// on-board DMA ISR and executor dispatch).
+pub const RC_USART6_DMA_RING_BYTES: usize = 32;
 
 /// Unified zero-allocation `#![no_std]` MCU RC link endpoint (`GHST` + `CRSF` + `Auto` bus scan).
 #[derive(Debug)]
@@ -1023,8 +1154,8 @@ mod tests {
         let mut disarm_snap = None;
         for chunk in rc_disarm_wire[..rc_disarm_len].chunks(3) {
             let st = ep.ingest_rx_bytes(254_200, chunk);
-            if st.latest_snapshot.is_some() {
-                disarm_snap = st.latest_snapshot;
+            if st.latest_healthy_snapshot().is_some() {
+                disarm_snap = st.latest_healthy_snapshot();
             }
         }
         mux.update_crsf(to_mux_input(&disarm_snap.unwrap()));
@@ -1033,11 +1164,13 @@ mod tests {
             ControlAuthority::CompanionAutonomous
         );
 
-        // Hardware override + arm frame completes at `255_619 us` (`26` bytes @ `420_000` baud = `619 us`),
+        // Hardware override + arm frame completes at `255_619 us` (`26` bytes @ `420,000` baud = `619 us`),
         // and next `1 kHz` tick at `256_000 us` (`381 us` later, total `1_000 us < 2_000 us`) preempts
         // `CompanionAutonomous` into `DirectCrsfOverride`!
         let ovr_step = ep.ingest_rx_bytes(255_619, &rc_override_wire[..rc_ovr_len]);
-        let ovr_snap = ovr_step.latest_snapshot.expect("override snapshot");
+        let ovr_snap = ovr_step
+            .latest_healthy_snapshot()
+            .expect("override snapshot");
         assert_eq!(ovr_snap.protocol, RcWireProtocol::Crsf);
         mux.update_crsf(to_mux_input(&ovr_snap));
         let mux_out = mux.step(256_000);
@@ -1108,7 +1241,7 @@ mod tests {
         assert!(ghst_step.decode_errors >= 1);
         assert_eq!(ghst_step.valid_uplink_frames, 2);
         assert!(ep.is_locked());
-        let ghst_snap = ghst_step.latest_snapshot.expect("GHST snapshot");
+        let ghst_snap = ghst_step.latest_healthy_snapshot().expect("GHST snapshot");
         assert_eq!(ghst_snap.protocol, RcWireProtocol::Ghst);
         assert_eq!(ghst_snap.link_quality, 99);
         assert!(!ghst_snap.arm_switch_active);
@@ -1125,7 +1258,7 @@ mod tests {
             RcPhysicalBus::GhstHalfDuplexPc6
         );
 
-        //Also verify CRSF inner `poll()` drain after a long false-sync `0xC8, 0x20` (`total_len = 34`)
+        // Also verify CRSF inner `poll()` drain after a long false-sync `0xC8, 0x20` (`total_len = 34`)
         // wrapping a 14-byte `LINK_STATISTICS` packet + 26-byte `RC_CHANNELS_PACKED`:
         let mut crsf_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
         let mut crsf_stream = [0u8; 42];
@@ -1137,7 +1270,7 @@ mod tests {
         let c_step = crsf_ep.ingest_rx_bytes(50_000, &crsf_stream[..2 + ls_len + rc_disarm_len]);
         assert!(c_step.decode_errors >= 1);
         assert_eq!(c_step.valid_uplink_frames, 2);
-        assert!(c_step.latest_snapshot.is_some());
+        assert!(c_step.latest_healthy_snapshot().is_some());
 
         // Downlink CRSF packet (`0x08` Battery) does NOT count as an uplink frame or lock an unlocked Auto scan:
         let mut auto_crsf = McuRcEndpoint::new_auto();
@@ -1163,10 +1296,7 @@ mod tests {
     }
 
     fn apply_drain(mux: &mut CommandMux, drain: &RcPendingDrain) {
-        if let Some(disc) = &drain.disconnect_snapshot {
-            mux.update_crsf(to_mux_input(disc));
-        }
-        if let Some(snap) = &drain.latest_snapshot {
+        for snap in drain.snapshots() {
             mux.update_crsf(to_mux_input(snap));
         }
     }
@@ -1187,14 +1317,14 @@ mod tests {
             encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, true, true), &mut rc_arm).unwrap();
 
         let s1 = ep.ingest_rx_bytes(10_000, ls_ok_slice);
-        let _ = bridge.record_step(ep.active_bus().protocol(), &s1);
+        assert!(!bridge.record_step(&s1));
         let s2 = ep.ingest_rx_bytes(14_000, rc_disarm_slice);
-        assert!(bridge.record_step(ep.active_bus().protocol(), &s2));
+        assert!(bridge.record_step(&s2));
         apply_drain(mux, &bridge.drain());
         assert!(!mux.step(14_500).armed);
 
         let s3 = ep.ingest_rx_bytes(18_000, rc_arm_slice);
-        assert!(bridge.record_step(ep.active_bus().protocol(), &s3));
+        assert!(bridge.record_step(&s3));
         apply_drain(mux, &bridge.drain());
         assert!(mux.step(18_500).armed);
     }
@@ -1215,13 +1345,12 @@ mod tests {
                 .unwrap();
 
         // 1. Exact 54-byte sequence `[zero-LQ stats (14B), healthy stats (14B), arm-high idle channels (26B)]`
-        //    delivered in ONE `<= 64B` DMA read: MUST disarm `CommandMux` and require a clean re-arm cycle!
+        //    delivered in ONE read: MUST disarm `CommandMux` and require a clean re-arm cycle!
         let mut burst_54 = [0u8; 54];
         assert_eq!(
             ls_zero_slice.len() + ls_ok_slice.len() + rc_arm_slice.len(),
             54
         );
-        assert!(burst_54.len() <= RC_USART6_DMA_RING_BYTES);
         burst_54[..14].copy_from_slice(ls_zero_slice);
         burst_54[14..28].copy_from_slice(ls_ok_slice);
         burst_54[28..54].copy_from_slice(rc_arm_slice);
@@ -1232,32 +1361,37 @@ mod tests {
         arm_crsf_endpoint_and_mux(&mut ep, &mut bridge, &mut mux);
 
         let step = ep.ingest_rx_bytes(22_000, &burst_54);
-        assert!(step.saw_disconnect);
-        assert_eq!(step.disconnect_us, 22_000);
-        assert!(step.latest_snapshot.is_some());
-        assert!(bridge.record_step(ep.active_bus().protocol(), &step));
+        assert!(step.saw_disconnect());
+        assert_eq!(step.snapshots().len(), 2);
+        assert_eq!(step.snapshots()[0].link_quality, 0);
+        assert_eq!(step.snapshots()[0].last_frame_us, 22_000);
+        assert_eq!(step.latest_healthy_snapshot().unwrap().link_quality, 99);
+        assert!(bridge.record_step(&step));
 
         let drain = bridge.drain();
-        assert_eq!(drain.disconnect_snapshot.unwrap().link_quality, 0);
-        assert_eq!(drain.disconnect_snapshot.unwrap().last_frame_us, 22_000);
-        assert_eq!(drain.latest_snapshot.unwrap().link_quality, 99);
+        assert!(!drain.is_empty());
+        assert!(!drain.overflowed);
+        assert_eq!(drain.snapshots().len(), 2);
+        assert_eq!(drain.snapshots()[0].link_quality, 0);
+        assert_eq!(drain.snapshots()[0].last_frame_us, 22_000);
+        assert_eq!(drain.snapshots()[1].link_quality, 99);
         apply_drain(&mut mux, &drain);
         assert!(!mux.step(22_500).armed);
         assert!(!mux.seen_clean_disarm());
 
         // Subsequent `arm_high` frames alone keep `mux` disarmed until a fresh `arm_low -> arm_high` cycle:
         let keep_hot = ep.ingest_rx_bytes(26_000, rc_arm_slice);
-        let _ = bridge.record_step(ep.active_bus().protocol(), &keep_hot);
+        let _ = bridge.record_step(&keep_hot);
         apply_drain(&mut mux, &bridge.drain());
         assert!(!mux.step(26_500).armed);
 
         let clean_low = ep.ingest_rx_bytes(30_000, rc_disarm_slice);
-        let _ = bridge.record_step(ep.active_bus().protocol(), &clean_low);
+        let _ = bridge.record_step(&clean_low);
         apply_drain(&mut mux, &bridge.drain());
         assert!(!mux.step(30_500).armed);
 
         let clean_high = ep.ingest_rx_bytes(34_000, rc_arm_slice);
-        let _ = bridge.record_step(ep.active_bus().protocol(), &clean_high);
+        let _ = bridge.record_step(&clean_high);
         apply_drain(&mut mux, &bridge.drain());
         assert!(mux.step(34_500).armed);
 
@@ -1266,41 +1400,44 @@ mod tests {
         //    Publication B: healthy `0x14` + `arm_high` `0x16` @ `40_000`
         //    Publication C: empty/noise byte chunk (`changed == false`) @ `40_500`
         let pub_a = ep.ingest_rx_bytes(38_000, ls_zero_slice);
-        assert!(pub_a.saw_disconnect);
-        assert_eq!(pub_a.latest_snapshot, None);
-        assert!(bridge.record_step(ep.active_bus().protocol(), &pub_a));
+        assert!(pub_a.saw_disconnect());
+        assert_eq!(pub_a.latest_healthy_snapshot(), None);
+        assert_eq!(pub_a.last_snapshot().unwrap().link_quality, 0);
+        assert!(bridge.record_step(&pub_a));
 
         let mut rec_40 = [0u8; 40];
         rec_40[..14].copy_from_slice(ls_ok_slice);
         rec_40[14..40].copy_from_slice(rc_arm_slice);
         let pub_b = ep.ingest_rx_bytes(40_000, &rec_40);
-        assert!(!pub_b.saw_disconnect);
-        assert!(pub_b.latest_snapshot.is_some());
-        assert!(bridge.record_step(ep.active_bus().protocol(), &pub_b));
+        assert!(!pub_b.saw_disconnect());
+        assert!(pub_b.latest_healthy_snapshot().is_some());
+        assert!(bridge.record_step(&pub_b));
 
         let pub_empty = ep.ingest_rx_bytes(40_500, &[]);
-        assert!(!bridge.record_step(ep.active_bus().protocol(), &pub_empty));
+        assert_eq!(pub_empty, RcRxStep::default());
+        assert!(!bridge.record_step(&pub_empty));
 
         let multi_drain = bridge.drain();
-        assert_eq!(
-            multi_drain.disconnect_snapshot.unwrap().last_frame_us,
-            38_000
-        );
-        assert_eq!(multi_drain.latest_snapshot.unwrap().last_frame_us, 40_000);
+        assert_eq!(multi_drain.snapshots().len(), 2);
+        assert_eq!(multi_drain.snapshots()[0].last_frame_us, 38_000);
+        assert_eq!(multi_drain.snapshots()[1].last_frame_us, 40_000);
         apply_drain(&mut mux, &multi_drain);
         assert!(!mux.step(40_500).armed);
         assert!(!mux.seen_clean_disarm());
 
         // Second `drain()` with no new events is empty:
-        assert_eq!(bridge.drain(), RcPendingDrain::default());
+        let empty_drain = bridge.drain();
+        assert!(empty_drain.is_empty());
+        assert_eq!(empty_drain, RcPendingDrain::default());
+        assert_ne!(multi_drain, empty_drain);
 
         // Re-arm cleanly across two ticks, then verify trailing disconnect (`[healthy arm_high, zero-LQ stats]`)
-        // clears `latest_snapshot` to `None`!
+        // preserves both snapshots in order so trailing `lq == 0` disarms `mux`!
         let s_low = ep.ingest_rx_bytes(44_000, rc_disarm_slice);
-        let _ = bridge.record_step(ep.active_bus().protocol(), &s_low);
+        let _ = bridge.record_step(&s_low);
         apply_drain(&mut mux, &bridge.drain());
         let s_high = ep.ingest_rx_bytes(48_000, rc_arm_slice);
-        let _ = bridge.record_step(ep.active_bus().protocol(), &s_high);
+        let _ = bridge.record_step(&s_high);
         apply_drain(&mut mux, &bridge.drain());
         assert!(mux.step(48_500).armed);
 
@@ -1308,12 +1445,13 @@ mod tests {
         trailing_disc_40[..26].copy_from_slice(rc_arm_slice);
         trailing_disc_40[26..40].copy_from_slice(ls_zero_slice);
         let trailing_step = ep.ingest_rx_bytes(52_000, &trailing_disc_40);
-        assert!(trailing_step.saw_disconnect);
-        assert_eq!(trailing_step.latest_snapshot, None);
-        assert!(bridge.record_step(ep.active_bus().protocol(), &trailing_step));
+        assert!(trailing_step.saw_disconnect());
+        assert_eq!(trailing_step.latest_healthy_snapshot(), None);
+        assert_eq!(trailing_step.snapshots().len(), 2);
+        assert!(bridge.record_step(&trailing_step));
         let trailing_drain = bridge.drain();
-        assert!(trailing_drain.disconnect_snapshot.is_some());
-        assert_eq!(trailing_drain.latest_snapshot, None);
+        assert_eq!(trailing_drain.snapshots().len(), 2);
+        assert_eq!(trailing_drain.snapshots()[1].link_quality, 0);
         apply_drain(&mut mux, &trailing_drain);
         assert!(!mux.step(52_500).armed);
 
@@ -1361,19 +1499,10 @@ mod tests {
         )
         .unwrap();
 
-        let _ = bridge.record_step(
-            RcWireProtocol::Ghst,
-            &ghst_ep.ingest_rx_bytes(60_000, &g_ls_ok),
-        );
-        let _ = bridge.record_step(
-            RcWireProtocol::Ghst,
-            &ghst_ep.ingest_rx_bytes(62_000, &g_disarm),
-        );
+        let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(60_000, &g_ls_ok));
+        let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(62_000, &g_disarm));
         apply_drain(&mut mux, &bridge.drain());
-        let _ = bridge.record_step(
-            RcWireProtocol::Ghst,
-            &ghst_ep.ingest_rx_bytes(64_000, &g_arm),
-        );
+        let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(64_000, &g_arm));
         apply_drain(&mut mux, &bridge.drain());
         assert!(mux.step(64_500).armed);
 
@@ -1382,32 +1511,21 @@ mod tests {
         let mut g_hot_28 = [0u8; 28];
         g_hot_28[..14].copy_from_slice(&g_ls_ok);
         g_hot_28[14..28].copy_from_slice(&g_arm);
-        let _ = bridge.record_step(
-            RcWireProtocol::Ghst,
-            &ghst_ep.ingest_rx_bytes(66_000, &g_hot_28),
-        );
+        let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(66_000, &g_hot_28));
         let bus_reset_drain = bridge.drain();
         assert_eq!(
-            bus_reset_drain.disconnect_snapshot.unwrap().protocol,
+            bus_reset_drain.snapshots()[0].protocol,
             RcWireProtocol::Ghst
         );
-        assert_eq!(
-            bus_reset_drain.disconnect_snapshot.unwrap().last_frame_us,
-            65_000
-        );
+        assert_eq!(bus_reset_drain.snapshots()[0].last_frame_us, 65_000);
+        assert_eq!(bus_reset_drain.snapshots()[0].link_quality, 0);
         apply_drain(&mut mux, &bus_reset_drain);
         assert!(!mux.step(66_500).armed);
 
         // Re-arm GHST across two drains, then feed 42-byte `[0x13 lq=0, 0x13 lq=99, 0x10 arm_high]` in ONE read:
-        let _ = bridge.record_step(
-            RcWireProtocol::Ghst,
-            &ghst_ep.ingest_rx_bytes(68_000, &g_disarm),
-        );
+        let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(68_000, &g_disarm));
         apply_drain(&mut mux, &bridge.drain());
-        let _ = bridge.record_step(
-            RcWireProtocol::Ghst,
-            &ghst_ep.ingest_rx_bytes(70_000, &g_arm),
-        );
+        let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(70_000, &g_arm));
         apply_drain(&mut mux, &bridge.drain());
         assert!(mux.step(70_500).armed);
 
@@ -1416,43 +1534,375 @@ mod tests {
         g_burst_42[14..28].copy_from_slice(&g_ls_ok);
         g_burst_42[28..42].copy_from_slice(&g_arm);
         let g_step = ghst_ep.ingest_rx_bytes(72_000, &g_burst_42);
-        assert!(g_step.saw_disconnect);
-        assert!(g_step.latest_snapshot.is_some());
-        let _ = bridge.record_step(RcWireProtocol::Ghst, &g_step);
+        assert!(g_step.saw_disconnect());
+        assert!(g_step.latest_healthy_snapshot().is_some());
+        let _ = bridge.record_step(&g_step);
         apply_drain(&mut mux, &bridge.drain());
         assert!(!mux.step(72_500).armed);
     }
 
-    /// Faithful continuous-stream circular DMA ring model matching `embassy-stm32 0.6.0`
-    /// `RingBufferedUartRx` (`eager_reads: None`) at `420,000` baud 8N1 (`10` bit times/byte):
-    /// with zero UART idle gaps, the reader wakes ONLY when the DMA write index crosses the half
-    /// (`RING_BYTES / 2`) or full (`RING_BYTES`) circular buffer boundary.
-    fn measure_continuous_dma_override_latency_us<const RING_BYTES: usize>(
+    // spec: crsf-mux / Pure `#![no_std]` MCU RC link endpoint and CRSF link-readiness tracker
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn batched_healthy_frames_match_per_frame_mux_oracle_and_overflow_fails_closed() {
+        let mut ls_ok = [0u8; CRSF_MAX_PACKET_LEN];
+        let ls_ok_slice = encode_link_statistics(&sample_crsf_stats(99), &mut ls_ok).unwrap();
+        let mut rc_disarm_idle = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_disarm_idle_slice = encode_rc_channels(
+            &crsf_channels(CRSF_TICKS_MIN, false, true),
+            &mut rc_disarm_idle,
+        )
+        .unwrap();
+        let mut rc_arm_raised = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_arm_raised_slice = encode_rc_channels(
+            &crsf_channels(CRSF_TICKS_MID, true, true),
+            &mut rc_arm_raised,
+        )
+        .unwrap();
+        let mut rc_arm_idle = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_arm_idle_slice =
+            encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, true, true), &mut rc_arm_idle)
+                .unwrap();
+        let mut rc_disarm_raised = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_disarm_raised_slice = encode_rc_channels(
+            &crsf_channels(CRSF_TICKS_MID, false, true),
+            &mut rc_disarm_raised,
+        )
+        .unwrap();
+
+        // Three independent pipelines:
+        // - `oracle_*`: per-frame `ingest_rx_bytes` -> `bridge` -> `drain` -> `CommandMux`
+        // - `chunk_*`: single multi-frame `ingest_rx_bytes` read -> `bridge` -> `drain` -> `CommandMux`
+        // - `multi_*`: separate per-frame `record_step` publications -> ONE `drain` -> `CommandMux`
+        let mut oracle_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
+        let mut oracle_bridge = RcPendingBridge::new();
+        let mut oracle_mux = CommandMux::new();
+
+        let mut chunk_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
+        let mut chunk_bridge = RcPendingBridge::new();
+        let mut chunk_mux = CommandMux::new();
+
+        let mut multi_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
+        let mut multi_bridge = RcPendingBridge::new();
+        let mut multi_mux = CommandMux::new();
+
+        for (ep, br, mux) in [
+            (&mut oracle_ep, &mut oracle_bridge, &mut oracle_mux),
+            (&mut chunk_ep, &mut chunk_bridge, &mut chunk_mux),
+            (&mut multi_ep, &mut multi_bridge, &mut multi_mux),
+        ] {
+            let _ = br.record_step(&ep.ingest_rx_bytes(10_000, ls_ok_slice));
+            let _ = br.record_step(&ep.ingest_rx_bytes(14_000, rc_disarm_idle_slice));
+            apply_drain(mux, &br.drain());
+            assert!(!mux.step(14_500).armed);
+            assert!(mux.seen_clean_disarm());
+        }
+
+        // 1. Raised-throttle arm attempt (`arm_high + throttle=0.5`) followed by lowered throttle
+        //    (`arm_high + throttle=0.0`) with switch still high: MUST consume `seen_clean_disarm`
+        //    and keep `armed == false` across all three delivery modes!
+        let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(18_000, rc_arm_raised_slice));
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(22_000, rc_arm_idle_slice));
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        let o1 = oracle_mux.step(22_500);
+        assert!(!o1.armed);
+        assert!(!oracle_mux.seen_clean_disarm());
+
+        let mut burst_52 = [0u8; 52];
+        burst_52[..26].copy_from_slice(rc_arm_raised_slice);
+        burst_52[26..52].copy_from_slice(rc_arm_idle_slice);
+        let st_52 = chunk_ep.ingest_rx_bytes(22_000, &burst_52);
+        assert_eq!(st_52.snapshots().len(), 2);
+        assert!(chunk_bridge.record_step(&st_52));
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        let c1 = chunk_mux.step(22_500);
+        assert_eq!(
+            (c1.armed, chunk_mux.seen_clean_disarm(), c1.authority),
+            (o1.armed, oracle_mux.seen_clean_disarm(), o1.authority),
+            "52-byte single read must match per-frame mux oracle"
+        );
+
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(18_000, rc_arm_raised_slice)));
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(22_000, rc_arm_idle_slice)));
+        apply_drain(&mut multi_mux, &multi_bridge.drain());
+        let m1 = multi_mux.step(22_500);
+        assert_eq!(
+            (m1.armed, multi_mux.seen_clean_disarm(), m1.authority),
+            (o1.armed, oracle_mux.seen_clean_disarm(), o1.authority),
+            "multi-publication bridge drain must match per-frame mux oracle"
+        );
+
+        // 2. Subsequent valid clean cycle `[arm_low + idle, arm_high + idle]` MUST arm all three!
+        let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(26_000, rc_disarm_idle_slice));
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(30_000, rc_arm_idle_slice));
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        let o2 = oracle_mux.step(30_500);
+        assert!(o2.armed);
+
+        let mut clean_52 = [0u8; 52];
+        clean_52[..26].copy_from_slice(rc_disarm_idle_slice);
+        clean_52[26..52].copy_from_slice(rc_arm_idle_slice);
+        let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(30_000, &clean_52));
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        let c2 = chunk_mux.step(30_500);
+        assert_eq!(
+            (c2.armed, chunk_mux.seen_clean_disarm()),
+            (o2.armed, oracle_mux.seen_clean_disarm())
+        );
+
+        let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(26_000, rc_disarm_idle_slice));
+        let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(30_000, rc_arm_idle_slice));
+        apply_drain(&mut multi_mux, &multi_bridge.drain());
+        let m2 = multi_mux.step(30_500);
+        assert_eq!(
+            (m2.armed, multi_mux.seen_clean_disarm()),
+            (o2.armed, oracle_mux.seen_clean_disarm())
+        );
+
+        // 3. While armed, `[arm_low + raised_throttle, arm_high + idle]` MUST disarm and clear
+        //    `seen_clean_disarm` across all three (never staying armed due to trailing `arm_high`)!
+        let _ =
+            oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(34_000, rc_disarm_raised_slice));
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(38_000, rc_arm_idle_slice));
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        let o3 = oracle_mux.step(38_500);
+        assert!(!o3.armed);
+        assert!(!oracle_mux.seen_clean_disarm());
+
+        let mut toggle_52 = [0u8; 52];
+        toggle_52[..26].copy_from_slice(rc_disarm_raised_slice);
+        toggle_52[26..52].copy_from_slice(rc_arm_idle_slice);
+        let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(38_000, &toggle_52));
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        assert_eq!(
+            (chunk_mux.step(38_500).armed, chunk_mux.seen_clean_disarm()),
+            (o3.armed, oracle_mux.seen_clean_disarm())
+        );
+
+        let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(34_000, rc_disarm_raised_slice));
+        let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(38_000, rc_arm_idle_slice));
+        apply_drain(&mut multi_mux, &multi_bridge.drain());
+        assert_eq!(
+            (multi_mux.step(38_500).armed, multi_mux.seen_clean_disarm()),
+            (o3.armed, oracle_mux.seen_clean_disarm())
+        );
+
+        // 4. GHST parity: 28-byte `[0x10 arm_high+raised_throttle, 0x10 arm_high+idle]` after clean disarm!
+        let mut ghst_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc6);
+        let mut ghst_br = RcPendingBridge::new();
+        let mut ghst_mux = CommandMux::new();
+        let mut g_ls = [0u8; 14];
+        encode_ghst_link_statistics(
+            &[GHST_TICKS_MID; 4],
+            &GhstLinkStatistics {
+                link_quality: 99,
+                rssi_neg_dbm: 42,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+            &mut g_ls,
+        )
+        .unwrap();
+        let mut g_disarm_idle = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &[GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID],
+            &[176, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut g_disarm_idle,
+        )
+        .unwrap();
+        let mut g_arm_raised = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &[
+                GHST_TICKS_MID,
+                GHST_TICKS_MID,
+                GHST_TICKS_MID,
+                GHST_TICKS_MID,
+            ],
+            &[1808, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut g_arm_raised,
+        )
+        .unwrap();
+        let mut g_arm_idle = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &[GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID],
+            &[1808, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut g_arm_idle,
+        )
+        .unwrap();
+
+        let _ = ghst_br.record_step(&ghst_ep.ingest_rx_bytes(10_000, &g_ls));
+        let _ = ghst_br.record_step(&ghst_ep.ingest_rx_bytes(12_000, &g_disarm_idle));
+        apply_drain(&mut ghst_mux, &ghst_br.drain());
+        assert!(ghst_mux.seen_clean_disarm());
+
+        let mut g_28 = [0u8; 28];
+        g_28[..14].copy_from_slice(&g_arm_raised);
+        g_28[14..28].copy_from_slice(&g_arm_idle);
+        let _ = ghst_br.record_step(&ghst_ep.ingest_rx_bytes(14_000, &g_28));
+        apply_drain(&mut ghst_mux, &ghst_br.drain());
+        assert!(!ghst_mux.step(14_500).armed);
+        assert!(!ghst_mux.seen_clean_disarm());
+
+        // 5. Exact capacity (`RC_MAX_QUEUED_SNAPSHOTS == 16`) succeeds without overflow, while `17`
+        //    and `18` snapshots fail closed (`overflowed = true` -> `link_quality == 0` reset) across
+        //    BOTH single-chunk `ingest_rx_bytes` and multi-publication `RcPendingBridge`, requiring
+        //    a NEW post-drain clean disarm even if the overflowing burst ended on `arm_low + idle`!
+        let mut exact_16_bytes = [0u8; 26 * RC_MAX_QUEUED_SNAPSHOTS];
+        for i in 0..RC_MAX_QUEUED_SNAPSHOTS {
+            let src = if i + 1 == RC_MAX_QUEUED_SNAPSHOTS {
+                rc_arm_idle_slice
+            } else {
+                rc_disarm_idle_slice
+            };
+            exact_16_bytes[i * 26..(i + 1) * 26].copy_from_slice(src);
+        }
+        let step_16 = chunk_ep.ingest_rx_bytes(50_000, &exact_16_bytes);
+        assert!(!step_16.overflowed);
+        assert_eq!(step_16.snapshots().len(), RC_MAX_QUEUED_SNAPSHOTS);
+        assert!(chunk_bridge.record_step(&step_16));
+        let drain_16 = chunk_bridge.drain();
+        assert!(!drain_16.overflowed);
+        assert_eq!(drain_16.snapshots().len(), RC_MAX_QUEUED_SNAPSHOTS);
+        apply_drain(&mut chunk_mux, &drain_16);
+        assert!(chunk_mux.step(50_500).armed);
+
+        // Single-read overflow (18 frames ending with `[arm_low + idle, arm_low + idle]`) + follow-up
+        // `[arm_low + idle, arm_high + idle]` step BEFORE `drain()`:
+        let mut over_18_bytes = [0u8; 26 * (RC_MAX_QUEUED_SNAPSHOTS + 2)];
+        for i in 0..(RC_MAX_QUEUED_SNAPSHOTS + 2) {
+            over_18_bytes[i * 26..(i + 1) * 26].copy_from_slice(rc_disarm_idle_slice);
+        }
+        let step_18 = chunk_ep.ingest_rx_bytes(54_000, &over_18_bytes);
+        assert!(step_18.overflowed);
+        assert!(step_18.saw_disconnect());
+        assert_eq!(step_18.snapshots().len(), 1);
+        assert_eq!(step_18.snapshots()[0].link_quality, 0);
+        assert_eq!(step_18.snapshots()[0].last_frame_us, 54_000);
+        // Verify canonical `PartialEq` invariance on `RcRxStep` regardless of pre-overflow contents:
+        let mut alt_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
+        let _ = alt_ep.ingest_rx_bytes(0, ls_ok_slice);
+        let mut over_18_alt_bytes = [0u8; 26 * (RC_MAX_QUEUED_SNAPSHOTS + 2)];
+        for i in 0..(RC_MAX_QUEUED_SNAPSHOTS + 2) {
+            over_18_alt_bytes[i * 26..(i + 1) * 26].copy_from_slice(rc_arm_raised_slice);
+        }
+        let step_18_alt = alt_ep.ingest_rx_bytes(54_000, &over_18_alt_bytes);
+        assert_eq!(step_18, step_18_alt);
+
+        assert!(chunk_bridge.record_step(&step_18));
+        // Even if a clean `[arm_low+idle, arm_high+idle]` arrives BEFORE `drain()`, the tainted
+        // undrained window stays collapsed to `[disconnect @ 56_000]`:
+        assert!(chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(56_000, &clean_52)));
+        let over_drain = chunk_bridge.drain();
+        assert_eq!(chunk_bridge.drain(), RcPendingDrain::empty());
+        assert!(over_drain.overflowed);
+        assert_eq!(over_drain.snapshots().len(), 1);
+        assert_eq!(over_drain.snapshots()[0].link_quality, 0);
+        assert_eq!(over_drain.snapshots()[0].last_frame_us, 56_000);
+        apply_drain(&mut chunk_mux, &over_drain);
+        assert!(!chunk_mux.step(56_500).armed);
+        assert!(!chunk_mux.seen_clean_disarm());
+
+        // Lone `arm_high + idle` after overflow drain MUST NOT arm; new `arm_low -> arm_high` MUST arm:
+        let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(58_000, rc_arm_idle_slice));
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        assert!(!chunk_mux.step(58_500).armed);
+
+        let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(60_000, rc_disarm_idle_slice));
+        let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(62_000, rc_arm_idle_slice));
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        assert!(chunk_mux.step(62_500).armed);
+
+        // Multi-publication overflow (`16` healthy publications + 17th `arm_low + idle` + 18th `arm_high + idle`):
+        for i in 0..RC_MAX_QUEUED_SNAPSHOTS {
+            let t = 70_000 + (i as u64) * 1_000;
+            assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(t, rc_disarm_idle_slice)));
+        }
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(87_000, rc_disarm_idle_slice)));
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(88_000, rc_arm_idle_slice)));
+        let multi_over = multi_bridge.drain();
+        assert_eq!(multi_bridge.drain(), RcPendingDrain::empty());
+        let mut alt_bridge = RcPendingBridge::new();
+        for i in 0..(RC_MAX_QUEUED_SNAPSHOTS + 1) {
+            let t = 70_000 + (i as u64) * 1_000;
+            assert!(alt_bridge.record_step(&alt_ep.ingest_rx_bytes(t, rc_arm_raised_slice)));
+        }
+        assert!(alt_bridge.record_step(&alt_ep.ingest_rx_bytes(88_000, rc_arm_raised_slice)));
+        assert_eq!(multi_over, alt_bridge.drain());
+        assert!(multi_over.overflowed);
+        assert_eq!(multi_over.snapshots().len(), 1);
+        assert_eq!(multi_over.snapshots()[0].link_quality, 0);
+        assert_eq!(multi_over.snapshots()[0].last_frame_us, 88_000);
+        apply_drain(&mut multi_mux, &multi_over);
+        assert!(!multi_mux.step(88_500).armed);
+        assert!(!multi_mux.seen_clean_disarm());
+    }
+
+    /// Encodes a CRC-8-valid `CRSF` `0x16` (`RC_CHANNELS_PACKED`) frame of any supported wire length
+    /// `total_len` in `26..=64` (`CRSF_MAX_PACKET_LEN`), filling trailing extension bytes with `0xA5`.
+    fn encode_extended_crsf_rc_channels<'a>(
+        channels: &[u16; 16],
+        total_len: usize,
+        out: &'a mut [u8; CRSF_MAX_PACKET_LEN],
+    ) -> &'a [u8] {
+        assert!((26..=CRSF_MAX_PACKET_LEN).contains(&total_len));
+        let mut base = [0u8; CRSF_MAX_PACKET_LEN];
+        let base_slice = encode_rc_channels(channels, &mut base).unwrap();
+        out.fill(0xA5);
+        out[0] = base_slice[0];
+        out[1] = (total_len - 2) as u8;
+        out[2..25].copy_from_slice(&base_slice[2..25]);
+        out[total_len - 1] = crate::crsf_crc8(&out[2..total_len - 1]);
+        &out[..total_len]
+    }
+
+    /// Encodes a CRC-8-valid `GHST` `0x82` `0x10` (`Ch 5–8`) frame of any supported wire length
+    /// `total_len` in `14..=18` (`GHST_MAX_PACKET_LEN`), filling trailing extension bytes with `0x5A`.
+    fn encode_extended_ghst_rc_channels<'a>(
+        primary: &[u16; 4],
+        aux: &[u16; 4],
+        total_len: usize,
+        out: &'a mut [u8; 18],
+    ) -> &'a [u8] {
+        assert!((14..=18).contains(&total_len));
+        let mut base = [0u8; 18];
+        let base_slice =
+            encode_ghst_rc_channels(GhstAuxBank::Ch5To8, primary, aux, &mut base).unwrap();
+        out.fill(0x5A);
+        out[0] = base_slice[0];
+        out[1] = (total_len - 2) as u8;
+        out[2..13].copy_from_slice(&base_slice[2..13]);
+        out[total_len - 1] = crate::crsf_crc8(&out[2..total_len - 1]);
+        &out[..total_len]
+    }
+
+    /// Modeled continuous-stream wire + circular-DMA ring wakeup simulator matching
+    /// `embassy-stm32 0.6.0` `RingBufferedUartRx` (`eager_reads: None`) at `420,000` baud 8N1
+    /// (`10` bit times/byte, zero UART idle gaps: reader wakes ONLY when the DMA write index crosses
+    /// `RING_BYTES / 2` or `RING_BYTES`). Models wire serialization + DMA half/full IRQ batching
+    /// independently of on-board Cortex-M7 ISR/executor dispatch latency.
+    fn measure_modeled_dma_override_latency_us<const RING_BYTES: usize>(
+        bus: RcPhysicalBus,
+        prime_packets: &[&[u8]],
+        override_packet: &[u8],
         start_phase: usize,
     ) -> (u64, u64) {
         let half = RING_BYTES / 2;
         assert!(half > 0 && RING_BYTES.is_multiple_of(2));
 
-        let mut ls_wire = [0u8; CRSF_MAX_PACKET_LEN];
-        let ls_slice = encode_link_statistics(&sample_crsf_stats(99), &mut ls_wire).unwrap();
-        let mut rc_normal = [0u8; CRSF_MAX_PACKET_LEN];
-        let rc_normal_slice =
-            encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, false, false), &mut rc_normal)
-                .unwrap();
-        let mut rc_override = [0u8; CRSF_MAX_PACKET_LEN];
-        let rc_ovr_slice =
-            encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, true, true), &mut rc_override)
-                .unwrap();
-
-        let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
+        let mut ep = McuRcEndpoint::new_fixed(bus);
         let mut bridge = RcPendingBridge::new();
         let mut mux = CommandMux::new();
 
-        // Prime healthy link + clean disarm + active CompanionAutonomous at `t = 50_000 us`:
-        let st_ls = ep.ingest_rx_bytes(48_000, ls_slice);
-        let _ = bridge.record_step(RcWireProtocol::Crsf, &st_ls);
-        let st_rc = ep.ingest_rx_bytes(49_000, rc_normal_slice);
-        let _ = bridge.record_step(RcWireProtocol::Crsf, &st_rc);
+        for (idx, pkt) in prime_packets.iter().enumerate() {
+            let st = ep.ingest_rx_bytes(48_000 + (idx as u64) * 1_000, pkt);
+            let _ = bridge.record_step(&st);
+        }
         apply_drain(&mut mux, &bridge.drain());
         mux.update_companion_command(
             50_000,
@@ -1472,22 +1922,17 @@ mod tests {
             ControlAuthority::CompanionAutonomous
         );
 
-        // Advance continuous stream padding (`0x00` non-sync idle filler bytes on wire without UART
-        // idle frames) so the circular DMA write pointer sits at `start_phase % RING_BYTES` right
-        // when the 26-byte `rc_ovr_slice` begins arriving at `override_start_us = 100_000`:
         let mut ring = [0u8; RING_BYTES];
         let mut write_pos = start_phase % RING_BYTES;
         let mut read_pos = write_pos;
         let mut unread = 0usize;
 
         let override_start_us: u64 = 100_000;
-        let mut stream = [0u8; 320];
-        let ovr_len = rc_ovr_slice.len();
-        stream[..ovr_len].copy_from_slice(rc_ovr_slice);
-        // Back-to-back continuous CRSF frames follow immediately with ZERO UART idle gap:
-        let mut cursor = ovr_len;
-        while cursor + rc_ovr_slice.len() <= stream.len() {
-            stream[cursor..cursor + ovr_len].copy_from_slice(rc_ovr_slice);
+        let mut stream = [0u8; 384];
+        let ovr_len = override_packet.len();
+        let mut cursor = 0usize;
+        while cursor + ovr_len <= stream.len() {
+            stream[cursor..cursor + ovr_len].copy_from_slice(override_packet);
             cursor += ovr_len;
         }
 
@@ -1501,7 +1946,6 @@ mod tests {
             let byte_done_us =
                 override_start_us + (((i + 1) as u64) * 10 * 1_000_000).div_ceil(420_000);
 
-            // `RingBufferedUartRx` (`eager_reads: None`) wakes ONLY on half/full DMA boundaries:
             if write_pos == 0 || write_pos == half {
                 let mut chunk = [0u8; 64];
                 while unread > 0 {
@@ -1512,7 +1956,7 @@ mod tests {
                     }
                     unread -= take;
                     let step = ep.ingest_rx_bytes(byte_done_us, &chunk[..take]);
-                    if bridge.record_step(RcWireProtocol::Crsf, &step) {
+                    if bridge.record_step(&step) {
                         apply_drain(&mut mux, &bridge.drain());
                         let out = mux.step(byte_done_us);
                         if out.authority == ControlAuthority::DirectCrsfOverride {
@@ -1530,45 +1974,119 @@ mod tests {
 
     // spec: crsf-mux / Pure `#![no_std]` MCU RC link endpoint and CRSF link-readiness tracker
     #[test]
-    fn circular_dma_64b_ring_bounds_continuous_stream_wakeup_under_2ms_across_all_phases() {
-        assert_eq!(RC_USART6_DMA_RING_BYTES, 64);
+    fn circular_dma_32b_ring_bounds_modeled_wakeup_under_2ms_for_all_frame_lengths_and_phases() {
+        assert_eq!(RC_USART6_DMA_RING_BYTES, 32);
 
-        // 1. Prove the independent oracle catches the old `256`-byte ring (`128`-byte = `3_048 us`
-        //    half-transfer boundary) phased immediately after a DMA boundary (`phase = 0` or `128`):
-        let (old_e2e_us, old_post_rx_us) = measure_continuous_dma_override_latency_us::<256>(0);
-        assert!(
-            old_e2e_us > 2_000,
-            "oracle check: 256B ring must exceed 2_000 us at phase 0 (got {old_e2e_us} us)"
-        );
-        assert!(old_post_rx_us > 2_000);
+        let mut ls_wire = [0u8; CRSF_MAX_PACKET_LEN];
+        let ls_slice = encode_link_statistics(&sample_crsf_stats(99), &mut ls_wire).unwrap();
+        let mut rc_normal = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_normal_slice =
+            encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, false, false), &mut rc_normal)
+                .unwrap();
+        let ovr_ch = crsf_channels(CRSF_TICKS_MIN, true, true);
 
-        // 2. Verify `phase = 0` and `phase = 32` immediately after a DMA boundary (`32` bytes = `762 us`),
-        //    AND verify ALL 64 phases `0..64` (including worst-case `phase = 7` / `39` where byte 25
-        //    hits the `32`-byte boundary and byte 26 waits `31` bytes = `57` bytes = `1_358 us` total)
-        //    stay well inside `< 2_000 us`!
-        assert_eq!(
-            measure_continuous_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(0),
-            (762, 142)
-        );
-        assert_eq!(
-            measure_continuous_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(32),
-            (762, 142)
-        );
+        let mut rc_26_buf = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_26 = encode_extended_crsf_rc_channels(&ovr_ch, 26, &mut rc_26_buf);
+        let mut rc_64_buf = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_64 = encode_extended_crsf_rc_channels(&ovr_ch, 64, &mut rc_64_buf);
 
-        let mut max_e2e_us = 0_u64;
-        let mut max_post_rx_us = 0_u64;
-        for phase in 0..RC_USART6_DMA_RING_BYTES {
-            let (e2e_us, post_rx_us) =
-                measure_continuous_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(phase);
-            max_e2e_us = max_e2e_us.max(e2e_us);
-            max_post_rx_us = max_post_rx_us.max(post_rx_us);
-            assert!(
-                e2e_us < 2_000,
-                "phase {phase} exceeded 2_000 us budget: e2e={e2e_us} us"
-            );
+        // 1. Prove the modeled-latency oracle catches BOTH oversized ring failure modes:
+        //    - `256`-byte ring (`128`-byte stride) on standard `26`-byte CRSF at `phase = 0` (`3_048 us > 2_000 us`)
+        //    - `64`-byte ring (`32`-byte stride) on maximal `64`-byte extended CRSF at `phase = 1` (`95` bytes = `2_262 us > 2_000 us`)
+        let (ring256_e2e, ring256_post) = measure_modeled_dma_override_latency_us::<256>(
+            RcPhysicalBus::CrsfFullDuplexPc6Pc7,
+            &[ls_slice, rc_normal_slice],
+            rc_26,
+            0,
+        );
+        assert_eq!((ring256_e2e, ring256_post), (3_048, 2_428));
+
+        let (ring64_ext_e2e, _ring64_ext_post) = measure_modeled_dma_override_latency_us::<64>(
+            RcPhysicalBus::CrsfFullDuplexPc6Pc7,
+            &[ls_slice, rc_normal_slice],
+            rc_64,
+            1,
+        );
+        assert_eq!(ring64_ext_e2e, 2_262);
+        assert!(ring64_ext_e2e > 2_000);
+
+        // 2. Sweep ALL supported CRSF `0x16` channel frame lengths `26..=64` across ALL `32` ring
+        //    phases (`39 * 32 = 1_248` combinations): worst modeled wire+DMA latency is `79` bytes
+        //    (`1_881 us < 2_000 us`, `358 us` post-stop-bit), leaving `~119 us` headroom for ISR + executor!
+        let mut crsf_max_e2e_us = 0_u64;
+        let mut crsf_max_post_rx_us = 0_u64;
+        for frame_len in 26..=CRSF_MAX_PACKET_LEN {
+            let mut ext_buf = [0u8; CRSF_MAX_PACKET_LEN];
+            let ext_pkt = encode_extended_crsf_rc_channels(&ovr_ch, frame_len, &mut ext_buf);
+            for phase in 0..RC_USART6_DMA_RING_BYTES {
+                let (e2e_us, post_rx_us) =
+                    measure_modeled_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(
+                        RcPhysicalBus::CrsfFullDuplexPc6Pc7,
+                        &[ls_slice, rc_normal_slice],
+                        ext_pkt,
+                        phase,
+                    );
+                crsf_max_e2e_us = crsf_max_e2e_us.max(e2e_us);
+                crsf_max_post_rx_us = crsf_max_post_rx_us.max(post_rx_us);
+                assert!(
+                    e2e_us < 2_000,
+                    "CRSF len={frame_len} phase={phase} exceeded 2_000 us modeled budget: {e2e_us} us"
+                );
+            }
         }
-        assert_eq!(max_e2e_us, 1_358);
-        assert_eq!(max_post_rx_us, 738);
+        assert_eq!(crsf_max_e2e_us, 1_881);
+        assert!(crsf_max_post_rx_us <= 358);
+
+        // 3. Sweep ALL supported GHST `0x10` (`Ch 5–8`) channel frame lengths `14..=18` across ALL
+        //    `32` ring phases (`5 * 32 = 160` combinations): worst modeled wire+DMA latency is `33`
+        //    bytes (`786 us < 2_000 us`)!
+        let primary_idle = [GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID];
+        let mut g_ls = [0u8; 14];
+        encode_ghst_link_statistics(
+            &primary_idle,
+            &GhstLinkStatistics {
+                link_quality: 99,
+                rssi_neg_dbm: 40,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+            &mut g_ls,
+        )
+        .unwrap();
+        let mut g_norm = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &primary_idle,
+            &[176, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut g_norm,
+        )
+        .unwrap();
+
+        let mut ghst_max_e2e_us = 0_u64;
+        for frame_len in 14..=18 {
+            let mut g_ext_buf = [0u8; 18];
+            let g_ext_pkt = encode_extended_ghst_rc_channels(
+                &primary_idle,
+                &[1808, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+                frame_len,
+                &mut g_ext_buf,
+            );
+            for phase in 0..RC_USART6_DMA_RING_BYTES {
+                let (e2e_us, _post_rx_us) =
+                    measure_modeled_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(
+                        RcPhysicalBus::GhstHalfDuplexPc6,
+                        &[&g_ls, &g_norm],
+                        g_ext_pkt,
+                        phase,
+                    );
+                ghst_max_e2e_us = ghst_max_e2e_us.max(e2e_us);
+                assert!(
+                    e2e_us < 2_000,
+                    "GHST len={frame_len} phase={phase} exceeded 2_000 us modeled budget: {e2e_us} us"
+                );
+            }
+        }
+        assert_eq!(ghst_max_e2e_us, 786);
     }
 
     // spec: crsf-mux / Pure `#![no_std]` MCU RC link endpoint and CRSF link-readiness tracker
@@ -1616,10 +2134,11 @@ mod tests {
         let bad_step = ep.ingest_rx_bytes(100_000, ls_bad_slice);
         assert_eq!(bad_step.valid_uplink_frames, 0);
         assert_eq!(bad_step.decode_errors, 1);
-        assert_eq!(bad_step.latest_snapshot, None);
+        assert_eq!(bad_step.latest_healthy_snapshot(), None);
         let bridged_step = ep.ingest_rx_bytes(200_000, rc_slice);
         assert_eq!(
-            bridged_step.latest_snapshot, None,
+            bridged_step.latest_healthy_snapshot(),
+            None,
             "CRC-valid LQ>100 frame at 100 ms must not bridge 0 ms -> 200 ms uplink gap"
         );
 
