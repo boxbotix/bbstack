@@ -81,9 +81,17 @@ pub fn apply_drain_to_mux(mux: &mut CommandMux, drain: &RcPendingDrain) -> bool 
     !drain.is_empty()
 }
 
-/// Atomically drains pending RC updates from [`RC_STATE`] and feeds them into `mux`.
+/// Atomically drains pending RC updates from [`RC_STATE`] (invalidating cached endpoint channel
+/// state under the same critical section if bounded storage overflowed) and feeds them into `mux`.
 pub fn drain_and_apply_rc_to_mux(mux: &mut CommandMux) -> bool {
-    let drain = RC_STATE.lock(|cell| cell.borrow_mut().bridge.drain());
+    let drain = RC_STATE.lock(|cell| {
+        let state = &mut *cell.borrow_mut();
+        let drain = state.bridge.drain(&mut state.endpoint);
+        if drain.overflowed {
+            state.ever_published_healthy = false;
+        }
+        drain
+    });
     apply_drain_to_mux(mux, &drain)
 }
 
@@ -173,11 +181,18 @@ pub fn ingest_rc_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> RcRxStep {
     let (step, wake_mux, watch_snap) = RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();
         let step = guard.endpoint.ingest_rx_bytes(rx_mcu_us, bytes);
-        let watch_snap = step.last_snapshot();
+        let changed = guard.bridge.record_step(&step);
+        let watch_snap = if guard.bridge.is_overflowed() {
+            Some(RcMuxSnapshot::disconnect(
+                guard.endpoint.active_bus().protocol(),
+                rx_mcu_us,
+            ))
+        } else {
+            step.last_snapshot()
+        };
         if let Some(last) = watch_snap {
             guard.ever_published_healthy = last.link_quality > 0;
         }
-        let changed = guard.bridge.record_step(&step);
         (step, changed, watch_snap)
     });
     if let Some(snapshot) = watch_snap {

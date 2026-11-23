@@ -834,6 +834,14 @@ impl GhstLinkTracker {
         self.clear_aux_state();
     }
 
+    /// Clears cached auxiliary channel values (`Ch 5–16`) and readiness timestamps after a consumer
+    /// queue overflow while preserving valid `0x13` link-statistics liveness, requiring a fresh
+    /// post-drain `Ch 5–8` (`0x10`) frame before another [`GhstMuxSnapshot`] can be emitted.
+    pub fn invalidate_cached_channels(&mut self) {
+        self.clear_aux_state();
+        self.consumer_has_healthy_snapshot = false;
+    }
+
     /// Applies one decoded [`GhstPacket`] received at MCU monotonic timestamp `now_us`.
     pub fn push_packet(&mut self, now_us: u64, packet: &GhstPacket) -> Option<GhstMuxSnapshot> {
         if matches!(

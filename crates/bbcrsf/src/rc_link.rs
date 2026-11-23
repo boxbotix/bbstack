@@ -255,6 +255,15 @@ impl CrsfLinkTracker {
         self.last_rc_channels_us = None;
     }
 
+    /// Clears cached `0x16` channel values and readiness timestamp after a consumer queue overflow
+    /// while preserving valid `0x14` link-statistics liveness, requiring a fresh post-drain `0x16`
+    /// channel frame before another [`RcMuxSnapshot`] can be emitted.
+    pub fn invalidate_cached_channels(&mut self) {
+        self.channels = [CRSF_TICKS_MID; CRSF_NUM_CHANNELS];
+        self.last_rc_channels_us = None;
+        self.consumer_has_healthy_snapshot = false;
+    }
+
     /// Applies one decoded [`CrsfPacket`] received at MCU monotonic timestamp `now_us`.
     pub fn push_packet(&mut self, now_us: u64, packet: &CrsfPacket) -> Option<RcMuxSnapshot> {
         if matches!(
@@ -544,15 +553,27 @@ impl RcPendingBridge {
         true
     }
 
+    /// Returns `true` if bounded storage has overflowed in the current undrained window.
+    #[inline]
+    #[must_use]
+    pub const fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     /// Appends an explicit link-continuity break (e.g. `Auto` bus switch) at `now_us`.
     pub fn record_bus_reset(&mut self, protocol: RcWireProtocol, now_us: u64) {
         self.push_snapshot(RcMuxSnapshot::disconnect(protocol, now_us));
     }
 
     /// Atomically drains all pending ordered snapshots (or a single `link_quality == 0` reset if
-    /// bounded storage overflowed) and clears the bridge.
+    /// bounded storage overflowed, invalidating `endpoint`'s cached channel/arming state under the
+    /// same lock so post-drain `LinkStatistics` cannot replay pre-overflow channels) and clears
+    /// the bridge.
     #[must_use]
-    pub fn drain(&mut self) -> RcPendingDrain {
+    pub fn drain(&mut self, endpoint: &mut McuRcEndpoint) -> RcPendingDrain {
+        if self.overflowed {
+            endpoint.invalidate_cached_channels();
+        }
         let out = RcPendingDrain {
             snapshots: core::mem::replace(
                 &mut self.snapshots,
@@ -664,6 +685,15 @@ impl McuRcEndpoint {
         self.rx_error_count
     }
 
+    /// Invalidates cached channel and arming state in both protocol trackers (`GHST` `Ch 5–16` and
+    /// `CRSF` `0x16` channels) while preserving active bus lock and link-statistics liveness so
+    /// post-overflow `LinkStatistics` (or `GHST` `Ch 9–16` / primary-only) frames cannot replay
+    /// pre-overflow `Ch 5` arm-low evidence into `CommandMux`.
+    pub fn invalidate_cached_channels(&mut self) {
+        self.ghst_tracker.invalidate_cached_channels();
+        self.crsf_tracker.invalidate_cached_channels();
+    }
+
     /// Records a hardware UART RX transport error (`Overrun`, `Framing`, `Noise`, `Parity`),
     /// clearing partial parser sliding windows so torn pre-error and post-error bytes never splice
     /// into a 1-in-256 CRC-8 collision, and increments `rx_error_count`.
@@ -742,6 +772,9 @@ impl McuRcEndpoint {
                     }
                 }
             }
+        }
+        if step.overflowed {
+            self.invalidate_cached_channels();
         }
         step
     }
@@ -1320,12 +1353,12 @@ mod tests {
         assert!(!bridge.record_step(&s1));
         let s2 = ep.ingest_rx_bytes(14_000, rc_disarm_slice);
         assert!(bridge.record_step(&s2));
-        apply_drain(mux, &bridge.drain());
+        apply_drain(mux, &bridge.drain(ep));
         assert!(!mux.step(14_500).armed);
 
         let s3 = ep.ingest_rx_bytes(18_000, rc_arm_slice);
         assert!(bridge.record_step(&s3));
-        apply_drain(mux, &bridge.drain());
+        apply_drain(mux, &bridge.drain(ep));
         assert!(mux.step(18_500).armed);
     }
 
@@ -1336,6 +1369,8 @@ mod tests {
         let ls_zero_slice = encode_link_statistics(&sample_crsf_stats(0), &mut ls_zero).unwrap();
         let mut ls_ok = [0u8; CRSF_MAX_PACKET_LEN];
         let ls_ok_slice = encode_link_statistics(&sample_crsf_stats(99), &mut ls_ok).unwrap();
+        let mut ls_77 = [0u8; CRSF_MAX_PACKET_LEN];
+        let ls_77_slice = encode_link_statistics(&sample_crsf_stats(77), &mut ls_77).unwrap();
         let mut rc_arm = [0u8; CRSF_MAX_PACKET_LEN];
         let rc_arm_slice =
             encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, true, true), &mut rc_arm).unwrap();
@@ -1360,6 +1395,16 @@ mod tests {
         let mut mux = CommandMux::new();
         arm_crsf_endpoint_and_mux(&mut ep, &mut bridge, &mut mux);
 
+        // Normal non-overflowing drain preserves cached channels so standalone `0x14` updates LQ:
+        let normal_ls = ep.ingest_rx_bytes(20_000, ls_77_slice);
+        assert_eq!(
+            normal_ls.latest_healthy_snapshot().unwrap().link_quality,
+            77
+        );
+        assert!(bridge.record_step(&normal_ls));
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
+        assert!(mux.step(20_500).armed);
+
         let step = ep.ingest_rx_bytes(22_000, &burst_54);
         assert!(step.saw_disconnect());
         assert_eq!(step.snapshots().len(), 2);
@@ -1368,7 +1413,7 @@ mod tests {
         assert_eq!(step.latest_healthy_snapshot().unwrap().link_quality, 99);
         assert!(bridge.record_step(&step));
 
-        let drain = bridge.drain();
+        let drain = bridge.drain(&mut ep);
         assert!(!drain.is_empty());
         assert!(!drain.overflowed);
         assert_eq!(drain.snapshots().len(), 2);
@@ -1382,17 +1427,17 @@ mod tests {
         // Subsequent `arm_high` frames alone keep `mux` disarmed until a fresh `arm_low -> arm_high` cycle:
         let keep_hot = ep.ingest_rx_bytes(26_000, rc_arm_slice);
         let _ = bridge.record_step(&keep_hot);
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
         assert!(!mux.step(26_500).armed);
 
         let clean_low = ep.ingest_rx_bytes(30_000, rc_disarm_slice);
         let _ = bridge.record_step(&clean_low);
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
         assert!(!mux.step(30_500).armed);
 
         let clean_high = ep.ingest_rx_bytes(34_000, rc_arm_slice);
         let _ = bridge.record_step(&clean_high);
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
         assert!(mux.step(34_500).armed);
 
         // 2. Across MULTIPLE `RcPendingBridge` publications before ONE `CommandMux` tick:
@@ -1417,7 +1462,7 @@ mod tests {
         assert_eq!(pub_empty, RcRxStep::default());
         assert!(!bridge.record_step(&pub_empty));
 
-        let multi_drain = bridge.drain();
+        let multi_drain = bridge.drain(&mut ep);
         assert_eq!(multi_drain.snapshots().len(), 2);
         assert_eq!(multi_drain.snapshots()[0].last_frame_us, 38_000);
         assert_eq!(multi_drain.snapshots()[1].last_frame_us, 40_000);
@@ -1426,7 +1471,7 @@ mod tests {
         assert!(!mux.seen_clean_disarm());
 
         // Second `drain()` with no new events is empty:
-        let empty_drain = bridge.drain();
+        let empty_drain = bridge.drain(&mut ep);
         assert!(empty_drain.is_empty());
         assert_eq!(empty_drain, RcPendingDrain::default());
         assert_ne!(multi_drain, empty_drain);
@@ -1435,10 +1480,10 @@ mod tests {
         // preserves both snapshots in order so trailing `lq == 0` disarms `mux`!
         let s_low = ep.ingest_rx_bytes(44_000, rc_disarm_slice);
         let _ = bridge.record_step(&s_low);
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
         let s_high = ep.ingest_rx_bytes(48_000, rc_arm_slice);
         let _ = bridge.record_step(&s_high);
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
         assert!(mux.step(48_500).armed);
 
         let mut trailing_disc_40 = [0u8; 40];
@@ -1449,7 +1494,7 @@ mod tests {
         assert_eq!(trailing_step.latest_healthy_snapshot(), None);
         assert_eq!(trailing_step.snapshots().len(), 2);
         assert!(bridge.record_step(&trailing_step));
-        let trailing_drain = bridge.drain();
+        let trailing_drain = bridge.drain(&mut ep);
         assert_eq!(trailing_drain.snapshots().len(), 2);
         assert_eq!(trailing_drain.snapshots()[1].link_quality, 0);
         apply_drain(&mut mux, &trailing_drain);
@@ -1501,10 +1546,18 @@ mod tests {
 
         let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(60_000, &g_ls_ok));
         let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(62_000, &g_disarm));
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ghst_ep));
         let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(64_000, &g_arm));
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ghst_ep));
         assert!(mux.step(64_500).armed);
+        // Normal non-overflowing GHST drain preserves cached `Ch 5–8` so standalone `0x13` updates LQ:
+        let normal_g_ls = ghst_ep.ingest_rx_bytes(64_800, &g_ls_ok);
+        assert_eq!(
+            normal_g_ls.latest_healthy_snapshot().unwrap().link_quality,
+            99
+        );
+        assert!(bridge.record_step(&normal_g_ls));
+        apply_drain(&mut mux, &bridge.drain(&mut ghst_ep));
 
         // `record_bus_reset` + hot `g_ls_ok` + `g_arm` before `drain()` MUST disarm `mux`:
         bridge.record_bus_reset(RcWireProtocol::Ghst, 65_000);
@@ -1512,7 +1565,7 @@ mod tests {
         g_hot_28[..14].copy_from_slice(&g_ls_ok);
         g_hot_28[14..28].copy_from_slice(&g_arm);
         let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(66_000, &g_hot_28));
-        let bus_reset_drain = bridge.drain();
+        let bus_reset_drain = bridge.drain(&mut ghst_ep);
         assert_eq!(
             bus_reset_drain.snapshots()[0].protocol,
             RcWireProtocol::Ghst
@@ -1524,9 +1577,9 @@ mod tests {
 
         // Re-arm GHST across two drains, then feed 42-byte `[0x13 lq=0, 0x13 lq=99, 0x10 arm_high]` in ONE read:
         let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(68_000, &g_disarm));
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ghst_ep));
         let _ = bridge.record_step(&ghst_ep.ingest_rx_bytes(70_000, &g_arm));
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ghst_ep));
         assert!(mux.step(70_500).armed);
 
         let mut g_burst_42 = [0u8; 42];
@@ -1537,7 +1590,7 @@ mod tests {
         assert!(g_step.saw_disconnect());
         assert!(g_step.latest_healthy_snapshot().is_some());
         let _ = bridge.record_step(&g_step);
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ghst_ep));
         assert!(!mux.step(72_500).armed);
     }
 
@@ -1545,6 +1598,8 @@ mod tests {
     // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
     #[test]
     fn batched_healthy_frames_match_per_frame_mux_oracle_and_overflow_fails_closed() {
+        let mut ls_zero = [0u8; CRSF_MAX_PACKET_LEN];
+        let ls_zero_slice = encode_link_statistics(&sample_crsf_stats(0), &mut ls_zero).unwrap();
         let mut ls_ok = [0u8; CRSF_MAX_PACKET_LEN];
         let ls_ok_slice = encode_link_statistics(&sample_crsf_stats(99), &mut ls_ok).unwrap();
         let mut rc_disarm_idle = [0u8; CRSF_MAX_PACKET_LEN];
@@ -1593,7 +1648,7 @@ mod tests {
         ] {
             let _ = br.record_step(&ep.ingest_rx_bytes(10_000, ls_ok_slice));
             let _ = br.record_step(&ep.ingest_rx_bytes(14_000, rc_disarm_idle_slice));
-            apply_drain(mux, &br.drain());
+            apply_drain(mux, &br.drain(ep));
             assert!(!mux.step(14_500).armed);
             assert!(mux.seen_clean_disarm());
         }
@@ -1602,9 +1657,9 @@ mod tests {
         //    (`arm_high + throttle=0.0`) with switch still high: MUST consume `seen_clean_disarm`
         //    and keep `armed == false` across all three delivery modes!
         let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(18_000, rc_arm_raised_slice));
-        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain(&mut oracle_ep));
         let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(22_000, rc_arm_idle_slice));
-        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain(&mut oracle_ep));
         let o1 = oracle_mux.step(22_500);
         assert!(!o1.armed);
         assert!(!oracle_mux.seen_clean_disarm());
@@ -1615,7 +1670,7 @@ mod tests {
         let st_52 = chunk_ep.ingest_rx_bytes(22_000, &burst_52);
         assert_eq!(st_52.snapshots().len(), 2);
         assert!(chunk_bridge.record_step(&st_52));
-        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
         let c1 = chunk_mux.step(22_500);
         assert_eq!(
             (c1.armed, chunk_mux.seen_clean_disarm(), c1.authority),
@@ -1625,7 +1680,7 @@ mod tests {
 
         assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(18_000, rc_arm_raised_slice)));
         assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(22_000, rc_arm_idle_slice)));
-        apply_drain(&mut multi_mux, &multi_bridge.drain());
+        apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
         let m1 = multi_mux.step(22_500);
         assert_eq!(
             (m1.armed, multi_mux.seen_clean_disarm(), m1.authority),
@@ -1635,9 +1690,9 @@ mod tests {
 
         // 2. Subsequent valid clean cycle `[arm_low + idle, arm_high + idle]` MUST arm all three!
         let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(26_000, rc_disarm_idle_slice));
-        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain(&mut oracle_ep));
         let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(30_000, rc_arm_idle_slice));
-        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain(&mut oracle_ep));
         let o2 = oracle_mux.step(30_500);
         assert!(o2.armed);
 
@@ -1645,7 +1700,7 @@ mod tests {
         clean_52[..26].copy_from_slice(rc_disarm_idle_slice);
         clean_52[26..52].copy_from_slice(rc_arm_idle_slice);
         let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(30_000, &clean_52));
-        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
         let c2 = chunk_mux.step(30_500);
         assert_eq!(
             (c2.armed, chunk_mux.seen_clean_disarm()),
@@ -1654,7 +1709,7 @@ mod tests {
 
         let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(26_000, rc_disarm_idle_slice));
         let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(30_000, rc_arm_idle_slice));
-        apply_drain(&mut multi_mux, &multi_bridge.drain());
+        apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
         let m2 = multi_mux.step(30_500);
         assert_eq!(
             (m2.armed, multi_mux.seen_clean_disarm()),
@@ -1665,9 +1720,9 @@ mod tests {
         //    `seen_clean_disarm` across all three (never staying armed due to trailing `arm_high`)!
         let _ =
             oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(34_000, rc_disarm_raised_slice));
-        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain(&mut oracle_ep));
         let _ = oracle_bridge.record_step(&oracle_ep.ingest_rx_bytes(38_000, rc_arm_idle_slice));
-        apply_drain(&mut oracle_mux, &oracle_bridge.drain());
+        apply_drain(&mut oracle_mux, &oracle_bridge.drain(&mut oracle_ep));
         let o3 = oracle_mux.step(38_500);
         assert!(!o3.armed);
         assert!(!oracle_mux.seen_clean_disarm());
@@ -1676,7 +1731,7 @@ mod tests {
         toggle_52[..26].copy_from_slice(rc_disarm_raised_slice);
         toggle_52[26..52].copy_from_slice(rc_arm_idle_slice);
         let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(38_000, &toggle_52));
-        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
         assert_eq!(
             (chunk_mux.step(38_500).armed, chunk_mux.seen_clean_disarm()),
             (o3.armed, oracle_mux.seen_clean_disarm())
@@ -1684,7 +1739,7 @@ mod tests {
 
         let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(34_000, rc_disarm_raised_slice));
         let _ = multi_bridge.record_step(&multi_ep.ingest_rx_bytes(38_000, rc_arm_idle_slice));
-        apply_drain(&mut multi_mux, &multi_bridge.drain());
+        apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
         assert_eq!(
             (multi_mux.step(38_500).armed, multi_mux.seen_clean_disarm()),
             (o3.armed, oracle_mux.seen_clean_disarm())
@@ -1696,7 +1751,7 @@ mod tests {
         let mut ghst_mux = CommandMux::new();
         let mut g_ls = [0u8; 14];
         encode_ghst_link_statistics(
-            &[GHST_TICKS_MID; 4],
+            &[GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID],
             &GhstLinkStatistics {
                 link_quality: 99,
                 rssi_neg_dbm: 42,
@@ -1704,6 +1759,18 @@ mod tests {
                 tx_power_dbm: 20,
             },
             &mut g_ls,
+        )
+        .unwrap();
+        let mut g_ls_zero = [0u8; 14];
+        encode_ghst_link_statistics(
+            &[GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID],
+            &GhstLinkStatistics {
+                link_quality: 0,
+                rssi_neg_dbm: 120,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+            &mut g_ls_zero,
         )
         .unwrap();
         let mut g_disarm_idle = [0u8; 14];
@@ -1735,24 +1802,43 @@ mod tests {
             &mut g_arm_idle,
         )
         .unwrap();
+        let mut g_ch9_idle = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch9To12,
+            &[GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID],
+            &[GHST_TICKS_MID; 4],
+            &mut g_ch9_idle,
+        )
+        .unwrap();
+        let mut g_ch13_idle = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch13To16,
+            &[GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID],
+            &[GHST_TICKS_MID; 4],
+            &mut g_ch13_idle,
+        )
+        .unwrap();
+        let mut g_primary_only_idle = g_ch9_idle;
+        g_primary_only_idle[2] = 0x14;
+        g_primary_only_idle[13] = crate::crsf_crc8(&g_primary_only_idle[2..13]);
 
         let _ = ghst_br.record_step(&ghst_ep.ingest_rx_bytes(10_000, &g_ls));
         let _ = ghst_br.record_step(&ghst_ep.ingest_rx_bytes(12_000, &g_disarm_idle));
-        apply_drain(&mut ghst_mux, &ghst_br.drain());
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
         assert!(ghst_mux.seen_clean_disarm());
 
         let mut g_28 = [0u8; 28];
         g_28[..14].copy_from_slice(&g_arm_raised);
         g_28[14..28].copy_from_slice(&g_arm_idle);
         let _ = ghst_br.record_step(&ghst_ep.ingest_rx_bytes(14_000, &g_28));
-        apply_drain(&mut ghst_mux, &ghst_br.drain());
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
         assert!(!ghst_mux.step(14_500).armed);
         assert!(!ghst_mux.seen_clean_disarm());
 
         // 5. Exact capacity (`RC_MAX_QUEUED_SNAPSHOTS == 16`) succeeds without overflow, while `17`
-        //    and `18` snapshots fail closed (`overflowed = true` -> `link_quality == 0` reset) across
-        //    BOTH single-chunk `ingest_rx_bytes` and multi-publication `RcPendingBridge`, requiring
-        //    a NEW post-drain clean disarm even if the overflowing burst ended on `arm_low + idle`!
+        //    and `18` snapshots fail closed (`overflowed = true` -> `link_quality == 0` reset AND
+        //    invalidated endpoint channel state) across BOTH single-chunk `ingest_rx_bytes` and
+        //    multi-publication `RcPendingBridge` on BOTH `CRSF` and `GHST`!
         let mut exact_16_bytes = [0u8; 26 * RC_MAX_QUEUED_SNAPSHOTS];
         for i in 0..RC_MAX_QUEUED_SNAPSHOTS {
             let src = if i + 1 == RC_MAX_QUEUED_SNAPSHOTS {
@@ -1766,14 +1852,14 @@ mod tests {
         assert!(!step_16.overflowed);
         assert_eq!(step_16.snapshots().len(), RC_MAX_QUEUED_SNAPSHOTS);
         assert!(chunk_bridge.record_step(&step_16));
-        let drain_16 = chunk_bridge.drain();
+        assert!(!chunk_bridge.is_overflowed());
+        let drain_16 = chunk_bridge.drain(&mut chunk_ep);
         assert!(!drain_16.overflowed);
         assert_eq!(drain_16.snapshots().len(), RC_MAX_QUEUED_SNAPSHOTS);
         apply_drain(&mut chunk_mux, &drain_16);
         assert!(chunk_mux.step(50_500).armed);
 
-        // Single-read overflow (18 frames ending with `[arm_low + idle, arm_low + idle]`) + follow-up
-        // `[arm_low + idle, arm_high + idle]` step BEFORE `drain()`:
+        // 5a. CRSF single-read overflow (18 `arm_low + idle` frames) + pre-drain `clean_52`:
         let mut over_18_bytes = [0u8; 26 * (RC_MAX_QUEUED_SNAPSHOTS + 2)];
         for i in 0..(RC_MAX_QUEUED_SNAPSHOTS + 2) {
             over_18_bytes[i * 26..(i + 1) * 26].copy_from_slice(rc_disarm_idle_slice);
@@ -1784,6 +1870,13 @@ mod tests {
         assert_eq!(step_18.snapshots().len(), 1);
         assert_eq!(step_18.snapshots()[0].link_quality, 0);
         assert_eq!(step_18.snapshots()[0].last_frame_us, 54_000);
+        // `ingest_rx_bytes` itself invalidated cached channels on `step_18.overflowed`:
+        assert!(
+            chunk_ep
+                .ingest_rx_bytes(54_500, ls_ok_slice)
+                .snapshots()
+                .is_empty()
+        );
         // Verify canonical `PartialEq` invariance on `RcRxStep` regardless of pre-overflow contents:
         let mut alt_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
         let _ = alt_ep.ingest_rx_bytes(0, ls_ok_slice);
@@ -1795,11 +1888,14 @@ mod tests {
         assert_eq!(step_18, step_18_alt);
 
         assert!(chunk_bridge.record_step(&step_18));
-        // Even if a clean `[arm_low+idle, arm_high+idle]` arrives BEFORE `drain()`, the tainted
-        // undrained window stays collapsed to `[disconnect @ 56_000]`:
+        assert!(chunk_bridge.is_overflowed());
+        // Even if a clean `[arm_low+idle, arm_high+idle]` arrives BEFORE `drain(&mut chunk_ep)`,
+        // the tainted undrained window stays collapsed to `[disconnect @ 56_000]` AND `drain`
+        // invalidates `chunk_ep`'s cached pre-drain channels:
         assert!(chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(56_000, &clean_52)));
-        let over_drain = chunk_bridge.drain();
-        assert_eq!(chunk_bridge.drain(), RcPendingDrain::empty());
+        let over_drain = chunk_bridge.drain(&mut chunk_ep);
+        assert!(!chunk_bridge.is_overflowed());
+        assert_eq!(chunk_bridge.drain(&mut chunk_ep), RcPendingDrain::empty());
         assert!(over_drain.overflowed);
         assert_eq!(over_drain.snapshots().len(), 1);
         assert_eq!(over_drain.snapshots()[0].link_quality, 0);
@@ -1808,39 +1904,150 @@ mod tests {
         assert!(!chunk_mux.step(56_500).armed);
         assert!(!chunk_mux.seen_clean_disarm());
 
-        // Lone `arm_high + idle` after overflow drain MUST NOT arm; new `arm_low -> arm_high` MUST arm:
+        // `lq == 0` and healthy `0x14` stats alone after overflow drain leave `snapshots()` empty
+        // and `seen_clean_disarm == false`; first `arm_high + idle` stays disarmed; live cycle arms:
+        assert!(
+            chunk_ep
+                .ingest_rx_bytes(56_800, ls_zero_slice)
+                .snapshots()
+                .is_empty()
+        );
+        let post_over_ls = chunk_ep.ingest_rx_bytes(57_000, ls_ok_slice);
+        assert!(post_over_ls.snapshots().is_empty());
+        assert!(!chunk_bridge.record_step(&post_over_ls));
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
+        assert!(!chunk_mux.seen_clean_disarm());
+
         let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(58_000, rc_arm_idle_slice));
-        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
         assert!(!chunk_mux.step(58_500).armed);
+        assert!(!chunk_mux.seen_clean_disarm());
 
         let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(60_000, rc_disarm_idle_slice));
         let _ = chunk_bridge.record_step(&chunk_ep.ingest_rx_bytes(62_000, rc_arm_idle_slice));
-        apply_drain(&mut chunk_mux, &chunk_bridge.drain());
+        apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
         assert!(chunk_mux.step(62_500).armed);
 
-        // Multi-publication overflow (`16` healthy publications + 17th `arm_low + idle` + 18th `arm_high + idle`):
-        for i in 0..RC_MAX_QUEUED_SNAPSHOTS {
+        // 5b. CRSF multi-publication overflow (`17` idle-throttle `arm_low` channel updates -> drain
+        //     -> healthy `0x14` stats -> `0x16` `arm_high + idle` -> live `arm_low -> arm_high`):
+        for i in 0..=RC_MAX_QUEUED_SNAPSHOTS {
             let t = 70_000 + (i as u64) * 1_000;
             assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(t, rc_disarm_idle_slice)));
         }
-        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(87_000, rc_disarm_idle_slice)));
-        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(88_000, rc_arm_idle_slice)));
-        let multi_over = multi_bridge.drain();
-        assert_eq!(multi_bridge.drain(), RcPendingDrain::empty());
+        assert!(multi_bridge.is_overflowed());
+        let multi_over = multi_bridge.drain(&mut multi_ep);
+        assert!(!multi_bridge.is_overflowed());
+        assert_eq!(multi_bridge.drain(&mut multi_ep), RcPendingDrain::empty());
         let mut alt_bridge = RcPendingBridge::new();
-        for i in 0..(RC_MAX_QUEUED_SNAPSHOTS + 1) {
+        for i in 0..=RC_MAX_QUEUED_SNAPSHOTS {
             let t = 70_000 + (i as u64) * 1_000;
             assert!(alt_bridge.record_step(&alt_ep.ingest_rx_bytes(t, rc_arm_raised_slice)));
         }
-        assert!(alt_bridge.record_step(&alt_ep.ingest_rx_bytes(88_000, rc_arm_raised_slice)));
-        assert_eq!(multi_over, alt_bridge.drain());
+        assert_eq!(multi_over, alt_bridge.drain(&mut alt_ep));
         assert!(multi_over.overflowed);
         assert_eq!(multi_over.snapshots().len(), 1);
         assert_eq!(multi_over.snapshots()[0].link_quality, 0);
-        assert_eq!(multi_over.snapshots()[0].last_frame_us, 88_000);
+        assert_eq!(multi_over.snapshots()[0].last_frame_us, 86_000);
         apply_drain(&mut multi_mux, &multi_over);
+        assert!(!multi_mux.step(86_500).armed);
+        assert!(!multi_mux.seen_clean_disarm());
+
+        // Healthy `0x14` stats packet after CRSF multi-publication overflow drain MUST NOT restore
+        // pre-overflow `arm_low` channels or set `seen_clean_disarm`:
+        let crsf_stats_after_over = multi_ep.ingest_rx_bytes(87_000, ls_ok_slice);
+        assert!(
+            crsf_stats_after_over.snapshots().is_empty(),
+            "post-overflow CRSF 0x14 stats must not emit cached pre-overflow arm_low channels"
+        );
+        assert!(!multi_bridge.record_step(&crsf_stats_after_over));
+        apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
+        assert!(!multi_mux.seen_clean_disarm());
+        assert!(!multi_mux.step(87_500).armed);
+
+        // First `0x16` `arm_high + idle` after stats MUST stay disarmed (`seen_clean_disarm == false`):
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(88_000, rc_arm_idle_slice)));
+        apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
         assert!(!multi_mux.step(88_500).armed);
         assert!(!multi_mux.seen_clean_disarm());
+
+        // Subsequent live post-drain `arm_low -> arm_high` cycle MUST arm:
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(89_000, rc_disarm_idle_slice)));
+        assert!(multi_bridge.record_step(&multi_ep.ingest_rx_bytes(90_000, rc_arm_idle_slice)));
+        apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
+        assert!(multi_mux.step(90_500).armed);
+
+        // 5c. GHST multi-publication AND single-read overflow (`17` idle-throttle `arm_low` `0x10`
+        //     updates -> drain -> `0x13` stats + `0x11`/`0x12`/`0x14` -> `0x10` `arm_high` -> live cycle):
+        for i in 0..=RC_MAX_QUEUED_SNAPSHOTS {
+            let t = 20_000 + (i as u64) * 1_000;
+            assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(t, &g_disarm_idle)));
+        }
+        assert!(ghst_br.is_overflowed());
+        let ghst_over = ghst_br.drain(&mut ghst_ep);
+        assert!(ghst_over.overflowed);
+        apply_drain(&mut ghst_mux, &ghst_over);
+        assert!(!ghst_mux.step(36_500).armed);
+        assert!(!ghst_mux.seen_clean_disarm());
+
+        // `lq == 0`, healthy `0x13` stats, `0x11` (`Ch 9–12`), `0x12` (`Ch 13–16`), and `0x14`
+        // (`RcPrimaryOnly`) MUST all leave `snapshots()` empty and `seen_clean_disarm == false`:
+        assert!(
+            ghst_ep
+                .ingest_rx_bytes(36_800, &g_ls_zero)
+                .snapshots()
+                .is_empty()
+        );
+        for (idx, frame) in [&g_ls, &g_ch9_idle, &g_ch13_idle, &g_primary_only_idle]
+            .iter()
+            .enumerate()
+        {
+            let st = ghst_ep.ingest_rx_bytes(37_000 + (idx as u64) * 200, *frame);
+            assert!(
+                st.snapshots().is_empty(),
+                "post-overflow GHST non-Ch5 frame #{idx} must not emit cached arm_low state"
+            );
+            assert!(!ghst_br.record_step(&st));
+        }
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
+        assert!(!ghst_mux.seen_clean_disarm());
+        assert!(!ghst_mux.step(38_000).armed);
+
+        // First `0x10` (`Ch 5–8`) `arm_high + idle` MUST stay disarmed (`seen_clean_disarm == false`):
+        assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(39_000, &g_arm_idle)));
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
+        assert!(!ghst_mux.step(39_500).armed);
+        assert!(!ghst_mux.seen_clean_disarm());
+
+        // Subsequent live post-drain `0x10` `arm_low -> arm_high` cycle MUST arm:
+        assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(40_000, &g_disarm_idle)));
+        assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(41_000, &g_arm_idle)));
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
+        assert!(ghst_mux.step(41_500).armed);
+
+        // Single-read GHST overflow (`18` `0x10` `arm_low + idle` frames in one read):
+        let mut over_ghst_18 = [0u8; 14 * (RC_MAX_QUEUED_SNAPSHOTS + 2)];
+        for i in 0..(RC_MAX_QUEUED_SNAPSHOTS + 2) {
+            over_ghst_18[i * 14..(i + 1) * 14].copy_from_slice(&g_disarm_idle);
+        }
+        let g_step_18 = ghst_ep.ingest_rx_bytes(45_000, &over_ghst_18);
+        assert!(g_step_18.overflowed);
+        assert!(
+            ghst_ep
+                .ingest_rx_bytes(45_500, &g_ls)
+                .snapshots()
+                .is_empty()
+        );
+        assert!(ghst_br.record_step(&g_step_18));
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
+        assert!(!ghst_mux.step(46_000).armed);
+        assert!(!ghst_mux.seen_clean_disarm());
+        assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(47_000, &g_arm_idle)));
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
+        assert!(!ghst_mux.step(47_500).armed);
+        assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(48_000, &g_disarm_idle)));
+        assert!(ghst_br.record_step(&ghst_ep.ingest_rx_bytes(49_000, &g_arm_idle)));
+        apply_drain(&mut ghst_mux, &ghst_br.drain(&mut ghst_ep));
+        assert!(ghst_mux.step(49_500).armed);
     }
 
     /// Encodes a CRC-8-valid `CRSF` `0x16` (`RC_CHANNELS_PACKED`) frame of any supported wire length
@@ -1903,7 +2110,7 @@ mod tests {
             let st = ep.ingest_rx_bytes(48_000 + (idx as u64) * 1_000, pkt);
             let _ = bridge.record_step(&st);
         }
-        apply_drain(&mut mux, &bridge.drain());
+        apply_drain(&mut mux, &bridge.drain(&mut ep));
         mux.update_companion_command(
             50_000,
             bbwire::CompanionCommand {
@@ -1957,7 +2164,7 @@ mod tests {
                     unread -= take;
                     let step = ep.ingest_rx_bytes(byte_done_us, &chunk[..take]);
                     if bridge.record_step(&step) {
-                        apply_drain(&mut mux, &bridge.drain());
+                        apply_drain(&mut mux, &bridge.drain(&mut ep));
                         let out = mux.step(byte_done_us);
                         if out.authority == ControlAuthority::DirectCrsfOverride {
                             return (
