@@ -9,6 +9,7 @@ mod tests {
     use core::f32::consts::PI;
     use nalgebra::{SMatrix, SVector};
 
+    // spec: ekf / SymForce 24-state heading innovation and Jacobian golden-vector parity
     #[test]
     fn heading_innov_var_and_h_golden_vector() {
         // Pure +60 deg (pi/3) yaw quaternion: q = [cos(pi/6), 0, 0, sin(pi/6)]
