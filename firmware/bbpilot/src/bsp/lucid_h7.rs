@@ -11,6 +11,7 @@ use bbcore::actuator::{
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{ImuSample, ImuVariant};
 use bbcore::param::{ParamBlock, ParamStoreError};
+use embassy_executor::Spawner;
 use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
 use embassy_time::Timer;
@@ -79,6 +80,10 @@ impl Board {
         let changed = !self.params.payload_eq(params);
         self.params = *params;
         Ok(changed)
+    }
+
+    pub fn spawn_companion_trunk(&mut self, _spawner: Spawner, _baud_bps: u32) -> bool {
+        false
     }
 
     pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {

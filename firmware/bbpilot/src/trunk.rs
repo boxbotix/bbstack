@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Non-blocking shared companion-trunk IPC channels (`embassy-sync` `Watch` + `Signal`) between
+//! `ARK FPV` `UART7` DMA RX/TX tasks and the `1 kHz` reflex loop.
+//!
+//! Guarantees:
+//! - [`COMPANION_CMD_WATCH`] publishes the freshest `(rx_mcu_us, CompanionCommand)` to up to
+//!   [`CMD_WATCH_RECEIVERS`] subscribers (`1 kHz` `CommandMux` + diagnostics).
+//! - [`TELEMETRY_WATCH`] overwrites stale `250 Hz` [`McuTelemetry`] snapshots in place so the
+//!   `1 kHz` loop never blocks on `PE10` (`CTS`) backpressure or unplugged companion cables.
+//! - [`TRUNK_ENDPOINT`] wraps [`McuTrunkEndpoint`] inside a critical-section mutex held only for
+//!   zero-allocation byte decode / frame encode (never across `.await` points), waking the TX task
+//!   immediately via [`TRUNK_TX_WAKE`] whenever a priority `Ping -> Pong` arrives.
+
+use core::cell::RefCell;
+
+use bbwire::{
+    CompanionCommand, DEFAULT_PENDING_PONGS, EncodeError, McuTelemetry, McuTrunkEndpoint,
+    TrunkRxStep,
+};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_sync::watch::{Receiver, Watch};
+
+/// Maximum concurrent [`COMPANION_CMD_WATCH`] subscribers.
+pub const CMD_WATCH_RECEIVERS: usize = 2;
+
+/// Maximum concurrent [`TELEMETRY_WATCH`] subscribers.
+pub const TELEMETRY_WATCH_RECEIVERS: usize = 2;
+
+/// Latest valid `(rx_mcu_us, CompanionCommand)` published by the `UART7` RX task.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StampedCompanionCommand {
+    pub rx_mcu_us: u64,
+    pub command: CompanionCommand,
+}
+
+struct TrunkSharedState {
+    endpoint: McuTrunkEndpoint<DEFAULT_PENDING_PONGS>,
+    latest_heartbeat_mcu_us: Option<u64>,
+}
+
+impl TrunkSharedState {
+    const fn new() -> Self {
+        Self {
+            endpoint: McuTrunkEndpoint::new(),
+            latest_heartbeat_mcu_us: None,
+        }
+    }
+}
+
+/// Watch channel broadcasting fresh [`StampedCompanionCommand`] frames from the `UART7` RX task.
+pub static COMPANION_CMD_WATCH: Watch<
+    CriticalSectionRawMutex,
+    StampedCompanionCommand,
+    CMD_WATCH_RECEIVERS,
+> = Watch::new();
+
+/// Watch channel publishing `250 Hz` [`McuTelemetry`] frames from the `1 kHz` reflex loop to the
+/// `UART7` TX task (overwriting stale telemetry if `CTS` holds transmission).
+pub static TELEMETRY_WATCH: Watch<
+    CriticalSectionRawMutex,
+    McuTelemetry,
+    TELEMETRY_WATCH_RECEIVERS,
+> = Watch::new();
+
+/// Wakes the `UART7` TX task immediately when a `Ping` queues a priority `Pong` or new telemetry
+/// is published.
+pub static TRUNK_TX_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+static TRUNK_ENDPOINT: Mutex<CriticalSectionRawMutex, RefCell<TrunkSharedState>> =
+    Mutex::new(RefCell::new(TrunkSharedState::new()));
+
+/// Obtains a [`Receiver`] subscribed to [`COMPANION_CMD_WATCH`].
+#[must_use]
+pub fn subscribe_companion_commands()
+-> Option<Receiver<'static, CriticalSectionRawMutex, StampedCompanionCommand, CMD_WATCH_RECEIVERS>>
+{
+    COMPANION_CMD_WATCH.receiver()
+}
+
+/// Obtains a [`Receiver`] subscribed to [`TELEMETRY_WATCH`].
+#[must_use]
+pub fn subscribe_telemetry_frames()
+-> Option<Receiver<'static, CriticalSectionRawMutex, McuTelemetry, TELEMETRY_WATCH_RECEIVERS>> {
+    TELEMETRY_WATCH.receiver()
+}
+
+/// Publishes a `250 Hz` [`McuTelemetry`] snapshot without blocking and wakes the `UART7` TX task.
+pub fn publish_mcu_telemetry(mut telemetry: McuTelemetry) {
+    let wire_crc_errors = trunk_crc_error_count();
+    telemetry.crc_error_count = telemetry.crc_error_count.max(wire_crc_errors);
+    TELEMETRY_WATCH.sender().send(telemetry);
+    TRUNK_TX_WAKE.signal(());
+}
+
+/// Returns cumulative wire/UART RX errors observed by [`McuTrunkEndpoint`].
+#[must_use]
+pub fn trunk_crc_error_count() -> u32 {
+    TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.crc_error_count())
+}
+
+/// Returns the latest companion heartbeat timestamp (`rx_mcu_us`) observed on `UART7`, if any.
+#[must_use]
+pub fn latest_companion_heartbeat_mcu_us() -> Option<u64> {
+    TRUNK_ENDPOINT.lock(|cell| cell.borrow().latest_heartbeat_mcu_us)
+}
+
+/// Returns `true` when at least one `Ping` observation awaits priority `Pong` serialization.
+#[must_use]
+pub fn has_pending_pong() -> bool {
+    TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.has_pending_pong())
+}
+
+/// Records a hardware UART RX error (`Overrun`, `Framing`, `Noise`, `Parity`) in [`TRUNK_ENDPOINT`].
+pub fn record_uart_rx_error() {
+    TRUNK_ENDPOINT.lock(|cell| cell.borrow_mut().endpoint.note_hardware_rx_error());
+}
+
+/// Ingests received UART bytes stamped at `rx_mcu_us`, publishing any decoded [`CompanionCommand`]
+/// to [`COMPANION_CMD_WATCH`] and waking [`TRUNK_TX_WAKE`] immediately if a `Ping` arrived.
+pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
+    let step = TRUNK_ENDPOINT.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        let step = guard.endpoint.ingest_rx_bytes(rx_mcu_us, bytes);
+        if let Some(hb_us) = step.latest_heartbeat_mcu_us {
+            guard.latest_heartbeat_mcu_us = Some(
+                guard
+                    .latest_heartbeat_mcu_us
+                    .map_or(hb_us, |prev| prev.max(hb_us)),
+            );
+        }
+        step
+    });
+
+    if let Some((cmd_rx_us, command)) = step.latest_command {
+        COMPANION_CMD_WATCH.sender().send(StampedCompanionCommand {
+            rx_mcu_us: cmd_rx_us,
+            command,
+        });
+    }
+    if step.pongs_queued > 0 {
+        TRUNK_TX_WAKE.signal(());
+    }
+    step
+}
+
+/// Encodes the next highest-priority outbound wire frame (`Pong` strictly ahead of `pending_telemetry`)
+/// into `out`, returning `(encoded_len, consumed_telemetry)`.
+pub fn encode_next_trunk_frame(
+    tx_mcu_us: u64,
+    pending_telemetry: Option<McuTelemetry>,
+    out: &mut [u8],
+) -> Result<(Option<usize>, bool), EncodeError> {
+    TRUNK_ENDPOINT.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (slice_opt, used_telem) =
+            guard
+                .endpoint
+                .encode_next_outbound(tx_mcu_us, pending_telemetry, out)?;
+        Ok((slice_opt.map(<[u8]>::len), used_telem))
+    })
+}
