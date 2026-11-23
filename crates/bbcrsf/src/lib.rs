@@ -14,8 +14,8 @@ pub use parser::{
 };
 pub use rc_link::{
     CRSF_LINK_STATS_TIMEOUT_US, CRSF_MAX_LINK_QUALITY, CRSF_RC_TIMEOUT_US, CrsfLinkTracker,
-    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RcMuxSnapshot, RcPhysicalBus,
-    RcRxStep, RcWireProtocol,
+    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RC_USART6_DMA_RING_BYTES,
+    RcMuxSnapshot, RcPendingBridge, RcPendingDrain, RcPhysicalBus, RcRxStep, RcWireProtocol,
 };
 pub use telemetry::{
     BatterySensor, EncodeError, FlightMode, GpsTelemetry, MAX_BATTERY_CAPACITY_MAH,

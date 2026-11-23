@@ -6,8 +6,8 @@ pub mod bsp;
 pub mod rc;
 pub mod trunk;
 
-use bbcore::CommandMux;
 use bbcore::imu::ImuVariant;
+use bbcore::{CommandMux, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
 use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
 use embassy_executor::Spawner;
@@ -29,6 +29,32 @@ fn decode_vehicle_domain(raw: u8) -> VehicleDomain {
     }
 }
 
+fn step_mux_with_inputs(
+    mux: &mut CommandMux,
+    cmd_rx: &mut embassy_sync::watch::Receiver<
+        'static,
+        embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+        trunk::StampedCompanionCommand,
+        { trunk::CMD_WATCH_RECEIVERS },
+    >,
+    now_mcu_us: u64,
+) -> bbcore::MuxOutput {
+    // Drain lossless RC continuity + channel updates (`USART6` `GHST`/`CRSF`, `< 2 ms` override)
+    // in causal order (any intermediate `lq == 0` disconnect BEFORE recovered channels).
+    let _ = rc::drain_and_apply_rc_to_mux(mux);
+
+    // Apply `update_companion_command` first and `note_companion_heartbeat` second so a `Ping`
+    // arriving later in the same `1 ms` tick never has its fresher `hb_us` overwritten.
+    if let Some(stamped) = cmd_rx.try_changed() {
+        mux.update_companion_command(stamped.rx_mcu_us, stamped.command);
+    }
+    if let Some(hb_us) = trunk::latest_companion_heartbeat_mcu_us() {
+        mux.note_companion_heartbeat(hb_us);
+    }
+
+    mux.step(now_mcu_us)
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut board = bsp::init();
@@ -43,8 +69,6 @@ async fn main(spawner: Spawner) {
 
     let rc_mode = board.params().rc_receiver_mode;
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
-    let mut rc_rx = rc::subscribe_rc_snapshots()
-        .expect("RC_SNAPSHOT_WATCH receiver slot available for 1 kHz reflex loop");
 
     let trunk_online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
     let mut cmd_rx = trunk::subscribe_companion_commands()
@@ -68,10 +92,26 @@ async fn main(spawner: Spawner) {
     let mut max_loop_dt_us: u16 = 0;
 
     loop {
+        // Service `RC_MUX_WAKE` concurrently while awaiting `step_imu_1khz()` (or the `1 ms`
+        // fallback timer when no IMU is present) without dropping the in-flight `SPI1` / `DRDY`
+        // future, so an RC override or disconnect preempts `CommandMux` immediately (`< 2 ms`)
+        // even if a detected IMU stalls for its full `2 ms` `DRDY` timeout + SPI status check.
         let imu_sample = if imu_variant.is_some() {
-            board.step_imu_1khz().await
+            board
+                .step_imu_1khz_servicing_rc(|| {
+                    let _ = step_mux_with_inputs(&mut mux, &mut cmd_rx, Instant::now().as_micros());
+                })
+                .await
         } else {
-            Timer::after_millis(1).await;
+            await_step_servicing_rc(
+                Timer::after_millis(1),
+                || rc::RC_MUX_WAKE.wait(),
+                || {
+                    let _ = step_mux_with_inputs(&mut mux, &mut cmd_rx, Instant::now().as_micros());
+                    board.enforce_disarmed();
+                },
+            )
+            .await;
             None
         };
 
@@ -83,22 +123,7 @@ async fn main(spawner: Spawner) {
         last_step_mcu_us = Some(now_mcu_us);
         max_loop_dt_us = max_loop_dt_us.max(loop_dt_us);
 
-        // Drain freshest hardware RC (`USART6` `GHST`/`CRSF`, `< 2 ms` override) and companion
-        // (`UART7`) snapshots before stepping the `1 kHz` 4-state `CommandMux`.
-        if let Some(rc_snap) = rc_rx.try_changed() {
-            mux.update_crsf(rc::snapshot_to_crsf_input(&rc_snap));
-        }
-
-        // Apply `update_companion_command` first and `note_companion_heartbeat` second so a `Ping`
-        // arriving later in the same `1 ms` tick never has its fresher `hb_us` overwritten.
-        if let Some(stamped) = cmd_rx.try_changed() {
-            mux.update_companion_command(stamped.rx_mcu_us, stamped.command);
-        }
-        if let Some(hb_us) = trunk::latest_companion_heartbeat_mcu_us() {
-            mux.note_companion_heartbeat(hb_us);
-        }
-
-        let mux_out = mux.step(now_mcu_us);
+        let mux_out = step_mux_with_inputs(&mut mux, &mut cmd_rx, now_mcu_us);
         let safe = mux_out.safe_envelope();
         // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire board.apply_actuators once #22 (M0.3 domain mixers) maps SafeEnvelope onto stabilized actuator commands
         board.enforce_disarmed();

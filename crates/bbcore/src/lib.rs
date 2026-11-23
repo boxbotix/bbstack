@@ -25,7 +25,7 @@ pub use imu::{
 pub use mux::{
     COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
     MuxOutput, MuxTransitions, SafeEnvelope, TELEOP_DEADMAN_US, arbitrate_authority,
-    mode_is_finite,
+    await_step_servicing_rc, mode_is_finite,
 };
 
 pub use param::{

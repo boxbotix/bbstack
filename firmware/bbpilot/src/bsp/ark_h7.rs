@@ -1211,9 +1211,11 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
     }
 }
 
-/// `ARK FPV` `RC` (`USART6`) ring-buffered DMA RX capacity (`256` bytes = `4x CRSF_MAX_PACKET_LEN`)
-/// placed in DMA-reachable `D1 AXISRAM` (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`).
-pub const USART6_DMA_RX_RING_BYTES: usize = 256;
+/// `ARK FPV` `RC` (`USART6`) ring-buffered DMA RX capacity (`64` bytes -> `32`-byte half-transfer
+/// / full-transfer IRQ stride = `762 us` at `420,000` baud 8N1) placed in DMA-reachable `D1 AXISRAM`
+/// (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`), bounding continuous-stream receive
+/// wakeup well inside `< 2 ms` without enabling per-byte `RXNE` interrupts (`eager_reads: None`).
+pub const USART6_DMA_RX_RING_BYTES: usize = bbcrsf::RC_USART6_DMA_RING_BYTES;
 
 /// Bounded idle poll interval (`50 ms`) inside `usart6_rc_rx_task` so passive `Auto` bus scanning
 /// (`250 ms` dwell) and lock-loss re-scan (`> 1_000 ms` silence) advance deterministically even
@@ -1503,6 +1505,58 @@ impl Board {
         self.imu.sample_1khz(&cal).await
     }
 
+    /// Performs one `1 kHz` `DRDY`-paced `SPI1` DMA inertial read while servicing `RC_MUX_WAKE`
+    /// concurrently via [`bbcore::await_step_servicing_rc`] without cancelling the in-flight `SPI1`
+    /// / `DRDY` future, enforcing disarmed `PE6` (`nARMED`) + PWM state on every wake.
+    pub async fn step_imu_1khz_servicing_rc<F>(&mut self, mut on_rc_wake: F) -> Option<ImuSample>
+    where
+        F: FnMut(),
+    {
+        let cal = self.params.active_params;
+        let imu = &mut self.imu;
+        let actuators = &mut self.actuators;
+        let sequencer = &mut self.sequencer;
+        let arm = &mut self.arm;
+        bbcore::await_step_servicing_rc(
+            imu.sample_1khz(&cal),
+            || crate::rc::RC_MUX_WAKE.wait(),
+            || {
+                on_rc_wake();
+                Self::apply_actuators_split(
+                    actuators,
+                    sequencer,
+                    arm,
+                    false,
+                    &[0.0; ACTUATOR_CHANNELS],
+                );
+            },
+        )
+        .await
+    }
+
+    fn apply_actuators_split(
+        actuators: &mut ActuatorOutputs,
+        sequencer: &mut PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
+        arm: &mut ArmInterlock,
+        armed: bool,
+        cmds_norm: &[f32; ACTUATOR_CHANNELS],
+    ) {
+        let duties = actuators
+            .config
+            .map_duties(armed, cmds_norm, &actuators.max_duties);
+        let directive = sequencer.stage_command(armed, &duties);
+        if !directive.drive_narmed_low {
+            arm.set_drive_low(false);
+        }
+        if directive.write_ccr_preload {
+            actuators.stage_duties(&duties);
+        }
+        if directive.clear_timer_uif_after_stage {
+            actuators.clear_all_uif();
+        }
+        arm.set_drive_low(directive.drive_narmed_low);
+    }
+
     /// Stages normalized actuator setpoints without exposing stale pre-disarm or superseded active
     /// compares, while preserving arming progress under `1 kHz+` identical idle refreshes:
     /// - Disarm (`!armed`): immediately releases `PE6` high-Z BEFORE staging disarmed `CCRx` duties.
@@ -1513,21 +1567,13 @@ impl Board {
     ///   one `2_500 us` (`400 Hz`) period and [`Self::poll_arm_latch`] asserts `PE6` LOW on the first
     ///   subsequent poll (`<= 2_500 us + poll_period_us`, e.g. at `3_000 us` under `1 kHz` polling).
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
-        let duties = self
-            .actuators
-            .config
-            .map_duties(armed, cmds_norm, &self.actuators.max_duties);
-        let directive = self.sequencer.stage_command(armed, &duties);
-        if !directive.drive_narmed_low {
-            self.arm.set_drive_low(false);
-        }
-        if directive.write_ccr_preload {
-            self.actuators.stage_duties(&duties);
-        }
-        if directive.clear_timer_uif_after_stage {
-            self.actuators.clear_all_uif();
-        }
-        self.arm.set_drive_low(directive.drive_narmed_low);
+        Self::apply_actuators_split(
+            &mut self.actuators,
+            &mut self.sequencer,
+            &mut self.arm,
+            armed,
+            cmds_norm,
+        );
     }
 
     /// Polls `SR.UIF` on `TIM5`, `TIM8`, and `TIM4` and drives `PE6` (`nARMED`) LOW once all three

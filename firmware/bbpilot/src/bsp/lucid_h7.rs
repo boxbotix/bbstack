@@ -100,6 +100,22 @@ impl Board {
         None
     }
 
+    pub async fn step_imu_1khz_servicing_rc<F>(&mut self, mut on_rc_wake: F) -> Option<ImuSample>
+    where
+        F: FnMut(),
+    {
+        bbcore::await_step_servicing_rc(
+            Timer::after_millis(1),
+            || crate::rc::RC_MUX_WAKE.wait(),
+            || {
+                on_rc_wake();
+                self.enforce_disarmed();
+            },
+        )
+        .await;
+        None
+    }
+
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
         let duties = self.config.map_duties(armed, cmds_norm, &STUB_MAX_DUTIES);
         let dir = self.sequencer.stage_command(armed, &duties);
