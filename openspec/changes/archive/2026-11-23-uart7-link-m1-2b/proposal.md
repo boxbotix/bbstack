@@ -3,7 +3,7 @@
 Track: `design` (touches `wire-link` and `firmware-bsp` specs, adds `#![no_std]` MCU trunk responder surface in `crates/bbwire` and async Tokio trunk API in `crates/bbnav`, and wires `UART7` DMA boot/runtime tasks in `firmware/bbpilot`)
 Addresses: #7 (Parent epic: #3 — Milestone `M1.2b`)
 Author: `gemini` (`gemini-4-carbon`, `low`)
-Approved-by:
+Approved-by: coby (2026-11-23) sha256:f9b66db96abe
 
 ## Why
 

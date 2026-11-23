@@ -20,6 +20,9 @@ use bbcore::param::{
     Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, evaluate_stm32h7_flashword_probe,
     stm32h7_can_start_flashword_probe,
 };
+use bbwire::{DEFAULT_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, is_valid_trunk_baud};
+use core::sync::atomic::{AtomicBool, Ordering};
+use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_stm32::exti::{self, ExtiInput};
 use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as FlashError, Flash};
@@ -33,8 +36,9 @@ use embassy_stm32::timer::simple_pwm::PwmPin;
 use embassy_stm32::timer::{
     Ch1, Ch2, Ch3, Ch4, Channel, GeneralInstance4Channel, GeneralInstance32bit4Channel,
 };
+use embassy_stm32::usart::{self, RingBufferedUartRx, Uart, UartTx};
 use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, peripherals};
-use embassy_time::{Duration, Timer as AsyncTimer};
+use embassy_time::{Duration, Instant, Timer as AsyncTimer};
 use embedded_storage::nor_flash::{
     ErrorType as NorFlashErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
@@ -42,6 +46,9 @@ use embedded_storage::nor_flash::{
 bind_interrupts!(struct ArkIrqs {
     DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
     DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
+    DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
+    DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
+    UART7 => usart::InterruptHandler<peripherals::UART7>;
     EXTI2 => exti::InterruptHandler<interrupt::typelevel::EXTI2>;
 });
 
@@ -1032,15 +1039,182 @@ impl Bank2ParamStorage {
     }
 }
 
+/// `ARK FPV` `TELEM` (`UART7`) ring-buffered DMA RX capacity (`1024` bytes = `4x MAX_WIRE_FRAME_LEN`)
+/// placed in DMA-reachable `D1 AXISRAM` (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`).
+pub const UART7_DMA_RX_RING_BYTES: usize = 1024;
+
+/// Bounded single-frame `UART7` TX timeout (`5 ms`) when `PE10` (`nCTS`) is held HIGH (`Pull::Up`
+/// unplugged harness or stalled companion), keeping the TX task responsive without blocking `main`.
+pub const UART7_TX_WRITE_TIMEOUT_US: u64 = 5_000;
+
+struct AlignedDmaRxRing([u8; UART7_DMA_RX_RING_BYTES]);
+
+static mut UART7_RX_DMA_RING: AlignedDmaRxRing = AlignedDmaRxRing([0u8; UART7_DMA_RX_RING_BYTES]);
+static UART7_RING_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+struct ArkUart7Pins {
+    uart7: Peri<'static, peripherals::UART7>,
+    tx: Peri<'static, peripherals::PE8>,
+    rx: Peri<'static, peripherals::PF6>,
+    rts: Peri<'static, peripherals::PF8>,
+    cts: Peri<'static, peripherals::PE10>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH2>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH3>,
+}
+
+impl ArkUart7Pins {
+    fn into_split_trunk(
+        self,
+        baud_bps: u32,
+    ) -> (UartTx<'static, Async>, RingBufferedUartRx<'static>) {
+        let effective_baud = if is_valid_trunk_baud(baud_bps) {
+            baud_bps
+        } else {
+            defmt::warn!(
+                "ark_h7 uart7: invalid baud {} requested, clamping to default {}",
+                baud_bps,
+                DEFAULT_TRUNK_BAUD,
+            );
+            DEFAULT_TRUNK_BAUD
+        };
+
+        let claimed = UART7_RING_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        assert!(claimed, "ARK FPV UART7 DMA RX ring buffer claimed twice");
+
+        let mut cfg = usart::Config::default();
+        cfg.baudrate = effective_baud;
+        // Pull `PF6` (`RX`) HIGH to UART idle-mark when the 5-wire trunk is unplugged so floating
+        // input noise cannot generate spurious framing/break interrupt storms.
+        cfg.rx_pull = Pull::Up;
+        // Pull `PE10` (`nCTS`, active-low Clear-To-Send) HIGH when unplugged so `UART7` suppresses
+        // stray TX bursts into an unpowered/disconnected companion until the companion drives `RTS` LOW.
+        cfg.cts_pull = Pull::Up;
+        cfg.detect_previous_overrun = true;
+
+        let uart = Uart::new_with_rtscts(
+            self.uart7,
+            self.rx,
+            self.tx,
+            self.rts,
+            self.cts,
+            self.tx_dma,
+            self.rx_dma,
+            ArkIrqs,
+            cfg,
+        )
+        .expect("valid ARK FPV UART7 RTS/CTS configuration");
+
+        let (tx, rx) = uart.split();
+        // SAFETY: `UART7_RING_CLAIMED` atomically guarantees single-caller exclusive `'static`
+        // ownership of `UART7_RX_DMA_RING`, which resides in `RAM` (`D1 AXISRAM` `0x2400_0000`).
+        let dma_ring: &'static mut [u8] =
+            unsafe { &mut (*core::ptr::addr_of_mut!(UART7_RX_DMA_RING)).0 };
+        let mut ring_rx = rx.into_ring_buffered(dma_ring);
+        ring_rx.start_uart();
+
+        defmt::info!(
+            "ark_h7 uart7: TELEM online at {} bps (PE8 TX, PF6 RX, PF8 RTS, PE10 CTS, {}B DMA ring)",
+            effective_baud,
+            UART7_DMA_RX_RING_BYTES,
+        );
+        (tx, ring_rx)
+    }
+}
+
+#[embassy_executor::task]
+async fn uart7_trunk_rx_task(mut rx: RingBufferedUartRx<'static>) {
+    let mut chunk = [0u8; 128];
+    loop {
+        match rx.read(&mut chunk).await {
+            Ok(0) => {}
+            Ok(n) => {
+                let rx_mcu_us = Instant::now().as_micros();
+                let _ = crate::trunk::ingest_uart_rx_chunk(rx_mcu_us, &chunk[..n]);
+            }
+            Err(_err) => {
+                crate::trunk::record_uart_rx_error();
+                rx.start_uart();
+            }
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
+    let mut telem_rx = crate::trunk::subscribe_telemetry_frames()
+        .expect("TELEMETRY_WATCH receiver slot available for UART7 TX task");
+    // +1 leading byte reserved for a `0x00` COBS resync delimiter after any cancelled/timed-out
+    // DMA write (e.g. byte 0 latched in `UART7->TDR` while `PE10` `nCTS` is pulled HIGH).
+    let mut tx_wire_buf = [0u8; MAX_WIRE_FRAME_LEN + 1];
+    let mut pending_telemetry = None;
+    let mut need_resync_delimiter = false;
+
+    loop {
+        if pending_telemetry.is_none() {
+            pending_telemetry = telem_rx.try_changed();
+        }
+        if !crate::trunk::has_pending_pong() && pending_telemetry.is_none() {
+            match select(crate::trunk::TRUNK_TX_WAKE.wait(), telem_rx.changed()).await {
+                Either::First(()) => {
+                    if let Some(fresh) = telem_rx.try_changed() {
+                        pending_telemetry = Some(fresh);
+                    }
+                }
+                Either::Second(fresh) => {
+                    pending_telemetry = Some(fresh);
+                }
+            }
+        } else if let Some(fresh) = telem_rx.try_changed() {
+            // Always prefer the freshest 250 Hz telemetry snapshot if a newer tick arrived.
+            pending_telemetry = Some(fresh);
+        }
+
+        let tx_mcu_us = Instant::now().as_micros();
+        let Ok((Some(wire_len), consumed_telem)) = crate::trunk::encode_next_trunk_frame(
+            tx_mcu_us,
+            pending_telemetry,
+            &mut tx_wire_buf[1..],
+        ) else {
+            pending_telemetry = None;
+            continue;
+        };
+        if consumed_telem {
+            pending_telemetry = None;
+        }
+        let start = usize::from(!need_resync_delimiter);
+
+        // Guard DMA TX with a bounded timeout so an unplugged companion (`PE10` `nCTS` pulled HIGH)
+        // never permanently wedges the TX task when a companion is hot-plugged later; `Transfer::drop`
+        // cleanly resets the DMA stream before `tx_wire_buf` goes out of borrow scope, and
+        // `tx_wire_buf[0] == 0x00` terminates any partial byte left in `UART7->TDR` on recovery.
+        match select(
+            tx.write(&tx_wire_buf[start..1 + wire_len]),
+            AsyncTimer::after(Duration::from_micros(UART7_TX_WRITE_TIMEOUT_US)),
+        )
+        .await
+        {
+            Either::First(Ok(())) => {
+                need_resync_delimiter = false;
+            }
+            Either::First(Err(_)) | Either::Second(()) => {
+                need_resync_delimiter = true;
+            }
+        }
+    }
+}
+
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
-/// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU, and
-/// Bank 2 `CRC-32C` parameter storage.
+/// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU,
+/// `UART7` `RTS`/`CTS` companion trunk pins, and Bank 2 `CRC-32C` parameter storage.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     actuators: ActuatorOutputs,
     imu: ArkSpiImu,
+    uart7: Option<ArkUart7Pins>,
     params: Bank2ParamStorage,
 }
 
@@ -1087,6 +1261,18 @@ impl Board {
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
         self.params.save_if_changed(params)
+    }
+
+    /// Configures `ARK FPV` `TELEM` (`UART7`: `PE8` `TX`, `PF6` `RX`, `PF8` `RTS`, `PE10` `CTS`)
+    /// with hardware `RTS`/`CTS` flow control and spawns decoupled ring-buffered DMA RX/TX tasks.
+    pub fn spawn_companion_trunk(&mut self, spawner: Spawner, baud_bps: u32) -> bool {
+        let Some(pins) = self.uart7.take() else {
+            return false;
+        };
+        let (tx, rx) = pins.into_split_trunk(baud_bps);
+        spawner.spawn(uart7_trunk_rx_task(rx).expect("UART7 RX task slot available"));
+        spawner.spawn(uart7_trunk_tx_task(tx).expect("UART7 TX task slot available"));
+        true
     }
 
     /// Probes `SPI1` (`IIM-42653` / `LSM6DSV32X`) while holding `PE6` (`nARMED`) disarmed.
@@ -1156,7 +1342,8 @@ impl Board {
 
 /// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO,
 /// `PLL1_Q = 160 MHz`), locks `PE6` (`nARMED`) in high-Z disarmed mode, latches disarmed PWM pulse
-/// widths across outputs 1–9, loads/initializes `Bank2Region` `CRC-32C` parameters, and powers `SPI1`.
+/// widths across outputs 1–9, loads/initializes `Bank2Region` `CRC-32C` parameters, powers `SPI1`,
+/// and captures `TELEM` (`UART7`) DMA/RTS/CTS resources.
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
@@ -1200,6 +1387,17 @@ pub fn init() -> Board {
         rx_dma: p.DMA1_CH1,
     });
 
+    // 5. Capture `TELEM` (`UART7`: `PE8` TX, `PF6` RX, `PF8` RTS, `PE10` CTS, `DMA1_CH2` TX, `DMA1_CH3` RX).
+    let uart7 = Some(ArkUart7Pins {
+        uart7: p.UART7,
+        tx: p.PE8,
+        rx: p.PF6,
+        rts: p.PF8,
+        cts: p.PE10,
+        tx_dma: p.DMA1_CH2,
+        rx_dma: p.DMA1_CH3,
+    });
+
     defmt::info!(
         "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}",
         bbcore::actuator::DEFAULT_DISARMED_MOTOR_US,
@@ -1215,6 +1413,7 @@ pub fn init() -> Board {
         sequencer: PreloadArmSequencer::new_disarmed(),
         actuators,
         imu,
+        uart7,
         params,
     }
 }

@@ -4,12 +4,17 @@
 
 pub mod clock_sync;
 pub mod frame;
+pub mod trunk;
 
 pub use clock_sync::{
     ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
 };
 pub use frame::{
     DecodeError, EncodeError, FrameDecoder, MAX_WIRE_FRAME_LEN, decode_frame, encode_frame,
+};
+pub use trunk::{
+    DEFAULT_PENDING_PONGS, DEFAULT_TRUNK_BAUD, MAX_TRUNK_BAUD, MIN_TRUNK_BAUD, McuTrunkEndpoint,
+    TrunkRxStep, is_valid_trunk_baud,
 };
 
 use serde::{Deserialize, Serialize};
