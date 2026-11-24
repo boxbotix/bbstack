@@ -9,9 +9,9 @@
 > [!WARNING]
 > **BENCH POWER & RAIL ISOLATION RULES (READ BEFORE POWERING ON)**
 > 1. **Remove all propellers** (or leave the 8-pin `PWM UART4` ESC motor harness disconnected during initial logic bring-up).
-> 2. **Do NOT power the CM5 from the ARK FPV's 5V TELEM pin.** The ARK FPV onboard 5V regulator is rated for 2.0 A total (with ~500 mA consumed by the H743 + IMU heater), and each ARK Just A Pi 6-pin JST-GH `5V` pin is fused at 500 mA, whereas the ARK Just A Pi + CM5 requires a dedicated **5.0 V @ 2.0 A+ minimum** feed via its **6-pin Molex CLIK-Mate** power port (e.g., ARK PAB Power Module or 5 V 3 A bench buck; USB-C is also supported on the bench).
+> 2. **Do NOT power the CM5 from the ARK FPV's 5V TELEM pin.** The ARK FPV onboard 5V regulator is rated for 2.0 A total (with ~500 mA consumed by the H743 + IMU heater), and each ARK Just A Pi 6-pin JST-GH `5V` pin is fused at 500 mA, whereas the ARK Just A Pi + CM5 requires a dedicated **5.0 V @ 2.0 A+ minimum** feed via its **6-pin Molex CLIK-Mate** `Power` port (e.g., ARK PAB Power Module or 5 V 3 A bench buck).
 > 3. **Omit Pin 1 (`+5.0V`) on the UART trunk cable** between `ARK Just A Pi` (`UART3`) and `ARK FPV` (`TELEM`) so the two independent 5 V regulators are never tied together. Connect **TX, RX, CTS, RTS, and GND only** (5 wires).
-> 4. **eMMC Note:** With a 32 GB eMMC CM5 installed, the MicroSD slot on the ARK Just A Pi is disabled by hardware design. Flash the OS over the Just A Pi USB-C port using `rpiboot`.
+> 4. **eMMC Flashing Note ([ARK CM5 eMMC Guide](https://docs.arkelectron.com/products/embedded-computers/ark-just-a-pi/flashing-guide/pi-cm5-with-emmc)):** With a 32 GB eMMC CM5 installed, the MicroSD slot on the ARK Just A Pi is inactive (eMMC modules boot only from eMMC). Connect the host workstation to the carrier's **4-pin `USB 2.0` JST-GH** port (e.g., via an ARK USB Adapter + USB-A-to-A cable — **not** the USB-C port), hold the **`BOOT`** button while applying `5.0 V` power on the 6-pin Molex CLIK-Mate `Power` port (release `BOOT` a few seconds after power-up), run `rpiboot` on the host, and confirm the CM5 eMMC enumerates as a USB mass-storage drive before writing the OS image.
 
 ---
 
@@ -61,7 +61,7 @@ flowchart LR
     %% Data & Debug Routing
     PROBE ===|"SWDIO, SWCLK, GND, 3V3_SENSE"| FPV_DBG
     JAPI_ETH1 <-->|"JST-GH to RJ45 Adapter"| LAN
-    JAPI_UART3 <-->|"5-Wire Crossover (NO +5V!) — 921.6k default (up to 3 Mbps) postcard + COBS"| FPV_TELEM
+    JAPI_UART3 <-->|"5-Wire Crossover (NO +5V!) — 921,600 bps stock (postcard + COBS)"| FPV_TELEM
     RC_RX <-->|"420,000 baud 8N1"| FPV_RC
     HANDSET -.->|"2.4 GHz RF"| RC_RX
 ```
@@ -79,7 +79,7 @@ dtoverlay=uart3-pi5,ctsrts
 ```
 *(Modern Raspberry Pi OS also maps `dtoverlay=uart3,ctsrts` to `uart3-pi5,ctsrts` automatically, exposing `/dev/ttyAMA3` — `bbnav`'s compiled `DEFAULT_SERIAL_PORT`. If you wire the adjacent `UART2/SPI3` 6-pin JST-GH port on `GPIO4`–`GPIO7` instead, use `dtoverlay=uart2-pi5,ctsrts` and pass `--serial-port /dev/ttyAMA2` to `bbnav`; note `UART2` is CM5-only.)*
 
-**Baud rate:** Both `bbpilot` and `bbnav` default to **`921,600` bps** (`DEFAULT_TRUNK_BAUD`), configurable up to **`3,000,000` bps** (`MAX_TRUNK_BAUD`).
+**Baud rate:** Stock `bbpilot` (`firmware/bbpilot/src/main.rs`) and `bbnav` both run at **`921,600` bps** (`DEFAULT_TRUNK_BAUD`). While `bbwire` and `bbnav --baud` accept `921_600..=3_000_000` bps (`MAX_TRUNK_BAUD`), `bbpilot` currently passes `DEFAULT_TRUNK_BAUD` at boot rather than reading a `ParamBlock` baud setting—testing any rate other than `921,600` bps requires a matching `bbpilot` firmware build.
 
 | ARK Just A Pi (`UART3` 6-Pin JST-GH) | Wire Action | ARK FPV (`TELEM` 6-Pin JST-GH) | STM32H743 Pin / Peripheral |
 | :--- | :---: | :--- | :--- |
@@ -126,11 +126,13 @@ Matches standard Pixhawk Debug Mini (`JST-SH` 1.0 mm pitch; pairs directly with 
 
 ## 3. Initial 4-Gate Bench Verification Checklist
 
-- [ ] **Gate 1 — Bare H743 + Sensors (`M1.1`, plus `M2.2` Baro/Mag):** Power only `ARK FPV` (16 V @ 300 mA limit). Flash and attach `defmt` RTT via `probe-rs`:
+- [ ] **Gate 1 — Bare H743 + Sensors (`M1.1`, plus `M2.2` Baro/Mag):** Power only `ARK FPV` (16 V @ 300 mA limit). Run from inside `firmware/bbpilot` so Cargo loads `firmware/bbpilot/.cargo/config.toml` (`thumbv7em-none-eabihf` target, `probe-rs run` runner, and `defmt`/`flip-link` linker scripts), and set `DEFMT_LOG=debug` so both the boot `defmt::info!` banner and the `1 Hz` `defmt::debug!` health line are emitted:
   ```sh
-  cargo run --manifest-path firmware/bbpilot/Cargo.toml -- --chip STM32H743IIKx
+  (cd firmware/bbpilot && DEFMT_LOG=debug cargo run -- --chip STM32H743IIKx)
   ```
-  Confirm `SYSCLK=480MHz` boot banner, `SPI1` `WHO_AM_I` detection (`IIM-42653` on `ARK-FPV` or `LSM6DSV32X` on `ARK-FPV-32X`), `1 kHz` IMU sample cadence (`max_loop_dt_us` bounded in `defmt` / `McuTelemetry`), and `PE6` (`nARMED`) held high-Z (`SAFE_DISARMED`). *(Onboard `I2C2` `BMP388`/`BMP390` baro and `I2C4` `IIS2MDC` mag reads come online in `M2.2`.)*
-- [ ] **Gate 2 — `GHST` + `ELRS` Driver Swap (`M1.3`, plus `M2.2` Downlink Telemetry):** Plug in the Ghost Átto pigtail (Orqa TX at 25 mW). Verify auto-lock (`rc_lock=true` in `defmt`), 12-bit stick channels, Arm/Override switches (`DirectCrsfOverride` preemption), and `<= 150 ms` RC link-loss timeout when powering off the handset. Hot-swap or cold-boot the ELRS pigtail (`CRSF`) and repeat without reflashing. *(Downlink `0x89`/`0x08` voltage & GPS telemetry return frames on `USART6` TX come online in `M2.2` once battery/GNSS sources are active.)*
-- [ ] **Gate 3 — CM5 ↔ H743 `bbwire` Trunk (`M1.2` / `M1.4`):** Power CM5 (8 GB / 32 GB eMMC) + `ARK FPV`. Run `bbnav trunk --serial-port /dev/ttyAMA3 --baud 921600` (streaming `50 Hz` `CompanionCommand` + `40 Hz` `Ping`/`Pong` `ClockSync` inbound and `250 Hz` `McuTelemetry` outbound via `postcard + COBS`; optionally test `--baud 3000000` once `bbpilot` baud param matches). Pull the 5-wire JST-GH cable mid-stream (and test `kill -9` on `bbnav`) and confirm H743 transitions to `McuFailsafe` within `200 ms` (`failsafe_count` increments).
+  Confirm the boot banner (`SYSCLK=480MHz` configured-PLL log, `SAFE_DISARMED`, and `SPI1` `WHO_AM_I` detection of `IIM-42653` on `ARK-FPV` or `LSM6DSV32X` on `ARK-FPV-32X`), `1 kHz` IMU sample cadence (`imu 1kHz ok=...` at `1 Hz` in `defmt::debug!` and `max_loop_dt_us` bounded in `McuTelemetry`), and `PE6` (`nARMED`) held high-Z. *(Onboard `I2C2` `BMP388`/`BMP390` baro and `I2C4` `IIS2MDC` mag reads come online in `M2.2`.)*
+- [ ] **Gate 2 — `GHST` + `ELRS` Driver Swap (`M1.3`, plus `M2.2` Downlink Telemetry):** With `bbpilot` running under `DEFMT_LOG=debug` from Gate 1, plug in the Ghost Átto pigtail (Orqa TX at 25 mW). Verify auto-lock (`rc_lock=true` and `rc_ok` incrementing in the `1 Hz` `imu 1kHz ...` `defmt::debug!` line), 12-bit stick channels, Arm/Override switches (`DirectCrsfOverride` `P1` preemption in `McuTelemetry.active_authority`, and `mux_armed` in `defmt::debug!`), and RC link-loss timeout strictly at `> 150 ms` (`150,000 us` inclusive freshness; `> 1,000 ms` silence clears `rc_lock=false` and re-arms bus scan) when powering off the handset. Hot-swap or cold-boot the ELRS pigtail (`CRSF`) and repeat without reflashing. *(Downlink `0x89`/`0x08` voltage & GPS telemetry return frames on `USART6` TX come online in `M2.2` once battery/GNSS sources are active.)*
+- [ ] **Gate 3 — CM5 ↔ H743 `bbwire` Trunk (`M1.2` / `M1.4`):** Power CM5 (8 GB / 32 GB eMMC) + `ARK FPV` using the stock **`921,600` bps** pair (other rates in `921_600..=3_000_000` bps require a matching `bbpilot` firmware build):
+  * **Companion `P3 → P4` failsafe (Override OFF):** Set the RC **Override switch OFF** (or power off the handset) so `DirectCrsfOverride` (`P1`) does not preempt companion loss. Reset `ARK FPV` so `CommandMux` starts at baseline `failsafe_count = 0` in initial `McuFailsafe` *(if starting without an MCU reset, record a baseline count first—note that `> 200 ms` after any `--duration-ms` run exits, trunk silence itself adds `+1` entry to `P4`)*. Run `bbnav trunk --serial-port /dev/ttyAMA3 --baud 921600 --duration-ms 10000` (`40 Hz` `Ping`/`Pong` `ClockSync`, `50 Hz` `HoldPosition` establishing **`P3` `CompanionAutonomous`** once `clock_locked=true`, and `250 Hz` `McuTelemetry`). Mid-run, pull the 5-wire JST-GH cable for **`> 200 ms`** (e.g., `~1 s`; `<= 200 ms` remains fresh) and reconnect before the `10 s` window ends: confirm `bbnav trunk` recovers (`state=Healthy clock_locked=true`) and exits with `mcu_failsafes` incremented by **`+1`** (`mcu_failsafes=1` from fresh MCU reset). Repeat with `kill -9` on an unbounded `bbnav trunk` run, wait `> 200 ms`, then run `bbnav trunk --serial-port /dev/ttyAMA3 --baud 921600 --duration-ms 2000` to read the `+1` `mcu_failsafes` increment after reconnect.
+  * **Safety `P1` override retention (Override ON):** Power on the handset (`<= 150 ms` fresh RC, `link_quality > 0`) with the **Override switch ON** so `active_authority == DirectCrsfOverride` (`P1`). Pull the 5-wire trunk cable (or `kill -9` `bbnav`) for `> 200 ms`, reconnect, and confirm the MCU remains continuously in **`P1` (`DirectCrsfOverride`)** with **`+0`** added to `mcu_failsafes`.
 - [ ] **Gate 4 — `bbops` + QGC Dual Comms (`M1.5b` + `Phase 4`):** Connect Just A Pi `ETH1` to LAN. Once `M1.5b` (`:14550` UDP socket runner) and `Phase 4` (`bblink` Reticulum daemon) are active, confirm `bbops` and QGroundControl both render live telemetry over MAVLink v2 UDP (`:14550`), then sever `:14550` and confirm `bbops` retains full state and `TeleopVelocity` (`300 ms` deadman) / supervisory authority over Reticulum.
