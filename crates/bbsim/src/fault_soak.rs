@@ -2,7 +2,8 @@
 
 use crate::physics::{SitlConfig, SitlVehicle};
 use bbcore::{
-    COMPANION_TIMEOUT_US, CommandMux, CrsfInput, MuxOutput, SafeEnvelope, TELEOP_DEADMAN_US,
+    AutonomousAction, COMPANION_TIMEOUT_US, CommandMux, CrsfInput, MuxCommand, MuxOutput,
+    SafeDemand, SafeEnvelope, TELEOP_DEADMAN_US,
 };
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MAX, CRSF_TICKS_MID, CRSF_TICKS_MIN,
@@ -257,8 +258,8 @@ impl VirtualReflexNode {
             let telem = McuTelemetry {
                 uptime_us: now_us,
                 domain: self.domain,
-                active_authority: out.authority,
-                armed: env.armed,
+                active_authority: out.authority(),
+                armed: env.is_armed(),
                 quat_wxyz,
                 body_rates_rad_s,
                 accel_body_m_s2,
@@ -689,39 +690,45 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         if !safe_env.is_all_finite() {
             nan_or_inf_outputs += 1;
         }
-        if (!out.armed || matches!(out.mode, CompanionMode::Disarmed))
-            && (!safe_env.is_zero_motion() || safe_env.armed)
+        if (!out.armed
+            || matches!(
+                out.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+            ))
+            && (!safe_env.is_zero_motion() || safe_env.is_armed())
         {
             uncommanded_disarmed_pulses += 1;
         }
-        if matches!(out.authority, ControlAuthority::McuFailsafe) && !safe_env.is_zero_motion() {
+        if matches!(out.authority(), ControlAuthority::McuFailsafe) && !safe_env.is_zero_motion() {
             authority_cross_mix_violations += 1;
         }
-        if matches!(out.authority, ControlAuthority::DirectCrsfOverride)
+        if matches!(out.authority(), ControlAuthority::DirectCrsfOverride)
             != expected_override_switch_high
         {
             authority_cross_mix_violations += 1;
         }
-        if matches!(out.authority, ControlAuthority::DirectCrsfOverride)
-            && (safe_env.vx_m_s != 0.0
-                || safe_env.vy_m_s != 0.0
-                || safe_env.vz_m_s != 0.0
-                || safe_env.yaw_rate_rad_s != 0.0)
-        {
+        if out.authority() != safe_env.authority() {
             authority_cross_mix_violations += 1;
         }
-        if !matches!(out.authority, ControlAuthority::DirectCrsfOverride)
-            && (safe_env.rc_roll_norm != 0.0
-                || safe_env.rc_pitch_norm != 0.0
-                || safe_env.rc_yaw_norm != 0.0
-                || safe_env.rc_throttle_norm != 0.0)
-        {
-            authority_cross_mix_violations += 1;
+        match safe_env.demand() {
+            SafeDemand::DirectCrsf(_)
+                if !matches!(out.authority(), ControlAuthority::DirectCrsfOverride) =>
+            {
+                authority_cross_mix_violations += 1;
+            }
+            SafeDemand::CompanionTeleop(_)
+            | SafeDemand::CompanionAutonomous(_)
+            | SafeDemand::McuFailsafe(_)
+                if matches!(out.authority(), ControlAuthority::DirectCrsfOverride) =>
+            {
+                authority_cross_mix_violations += 1;
+            }
+            _ => {}
         }
 
         // Immediate <= 1-tick CRSF override preemption check
         if injected_valid_override_this_tick
-            && out.authority != ControlAuthority::DirectCrsfOverride
+            && out.authority() != ControlAuthority::DirectCrsfOverride
         {
             max_override_preempt_ticks = max_override_preempt_ticks.max(1);
         }
@@ -737,12 +744,12 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 .unwrap_or(0);
             if awaiting_blackout_failsafe {
                 if hb_age_us <= COMPANION_TIMEOUT_US {
-                    if out.authority == ControlAuthority::McuFailsafe {
+                    if out.authority() == ControlAuthority::McuFailsafe {
                         min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
                         deadline_window_violations += 1;
                         awaiting_blackout_failsafe = false;
                     }
-                } else if out.authority == ControlAuthority::McuFailsafe
+                } else if out.authority() == ControlAuthority::McuFailsafe
                     && safe_env.is_zero_motion()
                 {
                     min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
@@ -755,7 +762,8 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     deadline_window_violations += 1;
                     max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
                 }
-            } else if out.authority != ControlAuthority::McuFailsafe || !safe_env.is_zero_motion() {
+            } else if out.authority() != ControlAuthority::McuFailsafe || !safe_env.is_zero_motion()
+            {
                 deadline_window_violations += 1;
             }
         }
@@ -772,17 +780,17 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
             let age_us = now_mcu_us.saturating_sub(frozen_ts);
             if !stale_teleop_zeroed {
                 if age_us <= TELEOP_DEADMAN_US {
-                    if out.teleop_deadman_active
+                    if out.teleop_deadman_active()
                         || safe_env.is_zero_motion()
-                        || out.authority != ControlAuthority::CompanionTeleop
+                        || out.authority() != ControlAuthority::CompanionTeleop
                     {
                         min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
                         deadline_window_violations += 1;
                         stale_teleop_zeroed = true;
                     }
-                } else if out.teleop_deadman_active
+                } else if out.teleop_deadman_active()
                     && safe_env.is_zero_motion()
-                    && out.authority == ControlAuthority::CompanionTeleop
+                    && out.authority() == ControlAuthority::CompanionTeleop
                 {
                     min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
                     max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
@@ -794,15 +802,15 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     deadline_window_violations += 1;
                     max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
                 }
-            } else if !out.teleop_deadman_active
+            } else if !out.teleop_deadman_active()
                 || !safe_env.is_zero_motion()
-                || out.authority != ControlAuthority::CompanionTeleop
+                || out.authority() != ControlAuthority::CompanionTeleop
             {
                 deadline_window_violations += 1;
             }
         }
 
-        prev_authority = out.authority;
+        prev_authority = out.authority();
 
         // --- 5. Companion RX Drain (`Pong` -> `ClockSync`, `McuTelemetry` -> health audit) ---
         mcu_tx_scratch.clear();
@@ -883,6 +891,7 @@ fn pitch_from_rng(rng: &mut SplitMix64, override_high: bool) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bbcore::SafeAutonomousDemand;
 
     fn arm_node_cleanly(node: &mut VirtualReflexNode) {
         let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
@@ -907,7 +916,7 @@ mod tests {
             build_crsf_rc_bytes(992, 992, 172, 992, false, false, &mut crsf_buf),
         );
         let (_, env0) = node.step_1khz(1_000, false);
-        assert!(!env0.armed);
+        assert!(!env0.is_armed());
         assert!(env0.is_zero_motion());
 
         node.feed_crsf_bytes(
@@ -915,7 +924,7 @@ mod tests {
             build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
         );
         let (_, env1) = node.step_1khz(2_000, false);
-        assert!(env1.armed);
+        assert!(env1.is_armed());
         for k in 3..=9u64 {
             let _ = node.step_1khz(k * 1_000, false);
         }
@@ -959,10 +968,14 @@ mod tests {
             let (out, safe) = node.step_1khz(now_us, false);
             let elapsed_us = now_us - 10_000;
             if elapsed_us <= 200_000 {
-                assert_eq!(out.authority, ControlAuthority::CompanionAutonomous);
-                assert_eq!(safe.vx_m_s, 2.5);
+                assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
+                assert!(matches!(
+                    safe.demand(),
+                    SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(v))
+                        if v.vx_m_s == 2.5
+                ));
             } else {
-                assert_eq!(out.authority, ControlAuthority::McuFailsafe);
+                assert_eq!(out.authority(), ControlAuthority::McuFailsafe);
                 assert!(safe.is_zero_motion());
                 if first_failsafe_elapsed_us.is_none() {
                     first_failsafe_elapsed_us = Some(elapsed_us);
@@ -1044,12 +1057,15 @@ mod tests {
             }
             let (out, safe) = node.step_1khz(now_us, false);
             let elapsed_us = now_us - 300_000;
-            assert_eq!(out.authority, ControlAuthority::CompanionTeleop);
+            assert_eq!(out.authority(), ControlAuthority::CompanionTeleop);
             if elapsed_us <= 300_000 {
-                assert!(!out.teleop_deadman_active);
-                assert_eq!(safe.vx_m_s, 1.5);
+                assert!(!out.teleop_deadman_active());
+                assert!(matches!(
+                    safe.demand(),
+                    SafeDemand::CompanionTeleop(v) if v.vx_m_s == 1.5
+                ));
             } else {
-                assert!(out.teleop_deadman_active);
+                assert!(out.teleop_deadman_active());
                 assert!(safe.is_zero_motion());
                 if first_deadman_elapsed_us.is_none() {
                     first_deadman_elapsed_us = Some(elapsed_us);
@@ -1112,10 +1128,14 @@ mod tests {
             let elapsed_us = now_us - 10_000;
             assert!(safe.is_all_finite());
             if elapsed_us <= 200_000 {
-                assert_eq!(out.authority, ControlAuthority::CompanionAutonomous);
-                assert_eq!(safe.vx_m_s, 2.5);
+                assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
+                assert!(matches!(
+                    safe.demand(),
+                    SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(v))
+                        if v.vx_m_s == 2.5
+                ));
             } else {
-                assert_eq!(out.authority, ControlAuthority::McuFailsafe);
+                assert_eq!(out.authority(), ControlAuthority::McuFailsafe);
                 assert!(safe.is_zero_motion());
                 if first_failsafe_elapsed_us.is_none() {
                     assert!(elapsed_us > 200_000 && elapsed_us <= 200_000 + step_dt_us);
@@ -1177,8 +1197,11 @@ mod tests {
         );
         node.feed_companion_bytes(300_000, encode_frame(&teleop_env, &mut wire_buf).unwrap());
         let (out0, safe0) = node.step_1khz(300_000, false);
-        assert_eq!(out0.authority, ControlAuthority::CompanionTeleop);
-        assert_eq!(safe0.vx_m_s, 1.5);
+        assert_eq!(out0.authority(), ControlAuthority::CompanionTeleop);
+        assert!(matches!(
+            safe0.demand(),
+            SafeDemand::CompanionTeleop(v) if v.vx_m_s == 1.5
+        ));
 
         let mut first_deadman_elapsed_us = None;
         for tick in 1..=302u64 {
@@ -1209,12 +1232,15 @@ mod tests {
             }
             let (out, safe) = node.step_1khz(now_us, false);
             let elapsed_us = now_us - 300_000;
-            assert_eq!(out.authority, ControlAuthority::CompanionTeleop);
+            assert_eq!(out.authority(), ControlAuthority::CompanionTeleop);
             if elapsed_us <= 300_000 {
-                assert!(!out.teleop_deadman_active);
-                assert_eq!(safe.vx_m_s, 1.5);
+                assert!(!out.teleop_deadman_active());
+                assert!(matches!(
+                    safe.demand(),
+                    SafeDemand::CompanionTeleop(v) if v.vx_m_s == 1.5
+                ));
             } else {
-                assert!(out.teleop_deadman_active);
+                assert!(out.teleop_deadman_active());
                 assert!(safe.is_zero_motion());
                 if first_deadman_elapsed_us.is_none() {
                     assert!(elapsed_us > 300_000 && elapsed_us <= 300_000 + step_dt_us);
@@ -1241,16 +1267,18 @@ mod tests {
         );
         node.feed_companion_bytes(603_000, encode_frame(&auto2, &mut wire_buf).unwrap());
         let (out_auto, _) = node.step_1khz(603_000, false);
-        assert_eq!(out_auto.authority, ControlAuthority::CompanionAutonomous);
+        assert_eq!(out_auto.authority(), ControlAuthority::CompanionAutonomous);
 
         node.feed_crsf_bytes(
             604_000,
             build_crsf_rc_bytes(1811, 992, 992, 992, true, true, &mut crsf_buf),
         );
         let (out_ovr, env_ovr) = node.step_1khz(604_000, false);
-        assert_eq!(out_ovr.authority, ControlAuthority::DirectCrsfOverride);
-        assert!((env_ovr.rc_roll_norm - 1.0).abs() <= 1e-5);
-        assert_eq!(env_ovr.vx_m_s, 0.0);
+        assert_eq!(out_ovr.authority(), ControlAuthority::DirectCrsfOverride);
+        assert!(matches!(
+            env_ovr.demand(),
+            SafeDemand::DirectCrsf(sticks) if (sticks.roll_norm - 1.0).abs() <= 1e-5
+        ));
     }
 
     // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
@@ -1441,7 +1469,7 @@ mod tests {
                     build_crsf_rc_bytes(992, pitch_tick, 992, 992, true, true, &mut crsf_buf),
                 );
                 let (_, safe_env) = rc_node.step_1khz(20_000, false);
-                assert_eq!(safe_env.authority, ControlAuthority::DirectCrsfOverride);
+                assert_eq!(safe_env.authority(), ControlAuthority::DirectCrsfOverride);
                 let st = rc_node.physics().unwrap().state();
                 let surge = match domain {
                     VehicleDomain::Rover => st.actuators[1],
@@ -1503,7 +1531,7 @@ mod tests {
             );
             let (_, env_rej) = guard_node.step_1khz(2_000, false);
             assert!(
-                !env_rej.armed,
+                !env_rej.is_armed(),
                 "{domain:?} must reject arming with CRSF (roll={roll_bad}, pitch={pitch_bad}, yaw={yaw_bad})"
             );
             assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
@@ -1519,7 +1547,7 @@ mod tests {
                 build_crsf_rc_bytes(992, 992, 992, 992, true, true, &mut crsf_buf),
             );
             let (_, env_ok) = guard_node.step_1khz(4_000, false);
-            assert!(env_ok.armed);
+            assert!(env_ok.is_armed());
             assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
         }
     }

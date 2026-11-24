@@ -4962,7 +4962,7 @@ mod tests {
     #[test]
     fn startup_p1_handover_and_denied_arm_disarm_match_trunk_and_command_mux_oracle() {
         use crate::trunk::CompanionTrunkCore;
-        use bbcore::{CommandMux, CrsfInput};
+        use bbcore::{AutonomousAction, CommandMux, CrsfInput, FailsafeAction, MuxCommand};
         use bbwire::{
             DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, FrameDecoder, MAX_WIRE_FRAME_LEN, PongFrame,
             WireEnvelope, WireFrame, encode_frame,
@@ -5044,7 +5044,7 @@ mod tests {
         feed_crsf(&mut mux, 30_000, true, true, 0.45);
         let p1_flying = mux.step(30_000);
         assert!(p1_flying.armed);
-        assert_eq!(p1_flying.authority, ControlAuthority::DirectCrsfOverride);
+        assert_eq!(p1_flying.authority(), ControlAuthority::DirectCrsfOverride);
 
         // 2. Companion boots/restarts mid-flight while aircraft is armed & airborne in P1:
         let mut adapter = MavlinkEdgeAdapter::new(
@@ -5129,10 +5129,13 @@ mod tests {
             handover_out.armed,
             "releasing P1 after companion restart with zero commands must preserve propulsion (McuFailsafe HoldPosition), never disarm mid-air"
         );
-        assert_eq!(handover_out.authority, ControlAuthority::McuFailsafe);
-        assert_eq!(handover_out.mode, CompanionMode::HoldPosition);
+        assert_eq!(handover_out.authority(), ControlAuthority::McuFailsafe);
+        assert_eq!(
+            handover_out.command,
+            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+        );
 
-        state.telemetry.active_authority = handover_out.authority;
+        state.telemetry.active_authority = handover_out.authority();
         state.telemetry_rx_us = 80_000;
         state.ground_contact = GroundContact::Airborne {
             observed_us: 80_000,
@@ -5235,8 +5238,11 @@ mod tests {
         feed_crsf(&mut mux, 120_000, true, false, 0.45);
         let auto_out = mux.step(120_000);
         assert!(auto_out.armed);
-        assert_eq!(auto_out.authority, ControlAuthority::CompanionAutonomous);
-        assert_eq!(auto_out.mode, CompanionMode::HoldPosition);
+        assert_eq!(auto_out.authority(), ControlAuthority::CompanionAutonomous);
+        assert_eq!(
+            auto_out.command,
+            MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+        );
 
         // Even after TeleopVelocity deadman clamp, denied ARM_DISARM(0.0) on fresh OnGround must
         // keep staged_mode at zeroed TeleopVelocity (never CompanionMode::Disarmed) and keep mux armed:

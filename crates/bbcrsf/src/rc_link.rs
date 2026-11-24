@@ -975,7 +975,7 @@ mod tests {
         mux.update_crsf(to_mux_input(&hot_snap));
         let out_hot = mux.step(24_500);
         assert!(!out_hot.armed);
-        assert_eq!(out_hot.authority, ControlAuthority::DirectCrsfOverride);
+        assert_eq!(out_hot.authority(), ControlAuthority::DirectCrsfOverride);
 
         // Clean disarm (`Ch 5` low at idle throttle) -> arm (`Ch 5` high at idle throttle) arms `CommandMux`:
         let disarm_snap = tracker
@@ -988,7 +988,7 @@ mod tests {
         mux.update_crsf(to_mux_input(&arm_snap));
         let out_armed = mux.step(32_500);
         assert!(out_armed.armed);
-        assert_eq!(out_armed.authority, ControlAuthority::DirectCrsfOverride);
+        assert_eq!(out_armed.authority(), ControlAuthority::DirectCrsfOverride);
         assert!((arm_snap.roll_norm - 1.0).abs() <= 1e-5);
         assert!((arm_snap.pitch_norm - (-1.0)).abs() <= 1e-5);
         assert!((arm_snap.yaw_norm - 0.0).abs() <= 1e-5);
@@ -1179,7 +1179,7 @@ mod tests {
             },
         );
         assert_eq!(
-            mux.step(254_000).authority,
+            mux.step(254_000).authority(),
             ControlAuthority::CompanionAutonomous
         );
 
@@ -1193,7 +1193,7 @@ mod tests {
         }
         mux.update_crsf(to_mux_input(&disarm_snap.unwrap()));
         assert_eq!(
-            mux.step(255_000).authority,
+            mux.step(255_000).authority(),
             ControlAuthority::CompanionAutonomous
         );
 
@@ -1207,7 +1207,7 @@ mod tests {
         assert_eq!(ovr_snap.protocol, RcWireProtocol::Crsf);
         mux.update_crsf(to_mux_input(&ovr_snap));
         let mux_out = mux.step(256_000);
-        assert_eq!(mux_out.authority, ControlAuthority::DirectCrsfOverride);
+        assert_eq!(mux_out.authority(), ControlAuthority::DirectCrsfOverride);
         assert!(mux_out.armed);
 
         // While locked, `poll_bus_switch` does NOT switch at `250 ms`, nor at exact `1_000_000 us` silence (`1_255_619`):
@@ -1673,8 +1673,8 @@ mod tests {
         apply_drain(&mut chunk_mux, &chunk_bridge.drain(&mut chunk_ep));
         let c1 = chunk_mux.step(22_500);
         assert_eq!(
-            (c1.armed, chunk_mux.seen_clean_disarm(), c1.authority),
-            (o1.armed, oracle_mux.seen_clean_disarm(), o1.authority),
+            (c1.armed, chunk_mux.seen_clean_disarm(), c1.authority()),
+            (o1.armed, oracle_mux.seen_clean_disarm(), o1.authority()),
             "52-byte single read must match per-frame mux oracle"
         );
 
@@ -1683,8 +1683,8 @@ mod tests {
         apply_drain(&mut multi_mux, &multi_bridge.drain(&mut multi_ep));
         let m1 = multi_mux.step(22_500);
         assert_eq!(
-            (m1.armed, multi_mux.seen_clean_disarm(), m1.authority),
-            (o1.armed, oracle_mux.seen_clean_disarm(), o1.authority),
+            (m1.armed, multi_mux.seen_clean_disarm(), m1.authority()),
+            (o1.armed, oracle_mux.seen_clean_disarm(), o1.authority()),
             "multi-publication bridge drain must match per-frame mux oracle"
         );
 
@@ -2125,7 +2125,7 @@ mod tests {
             },
         );
         assert_eq!(
-            mux.step(50_000).authority,
+            mux.step(50_000).authority(),
             ControlAuthority::CompanionAutonomous
         );
 
@@ -2166,7 +2166,7 @@ mod tests {
                     if bridge.record_step(&step) {
                         apply_drain(&mut mux, &bridge.drain(&mut ep));
                         let out = mux.step(byte_done_us);
-                        if out.authority == ControlAuthority::DirectCrsfOverride {
+                        if out.authority() == ControlAuthority::DirectCrsfOverride {
                             return (
                                 byte_done_us - override_start_us,
                                 byte_done_us.saturating_sub(override_last_bit_us),
