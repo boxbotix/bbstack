@@ -1,0 +1,47 @@
+# The workflow name `CI` and job name `Required` are read by `ateam review gate`
+# and by the ruleset on `main`; renaming either breaks the merge gate.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  required:
+    name: Required
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml supplies the channel, components and the thumbv7em target.
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            firmware/bbpilot
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Install task, ateam (pinned in .agents/ateam.json) and openspec
+        run: |
+          go install github.com/go-task/task/v3/cmd/task@v3.51.1
+          go install "github.com/c360studio/ateam/cmd/ateam@$(jq -r .ateam_version .agents/ateam.json)"
+          npm install --global @fission-ai/openspec@1.7.0
+
+      - name: task verify
+        run: task verify
