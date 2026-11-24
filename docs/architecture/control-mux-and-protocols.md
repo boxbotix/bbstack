@@ -42,10 +42,10 @@ flowchart LR
 
 ## 3. Deterministic 1 kHz Priority Command Multiplexer (`CommandMux`)
 
-Evaluated on every `1 kHz` reflex tick inside `bbcore::CommandMux` (plus immediate wake on `USART6` RC edges in `bbpilot`). `CommandMux::step` computes **two independent, orthogonal states** on every tick:
+Evaluated on every `1 kHz` reflex tick inside `bbcore::CommandMux` (plus immediate wake on `USART6` RC edges in `bbpilot`). Inbound `bbwire::CompanionCommand` frames convert at `CommandMux::update_companion_command` into `bbcore`-owned authority-indexed sum types (`MuxCommand`, `SafeDemand`), and `CommandMux::step` computes **two independent, orthogonal states** on every tick:
 
-* **`MuxOutput.authority` (`ControlAuthority` `P1 > P2 > P3 > P4`, exported as `McuTelemetry.active_authority`):** Selected purely from input freshness and override-switch state, **whether `armed` is `true` or `false`**. For example, a fresh RC frame (`<= 150 ms`, `link_quality > 0`) with `override_switch_active == true` and `arm_switch_active == false` selects `DirectCrsfOverride` (`P1`) while `armed` remains `false`; at current `HEAD`, if RC later expires (`> 150 ms`), `armed` clears to `false` while a fresh companion command still selects `CompanionTeleop` (`P2`) or `CompanionAutonomous` (`P3`).
-* **`MuxOutput.armed` (`bool` safety latch, gating `MuxOutput::safe_envelope()`):** Whenever `!armed` (or `mode == CompanionMode::Disarmed`), `SafeEnvelope` clamps all stick and velocity outputs to exact `0.0` while preserving `authority` for telemetry diagnostics. *(Bench note: on `firmware/bbpilot`, `McuTelemetry.armed` reports hardware `board.is_armed()`, which stays `false` while `PE6` `nARMED` is held high-Z pre-`M2.1`/`#31`–`#36`; `CommandMux`'s software latch is logged at `1 Hz` in `defmt::debug!` as `mux_armed`.)*
+* **`MuxOutput::authority()` (`MuxCommand::authority()` `P1 > P2 > P3 > P4`, exported as `McuTelemetry.active_authority`):** Selected purely from input freshness and override-switch state, **whether `armed` is `true` or `false`**. For example, a fresh RC frame (`<= 150 ms`, `link_quality > 0`) with `override_switch_active == true` and `arm_switch_active == false` selects `DirectCrsfOverride` (`P1`) while `armed` remains `false`; at current `HEAD`, if RC later expires (`> 150 ms`), `armed` clears to `false` while a fresh companion command still selects `CompanionTeleop` (`P2`) or `CompanionAutonomous` (`P3`).
+* **`MuxOutput.armed` (`bool` safety latch, gating `MuxOutput::safe_envelope()`):** Whenever `!armed` (or `MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)`), `SafeEnvelope` selects `SafeDemand::Disarmed` (zero motion across all domains) while preserving `SafeEnvelope::authority()` for telemetry diagnostics. *(Bench note: on `firmware/bbpilot`, `McuTelemetry.armed` reports hardware `board.is_armed()`, which stays `false` while `PE6` `nARMED` is held high-Z pre-`M2.1`/`#31`–`#36`; `SafeEnvelope::is_armed()` is logged at `1 Hz` in `defmt::debug!` as `mux_armed`.)*
 
 ### A. `ControlAuthority` Arbitration (`P1 > P2 > P3 > P4` — Independent of `armed`)
 
@@ -54,7 +54,7 @@ stateDiagram-v2
     state "P1 — DirectCrsfOverride (GHST / CRSF — Override SW ON, LQ > 0, age <= 150ms)" as P1
     state "P2 — CompanionTeleop (Override OFF/stale, HB <= 200ms, TeleopVelocity)" as P2
     state "P3 — CompanionAutonomous (Override OFF/stale, HB <= 200ms, Non-Teleop age <= 200ms)" as P3
-    state "P4 — McuFailsafe ([HEAD] HoldPosition | [#32 Proposed] Quad descent / Rover brake / Boat zero-thrust)" as P4
+    state "P4 — McuFailsafe ([HEAD] FailsafeAction HoldPosition | [#32 Proposed] Quad descent / Rover brake / Boat zero-thrust)" as P4
 
     [*] --> P4
     P4 --> P1 : Override SW ON + RC Fresh (<= 150ms, LQ > 0, arm_sw true or false)
@@ -79,14 +79,14 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-    state "DISARMED — SafeEnvelope = 0.0 (authority P1..P4 still reported)" as DISARMED
-    state "ARMED — SafeEnvelope passes active P1..P4 command" as ARMED
+    state "DISARMED — SafeDemand Disarmed = 0.0 (authority P1..P4 still reported)" as DISARMED
+    state "ARMED — SafeEnvelope passes active P1..P4 SafeDemand" as ARMED
 
     [*] --> DISARMED
     DISARMED --> ARMED : Clean RC Cycle (arm_sw false -> true at neutral domain propulsion, RC <= 150ms, LQ > 0)
     DISARMED --> ARMED : [#31 Proposed - RC-Optional Only] One-shot CM5 Arm Request (HB <= 200ms, clock locked, CM5 Disarmed seen since boot/last disarm, neutral setpoint, stationary & on-ground, no RC arm-low veto)
 
-    ARMED --> DISARMED : RC arm_sw == false (or non-P1 CompanionMode Disarmed [HEAD] / on-ground Disarm [#31])
+    ARMED --> DISARMED : RC arm_sw == false (or non-P1 AutonomousAction Disarm [HEAD] / on-ground Disarm [#31])
     ARMED --> DISARMED : [HEAD] RC > 150ms or LQ == 0 (clears latch immediately even if authority is P2/P3)
     ARMED --> ARMED : [#31 Proposed] RC > 150ms keeps armed = true (runs P4 on RC-Required, or keeps P2/P3 on RC-Optional)
     ARMED --> DISARMED : [#31/#32 Proposed] P4 Touchdown / Rover Stop / Boat Zero-Thrust (or ~10s armed-on-ground idle)
@@ -95,8 +95,8 @@ stateDiagram-v2
 ### Key Arbitration & Safety Laws ([`ARCHITECTURE.md §5`](../ARCHITECTURE.md#5-rf-spectrum--adaptive-mesh-teleop))
 
 1. **Decoupled `300 ms` Teleop Deadman vs. `200 ms` Companion Trunk Timeout:**
-   * When `DirectCrsfOverride` (`P1`) is inactive and `CompanionMode::TeleopVelocity` goes stale (`> 300 ms`) while `bbnav`'s `40 Hz` `Ping` heartbeats remain fresh (`<= 200 ms`), `CommandMux` stays in **`CompanionTeleop` (`P2`)** with `teleop_deadman_active = true` and clamps velocity setpoints to exact `0.0 m/s` (`0.0 rad/s`).
+   * When `DirectCrsfOverride` (`P1`) is inactive and `CompanionMode::TeleopVelocity` goes stale (`> 300 ms`) while `bbnav`'s `40 Hz` `Ping` heartbeats remain fresh (`<= 200 ms`), `CommandMux` stays in **`CompanionTeleop` (`P2`)** (`MuxCommand::CompanionTeleop { velocity: VelocitySetpoint::ZERO, deadman_active: true }`) and clamps velocity setpoints to exact `0.0 m/s` (`0.0 rad/s`).
    * When `DirectCrsfOverride` (`P1`) is **inactive** (Override switch OFF or RC stale/unlinked), if the companion UART trunk goes silent for **`> 200 ms`** (`> 200,000 us`; `<= 200 ms` remains fresh) or sends a non-finite (`NaN`/`±Inf`) mode, authority drops immediately to **`McuFailsafe` (`P4`)** and increments `to_mcu_failsafe`. While `P1` is **active** (`<= 150 ms` fresh RC, `link_quality > 0`, `override_switch_active == true`), `P1` preempts companion trunk loss continuously without entering `P4` or incrementing `to_mcu_failsafe`.
 2. **Target Architecture (`#31` / `#32` Owner Rulings) vs. Current Pre-Bench Code (`mux.rs`):**
    * **RC Loss While Armed & RC-Optional Arming (`#31`):** Under the owner-ruled architecture, losing the `2.4 GHz` link while armed **never cuts motors directly**—by default (RC-required vehicle) authority drops to **`P4` (`McuFailsafe`)** to execute a controlled domain failsafe, while on a provisioned **RC-optional vehicle** a healthy companion retains `P2`/`P3` authority (and can arm from the ground via an explicit one-shot arm request only when all canonical preconditions hold: `HB <= 200 ms` with locked clock, a companion `Disarmed` command seen since boot or the last disarm, a neutral setpoint, a stationary vehicle that is not airborne, and no RC arm-low veto). When RC returns with the Override switch ON, `P1` resumes immediately without re-cycling the arm switch. *(Implementation note: pre-`#31` `crates/bbcore/src/mux.rs` currently clears `armed = false` on `> 150 ms` RC timeout; `#31` updates `CommandMux` before `bbpilot` unlocks physical `PE6` actuation.)*
-   * **`P4` Domain Failsafe Actions (`#32`):** Target `P4` actions are **Quad** attitude-only level descent → touchdown disarm, **Rover** zero-throttle brake → stop-timeout disarm, and **Boat** zero thrust → disarm (with on-ground `P4` disarming immediately rather than holding hover throttle). *(Implementation note: pre-`#32` `CommandMux` currently maps `McuFailsafe` to `HoldPosition`, while `firmware/bbpilot` keeps physical `PE6` `nARMED` locked high-Z on hardware until `#31`–`#36` and `M2.1` land.)*
+   * **`P4` Domain Failsafe Actions (`#32`):** Target `P4` actions are **Quad** attitude-only level descent → touchdown disarm, **Rover** zero-throttle brake → stop-timeout disarm, and **Boat** zero thrust → disarm (with on-ground `P4` disarming immediately rather than holding hover throttle). *(Implementation note: pre-`#32` `CommandMux` currently emits `MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)`, while `firmware/bbpilot` keeps physical `PE6` `nARMED` locked high-Z on hardware until `#31`–`#36` and `M2.1` land.)*
