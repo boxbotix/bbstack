@@ -38,6 +38,17 @@ tasks:
       - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
       - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
 
+  check:boundary:
+    desc: Fail when the pure no_std crates gain lines naming a board, pin or STM32 peripheral
+    cmds:
+      - tools/check_boundary.sh
+      - tools/check_boundary_test.sh
+
+  merge:check:
+    desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"
+    cmds:
+      - ateam review gate {{.CLI_ARGS}}
+
   spec:check:
     desc: "Validate OpenSpec changes/specs and fail on a Hold: written outside every task"
     cmds:
@@ -66,6 +77,7 @@ tasks:
       - task: test
       - task: check:nostd
       - task: check:firmware
+      - task: check:boundary
       - task: spec:check
       - task: test:spec
       - task: doctor
