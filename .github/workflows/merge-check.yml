@@ -1,6 +1,12 @@
 # The workflow and job name `Merge check` are read by `ateam review gate`; renaming
 # either breaks the gate. Runs on `edited` so the reviewer's `reviewed-by:` line in the
 # pull request description reaches it.
+#
+# Known limit: on `pull_request`, GitHub loads this file from the pull request, so a
+# pull request that edits this workflow is judged by its own copy. `pull_request_target`
+# would close that, but `ateam review gate` does not accept that event yet
+# (C360Studio/ateam#402). Until it does, a diff touching this file needs the owner's
+# explicit approval, and the control is review, not this job.
 name: Merge check
 
 on:
@@ -25,8 +31,8 @@ jobs:
       issues: read
       pull-requests: read
     steps:
-      # The base commit, not the pull request: the review policy and the ateam pin must
-      # not come from the tree they judge, or a pull request could loosen its own gate.
+      # The base commit, never the pull request head: the review policy and the ateam
+      # pin must not come from the tree they judge.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}

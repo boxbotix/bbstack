@@ -42,6 +42,7 @@ tasks:
     desc: Fail when the pure no_std crates gain lines naming a board, pin or STM32 peripheral
     cmds:
       - tools/check_boundary.sh
+      - tools/check_boundary_test.sh
 
   merge:check:
     desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"
