@@ -15,8 +15,8 @@
 
 use crate::actuator::{ACTUATOR_CHANNELS, ActuatorConfig, ChannelProfile, DEFAULT_PERIOD_US};
 use crate::mux::{
-    DomainManualControl, FailsafeAction, SafeAutonomousDemand, SafeDemand, SafeEnvelope,
-    SanitizedRcSticks, VelocitySetpoint,
+    BoatManualControl, DomainManualControl, FailsafeAction, QuadManualControl, RoverManualControl,
+    SafeAutonomousDemand, SafeDemand, SafeEnvelope, VelocitySetpoint,
 };
 use bbwire::VehicleDomain;
 // Needed on the Cortex-M target; unused wherever `std`'s inherent float methods are visible
@@ -253,8 +253,8 @@ pub fn normalize_quat(quat_wxyz: [f32; 4]) -> [f32; 4] {
 }
 
 #[derive(Clone, Copy)]
-enum ActiveMixerInput {
-    Manual(SanitizedRcSticks),
+enum ActiveMixerInput<M> {
+    Manual(M),
     Velocity(VelocitySetpoint),
 }
 
@@ -277,40 +277,56 @@ pub fn mix_safe_envelope(
         return DomainMixOutput::disarmed();
     }
 
-    let input = match safe.demand() {
-        SafeDemand::Disarmed => return DomainMixOutput::disarmed(),
-        SafeDemand::DirectCrsf(sticks) => ActiveMixerInput::Manual(sticks),
+    match safe.demand() {
+        SafeDemand::Disarmed => DomainMixOutput::disarmed(),
+        SafeDemand::DirectCrsf(sticks) => match DomainManualControl::from_sticks(domain, &sticks) {
+            DomainManualControl::Quadcopter(manual) => {
+                mix_quadcopter(ActiveMixerInput::Manual(manual), feedback)
+            }
+            DomainManualControl::Rover(manual) => {
+                mix_rover(ActiveMixerInput::Manual(manual), feedback)
+            }
+            DomainManualControl::SurfaceBoat(manual) => {
+                mix_surface_boat(ActiveMixerInput::Manual(manual), feedback)
+            }
+        },
         SafeDemand::CompanionTeleop(vel)
         | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => {
-            ActiveMixerInput::Velocity(vel)
+            mix_velocity(domain, vel, feedback)
         }
         SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition)
         | SafeDemand::McuFailsafe(FailsafeAction::HoldPosition) => {
-            ActiveMixerInput::Velocity(VelocitySetpoint::ZERO)
+            mix_velocity(domain, VelocitySetpoint::ZERO, feedback)
         }
-    };
-
-    match domain {
-        VehicleDomain::Quadcopter => mix_quadcopter(input, feedback),
-        VehicleDomain::Rover => mix_rover(input, feedback),
-        VehicleDomain::SurfaceBoat => mix_surface_boat(input, feedback),
     }
 }
 
-fn mix_quadcopter(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput {
+fn mix_velocity(
+    domain: VehicleDomain,
+    vel: VelocitySetpoint,
+    feedback: BodyFeedback,
+) -> DomainMixOutput {
+    match domain {
+        VehicleDomain::Quadcopter => mix_quadcopter(ActiveMixerInput::Velocity(vel), feedback),
+        VehicleDomain::Rover => mix_rover(ActiveMixerInput::Velocity(vel), feedback),
+        VehicleDomain::SurfaceBoat => mix_surface_boat(ActiveMixerInput::Velocity(vel), feedback),
+    }
+}
+
+fn mix_quadcopter(
+    input: ActiveMixerInput<QuadManualControl>,
+    feedback: BodyFeedback,
+) -> DomainMixOutput {
     let (roll_rad, pitch_rad, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
     let [p, q, r] = feedback.body_rates_rad_s;
 
     let (throttle_sp, roll_sp_rad, pitch_sp_rad, yaw_rate_sp) = match input {
-        ActiveMixerInput::Manual(sticks) => {
-            let manual = DomainManualControl::quadcopter(&sticks);
-            (
-                manual.throttle_norm,
-                manual.roll_norm * QUAD_MAX_TILT_RAD,
-                manual.pitch_norm * QUAD_MAX_TILT_RAD,
-                manual.yaw_norm * QUAD_MAX_YAW_RATE_RAD_S,
-            )
-        }
+        ActiveMixerInput::Manual(manual) => (
+            manual.throttle_norm,
+            manual.roll_norm * QUAD_MAX_TILT_RAD,
+            manual.pitch_norm * QUAD_MAX_TILT_RAD,
+            manual.yaw_norm * QUAD_MAX_YAW_RATE_RAD_S,
+        ),
         ActiveMixerInput::Velocity(vel) => {
             // Compute NED velocity error `(v_sp - v_est)` and heading rotation in `f64` so
             // extreme finite `±f32::MAX` inputs never overflow before subtraction/projection.
@@ -430,14 +446,14 @@ pub fn allocate_quad_x(
     ]
 }
 
-fn mix_rover(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput {
+fn mix_rover(
+    input: ActiveMixerInput<RoverManualControl>,
+    feedback: BodyFeedback,
+) -> DomainMixOutput {
     let (_, _, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
 
     let (throttle_cmd, steer_cmd) = match input {
-        ActiveMixerInput::Manual(sticks) => {
-            let manual = DomainManualControl::rover(&sticks);
-            (manual.drive_norm, manual.steer_norm)
-        }
+        ActiveMixerInput::Manual(manual) => (manual.drive_norm, manual.steer_norm),
         ActiveMixerInput::Velocity(vel) => {
             // Project NED velocity command onto body forward/lateral axes in `f64`. When a
             // translational course (`hypot(vx, vy) > 1/32 m/s`) is commanded, steer toward the
@@ -492,14 +508,14 @@ fn mix_rover(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput
     }
 }
 
-fn mix_surface_boat(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput {
+fn mix_surface_boat(
+    input: ActiveMixerInput<BoatManualControl>,
+    feedback: BodyFeedback,
+) -> DomainMixOutput {
     let (_, _, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
 
     let (surge_raw, yaw_raw) = match input {
-        ActiveMixerInput::Manual(sticks) => {
-            let manual = DomainManualControl::surface_boat(&sticks);
-            (manual.surge_norm, manual.yaw_norm)
-        }
+        ActiveMixerInput::Manual(manual) => (manual.surge_norm, manual.yaw_norm),
         ActiveMixerInput::Velocity(vel) => {
             // Compute surge and lateral NED velocity errors in `f64` so matching extreme finite
             // inputs (`±f32::MAX`) subtract cleanly before projection without `Inf - Inf = NaN`.
@@ -593,6 +609,7 @@ fn clean_zero(v: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::actuator::{DEFAULT_CENTER_PULSE_US, DEFAULT_DISARMED_MOTOR_US};
+    use crate::mux::SanitizedRcSticks;
     use bbwire::ControlAuthority;
     use core::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 

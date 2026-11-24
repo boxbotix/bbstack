@@ -175,6 +175,172 @@ pub struct BoatManualControl {
     pub yaw_norm: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RawQuadManualAxes {
+    /// Unclamped signed collective throttle (`throttle_norm`), preserved before `[0.0, 1.0]`
+    /// clamping so [`Self::is_propulsion_idle`] rejects `< 0.0`.
+    throttle_raw: f32,
+    roll_raw: f32,
+    pitch_raw: f32,
+    yaw_raw: f32,
+}
+
+impl RawQuadManualAxes {
+    #[inline]
+    const fn select(roll_norm: f32, pitch_norm: f32, yaw_norm: f32, throttle_norm: f32) -> Self {
+        Self {
+            throttle_raw: throttle_norm,
+            roll_raw: roll_norm,
+            pitch_raw: pitch_norm,
+            yaw_raw: yaw_norm,
+        }
+    }
+
+    #[inline]
+    fn is_propulsion_idle(self) -> bool {
+        (0.0..=IDLE_THROTTLE_MAX_NORM).contains(&self.throttle_raw)
+    }
+
+    #[inline]
+    fn into_clamped(self) -> QuadManualControl {
+        QuadManualControl {
+            throttle_norm: canonical_zero(self.throttle_raw.clamp(0.0, 1.0)),
+            roll_norm: canonical_zero(self.roll_raw.clamp(-1.0, 1.0)),
+            pitch_norm: canonical_zero(self.pitch_raw.clamp(-1.0, 1.0)),
+            yaw_norm: canonical_zero(self.yaw_raw.clamp(-1.0, 1.0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawRoverManualAxes {
+    /// Unclamped longitudinal drive propulsion (`pitch_norm`).
+    drive_raw: f32,
+    steer_roll_raw: f32,
+    steer_yaw_raw: f32,
+}
+
+impl RawRoverManualAxes {
+    #[inline]
+    const fn select(roll_norm: f32, pitch_norm: f32, yaw_norm: f32, _throttle_norm: f32) -> Self {
+        Self {
+            drive_raw: pitch_norm,
+            steer_roll_raw: roll_norm,
+            steer_yaw_raw: yaw_norm,
+        }
+    }
+
+    #[inline]
+    fn is_propulsion_idle(self) -> bool {
+        self.drive_raw.abs() <= IDLE_THROTTLE_MAX_NORM
+    }
+
+    #[inline]
+    fn into_clamped(self) -> RoverManualControl {
+        let roll = self.steer_roll_raw.clamp(-1.0, 1.0);
+        let yaw = self.steer_yaw_raw.clamp(-1.0, 1.0);
+        RoverManualControl {
+            drive_norm: canonical_zero(self.drive_raw.clamp(-1.0, 1.0)),
+            steer_norm: canonical_zero((roll + yaw).clamp(-1.0, 1.0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawBoatManualAxes {
+    /// Unclamped collective surge propulsion (`pitch_norm`).
+    surge_raw: f32,
+    /// Unclamped differential thruster yaw components (`roll_norm` and `yaw_norm`), kept
+    /// separate until after [`Self::is_propulsion_idle`] so opposite `roll`/`yaw` deflections
+    /// (`+0.5` and `-0.5`) cannot cancel out to pass pre-arm idle gating.
+    yaw_roll_raw: f32,
+    yaw_rudder_raw: f32,
+}
+
+impl RawBoatManualAxes {
+    #[inline]
+    const fn select(roll_norm: f32, pitch_norm: f32, yaw_norm: f32, _throttle_norm: f32) -> Self {
+        Self {
+            surge_raw: pitch_norm,
+            yaw_roll_raw: roll_norm,
+            yaw_rudder_raw: yaw_norm,
+        }
+    }
+
+    #[inline]
+    fn is_propulsion_idle(self) -> bool {
+        self.surge_raw.abs() + self.yaw_roll_raw.abs() + self.yaw_rudder_raw.abs()
+            <= IDLE_THROTTLE_MAX_NORM
+    }
+
+    #[inline]
+    fn into_clamped(self) -> BoatManualControl {
+        let roll = self.yaw_roll_raw.clamp(-1.0, 1.0);
+        let yaw = self.yaw_rudder_raw.clamp(-1.0, 1.0);
+        BoatManualControl {
+            surge_norm: canonical_zero(self.surge_raw.clamp(-1.0, 1.0)),
+            yaw_norm: canonical_zero((roll + yaw).clamp(-1.0, 1.0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RawDomainManualAxes {
+    Quadcopter(RawQuadManualAxes),
+    Rover(RawRoverManualAxes),
+    SurfaceBoat(RawBoatManualAxes),
+}
+
+impl RawDomainManualAxes {
+    #[inline]
+    const fn select(
+        domain: VehicleDomain,
+        roll_norm: f32,
+        pitch_norm: f32,
+        yaw_norm: f32,
+        throttle_norm: f32,
+    ) -> Self {
+        match domain {
+            VehicleDomain::Quadcopter => Self::Quadcopter(RawQuadManualAxes::select(
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            )),
+            VehicleDomain::Rover => Self::Rover(RawRoverManualAxes::select(
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            )),
+            VehicleDomain::SurfaceBoat => Self::SurfaceBoat(RawBoatManualAxes::select(
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            )),
+        }
+    }
+
+    #[inline]
+    fn is_propulsion_idle(self) -> bool {
+        match self {
+            Self::Quadcopter(raw) => raw.is_propulsion_idle(),
+            Self::Rover(raw) => raw.is_propulsion_idle(),
+            Self::SurfaceBoat(raw) => raw.is_propulsion_idle(),
+        }
+    }
+
+    #[inline]
+    fn into_clamped(self) -> DomainManualControl {
+        match self {
+            Self::Quadcopter(raw) => DomainManualControl::Quadcopter(raw.into_clamped()),
+            Self::Rover(raw) => DomainManualControl::Rover(raw.into_clamped()),
+            Self::SurfaceBoat(raw) => DomainManualControl::SurfaceBoat(raw.into_clamped()),
+        }
+    }
+}
+
 /// Single authoritative per-[`VehicleDomain`] manual RC stick-to-propulsion mapping shared between
 /// [`CommandMux::update_crsf`] pre-arm idle gating and [`crate::mixer::mix_safe_envelope`]:
 /// - [`VehicleDomain::Quadcopter`]: collective propulsion on `throttle_norm` (`[0.0, 1.0]`),
@@ -183,6 +349,10 @@ pub struct BoatManualControl {
 ///   (`[-1.0, 1.0]`), steering on `(roll_norm + yaw_norm)` (`[-1.0, 1.0]`).
 /// - [`VehicleDomain::SurfaceBoat`]: twin-thruster differential propulsion combining `pitch_norm`
 ///   surge (`[-1.0, 1.0]`) and `(roll_norm + yaw_norm)` differential yaw (`[-1.0, 1.0]`).
+///
+/// Both [`Self::is_raw_propulsion_idle`] and [`Self::from_sticks`] derive from the same
+/// `RawDomainManualAxes::select` channel selection so remapping a domain's propulsion axis updates
+/// pre-arm idle gating and mixer allocation together.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DomainManualControl {
     Quadcopter(QuadManualControl),
@@ -192,57 +362,30 @@ pub enum DomainManualControl {
 
 impl DomainManualControl {
     #[inline]
-    pub fn quadcopter(sticks: &SanitizedRcSticks) -> QuadManualControl {
-        QuadManualControl {
-            throttle_norm: canonical_zero(sticks.throttle_norm.clamp(0.0, 1.0)),
-            roll_norm: canonical_zero(sticks.roll_norm.clamp(-1.0, 1.0)),
-            pitch_norm: canonical_zero(sticks.pitch_norm.clamp(-1.0, 1.0)),
-            yaw_norm: canonical_zero(sticks.yaw_norm.clamp(-1.0, 1.0)),
-        }
-    }
-
-    #[inline]
-    pub fn rover(sticks: &SanitizedRcSticks) -> RoverManualControl {
-        let roll = sticks.roll_norm.clamp(-1.0, 1.0);
-        let yaw = sticks.yaw_norm.clamp(-1.0, 1.0);
-        RoverManualControl {
-            drive_norm: canonical_zero(sticks.pitch_norm.clamp(-1.0, 1.0)),
-            steer_norm: canonical_zero((roll + yaw).clamp(-1.0, 1.0)),
-        }
-    }
-
-    #[inline]
-    pub fn surface_boat(sticks: &SanitizedRcSticks) -> BoatManualControl {
-        let roll = sticks.roll_norm.clamp(-1.0, 1.0);
-        let yaw = sticks.yaw_norm.clamp(-1.0, 1.0);
-        BoatManualControl {
-            surge_norm: canonical_zero(sticks.pitch_norm.clamp(-1.0, 1.0)),
-            yaw_norm: canonical_zero((roll + yaw).clamp(-1.0, 1.0)),
-        }
-    }
-
-    #[inline]
     pub fn from_sticks(domain: VehicleDomain, sticks: &SanitizedRcSticks) -> Self {
-        match domain {
-            VehicleDomain::Quadcopter => Self::Quadcopter(Self::quadcopter(sticks)),
-            VehicleDomain::Rover => Self::Rover(Self::rover(sticks)),
-            VehicleDomain::SurfaceBoat => Self::SurfaceBoat(Self::surface_boat(sticks)),
-        }
+        RawDomainManualAxes::select(
+            domain,
+            sticks.roll_norm,
+            sticks.pitch_norm,
+            sticks.yaw_norm,
+            sticks.throttle_norm,
+        )
+        .into_clamped()
     }
 
-    /// Returns `true` iff raw [`CrsfInput`] propulsion axes for `domain` sit inside the neutral
-    /// pre-arm idle band (`<= 0.05`), rejecting negative quadcopter throttle (`< 0.0`) and
+    /// Returns `true` iff raw [`CrsfInput`] propulsion axes selected for `domain` sit inside the
+    /// neutral pre-arm idle band (`<= 0.05`), rejecting negative quadcopter throttle (`< 0.0`) and
     /// cancelling opposite `roll`/`yaw` deflections on twin-thruster [`VehicleDomain::SurfaceBoat`].
     #[inline]
     pub fn is_raw_propulsion_idle(domain: VehicleDomain, rc: &CrsfInput) -> bool {
-        match domain {
-            VehicleDomain::Quadcopter => (0.0..=IDLE_THROTTLE_MAX_NORM).contains(&rc.throttle_norm),
-            VehicleDomain::Rover => rc.pitch_norm.abs() <= IDLE_THROTTLE_MAX_NORM,
-            VehicleDomain::SurfaceBoat => {
-                rc.pitch_norm.abs() + rc.roll_norm.abs() + rc.yaw_norm.abs()
-                    <= IDLE_THROTTLE_MAX_NORM
-            }
-        }
+        RawDomainManualAxes::select(
+            domain,
+            rc.roll_norm,
+            rc.pitch_norm,
+            rc.yaw_norm,
+            rc.throttle_norm,
+        )
+        .is_propulsion_idle()
     }
 }
 
@@ -2281,5 +2424,171 @@ mod tests {
             ))
             .is_zero_motion()
         );
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
+    #[test]
+    fn mux_and_mixer_share_domain_propulsion_selection_end_to_end() {
+        use crate::actuator::ACTUATOR_CHANNELS;
+        use crate::mixer::{BodyFeedback, mix_safe_envelope};
+
+        let stationary_level = BodyFeedback::default();
+        let run_prearm_to_mixer = |domain: VehicleDomain,
+                                   roll_norm: f32,
+                                   pitch_norm: f32,
+                                   yaw_norm: f32,
+                                   throttle_norm: f32| {
+            let mut mux = CommandMux::for_domain(domain);
+            mux.update_crsf(CrsfInput {
+                last_frame_us: 100_000,
+                link_quality: 100,
+                arm_switch_active: false,
+                override_switch_active: true,
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            });
+            let _ = mux.step(100_000);
+            mux.update_crsf(CrsfInput {
+                last_frame_us: 110_000,
+                link_quality: 100,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            });
+            let out = mux.step(110_000);
+            let safe = out.safe_envelope();
+            let mix = mix_safe_envelope(domain, &safe, stationary_level);
+            (out.armed, mix)
+        };
+
+        // 1. Quadcopter: negative signed throttle (`-0.001`, `-0.5`) and `> 0.05` (`0.050_001`)
+        //    must stay disarmed end-to-end even though `SanitizedRcSticks` clamps `< 0.0` to `0.0`,
+        //    whereas `0.0` and `0.05` arm cleanly (including with non-zero attitude sticks).
+        for bad_thr in [-0.5_f32, -0.001, 0.050_001] {
+            let (armed, mix) =
+                run_prearm_to_mixer(VehicleDomain::Quadcopter, 0.0, 0.0, 0.0, bad_thr);
+            assert!(!armed, "quad throttle {bad_thr} must not arm");
+            assert!(!mix.armed);
+            assert_eq!(mix.actuators, [0.0; ACTUATOR_CHANNELS]);
+        }
+        let (q_armed_zero, q_mix_zero) =
+            run_prearm_to_mixer(VehicleDomain::Quadcopter, 0.0, 0.0, 0.0, 0.0);
+        assert!(q_armed_zero && q_mix_zero.armed);
+        assert_eq!(q_mix_zero.wrench.throttle_or_surge_norm, 0.0);
+
+        let (q_armed_edge, q_mix_edge) =
+            run_prearm_to_mixer(VehicleDomain::Quadcopter, 0.4, -0.3, 0.2, 0.05);
+        assert!(q_armed_edge && q_mix_edge.armed);
+        assert!((q_mix_edge.wrench.throttle_or_surge_norm - 0.05).abs() <= 1e-6);
+
+        // 2. Rover: `pitch_norm` selects longitudinal drive in BOTH `CommandMux` and `mix_rover`;
+        //    `±0.05` arms and commands `±0.05` on `Ch 2`, `±0.050_001` is blocked, and full
+        //    `throttle_norm = 1.0` with `pitch_norm = 0.0` arms with `0.0` drive actuation.
+        for ok_pitch in [0.0_f32, 0.05, -0.05] {
+            let (armed, mix) = run_prearm_to_mixer(VehicleDomain::Rover, 0.0, ok_pitch, 0.0, 1.0);
+            assert!(armed && mix.armed, "rover pitch {ok_pitch} must arm");
+            assert!((mix.actuators[1] - ok_pitch).abs() <= 1e-6);
+        }
+        for bad_pitch in [0.050_001_f32, -0.050_001] {
+            let (armed, mix) = run_prearm_to_mixer(VehicleDomain::Rover, 0.0, bad_pitch, 0.0, 0.0);
+            assert!(!armed, "rover pitch {bad_pitch} must not arm");
+            assert!(!mix.armed);
+            assert_eq!(mix.actuators, [0.0; ACTUATOR_CHANNELS]);
+        }
+
+        // 3. SurfaceBoat: individual `roll` and `yaw` deflections are checked before `(roll + yaw)`
+        //    summation so cancelling sticks (`+0.5` and `-0.5`, or `-0.04` and `+0.04`) are blocked,
+        //    `|pitch| + |roll| + |yaw| == 0.05` arms cleanly, `0.050_001` is blocked, and
+        //    `throttle_norm = 1.0` with neutral `pitch/roll/yaw` arms with `[0.0; 9]` thrusters.
+        for (r, p, y) in [
+            (0.5_f32, 0.0, -0.5),
+            (-0.04, 0.0, 0.04),
+            (0.015, 0.02, -0.015_002),
+        ] {
+            let (armed, mix) = run_prearm_to_mixer(VehicleDomain::SurfaceBoat, r, p, y, 0.0);
+            assert!(!armed, "boat sticks ({r}, {p}, {y}) must not arm");
+            assert!(!mix.armed);
+            assert_eq!(mix.actuators, [0.0; ACTUATOR_CHANNELS]);
+        }
+        let (b_armed_zero, b_mix_zero) =
+            run_prearm_to_mixer(VehicleDomain::SurfaceBoat, 0.0, 0.0, 0.0, 1.0);
+        assert!(b_armed_zero && b_mix_zero.armed);
+        assert_eq!(b_mix_zero.actuators, [0.0; ACTUATOR_CHANNELS]);
+
+        let (b_armed_edge, b_mix_edge) =
+            run_prearm_to_mixer(VehicleDomain::SurfaceBoat, 0.015, 0.02, -0.015, 0.8);
+        assert!(b_armed_edge && b_mix_edge.armed);
+        assert!(
+            b_mix_edge.actuators[0]
+                .abs()
+                .max(b_mix_edge.actuators[1].abs())
+                <= 0.05 + 1e-6
+        );
+
+        // 4. Deterministic sweep oracle across all 3 domains: any raw stick combination whose
+        //    clamped manual mixer propulsion at stationary level feedback exceeds `0.05` MUST be
+        //    rejected by `CommandMux` pre-arm gating, and every pre-arm-accepted stick combination
+        //    MUST keep manual propulsion demand within `<= 0.05`.
+        let mut rng = 0x33_03_2026_u64;
+        let next_unit = |state: &mut u64| -> f32 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1_u32 << 24) as f32)
+        };
+        for step in 0..256 {
+            let small = step % 2 == 0;
+            let span = if small { 0.08_f32 } else { 1.2_f32 };
+            let roll = (next_unit(&mut rng) * 2.0 - 1.0) * span;
+            let pitch = (next_unit(&mut rng) * 2.0 - 1.0) * span;
+            let yaw = (next_unit(&mut rng) * 2.0 - 1.0) * span;
+            let throttle = (next_unit(&mut rng) * 1.4 - 0.2) * if small { 0.1 } else { 1.0 };
+
+            for domain in [
+                VehicleDomain::Quadcopter,
+                VehicleDomain::Rover,
+                VehicleDomain::SurfaceBoat,
+            ] {
+                let (armed, mix) = run_prearm_to_mixer(domain, roll, pitch, yaw, throttle);
+                let hypothetical_env = SafeEnvelope::direct_crsf(SanitizedRcSticks {
+                    roll_norm: roll.clamp(-1.0, 1.0),
+                    pitch_norm: pitch.clamp(-1.0, 1.0),
+                    yaw_norm: yaw.clamp(-1.0, 1.0),
+                    throttle_norm: throttle.clamp(0.0, 1.0),
+                });
+                let hypothetical_mix =
+                    mix_safe_envelope(domain, &hypothetical_env, stationary_level);
+                let manual_propulsion = match domain {
+                    VehicleDomain::Quadcopter => hypothetical_mix.wrench.throttle_or_surge_norm,
+                    VehicleDomain::Rover => hypothetical_mix.actuators[1].abs(),
+                    VehicleDomain::SurfaceBoat => hypothetical_mix.actuators[0]
+                        .abs()
+                        .max(hypothetical_mix.actuators[1].abs()),
+                };
+                if armed {
+                    assert!(
+                        manual_propulsion <= IDLE_THROTTLE_MAX_NORM + 1e-6,
+                        "domain {domain:?} armed with manual propulsion {manual_propulsion} > 0.05 \
+                         for sticks ({roll}, {pitch}, {yaw}, {throttle})"
+                    );
+                } else {
+                    assert_eq!(mix.actuators, [0.0; ACTUATOR_CHANNELS]);
+                }
+                if manual_propulsion > IDLE_THROTTLE_MAX_NORM + 1e-6 {
+                    assert!(
+                        !armed,
+                        "domain {domain:?} must reject pre-arm when mixer propulsion is {manual_propulsion}"
+                    );
+                }
+            }
+        }
     }
 }

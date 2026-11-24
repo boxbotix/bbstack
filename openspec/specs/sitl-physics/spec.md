@@ -27,4 +27,3 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 #### Scenario: WGS84 ellipsoidal round-trip parity and live VirtualReflexNode McuTelemetry pose streaming
 - **WHEN** local-NED offsets up to `±5_000 m` North/East and `±500 m` Down are projected to `Wgs84Pose` and inverted back to local NED against an independent `f64` ellipsoidal geodesy oracle, and `VirtualReflexNode` with physics enabled executes an armed `CompanionTeleop` maneuver followed by a `> 200 ms` companion blackout into `McuFailsafe`
 - **THEN** WGS84 round-trip error stays within `<= 1 degE7` (`~1.11 cm`) horizontally and `<= 1 mm` vertically with `hdg_cdeg` normalized to `0..36_000`, `VirtualReflexNode` emits non-identity `McuTelemetry.{quat_wxyz, body_rates_rad_s, accel_body_m_s2}` reflecting physical motion and braking into `McuFailsafe`, and `run_fault_campaign` continues to pass all `CampaignReport::invariants_hold()` checks
-
