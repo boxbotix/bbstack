@@ -1,0 +1,48 @@
+# The workflow and job name `Merge check` are read by `ateam review gate`; renaming
+# either breaks the gate. Runs on `edited` so the reviewer's `reviewed-by:` line in the
+# pull request description reaches it.
+name: Merge check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  merge-check:
+    name: Merge check
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      # The base commit, not the pull request: the review policy and the ateam pin must
+      # not come from the tree they judge, or a pull request could loosen its own gate.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Install ateam (pinned in .agents/ateam.json)
+        run: go install "github.com/c360studio/ateam/cmd/ateam@$(jq -r .ateam_version .agents/ateam.json)"
+
+      - name: ateam review gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ateam review gate "$PR_NUMBER"
