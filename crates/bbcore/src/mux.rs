@@ -849,6 +849,7 @@ pub struct CommandMux {
     rc_launch_since_us: Option<u64>,
     companion_launch_since_us: Option<u64>,
     launch_since_us: Option<u64>,
+    launch_interrupted_at_us: Option<u64>,
     pending_ground_rc_loss_p4: bool,
     has_launched: bool,
     failsafe_started_us: Option<u64>,
@@ -892,6 +893,7 @@ impl CommandMux {
             rc_launch_since_us: None,
             companion_launch_since_us: None,
             launch_since_us: None,
+            launch_interrupted_at_us: None,
             pending_ground_rc_loss_p4: false,
             has_launched: false,
             failsafe_started_us: None,
@@ -974,6 +976,7 @@ impl CommandMux {
             self.rc_launch_since_us = None;
             self.companion_launch_since_us = None;
             self.launch_since_us = None;
+            self.launch_interrupted_at_us = None;
             if self.armed {
                 self.armed_since_us = self.last_step_us;
             }
@@ -986,6 +989,7 @@ impl CommandMux {
         self.rc_launch_since_us = None;
         self.companion_launch_since_us = None;
         self.launch_since_us = None;
+        self.launch_interrupted_at_us = None;
         self.pending_ground_rc_loss_p4 = false;
         self.has_launched = false;
         self.failsafe_started_us = None;
@@ -1020,6 +1024,63 @@ impl CommandMux {
             && self
                 .crsf
                 .is_some_and(|rc| is_fresh(now_us, rc.last_frame_us, CRSF_TIMEOUT_US))
+    }
+
+    fn latest_launch_eval_us(&self, eval_now_us: u64) -> u64 {
+        eval_now_us
+            .max(self.last_valid_crsf_us.unwrap_or(0))
+            .max(self.last_companion_heartbeat_us.unwrap_or(0))
+    }
+
+    fn expire_stale_launch_sources(&mut self, eval_now_us: u64) {
+        let latest_us = self.latest_launch_eval_us(eval_now_us);
+        if self
+            .launch_interrupted_at_us
+            .is_some_and(|interrupted_us| latest_us > interrupted_us)
+        {
+            self.launch_since_us = None;
+        }
+
+        let rc_timed_out =
+            self.rc_launch_since_us.is_some() && !self.has_fresh_rc_launch_demand(latest_us);
+        let comp_timed_out = self.companion_launch_since_us.is_some()
+            && !self.fresh_companion_has_launch_demand(latest_us);
+
+        if rc_timed_out {
+            self.rc_launch_since_us = None;
+        }
+        if comp_timed_out {
+            self.companion_launch_since_us = None;
+        }
+        if (rc_timed_out || comp_timed_out)
+            && self.rc_launch_since_us.is_none()
+            && self.companion_launch_since_us.is_none()
+        {
+            self.launch_since_us = None;
+        }
+    }
+
+    fn has_effective_launch_demand(&self, now_us: u64) -> bool {
+        if self
+            .crsf
+            .filter(|_| {
+                self.last_valid_crsf_us
+                    .is_some_and(|rc_us| is_fresh(now_us, rc_us, CRSF_TIMEOUT_US))
+            })
+            .is_some_and(|rc| rc.override_switch_active)
+        {
+            return self.rc_launch_since_us.is_some();
+        }
+        self.fresh_companion_has_launch_demand(now_us)
+    }
+
+    fn reconcile_launch_after_input(&mut self, eval_now_us: u64) {
+        let latest_us = self.latest_launch_eval_us(eval_now_us);
+        if self.has_effective_launch_demand(latest_us) {
+            self.launch_interrupted_at_us = None;
+        } else {
+            self.launch_interrupted_at_us.get_or_insert(latest_us);
+        }
     }
 
     fn has_fresh_active_companion_command(&self, now_us: u64) -> bool {
@@ -1144,6 +1205,7 @@ impl CommandMux {
         self.rc_launch_since_us = None;
         self.companion_launch_since_us = None;
         self.launch_since_us = None;
+        self.launch_interrupted_at_us = None;
         self.pending_ground_rc_loss_p4 = false;
         self.has_launched = false;
         self.failsafe_started_us = None;
@@ -1157,6 +1219,7 @@ impl CommandMux {
             .last_step_us
             .unwrap_or(rc.last_frame_us)
             .max(rc.last_frame_us);
+        self.expire_stale_launch_sources(eval_now_us);
         let already_stale = matches!(
             self.last_step_us,
             Some(step_us) if step_us.saturating_sub(rc.last_frame_us) > CRSF_TIMEOUT_US
@@ -1168,12 +1231,10 @@ impl CommandMux {
                 self.pending_ground_rc_loss_p4 = latch_p4;
             }
             self.rc_launch_since_us = None;
-            if !self.fresh_companion_has_launch_demand(eval_now_us) {
-                self.launch_since_us = None;
-            }
             self.seen_clean_disarm = false;
             self.last_valid_crsf_us = None;
             self.crsf = Some(rc);
+            self.reconcile_launch_after_input(eval_now_us);
             return;
         }
 
@@ -1195,10 +1256,6 @@ impl CommandMux {
                 self.disarm_now();
                 self.pending_ground_rc_loss_p4 = latch_p4;
             }
-            self.rc_launch_since_us = None;
-            if !self.fresh_companion_has_launch_demand(eval_now_us) {
-                self.launch_since_us = None;
-            }
             self.seen_clean_disarm = false;
         }
 
@@ -1216,6 +1273,7 @@ impl CommandMux {
                 self.armed_since_us = Some(eval_now_us);
                 self.rc_launch_since_us = None;
                 self.launch_since_us = None;
+                self.launch_interrupted_at_us = None;
                 self.pending_ground_rc_loss_p4 = false;
                 self.has_launched = false;
                 self.failsafe_started_us = None;
@@ -1233,7 +1291,6 @@ impl CommandMux {
                     self.rc_launch_since_us.get_or_insert(eval_now_us);
                 } else {
                     self.rc_launch_since_us = None;
-                    self.launch_since_us = None;
                     self.companion_launch_since_us =
                         self.companion_launch_since_us.map(|t| t.max(eval_now_us));
                 }
@@ -1243,30 +1300,21 @@ impl CommandMux {
                     self.companion_launch_since_us =
                         self.companion_launch_since_us.map(|t| t.max(eval_now_us));
                 }
-                if !self.fresh_companion_has_launch_demand(eval_now_us) {
-                    self.launch_since_us = None;
-                }
             }
         }
 
         self.last_valid_crsf_us = Some(rc.last_frame_us);
         self.crsf = Some(rc);
+        self.reconcile_launch_after_input(eval_now_us);
     }
 
     /// Records receipt of any valid `bbwire` frame (`Ping`, `LinkStatus`, or `CompanionCommand`)
     /// from the companion computer at MCU monotonic timestamp `rx_us`.
     pub fn note_companion_heartbeat(&mut self, rx_us: u64) {
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
-        if !matches!(
-            self.last_companion_heartbeat_us,
-            Some(hb_us) if is_fresh(rx_us, hb_us, COMPANION_TIMEOUT_US)
-        ) {
-            self.companion_launch_since_us = None;
-            if !self.has_fresh_rc_launch_demand(eval_now_us) {
-                self.launch_since_us = None;
-            }
-        }
+        self.expire_stale_launch_sources(eval_now_us);
         self.last_companion_heartbeat_us = Some(rx_us);
+        self.reconcile_launch_after_input(eval_now_us);
     }
 
     /// Converts inbound wire `CompanionCommand` into `bbcore`'s internal command representation at
@@ -1275,14 +1323,8 @@ impl CommandMux {
     /// mesh timestamps (`timestamp_us <= rx_us`).
     pub fn update_companion_command(&mut self, rx_us: u64, cmd: CompanionCommand) {
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
-        let p1_launching = self.has_fresh_rc_launch_demand(eval_now_us);
+        self.expire_stale_launch_sources(eval_now_us);
         let stamped_ts = cmd.timestamp_us.min(rx_us);
-        if !self.fresh_companion_has_launch_demand(rx_us) {
-            self.companion_launch_since_us = None;
-            if !p1_launching {
-                self.launch_since_us = None;
-            }
-        }
 
         self.last_companion_heartbeat_us = Some(rx_us);
         let intent = CompanionIntent::from_wire(cmd.mode);
@@ -1313,20 +1355,20 @@ impl CommandMux {
             self.companion_launch_since_us.get_or_insert(eval_now_us);
         } else {
             self.companion_launch_since_us = None;
-            if !p1_launching {
-                self.launch_since_us = None;
-            }
         }
 
         self.last_companion_cmd = Some(StampedCompanionCmd {
             timestamp_us: stamped_ts,
             intent,
         });
+        self.reconcile_launch_after_input(eval_now_us);
     }
 
     /// Evaluates the 1 kHz 4-state safety multiplexer at MCU monotonic timestamp `now_us`.
     pub fn step(&mut self, now_us: u64) -> MuxOutput {
         self.last_step_us = Some(now_us);
+        self.expire_stale_launch_sources(now_us);
+        self.launch_interrupted_at_us = None;
 
         let fresh_crsf = match self.crsf {
             Some(rc)
@@ -2007,260 +2049,218 @@ mod tests {
             now_us += (next_u64() % 65_000) + 5_000;
             let draw = next_u64();
 
-            let p1_ovr_fresh = ref_rc_launch_since.is_some()
-                && ref_crsf.is_some_and(|rc| now_us - rc.last_frame_us <= 150_000);
-
-            // Randomly inject companion heartbeat or command BEFORE CRSF so arm-with-companion is exercised
-            match (draw >> 12) % 4 {
-                0 => {
-                    mux.note_companion_heartbeat(now_us);
-                    if !matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000) {
-                        ref_comp_launch_since = None;
-                        if !p1_ovr_fresh {
-                            ref_launch_since = None;
-                        }
-                    }
-                    ref_hb_us = Some(now_us);
-                }
-                1 => {
-                    let cmd_age_back = (draw >> 16) % 360_000;
-                    let cmd_ts = now_us.saturating_sub(cmd_age_back);
-                    let cmd = CompanionCommand {
-                        seq: step_idx,
-                        timestamp_us: cmd_ts,
-                        mode: CompanionMode::TeleopVelocity {
-                            vx_m_s: 1.0,
-                            vy_m_s: -0.2,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.1,
-                        },
-                    };
-                    mux.update_companion_command(now_us, cmd);
-                    let prev_ok = ref_comp_launch_since.is_some()
-                        && matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
-                        && match ref_cmd {
-                            Some(p) => match p.mode {
-                                CompanionMode::TeleopVelocity { .. } => {
-                                    now_us - p.timestamp_us <= 300_000
-                                }
-                                CompanionMode::AutonomousVelocity { .. } => {
-                                    now_us - p.timestamp_us <= 200_000
-                                }
-                                _ => false,
-                            },
-                            None => false,
-                        };
-                    if !prev_ok {
-                        ref_comp_launch_since = None;
-                        if !p1_ovr_fresh {
-                            ref_launch_since = None;
-                        }
-                    }
-                    if now_us - cmd_ts <= 300_000 {
-                        ref_comp_launch_since.get_or_insert(now_us);
-                    } else {
-                        ref_comp_launch_since = None;
-                        if !p1_ovr_fresh {
-                            ref_launch_since = None;
-                        }
-                    }
-                    ref_hb_us = Some(now_us);
-                    ref_cmd = Some(cmd);
-                }
-                2 => {
-                    let mode = match (draw >> 20) % 3 {
-                        0 => CompanionMode::AutonomousVelocity {
-                            vx_m_s: 2.0,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.0,
-                        },
-                        1 => CompanionMode::HoldPosition,
-                        _ => CompanionMode::Disarmed,
-                    };
-                    let cmd = CompanionCommand {
-                        seq: step_idx,
-                        timestamp_us: now_us,
-                        mode,
-                    };
-                    mux.update_companion_command(now_us, cmd);
-                    let prev_ok = ref_comp_launch_since.is_some()
-                        && matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
-                        && match ref_cmd {
-                            Some(p) => match p.mode {
-                                CompanionMode::TeleopVelocity { .. } => {
-                                    now_us - p.timestamp_us <= 300_000
-                                }
-                                CompanionMode::AutonomousVelocity { .. } => {
-                                    now_us - p.timestamp_us <= 200_000
-                                }
-                                _ => false,
-                            },
-                            None => false,
-                        };
-                    if !prev_ok {
-                        ref_comp_launch_since = None;
-                        if !p1_ovr_fresh {
-                            ref_launch_since = None;
-                        }
-                    }
-                    if matches!(mode, CompanionMode::AutonomousVelocity { .. }) {
-                        ref_comp_launch_since.get_or_insert(now_us);
-                    } else {
-                        ref_comp_launch_since = None;
-                        if !p1_ovr_fresh {
-                            ref_launch_since = None;
-                        }
-                    }
-                    ref_hb_us = Some(now_us);
-                    ref_cmd = Some(cmd);
-                }
-                _ => {}
-            }
-
-            // Randomly inject a CRSF packet
-            if draw & 0b11 != 0 {
-                let lq = if (draw >> 2) % 10 == 0 { 0 } else { 95 };
-                let arm = ((draw >> 6) & 1) == 1;
-                let ovr = ((draw >> 7) & 1) == 1;
-                let thr = match (draw >> 8) % 4 {
-                    0 => 0.0,
-                    1 => 0.05,
-                    2 => 0.12,
-                    _ => 0.75,
-                };
-                let rc = rc_frame(now_us, lq, arm, ovr, thr);
-                mux.update_crsf(rc);
-
-                let comp_has_launch = matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
+            let rc_timed_out = ref_rc_launch_since.is_some()
+                && !ref_crsf.is_some_and(|rc| now_us - rc.last_frame_us <= 150_000);
+            let comp_timed_out = ref_comp_launch_since.is_some()
+                && !(matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
                     && match ref_cmd {
-                        Some(c) => match c.mode {
+                        Some(p) => match p.mode {
                             CompanionMode::TeleopVelocity { .. } => {
-                                now_us - c.timestamp_us <= 300_000
+                                now_us - p.timestamp_us <= 300_000
                             }
                             CompanionMode::AutonomousVelocity { .. } => {
-                                now_us - c.timestamp_us <= 200_000
+                                now_us - p.timestamp_us <= 200_000
                             }
                             _ => false,
                         },
                         None => false,
-                    };
+                    });
+            if rc_timed_out {
+                ref_rc_launch_since = None;
+            }
+            if comp_timed_out {
+                ref_comp_launch_since = None;
+            }
+            if (rc_timed_out || comp_timed_out)
+                && ref_rc_launch_since.is_none()
+                && ref_comp_launch_since.is_none()
+            {
+                ref_launch_since = None;
+            }
 
-                if lq == 0 {
-                    if !ref_has_launched {
-                        let latch = ref_armed || ref_pending_ground_p4;
-                        ref_disarm(
-                            &mut ref_armed,
-                            &mut ref_armed_since_us,
-                            &mut ref_rc_launch_since,
-                            &mut ref_comp_launch_since,
-                            &mut ref_launch_since,
-                            &mut ref_pending_ground_p4,
-                            &mut ref_has_launched,
-                            &mut ref_failsafe_started_us,
-                        );
-                        ref_pending_ground_p4 = latch;
-                    }
-                    ref_rc_launch_since = None;
-                    ref_launch_since = None;
-                    ref_seen_clean_disarm = false;
-                    ref_last_valid_crsf_us = None;
-                } else {
-                    let connected =
-                        matches!(ref_last_valid_crsf_us, Some(p) if now_us - p <= 150_000);
-                    let prev_ovr_idle = connected
-                        && matches!(
-                            ref_crsf,
-                            Some(prev)
-                                if prev.arm_switch_active
-                                    && prev.override_switch_active
-                                    && prev.throttle_norm <= 0.25
-                        );
-                    if !connected {
-                        if !ref_has_launched {
-                            let latch = ref_armed || ref_pending_ground_p4;
-                            ref_disarm(
-                                &mut ref_armed,
-                                &mut ref_armed_since_us,
-                                &mut ref_rc_launch_since,
-                                &mut ref_comp_launch_since,
-                                &mut ref_launch_since,
-                                &mut ref_pending_ground_p4,
-                                &mut ref_has_launched,
-                                &mut ref_failsafe_started_us,
-                            );
-                            ref_pending_ground_p4 = latch;
-                        }
-                        ref_rc_launch_since = None;
-                        ref_launch_since = None;
-                        ref_seen_clean_disarm = false;
-                    }
-                    let idle = (0.0..=0.05).contains(&thr);
-                    if !arm {
-                        let latch = ref_pending_ground_p4;
-                        ref_disarm(
-                            &mut ref_armed,
-                            &mut ref_armed_since_us,
-                            &mut ref_rc_launch_since,
-                            &mut ref_comp_launch_since,
-                            &mut ref_launch_since,
-                            &mut ref_pending_ground_p4,
-                            &mut ref_has_launched,
-                            &mut ref_failsafe_started_us,
-                        );
-                        ref_pending_ground_p4 = latch;
-                        ref_seen_clean_disarm = idle;
-                    } else if !ref_armed {
-                        let comp_active = matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
-                            && match ref_cmd {
-                                Some(c) => match c.mode {
-                                    CompanionMode::TeleopVelocity { .. } => {
-                                        now_us - c.timestamp_us <= 300_000
-                                    }
-                                    CompanionMode::HoldPosition
-                                    | CompanionMode::AutonomousVelocity { .. } => {
-                                        now_us - c.timestamp_us <= 200_000
-                                    }
-                                    CompanionMode::Disarmed => false,
-                                },
-                                None => false,
-                            };
-                        if ref_seen_clean_disarm && idle && (ovr || comp_active) {
-                            ref_armed = true;
-                            ref_armed_since_us = Some(now_us);
+            let rc_first = ((draw >> 11) & 1) == 1;
+            for pass in 0..2_u8 {
+                if (pass == 0) == rc_first {
+                    if draw & 0b11 != 0 {
+                        let lq = if (draw >> 2) % 10 == 0 { 0 } else { 95 };
+                        let arm = ((draw >> 6) & 1) == 1;
+                        let ovr = ((draw >> 7) & 1) == 1;
+                        let thr = match (draw >> 8) % 4 {
+                            0 => 0.0,
+                            1 => 0.05,
+                            2 => 0.12,
+                            _ => 0.75,
+                        };
+                        let rc = rc_frame(now_us, lq, arm, ovr, thr);
+                        mux.update_crsf(rc);
+
+                        if lq == 0 {
+                            if !ref_has_launched {
+                                let latch = ref_armed || ref_pending_ground_p4;
+                                ref_disarm(
+                                    &mut ref_armed,
+                                    &mut ref_armed_since_us,
+                                    &mut ref_rc_launch_since,
+                                    &mut ref_comp_launch_since,
+                                    &mut ref_launch_since,
+                                    &mut ref_pending_ground_p4,
+                                    &mut ref_has_launched,
+                                    &mut ref_failsafe_started_us,
+                                );
+                                ref_pending_ground_p4 = latch;
+                            }
                             ref_rc_launch_since = None;
-                            ref_launch_since = None;
-                            ref_pending_ground_p4 = false;
-                            ref_has_launched = false;
-                            ref_failsafe_started_us = None;
-                        } else {
                             ref_seen_clean_disarm = false;
-                        }
-                    }
-                    if ref_armed {
-                        if ovr {
-                            if thr > 0.25 {
-                                ref_rc_launch_since.get_or_insert(now_us);
-                            } else {
-                                ref_rc_launch_since = None;
-                                ref_launch_since = None;
-                                ref_comp_launch_since =
-                                    ref_comp_launch_since.map(|t| t.max(now_us));
-                            }
+                            ref_last_valid_crsf_us = None;
                         } else {
-                            ref_rc_launch_since = None;
-                            if prev_ovr_idle {
-                                ref_comp_launch_since =
-                                    ref_comp_launch_since.map(|t| t.max(now_us));
+                            let connected = matches!(
+                                ref_last_valid_crsf_us,
+                                Some(p) if now_us - p <= 150_000
+                            );
+                            let prev_ovr_idle = connected
+                                && matches!(
+                                    ref_crsf,
+                                    Some(prev)
+                                        if prev.arm_switch_active
+                                            && prev.override_switch_active
+                                            && prev.throttle_norm <= 0.25
+                                );
+                            if !connected {
+                                if !ref_has_launched {
+                                    let latch = ref_armed || ref_pending_ground_p4;
+                                    ref_disarm(
+                                        &mut ref_armed,
+                                        &mut ref_armed_since_us,
+                                        &mut ref_rc_launch_since,
+                                        &mut ref_comp_launch_since,
+                                        &mut ref_launch_since,
+                                        &mut ref_pending_ground_p4,
+                                        &mut ref_has_launched,
+                                        &mut ref_failsafe_started_us,
+                                    );
+                                    ref_pending_ground_p4 = latch;
+                                }
+                                ref_seen_clean_disarm = false;
                             }
-                            if !comp_has_launch {
-                                ref_launch_since = None;
+                            let idle = (0.0..=0.05).contains(&thr);
+                            if !arm {
+                                let latch = ref_pending_ground_p4;
+                                ref_disarm(
+                                    &mut ref_armed,
+                                    &mut ref_armed_since_us,
+                                    &mut ref_rc_launch_since,
+                                    &mut ref_comp_launch_since,
+                                    &mut ref_launch_since,
+                                    &mut ref_pending_ground_p4,
+                                    &mut ref_has_launched,
+                                    &mut ref_failsafe_started_us,
+                                );
+                                ref_pending_ground_p4 = latch;
+                                ref_seen_clean_disarm = idle;
+                            } else if !ref_armed {
+                                let comp_active = matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
+                                    && match ref_cmd {
+                                        Some(c) => match c.mode {
+                                            CompanionMode::TeleopVelocity { .. } => {
+                                                now_us - c.timestamp_us <= 300_000
+                                            }
+                                            CompanionMode::HoldPosition
+                                            | CompanionMode::AutonomousVelocity { .. } => {
+                                                now_us - c.timestamp_us <= 200_000
+                                            }
+                                            CompanionMode::Disarmed => false,
+                                        },
+                                        None => false,
+                                    };
+                                if ref_seen_clean_disarm && idle && (ovr || comp_active) {
+                                    ref_armed = true;
+                                    ref_armed_since_us = Some(now_us);
+                                    ref_rc_launch_since = None;
+                                    ref_launch_since = None;
+                                    ref_pending_ground_p4 = false;
+                                    ref_has_launched = false;
+                                    ref_failsafe_started_us = None;
+                                } else {
+                                    ref_seen_clean_disarm = false;
+                                }
                             }
+                            if ref_armed {
+                                if ovr {
+                                    if thr > 0.25 {
+                                        ref_rc_launch_since.get_or_insert(now_us);
+                                    } else {
+                                        ref_rc_launch_since = None;
+                                        ref_comp_launch_since =
+                                            ref_comp_launch_since.map(|t| t.max(now_us));
+                                    }
+                                } else {
+                                    ref_rc_launch_since = None;
+                                    if prev_ovr_idle {
+                                        ref_comp_launch_since =
+                                            ref_comp_launch_since.map(|t| t.max(now_us));
+                                    }
+                                }
+                            }
+                            ref_last_valid_crsf_us = Some(now_us);
                         }
+                        ref_crsf = Some(rc);
                     }
-                    ref_last_valid_crsf_us = Some(now_us);
+                } else {
+                    match (draw >> 12) % 4 {
+                        0 => {
+                            mux.note_companion_heartbeat(now_us);
+                            ref_hb_us = Some(now_us);
+                        }
+                        1 => {
+                            let cmd_age_back = (draw >> 16) % 360_000;
+                            let cmd_ts = now_us.saturating_sub(cmd_age_back);
+                            let cmd = CompanionCommand {
+                                seq: step_idx,
+                                timestamp_us: cmd_ts,
+                                mode: CompanionMode::TeleopVelocity {
+                                    vx_m_s: 1.0,
+                                    vy_m_s: -0.2,
+                                    vz_m_s: 0.0,
+                                    yaw_rate_rad_s: 0.1,
+                                },
+                            };
+                            mux.update_companion_command(now_us, cmd);
+                            if now_us - cmd_ts <= 300_000 {
+                                ref_comp_launch_since.get_or_insert(now_us);
+                            } else {
+                                ref_comp_launch_since = None;
+                            }
+                            ref_hb_us = Some(now_us);
+                            ref_cmd = Some(cmd);
+                        }
+                        2 => {
+                            let mode = match (draw >> 20) % 3 {
+                                0 => CompanionMode::AutonomousVelocity {
+                                    vx_m_s: 2.0,
+                                    vy_m_s: 0.0,
+                                    vz_m_s: 0.0,
+                                    yaw_rate_rad_s: 0.0,
+                                },
+                                1 => CompanionMode::HoldPosition,
+                                _ => CompanionMode::Disarmed,
+                            };
+                            let cmd = CompanionCommand {
+                                seq: step_idx,
+                                timestamp_us: now_us,
+                                mode,
+                            };
+                            mux.update_companion_command(now_us, cmd);
+                            if matches!(mode, CompanionMode::AutonomousVelocity { .. }) {
+                                ref_comp_launch_since.get_or_insert(now_us);
+                            } else {
+                                ref_comp_launch_since = None;
+                            }
+                            ref_hb_us = Some(now_us);
+                            ref_cmd = Some(cmd);
+                        }
+                        _ => {}
+                    }
                 }
-                ref_crsf = Some(rc);
             }
 
             let actual = mux.step(now_us);
@@ -5180,182 +5180,230 @@ mod tests {
         );
 
         // Bidirectional uninterrupted authority handover during launch dwell (Finding 2):
-        // (a) P1 manual throttle 0.60 for 400 ms -> seamless handover to P3 autonomous climb for
-        //     100..200 ms -> latches has_launched at 500 ms total, and Required RC loss at 601 ms
-        //     executes airborne LevelDescent (armed == true) instead of ground Disarm!
-        let mut h_p1_p3 = CommandMux::new();
-        h_p1_p3.update_crsf(rc_frame(0, 99, false, true, 0.0));
-        h_p1_p3.update_crsf(rc_frame(1_000, 99, true, true, 0.0));
-        assert!(h_p1_p3.step(1_000).armed);
-        for tick in 0..400_u64 {
-            let t = 2_000 + tick * 1_000;
-            h_p1_p3.update_crsf(rc_frame(t, 99, true, true, 0.60));
-            assert!(!h_p1_p3.step(t).has_launched);
-        }
-        // Handover at t = 402_000 us to P3 autonomous climb (`vz_m_s = -0.5`):
-        for tick in 0..99_u64 {
-            let t = 402_000 + tick * 1_000;
-            h_p1_p3.update_companion_command(
-                t,
+        // Run every handover scenario in BOTH `rc_first == true` (`firmware/bbpilot/src/main.rs`
+        // `step_mux_with_inputs`: `update_crsf` -> `update_companion_command` -> `note_companion_heartbeat` -> `step`)
+        // and `rc_first == false` (`update_companion_command` -> `note_companion_heartbeat` -> `update_crsf` -> `step`).
+        for rc_first in [true, false] {
+            let apply_tick =
+                |mux: &mut CommandMux, t: u64, rc: CrsfInput, cmd: Option<CompanionCommand>| {
+                    if rc_first {
+                        mux.update_crsf(rc);
+                        if let Some(c) = cmd {
+                            mux.update_companion_command(t, c);
+                            mux.note_companion_heartbeat(t);
+                        }
+                    } else {
+                        if let Some(c) = cmd {
+                            mux.update_companion_command(t, c);
+                            mux.note_companion_heartbeat(t);
+                        }
+                        mux.update_crsf(rc);
+                    }
+                    mux.step(t)
+                };
+
+            // (a) 1 kHz P1 throttle 0.60 on ticks 1..=400 -> seamless same-timestamp handover to
+            //     P3 climb at 1 m/s (`vz_m_s = -1.0`) on ticks 401..=600 -> latches `has_launched`
+            //     at 500 ms from tick 1 (`t = 501_000`), and Required RC loss on tick 601 enters
+            //     armed `LevelDescent` instead of ground `Disarm`!
+            let mut h_p1_p3 = CommandMux::new();
+            h_p1_p3.update_crsf(rc_frame(0, 99, false, true, 0.0));
+            let _ = h_p1_p3.step(0);
+            h_p1_p3.update_crsf(rc_frame(0, 99, true, true, 0.0));
+            assert!(h_p1_p3.step(0).armed);
+            for tick in 1..=400_u64 {
+                let t = tick * 1_000;
+                let out = apply_tick(&mut h_p1_p3, t, rc_frame(t, 99, true, true, 0.60), None);
+                assert!(!out.has_launched, "rc_first={rc_first} tick={tick}");
+            }
+            for tick in 401..=600_u64 {
+                let t = tick * 1_000;
+                let climb = CompanionCommand {
+                    seq: tick as u32,
+                    timestamp_us: t,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -1.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                };
+                let out = apply_tick(
+                    &mut h_p1_p3,
+                    t,
+                    rc_frame(t, 99, true, false, 0.0),
+                    Some(climb),
+                );
+                if tick < 501 {
+                    assert!(
+                        !out.has_launched,
+                        "rc_first={rc_first} latched early at tick={tick}"
+                    );
+                } else {
+                    assert!(
+                        out.has_launched,
+                        "rc_first={rc_first} failed to latch at tick={tick}"
+                    );
+                }
+            }
+            let loss_climb = CompanionCommand {
+                seq: 601,
+                timestamp_us: 601_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            };
+            let p1_p3_loss = apply_tick(
+                &mut h_p1_p3,
+                601_000,
+                rc_frame(601_000, 0, true, false, 0.0),
+                Some(loss_climb),
+            );
+            assert!(
+                p1_p3_loss.armed && p1_p3_loss.has_launched,
+                "rc_first={rc_first} disarmed on airborne RC loss"
+            );
+            assert_eq!(
+                p1_p3_loss.command,
+                MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+            );
+
+            // (b) Reverse direction: P3 autonomous climb on ticks 1..=350 -> same-timestamp
+            //     handover (companion switches to HoldPosition as pilot engages P1 throttle 0.60)
+            //     on ticks 351..=501 -> latches at 500 ms from tick 1 (`t = 501_000`), and
+            //     Required RC loss on tick 502 enters armed `LevelDescent`!
+            let mut h_p3_p1 = CommandMux::new();
+            h_p3_p1.update_companion_command(
+                0,
                 CompanionCommand {
+                    seq: 1,
+                    timestamp_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                },
+            );
+            h_p3_p1.update_crsf(rc_frame(0, 99, false, false, 0.0));
+            let _ = h_p3_p1.step(0);
+            h_p3_p1.update_crsf(rc_frame(0, 99, true, false, 0.0));
+            assert!(h_p3_p1.step(0).armed);
+            for tick in 1..=350_u64 {
+                let t = tick * 1_000;
+                let climb = CompanionCommand {
                     seq: (tick + 1) as u32,
                     timestamp_us: t,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
-                        vz_m_s: -0.5,
+                        vz_m_s: -1.0,
                         yaw_rate_rad_s: 0.0,
                     },
-                },
-            );
-            h_p1_p3.update_crsf(rc_frame(t, 99, true, false, 0.0));
-            assert!(!h_p1_p3.step(t).has_launched);
-        }
-        // At t = 502_000 (`2_000 + 500_000`), uninterrupted P1->P3 climb latches has_launched!
-        h_p1_p3.update_companion_command(
-            502_000,
-            CompanionCommand {
-                seq: 100,
-                timestamp_us: 502_000,
-                mode: CompanionMode::AutonomousVelocity {
-                    vx_m_s: 0.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: -0.5,
-                    yaw_rate_rad_s: 0.0,
-                },
-            },
-        );
-        h_p1_p3.update_crsf(rc_frame(502_000, 99, true, false, 0.0));
-        assert!(h_p1_p3.step(502_000).has_launched);
-        for tick in 1..=100_u64 {
-            let t = 502_000 + tick * 1_000;
-            h_p1_p3.update_companion_command(
-                t,
-                CompanionCommand {
-                    seq: (100 + tick) as u32,
+                };
+                let out = apply_tick(
+                    &mut h_p3_p1,
+                    t,
+                    rc_frame(t, 99, true, false, 0.0),
+                    Some(climb),
+                );
+                assert!(!out.has_launched);
+            }
+            for tick in 351..=501_u64 {
+                let t = tick * 1_000;
+                let hold = CompanionCommand {
+                    seq: (tick + 1) as u32,
                     timestamp_us: t,
-                    mode: CompanionMode::AutonomousVelocity {
-                        vx_m_s: 0.0,
-                        vy_m_s: 0.0,
-                        vz_m_s: -0.5,
-                        yaw_rate_rad_s: 0.0,
-                    },
-                },
+                    mode: CompanionMode::HoldPosition,
+                };
+                let out = apply_tick(
+                    &mut h_p3_p1,
+                    t,
+                    rc_frame(t, 99, true, true, 0.60),
+                    Some(hold),
+                );
+                if tick < 501 {
+                    assert!(
+                        !out.has_launched,
+                        "rc_first={rc_first} latched early at tick={tick}"
+                    );
+                } else {
+                    assert!(
+                        out.has_launched,
+                        "rc_first={rc_first} failed to latch at tick={tick}"
+                    );
+                }
+            }
+            let p3_p1_loss = apply_tick(
+                &mut h_p3_p1,
+                502_000,
+                rc_frame(502_000, 0, true, true, 0.60),
+                None,
             );
-            h_p1_p3.update_crsf(rc_frame(t, 99, true, false, 0.0));
-            assert!(h_p1_p3.step(t).has_launched);
-        }
-        // Required RC loss on the next tick (`603_000`) enters airborne LevelDescent (NOT Disarm)!
-        h_p1_p3.update_crsf(rc_frame(603_000, 0, true, false, 0.0));
-        let p1_p3_loss = h_p1_p3.step(603_000);
-        assert!(p1_p3_loss.armed && p1_p3_loss.has_launched);
-        assert_eq!(
-            p1_p3_loss.command,
-            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
-        );
+            assert!(p3_p1_loss.armed && p3_p1_loss.has_launched);
+            assert_eq!(
+                p3_p1_loss.command,
+                MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+            );
 
-        // (b) Reverse direction: P3 autonomous climb for 350 ms -> seamless handover to P1 manual
-        //     throttle 0.60 for 150 ms -> latches has_launched at 500 ms total, and Required RC
-        //     loss on next tick enters LevelDescent!
-        let mut h_p3_p1 = CommandMux::new();
-        h_p3_p1.update_companion_command(
-            0,
-            CompanionCommand {
-                seq: 1,
-                timestamp_us: 0,
-                mode: CompanionMode::HoldPosition,
-            },
-        );
-        h_p3_p1.update_crsf(rc_frame(0, 99, false, false, 0.0));
-        h_p3_p1.update_crsf(rc_frame(1_000, 99, true, false, 0.0));
-        assert!(h_p3_p1.step(1_000).armed);
-        for tick in 0..350_u64 {
-            let t = 2_000 + tick * 1_000;
-            h_p3_p1.update_companion_command(
-                t,
-                CompanionCommand {
-                    seq: (tick + 2) as u32,
-                    timestamp_us: t,
+            // (c) Handover interrupted by a positive-duration 1-tick idle / HoldPosition gap
+            //     restarts dwell cleanly in both update orders:
+            let mut h_gap = CommandMux::new();
+            h_gap.update_crsf(rc_frame(0, 99, false, true, 0.0));
+            let _ = h_gap.step(0);
+            h_gap.update_crsf(rc_frame(1_000, 99, true, true, 0.0));
+            assert!(h_gap.step(1_000).armed);
+            for tick in [2_000_u64, 150_000, 300_000, 400_000] {
+                h_gap.update_crsf(rc_frame(tick, 99, true, true, 0.60));
+                assert!(!h_gap.step(tick).has_launched);
+            }
+            // Release P1 override at 401_000 while companion is in HoldPosition (idle) -> resets dwell!
+            let gap_out = apply_tick(
+                &mut h_gap,
+                401_000,
+                rc_frame(401_000, 99, true, false, 0.0),
+                Some(CompanionCommand {
+                    seq: 1,
+                    timestamp_us: 401_000,
+                    mode: CompanionMode::HoldPosition,
+                }),
+            );
+            assert!(!gap_out.has_launched);
+            // Start autonomous climb at 402_000 -> must NOT launch at 502_000 or 901_999; launches at 902_000!
+            for t in [402_000_u64, 502_000, 620_000, 740_000, 860_000, 901_999] {
+                let out = apply_tick(
+                    &mut h_gap,
+                    t,
+                    rc_frame(t, 99, true, false, 0.0),
+                    Some(CompanionCommand {
+                        seq: 2,
+                        timestamp_us: t,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -0.5,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    }),
+                );
+                assert!(!out.has_launched);
+            }
+            let launched_after_gap = apply_tick(
+                &mut h_gap,
+                902_000,
+                rc_frame(902_000, 99, true, false, 0.0),
+                Some(CompanionCommand {
+                    seq: 3,
+                    timestamp_us: 902_000,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
                         vz_m_s: -0.5,
                         yaw_rate_rad_s: 0.0,
                     },
-                },
+                }),
             );
-            h_p3_p1.update_crsf(rc_frame(t, 99, true, false, 0.0));
-            assert!(!h_p3_p1.step(t).has_launched);
+            assert!(launched_after_gap.has_launched);
         }
-        // Handover to P1 manual throttle 0.60 at t = 352_000 us:
-        for tick in 0..149_u64 {
-            let t = 352_000 + tick * 1_000;
-            h_p3_p1.update_crsf(rc_frame(t, 99, true, true, 0.60));
-            assert!(!h_p3_p1.step(t).has_launched);
-        }
-        h_p3_p1.update_crsf(rc_frame(502_000, 99, true, true, 0.60));
-        assert!(h_p3_p1.step(502_000).has_launched);
-        h_p3_p1.update_crsf(rc_frame(503_000, 0, true, true, 0.60));
-        let p3_p1_loss = h_p3_p1.step(503_000);
-        assert!(p3_p1_loss.armed && p3_p1_loss.has_launched);
-        assert_eq!(
-            p3_p1_loss.command,
-            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
-        );
-
-        // (c) Handover interrupted by a 1-tick idle / HoldPosition gap restarts dwell cleanly:
-        let mut h_gap = CommandMux::new();
-        h_gap.update_crsf(rc_frame(0, 99, false, true, 0.0));
-        h_gap.update_crsf(rc_frame(1_000, 99, true, true, 0.0));
-        assert!(h_gap.step(1_000).armed);
-        for tick in [2_000_u64, 150_000, 300_000, 400_000] {
-            h_gap.update_crsf(rc_frame(tick, 99, true, true, 0.60));
-            assert!(!h_gap.step(tick).has_launched);
-        }
-        // Release P1 override at 401_000 while companion is in HoldPosition (idle) -> resets dwell!
-        h_gap.update_companion_command(
-            401_000,
-            CompanionCommand {
-                seq: 1,
-                timestamp_us: 401_000,
-                mode: CompanionMode::HoldPosition,
-            },
-        );
-        h_gap.update_crsf(rc_frame(401_000, 99, true, false, 0.0));
-        assert!(!h_gap.step(401_000).has_launched);
-        // Start autonomous climb at 402_000 -> must NOT launch at 502_000 or 901_999; launches at 902_000!
-        for t in [402_000_u64, 502_000, 620_000, 740_000, 860_000, 901_999] {
-            h_gap.update_companion_command(
-                t,
-                CompanionCommand {
-                    seq: 2,
-                    timestamp_us: t,
-                    mode: CompanionMode::AutonomousVelocity {
-                        vx_m_s: 0.0,
-                        vy_m_s: 0.0,
-                        vz_m_s: -0.5,
-                        yaw_rate_rad_s: 0.0,
-                    },
-                },
-            );
-            h_gap.update_crsf(rc_frame(t, 99, true, false, 0.0));
-            assert!(!h_gap.step(t).has_launched);
-        }
-        h_gap.update_companion_command(
-            902_000,
-            CompanionCommand {
-                seq: 3,
-                timestamp_us: 902_000,
-                mode: CompanionMode::AutonomousVelocity {
-                    vx_m_s: 0.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: -0.5,
-                    yaw_rate_rad_s: 0.0,
-                },
-            },
-        );
-        h_gap.update_crsf(rc_frame(902_000, 99, true, false, 0.0));
-        assert!(h_gap.step(902_000).has_launched);
 
         // Batched RC loss + recovery in the same pre-step drain preserves P4 Disarm event (Finding 3):
         // Starting armed on the ground under CompanionAutonomous(HoldPosition), a batched
@@ -5750,6 +5798,243 @@ mod tests {
                 },
             );
             assert!(!stale_p1.step(500_000).has_launched);
+        }
+
+        // 4) Same-timestamp arrival AFTER a genuine stale interval MUST reset dwell in both orders:
+        //    (a) P1 last seen at 300_000 (stale after 450_000) with idle companion -> same-timestamp
+        //        `rc(460_000, ovr=false)` + `cmd(460_000, climb)` MUST reset in both orders!
+        //    (b) P3 last seen at 240_000 (stale after 440_000) with idle RC (`ovr=false` refreshed at
+        //        350_000) -> same-timestamp `rc(460_000, ovr=true, thr=0.60)` + `cmd(460_000, HoldPosition)`
+        //        MUST reset in both orders!
+        for rc_first in [true, false] {
+            let mut post_rc_stale =
+                CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            post_rc_stale.update_crsf(rc_frame(0, 99, false, true, 0.0));
+            let _ = post_rc_stale.step(0);
+            post_rc_stale.update_crsf(rc_frame(0, 99, true, true, 0.0));
+            assert!(post_rc_stale.step(0).armed);
+            for t in [0_u64, 150_000, 300_000] {
+                post_rc_stale.update_crsf(rc_frame(t, 99, true, true, 0.60));
+                let _ = post_rc_stale.step(t);
+            }
+            let climb_460 = CompanionCommand {
+                seq: 1,
+                timestamp_us: 460_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            };
+            if rc_first {
+                post_rc_stale.update_crsf(rc_frame(460_000, 99, true, false, 0.0));
+                post_rc_stale.update_companion_command(460_000, climb_460);
+            } else {
+                post_rc_stale.update_companion_command(460_000, climb_460);
+                post_rc_stale.update_crsf(rc_frame(460_000, 99, true, false, 0.0));
+            }
+            let _ = post_rc_stale.step(460_000);
+            post_rc_stale.update_companion_command(
+                500_000,
+                CompanionCommand {
+                    seq: 2,
+                    timestamp_us: 500_000,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -1.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                },
+            );
+            post_rc_stale.update_crsf(rc_frame(500_000, 99, true, false, 0.0));
+            assert!(!post_rc_stale.step(500_000).has_launched);
+
+            let mut post_comp_stale =
+                CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            post_comp_stale.update_companion_command(
+                0,
+                CompanionCommand {
+                    seq: 1,
+                    timestamp_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                },
+            );
+            post_comp_stale.update_crsf(rc_frame(0, 99, false, false, 0.0));
+            let _ = post_comp_stale.step(0);
+            post_comp_stale.update_crsf(rc_frame(0, 99, true, false, 0.0));
+            assert!(post_comp_stale.step(0).armed);
+            for t in [0_u64, 120_000, 240_000] {
+                post_comp_stale.update_companion_command(
+                    t,
+                    CompanionCommand {
+                        seq: 2,
+                        timestamp_us: t,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -1.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    },
+                );
+                post_comp_stale.update_crsf(rc_frame(t, 99, true, false, 0.0));
+                let _ = post_comp_stale.step(t);
+            }
+            post_comp_stale.update_crsf(rc_frame(350_000, 99, true, false, 0.0));
+            let hold_460 = CompanionCommand {
+                seq: 3,
+                timestamp_us: 460_000,
+                mode: CompanionMode::HoldPosition,
+            };
+            if rc_first {
+                post_comp_stale.update_crsf(rc_frame(460_000, 99, true, true, 0.60));
+                post_comp_stale.update_companion_command(460_000, hold_460);
+            } else {
+                post_comp_stale.update_companion_command(460_000, hold_460);
+                post_comp_stale.update_crsf(rc_frame(460_000, 99, true, true, 0.60));
+            }
+            let _ = post_comp_stale.step(460_000);
+            post_comp_stale.update_crsf(rc_frame(500_000, 99, true, true, 0.60));
+            assert!(!post_comp_stale.step(500_000).has_launched);
+        }
+
+        // 5) Sub-tick arrival jitter & step clearing of `launch_interrupted_at_us`:
+        //    (a) Newer idle P1 override (`rc(400_800, ovr=true, thr=0.0)`) drained BEFORE an older
+        //        in-tick companion climb (`cmd(400_500, climb)`) stays interrupted, so resuming P1
+        //        climb at 401_500 resets dwell!
+        let mut jit_ovr = CommandMux::new();
+        jit_ovr.update_crsf(rc_frame(0, 99, false, true, 0.0));
+        let _ = jit_ovr.step(0);
+        jit_ovr.update_crsf(rc_frame(0, 99, true, true, 0.0));
+        assert!(jit_ovr.step(0).armed);
+        for t in [0_u64, 150_000, 300_000, 400_000] {
+            jit_ovr.update_crsf(rc_frame(t, 99, true, true, 0.60));
+            let _ = jit_ovr.step(t);
+        }
+        jit_ovr.update_crsf(rc_frame(400_800, 99, true, true, 0.0));
+        jit_ovr.update_companion_command(
+            400_500,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 400_500,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        jit_ovr.update_crsf(rc_frame(401_500, 99, true, true, 0.60));
+        jit_ovr.update_crsf(rc_frame(500_000, 99, true, true, 0.60));
+        assert!(!jit_ovr.step(500_000).has_launched);
+
+        //    (b) Companion climb (`rx=400_800, ts=400_700`) drained BEFORE an earlier-in-tick RC
+        //        override release (`rc(400_500, ovr=false)`) preserves dwell to 500_000!
+        let mut jit_ok = CommandMux::new();
+        jit_ok.update_crsf(rc_frame(0, 99, false, true, 0.0));
+        let _ = jit_ok.step(0);
+        jit_ok.update_crsf(rc_frame(0, 99, true, true, 0.0));
+        assert!(jit_ok.step(0).armed);
+        for t in [0_u64, 150_000, 300_000, 400_000] {
+            jit_ok.update_crsf(rc_frame(t, 99, true, true, 0.60));
+            let _ = jit_ok.step(t);
+        }
+        jit_ok.update_companion_command(
+            400_800,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 400_700,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        jit_ok.update_crsf(rc_frame(400_500, 99, true, false, 0.0));
+        let _ = jit_ok.step(401_000);
+        jit_ok.update_companion_command(
+            500_000,
+            CompanionCommand {
+                seq: 2,
+                timestamp_us: 500_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        jit_ok.update_crsf(rc_frame(500_000, 99, true, false, 0.0));
+        assert!(jit_ok.step(500_000).has_launched);
+
+        //    (c) Idle override at 300_000 resolved by `step(300_000)` clears `launch_interrupted_at_us`
+        //        so when RC later times out at `step(451_000)` (`RcPolicy::Optional`) and companion
+        //        resumes climb dwell from 451_000, a heartbeat at 460_000 does NOT wipe dwell!
+        let mut step_clr =
+            CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        step_clr.update_crsf(rc_frame(0, 99, false, true, 0.0));
+        let _ = step_clr.step(0);
+        step_clr.update_crsf(rc_frame(0, 99, true, true, 0.0));
+        assert!(step_clr.step(0).armed);
+        step_clr.update_companion_command(
+            300_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 300_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        step_clr.update_crsf(rc_frame(300_000, 99, true, true, 0.0));
+        let _ = step_clr.step(300_000);
+        // Refresh companion at 400_000 while idle RC at 300_000 is still fresh (`<= 450_000`):
+        step_clr.update_companion_command(
+            400_000,
+            CompanionCommand {
+                seq: 2,
+                timestamp_us: 400_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -1.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        let _ = step_clr.step(400_000);
+        // At 451_000, idle RC from 300_000 expires (`> 150_000`) with NO input call on tick 451_000:
+        assert!(!step_clr.step(451_000).has_launched);
+        step_clr.note_companion_heartbeat(460_000);
+        for t in [580_000_u64, 720_000, 860_000, 951_000] {
+            step_clr.update_companion_command(
+                t,
+                CompanionCommand {
+                    seq: 3,
+                    timestamp_us: t,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -1.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                },
+            );
+            let out = step_clr.step(t);
+            if t < 951_000 {
+                assert!(!out.has_launched);
+            } else {
+                assert!(out.has_launched);
+            }
         }
     }
 }
