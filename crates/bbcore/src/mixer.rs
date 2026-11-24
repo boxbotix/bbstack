@@ -16,8 +16,10 @@
 use crate::actuator::{ACTUATOR_CHANNELS, ActuatorConfig, ChannelProfile, DEFAULT_PERIOD_US};
 use crate::mux::SafeEnvelope;
 use bbwire::{ControlAuthority, VehicleDomain};
-#[cfg(not(test))]
-use num_traits::Float;
+// Needed on the Cortex-M target; unused wherever `std`'s inherent float methods are visible
+// (tests, and host builds on Linux), so the lint cannot be satisfied by a `cfg` alone.
+#[allow(unused_imports)]
+use num_traits::Float as _;
 
 // shortcut: memoryless proportional outer-loop velocity/attitude gains without I/D state, replace inner loops with M2.2 PX4 SO(3) + QUICKSILVER rate PIDs (#11) and M2.3 surface Pure Pursuit (#12)
 /// Hover collective throttle normalization for [`VehicleDomain::Quadcopter`] (`1g` equilibrium at `0.5`).
