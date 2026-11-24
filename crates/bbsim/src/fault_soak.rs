@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::physics::{SitlConfig, SitlVehicle};
 use bbcore::{
     COMPANION_TIMEOUT_US, CommandMux, CrsfInput, MuxOutput, SafeEnvelope, TELEOP_DEADMAN_US,
 };
@@ -43,13 +44,14 @@ impl SplitMix64 {
 }
 
 /// Virtual 1 kHz STM32 reflex loop coupling `bbwire::FrameDecoder`, `bbcrsf::CrsfParser`,
-/// and `bbcore::CommandMux` over raw byte streams.
+/// `bbcore::CommandMux`, and optional [`SitlVehicle`] 6-DOF physics over raw byte streams.
 #[derive(Debug)]
 pub struct VirtualReflexNode {
     domain: VehicleDomain,
     wire_rx: FrameDecoder<MAX_WIRE_FRAME_LEN>,
     crsf_rx: CrsfParser,
     mux: CommandMux,
+    physics: Option<SitlVehicle>,
     crsf_link_quality: u8,
     last_crsf_channels: [u16; CRSF_NUM_CHANNELS],
     tx_seq: u32,
@@ -68,7 +70,8 @@ impl VirtualReflexNode {
             domain,
             wire_rx: FrameDecoder::new(),
             crsf_rx: CrsfParser::new(),
-            mux: CommandMux::new(),
+            mux: CommandMux::for_domain(domain),
+            physics: None,
             crsf_link_quality: 0,
             last_crsf_channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
             tx_seq: 0,
@@ -80,6 +83,27 @@ impl VirtualReflexNode {
             max_loop_dt_us: 0,
             tx_wire_bytes: Vec::with_capacity(512),
         }
+    }
+
+    /// Creates a [`VirtualReflexNode`] coupled to a deterministic 6-DOF [`SitlVehicle`] so
+    /// [`Self::step_1khz`] integrates multi-domain dynamics and populates live `McuTelemetry`
+    /// attitude, angular rates, and specific-force acceleration.
+    pub fn with_physics(domain: VehicleDomain, config: SitlConfig) -> Self {
+        let mut node = Self::new(domain);
+        node.physics = Some(SitlVehicle::new(domain, config));
+        node
+    }
+
+    pub const fn domain(&self) -> VehicleDomain {
+        self.domain
+    }
+
+    pub const fn physics(&self) -> Option<&SitlVehicle> {
+        self.physics.as_ref()
+    }
+
+    pub fn physics_mut(&mut self) -> Option<&mut SitlVehicle> {
+        self.physics.as_mut()
     }
 
     pub const fn mux(&self) -> &CommandMux {
@@ -221,15 +245,23 @@ impl VirtualReflexNode {
         let out = self.mux.step(now_us);
         let env = out.safe_envelope();
 
+        let (quat_wxyz, body_rates_rad_s, accel_body_m_s2) = if let Some(sim) = &mut self.physics {
+            let _ = sim.step(dt_u64, &env);
+            let s = sim.state();
+            (s.quat_wxyz, s.body_rates_rad_s, s.accel_body_m_s2)
+        } else {
+            ([1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0, 0.0, -9.806_65])
+        };
+
         if emit_telemetry {
             let telem = McuTelemetry {
                 uptime_us: now_us,
                 domain: self.domain,
                 active_authority: out.authority,
                 armed: env.armed,
-                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                body_rates_rad_s: [0.0; 3],
-                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                quat_wxyz,
+                body_rates_rad_s,
+                accel_body_m_s2,
                 loop_dt_us: self.last_loop_dt_us,
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
@@ -1252,5 +1284,243 @@ mod tests {
             report_b.invariants_hold(),
             "secondary seed campaign violated safety invariants: {report_b:?}"
         );
+    }
+
+    // spec: sitl-physics / WGS84 local-tangent projection and VirtualReflexNode telemetry coupling
+    #[test]
+    fn virtual_reflex_node_with_physics_streams_live_telemetry_and_brakes_on_blackout() {
+        let mut static_node = VirtualReflexNode::new(VehicleDomain::Rover);
+        assert_eq!(static_node.domain(), VehicleDomain::Rover);
+        assert!(static_node.physics().is_none());
+        assert!(static_node.physics_mut().is_none());
+        let _ = static_node.step_1khz(1_000, true);
+        let mut static_tx = Vec::new();
+        static_node.drain_companion_tx(&mut static_tx);
+        let mut static_dec = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let static_telem = static_tx
+            .iter()
+            .find_map(|&b| match static_dec.push_byte(b) {
+                Some(Ok(WireEnvelope {
+                    frame: WireFrame::McuTelemetry(t),
+                    ..
+                })) => Some(t),
+                _ => None,
+            })
+            .expect("static node must emit McuTelemetry");
+        assert_eq!(static_telem.quat_wxyz, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(static_telem.body_rates_rad_s, [0.0; 3]);
+        assert_eq!(static_telem.accel_body_m_s2, [0.0, 0.0, -9.806_65]);
+
+        let mut node =
+            VirtualReflexNode::with_physics(VehicleDomain::SurfaceBoat, SitlConfig::default());
+        assert_eq!(node.domain(), VehicleDomain::SurfaceBoat);
+        assert!(node.physics().is_some());
+        node.physics_mut().unwrap().set_current_ned_m_s([0.0, 0.8]);
+
+        let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut tx_bytes = Vec::new();
+        let mut rx_dec = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        arm_node_cleanly(&mut node);
+
+        // 1. Stream 2.0 s (`2_000` ticks) of active `CompanionTeleop` (`vx = 2.5 m/s`, `yaw_rate = 0.6 rad/s`):
+        let mut last_active_telem = None;
+        for step in 10..=2_010_u64 {
+            let now_us = step * 1_000;
+            if step.is_multiple_of(20) {
+                node.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                );
+                let cmd = WireEnvelope::new(
+                    step as u32,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: step as u32,
+                        timestamp_us: now_us,
+                        mode: CompanionMode::TeleopVelocity {
+                            vx_m_s: 2.5,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.6,
+                        },
+                    }),
+                );
+                node.feed_companion_bytes(now_us, encode_frame(&cmd, &mut wire_buf).unwrap());
+            }
+            let _ = node.step_1khz(now_us, step.is_multiple_of(50));
+        }
+
+        node.drain_companion_tx(&mut tx_bytes);
+        for &b in &tx_bytes {
+            if let Some(Ok(WireEnvelope {
+                frame: WireFrame::McuTelemetry(t),
+                ..
+            })) = rx_dec.push_byte(b)
+            {
+                last_active_telem = Some(t);
+            }
+        }
+        let active_t = last_active_telem.expect("expected live McuTelemetry during teleop");
+        assert_eq!(active_t.domain, VehicleDomain::SurfaceBoat);
+        assert_eq!(active_t.active_authority, ControlAuthority::CompanionTeleop);
+        assert!(active_t.armed);
+        assert!(
+            active_t.quat_wxyz != [1.0, 0.0, 0.0, 0.0],
+            "live physics must update quaternion away from static identity"
+        );
+        assert!(
+            active_t.body_rates_rad_s[2].abs() > 0.2,
+            "live physics must report yaw rate in McuTelemetry: {:?}",
+            active_t.body_rates_rad_s
+        );
+        assert!(
+            active_t.accel_body_m_s2[1].abs() > 0.2,
+            "live physics must report lateral centripetal specific force in McuTelemetry: {:?}",
+            active_t.accel_body_m_s2
+        );
+        let wgs_active = node.physics().unwrap().wgs84_pose();
+        assert!(wgs_active.hdg_cdeg > 0 && wgs_active.hdg_cdeg < 36_000);
+
+        // 2. Halt companion traffic (`> 200 ms` blackout) while keeping RC alive (`override == false`)
+        //    and keeping the `[0.0, 0.8] m/s` Eastward current active:
+        //    Node enters `McuFailsafe` (`HoldPosition`), weathervanes upstream into the current,
+        //    commands active opposing thrust, and holds ground drift well below passive `0.8 m/s`!
+        tx_bytes.clear();
+        let mut last_fs_telem = None;
+        for step in 2_011..=7_500_u64 {
+            let now_us = step * 1_000;
+            if step.is_multiple_of(20) {
+                node.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                );
+            }
+            let _ = node.step_1khz(now_us, step == 7_500);
+        }
+        node.drain_companion_tx(&mut tx_bytes);
+        for &b in &tx_bytes {
+            if let Some(Ok(WireEnvelope {
+                frame: WireFrame::McuTelemetry(t),
+                ..
+            })) = rx_dec.push_byte(b)
+            {
+                last_fs_telem = Some(t);
+            }
+        }
+        let fs_t = last_fs_telem.expect("expected McuTelemetry after blackout station-keep");
+        assert_eq!(fs_t.active_authority, ControlAuthority::McuFailsafe);
+        assert_eq!(fs_t.failsafe_count, 1);
+        assert!(
+            fs_t.body_rates_rad_s[2].abs() < 0.02,
+            "expected settled upstream station-keep yaw rate < 0.02, got {}",
+            fs_t.body_rates_rad_s[2]
+        );
+        let fs_state = node.physics().unwrap().state();
+        assert!(
+            fs_state.actuators[0].abs() > 0.05 || fs_state.actuators[1].abs() > 0.05,
+            "McuFailsafe in cross-current must command active opposing thrust: {:?}",
+            fs_state.actuators
+        );
+        let drift_speed = fs_state.vel_ned_m_s[0].hypot(fs_state.vel_ned_m_s[1]);
+        assert!(
+            drift_speed < 0.30,
+            "McuFailsafe must hold ground drift speed ({drift_speed} m/s) well below 0.80 m/s current"
+        );
+
+        // 3. Adjacent raw CRSF pitch ticks (`990..=994`) around center (`992`) with throttle stick held
+        //    at midpoint (`992 -> +0.5`) under `DirectCrsfOverride` on `Rover` and `SurfaceBoat`:
+        //    surge/throttle must vary smoothly and monotonically (~`0.00122`/tick) with zero jump!
+        for domain in [VehicleDomain::Rover, VehicleDomain::SurfaceBoat] {
+            let mut prev_surge: Option<f32> = None;
+            for pitch_tick in [990_u16, 991, 992, 993, 994] {
+                let mut rc_node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+                arm_node_cleanly(&mut rc_node);
+                rc_node.feed_crsf_bytes(
+                    20_000,
+                    build_crsf_rc_bytes(992, pitch_tick, 992, 992, true, true, &mut crsf_buf),
+                );
+                let (_, safe_env) = rc_node.step_1khz(20_000, false);
+                assert_eq!(safe_env.authority, ControlAuthority::DirectCrsfOverride);
+                let st = rc_node.physics().unwrap().state();
+                let surge = match domain {
+                    VehicleDomain::Rover => st.actuators[1],
+                    VehicleDomain::SurfaceBoat => 0.5 * (st.actuators[0] + st.actuators[1]),
+                    VehicleDomain::Quadcopter => unreachable!(),
+                };
+                if pitch_tick == 992 {
+                    assert_eq!(surge, 0.0);
+                }
+                if let Some(prev) = prev_surge {
+                    let delta = surge - prev;
+                    assert!(
+                        delta > 0.000_5 && delta < 0.002_5,
+                        "{domain:?} 1-tick CRSF pitch step must be smooth (~0.00122), got {prev} -> {surge} (delta {delta})"
+                    );
+                }
+                prev_surge = Some(surge);
+            }
+        }
+
+        // 4. Surface pre-arm latch over raw CRSF bytes (`CommandMux::for_domain` -> `SafeEnvelope` -> `SitlVehicle`):
+        //    Even with `throttle = 172` (`0.0`), deflected forward (`1811`) or reverse (`172`) pitch on `Rover`
+        //    and forward/reverse pitch or differential yaw/roll on `SurfaceBoat` MUST stay disarmed (`[0.0; 9]`
+        //    actuators) until neutral (`992`) disarm -> neutral arm is cycled.
+        let stats = LinkStatistics {
+            uplink_rssi_ant1: 42,
+            uplink_rssi_ant2: 44,
+            uplink_link_quality: 100,
+            uplink_snr_db: 10,
+            active_antenna: 0,
+            rf_mode: 2,
+            uplink_tx_power: 3,
+            downlink_rssi: 48,
+            downlink_link_quality: 99,
+            downlink_snr_db: 9,
+        };
+        for &(domain, roll_bad, pitch_bad, yaw_bad) in &[
+            (VehicleDomain::Rover, 992_u16, 1811_u16, 992_u16),
+            (VehicleDomain::Rover, 992, 172, 992),
+            (VehicleDomain::SurfaceBoat, 992, 1811, 992),
+            (VehicleDomain::SurfaceBoat, 992, 172, 992),
+            (VehicleDomain::SurfaceBoat, 1811, 992, 992),
+            (VehicleDomain::SurfaceBoat, 992, 992, 172),
+        ] {
+            let mut guard_node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+            guard_node.feed_crsf_bytes(
+                1_000,
+                encode_link_statistics(&stats, &mut crsf_buf).unwrap(),
+            );
+            // Clean disarm at `1_000 us`, then attempt to arm with deflected propulsion at `2_000 us`:
+            guard_node.feed_crsf_bytes(
+                1_000,
+                build_crsf_rc_bytes(992, 992, 172, 992, false, true, &mut crsf_buf),
+            );
+            let _ = guard_node.step_1khz(1_000, false);
+            guard_node.feed_crsf_bytes(
+                2_000,
+                build_crsf_rc_bytes(roll_bad, pitch_bad, 172, yaw_bad, true, true, &mut crsf_buf),
+            );
+            let (_, env_rej) = guard_node.step_1khz(2_000, false);
+            assert!(
+                !env_rej.armed,
+                "{domain:?} must reject arming with CRSF (roll={roll_bad}, pitch={pitch_bad}, yaw={yaw_bad})"
+            );
+            assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
+
+            // Cycling back through neutral disarm -> neutral arm succeeds with zero uncommanded thrust:
+            guard_node.feed_crsf_bytes(
+                3_000,
+                build_crsf_rc_bytes(992, 992, 992, 992, false, true, &mut crsf_buf),
+            );
+            let _ = guard_node.step_1khz(3_000, false);
+            guard_node.feed_crsf_bytes(
+                4_000,
+                build_crsf_rc_bytes(992, 992, 992, 992, true, true, &mut crsf_buf),
+            );
+            let (_, env_ok) = guard_node.step_1khz(4_000, false);
+            assert!(env_ok.armed);
+            assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
+        }
     }
 }
