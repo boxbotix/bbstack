@@ -130,26 +130,35 @@ impl Wgs84Origin {
         (m_phi, n_phi)
     }
 
-    /// Projects local-NED `[north_m, east_m, down_m]` and yaw (`rad`, `0 = North`, `+pi/2 = East`)
-    /// into integer MAVLink-ready [`Wgs84Pose`] coordinates using `f64` ellipsoidal curvature.
+    /// Projects local-NED `[north_m, east_m, down_m]` (`f32`) and yaw (`rad`, `0 = North`,
+    /// `+pi/2 = East`) into integer MAVLink-ready [`Wgs84Pose`] coordinates using `f64`
+    /// ellipsoidal curvature.
     #[must_use]
     pub fn project_ned(self, pos_ned_m: [f32; 3], yaw_rad: f32) -> Wgs84Pose {
+        self.project_ned_f64(pos_ned_m.map(f64::from), yaw_rad)
+    }
+
+    /// Projects high-precision `f64` local-NED `[north_m, east_m, down_m]` and yaw (`rad`,
+    /// `0 = North`, `+pi/2 = East`) into integer MAVLink-ready [`Wgs84Pose`] coordinates using
+    /// `f64` ellipsoidal curvature.
+    #[must_use]
+    pub fn project_ned_f64(self, pos_ned_m: [f64; 3], yaw_rad: f32) -> Wgs84Pose {
         let clean = self.sanitized();
         let (m_phi, n_phi) = clean.radii_of_curvature_m();
         let cos_phi0 = clean.lat_deg.to_radians().cos();
 
         let north_m = if pos_ned_m[0].is_finite() {
-            f64::from(pos_ned_m[0])
+            pos_ned_m[0]
         } else {
             0.0
         };
         let east_m = if pos_ned_m[1].is_finite() {
-            f64::from(pos_ned_m[1])
+            pos_ned_m[1]
         } else {
             0.0
         };
         let down_m = if pos_ned_m[2].is_finite() {
-            f64::from(pos_ned_m[2])
+            pos_ned_m[2]
         } else {
             0.0
         };
@@ -315,6 +324,10 @@ pub struct SitlVehicle {
     domain: VehicleDomain,
     config: SitlConfig,
     state: VehicleState,
+    /// High-precision `f64` local-NED position accumulator (`[north_m, east_m, down_m]`) so slow
+    /// sub-millimeter `1 kHz` increments never round away at multi-kilometer offsets before
+    /// updating `state.pos_ned_m` (`f32`) and [`Self::wgs84_pose`].
+    pos_ned_f64: [f64; 3],
 }
 
 impl SitlVehicle {
@@ -325,6 +338,7 @@ impl SitlVehicle {
             domain,
             config: sanitize_config(config),
             state: VehicleState::at_origin_rest(),
+            pos_ned_f64: [0.0; 3],
         }
     }
 
@@ -341,6 +355,12 @@ impl SitlVehicle {
     #[must_use]
     pub const fn state(&self) -> &VehicleState {
         &self.state
+    }
+
+    /// Returns the accumulated `f64` local-NED position `[north_m, east_m, down_m]`.
+    #[must_use]
+    pub const fn pos_ned_f64(&self) -> [f64; 3] {
+        self.pos_ned_f64
     }
 
     /// Updates horizontal 2D water current `[v_north_m_s, v_east_m_s]` (sanitizing non-finite values to `0.0`).
@@ -360,12 +380,13 @@ impl SitlVehicle {
         ];
     }
 
-    /// Projects the current [`VehicleState`] into integer [`Wgs84Pose`] coordinates.
+    /// Projects the accumulated `f64` local-NED position and [`VehicleState::yaw_rad`] into
+    /// integer [`Wgs84Pose`] coordinates.
     #[must_use]
     pub fn wgs84_pose(&self) -> Wgs84Pose {
         self.config
             .origin
-            .project_ned(self.state.pos_ned_m, self.state.yaw_rad())
+            .project_ned_f64(self.pos_ned_f64, self.state.yaw_rad())
     }
 
     /// Steps outer-loop control allocation + 6-DOF vehicle physics across `dt_us` microseconds
@@ -394,17 +415,18 @@ impl SitlVehicle {
 
     fn step_slice(&mut self, slice_us: u64, safe: &SafeEnvelope) -> DomainMixOutput {
         let dt_s = (slice_us as f32) * 1.0e-6;
+        let dt_f64 = (slice_us as f64) * 1.0e-6;
         let mix = mix_safe_envelope(self.domain, safe, self.state.body_feedback());
         self.state.actuators = mix.actuators;
         match self.domain {
-            VehicleDomain::Quadcopter => self.step_quadcopter(dt_s, &mix),
-            VehicleDomain::Rover => self.step_rover(dt_s, &mix),
-            VehicleDomain::SurfaceBoat => self.step_surface_boat(dt_s, &mix),
+            VehicleDomain::Quadcopter => self.step_quadcopter(dt_s, dt_f64, &mix),
+            VehicleDomain::Rover => self.step_rover(dt_s, dt_f64, &mix),
+            VehicleDomain::SurfaceBoat => self.step_surface_boat(dt_s, dt_f64, &mix),
         }
         mix
     }
 
-    fn step_quadcopter(&mut self, dt_s: f32, mix: &DomainMixOutput) {
+    fn step_quadcopter(&mut self, dt_s: f32, dt_f64: f64, mix: &DomainMixOutput) {
         let m = mix.actuators;
         let avg_thr = 0.25 * (m[0] + m[1] + m[2] + m[3]);
         let roll_diff = 0.25 * ((m[2] + m[1]) - (m[0] + m[3]));
@@ -449,14 +471,16 @@ impl SitlVehicle {
             clamp_speed(v_prev[1] + acc_free[1] * dt_s),
             clamp_speed(v_prev[2] + acc_free[2] * dt_s),
         ];
-        let trial_z = clamp_pos(self.state.pos_ned_m[2] + 0.5 * (v_prev[2] + vel_next[2]) * dt_s);
+        let trial_z_f64 = clamp_pos_f64(
+            self.pos_ned_f64[2] + 0.5 * (f64::from(v_prev[2]) + f64::from(vel_next[2])) * dt_f64,
+        );
 
         // 3. Ground-contact normal & friction constraints (`z_ned <= 0.0`) applied BEFORE
         //    horizontal position integration so sub-breakaway wind never creeps `pos_ned_m` and
         //    reported `accel_body_m_s2` matches observed `(vel_next - v_prev) / dt_s`.
         let mut final_quat = quat_next;
         let mut final_rates = [p, q, r];
-        let on_ground = trial_z >= 0.0 && vel_next[2] >= 0.0;
+        let on_ground = trial_z_f64 >= 0.0 && vel_next[2] >= 0.0;
         if on_ground {
             vel_next[2] = 0.0;
             // Coulomb (`8.0 m/s^2`) + viscous ground friction arrests slide and levels disarmed airframe when below hover throttle (`0.5`):
@@ -479,10 +503,16 @@ impl SitlVehicle {
             }
         }
 
-        let pos_next = [
-            clamp_pos(self.state.pos_ned_m[0] + 0.5 * (v_prev[0] + vel_next[0]) * dt_s),
-            clamp_pos(self.state.pos_ned_m[1] + 0.5 * (v_prev[1] + vel_next[1]) * dt_s),
-            if on_ground { 0.0 } else { trial_z },
+        let pos_f64 = [
+            clamp_pos_f64(
+                self.pos_ned_f64[0]
+                    + 0.5 * (f64::from(v_prev[0]) + f64::from(vel_next[0])) * dt_f64,
+            ),
+            clamp_pos_f64(
+                self.pos_ned_f64[1]
+                    + 0.5 * (f64::from(v_prev[1]) + f64::from(vel_next[1])) * dt_f64,
+            ),
+            if on_ground { 0.0 } else { trial_z_f64 },
         ];
 
         let acc_ned = [
@@ -495,14 +525,15 @@ impl SitlVehicle {
         let specific_ned = [acc_ned[0], acc_ned[1], acc_ned[2] - STANDARD_GRAVITY_M_S2];
         let accel_body = rotate_ned_to_body(final_quat, specific_ned);
 
-        self.state.pos_ned_m = pos_next;
+        self.pos_ned_f64 = pos_f64;
+        self.state.pos_ned_m = pos_f64.map(|v| clean_f32(v as f32));
         self.state.vel_ned_m_s = vel_next;
         self.state.quat_wxyz = final_quat;
         self.state.body_rates_rad_s = final_rates;
         self.state.accel_body_m_s2 = accel_body;
     }
 
-    fn step_rover(&mut self, dt_s: f32, mix: &DomainMixOutput) {
+    fn step_rover(&mut self, dt_s: f32, dt_f64: f64, mix: &DomainMixOutput) {
         let yaw = self.state.yaw_rad();
         let steer_cmd = mix.actuators[0];
         let thr_cmd = mix.actuators[1];
@@ -536,12 +567,18 @@ impl SitlVehicle {
             (vel_next[1] - self.state.vel_ned_m_s[1]) / dt_s,
             0.0,
         ];
-        let pos_next = [
-            clamp_pos(
-                self.state.pos_ned_m[0] + 0.5 * (self.state.vel_ned_m_s[0] + vel_next[0]) * dt_s,
+        let pos_f64 = [
+            clamp_pos_f64(
+                self.pos_ned_f64[0]
+                    + 0.5
+                        * (f64::from(self.state.vel_ned_m_s[0]) + f64::from(vel_next[0]))
+                        * dt_f64,
             ),
-            clamp_pos(
-                self.state.pos_ned_m[1] + 0.5 * (self.state.vel_ned_m_s[1] + vel_next[1]) * dt_s,
+            clamp_pos_f64(
+                self.pos_ned_f64[1]
+                    + 0.5
+                        * (f64::from(self.state.vel_ned_m_s[1]) + f64::from(vel_next[1]))
+                        * dt_f64,
             ),
             0.0,
         ];
@@ -549,14 +586,15 @@ impl SitlVehicle {
         let specific_ned = [acc_ned[0], acc_ned[1], -STANDARD_GRAVITY_M_S2];
         let accel_body = rotate_ned_to_body(quat_next, specific_ned);
 
-        self.state.pos_ned_m = pos_next;
+        self.pos_ned_f64 = pos_f64;
+        self.state.pos_ned_m = pos_f64.map(|v| clean_f32(v as f32));
         self.state.vel_ned_m_s = vel_next;
         self.state.quat_wxyz = quat_next;
         self.state.body_rates_rad_s = [0.0, 0.0, r_next];
         self.state.accel_body_m_s2 = accel_body;
     }
 
-    fn step_surface_boat(&mut self, dt_s: f32, mix: &DomainMixOutput) {
+    fn step_surface_boat(&mut self, dt_s: f32, dt_f64: f64, mix: &DomainMixOutput) {
         let yaw = self.state.yaw_rad();
         // Twin differential thrusters: Ch 1 = port, Ch 2 = starboard (`0.0` when disarmed)
         let port = mix.actuators[0];
@@ -593,12 +631,18 @@ impl SitlVehicle {
             (vel_next[1] - self.state.vel_ned_m_s[1]) / dt_s,
             0.0,
         ];
-        let pos_next = [
-            clamp_pos(
-                self.state.pos_ned_m[0] + 0.5 * (self.state.vel_ned_m_s[0] + vel_next[0]) * dt_s,
+        let pos_f64 = [
+            clamp_pos_f64(
+                self.pos_ned_f64[0]
+                    + 0.5
+                        * (f64::from(self.state.vel_ned_m_s[0]) + f64::from(vel_next[0]))
+                        * dt_f64,
             ),
-            clamp_pos(
-                self.state.pos_ned_m[1] + 0.5 * (self.state.vel_ned_m_s[1] + vel_next[1]) * dt_s,
+            clamp_pos_f64(
+                self.pos_ned_f64[1]
+                    + 0.5
+                        * (f64::from(self.state.vel_ned_m_s[1]) + f64::from(vel_next[1]))
+                        * dt_f64,
             ),
             0.0,
         ];
@@ -606,7 +650,8 @@ impl SitlVehicle {
         let specific_ned = [acc_ned[0], acc_ned[1], -STANDARD_GRAVITY_M_S2];
         let accel_body = rotate_ned_to_body(quat_next, specific_ned);
 
-        self.state.pos_ned_m = pos_next;
+        self.pos_ned_f64 = pos_f64;
+        self.state.pos_ned_m = pos_f64.map(|v| clean_f32(v as f32));
         self.state.vel_ned_m_s = vel_next;
         self.state.quat_wxyz = quat_next;
         self.state.body_rates_rad_s = [0.0, 0.0, r_next];
@@ -719,8 +764,8 @@ fn sanitize_config(cfg: SitlConfig) -> SitlConfig {
 }
 
 #[inline]
-fn clamp_pos(v: f32) -> f32 {
-    clean_f32(v.clamp(-MAX_POS_M, MAX_POS_M))
+fn clamp_pos_f64(v: f64) -> f64 {
+    v.clamp(-f64::from(MAX_POS_M), f64::from(MAX_POS_M))
 }
 
 #[inline]
@@ -1383,6 +1428,7 @@ mod tests {
             accel_body_m_s2: [0.0; 3],
             actuators: [0.0; ACTUATOR_CHANNELS],
         };
+        quad.pos_ned_f64 = p0.map(f64::from);
         let mut quad_disarmed = quad.clone();
 
         let rc_quad = armed_rc(0.35, -0.22, 0.41, 0.68);
@@ -1446,6 +1492,7 @@ mod tests {
             accel_body_m_s2: [0.0; 3],
             actuators: [0.0; ACTUATOR_CHANNELS],
         };
+        quad_slide_armed.pos_ned_f64 = [1.0, -2.0, 0.0];
         let mut quad_slide_disarmed = quad_slide_armed.clone();
         let mix_slide = quad_slide_armed.step(dt_us, &armed_rc(0.0, 0.0, 0.0, 0.15));
         assert_eq!(quad_slide_armed.state().pos_ned_m[2], 0.0);
@@ -1518,6 +1565,7 @@ mod tests {
             accel_body_m_s2: [0.0; 3],
             actuators: [0.0; ACTUATOR_CHANNELS],
         };
+        rover.pos_ned_f64 = [5.0, -3.5, 0.0];
         let mut rover_dis = rover.clone();
 
         let _ = rover.step(dt_us, &armed_rc(-0.4, 0.65, 0.0, 0.0));
@@ -1569,6 +1617,7 @@ mod tests {
             accel_body_m_s2: [0.0; 3],
             actuators: [0.0; ACTUATOR_CHANNELS],
         };
+        boat.pos_ned_f64 = [-4.0, 6.5, 0.0];
         let yb0 = f64::from(boat.state().yaw_rad());
         let mix_b = boat.step(dt_us, &armed_rc(0.35, 0.6, 0.0, 0.0));
         let port = f64::from(mix_b.actuators[0]);
@@ -1696,5 +1745,98 @@ mod tests {
         let ca = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt();
         let double_area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
         (ab * bc * ca) / (2.0 * double_area)
+    }
+
+    // spec: sitl-physics / Deterministic fixed-timestep 6-DOF multi-domain SITL dynamics and USV crab-angle drift
+    // spec: sitl-physics / WGS84 local-tangent projection and VirtualReflexNode telemetry coupling
+    #[test]
+    fn slow_travel_at_kilometer_offsets_advances_ned_and_wgs84_without_f32_ulp_freeze() {
+        assert_eq!(clamp_pos_f64(150_000.0), f64::from(MAX_POS_M));
+        assert_eq!(clamp_pos_f64(-150_000.0), -f64::from(MAX_POS_M));
+        let origin = Wgs84Origin::default();
+        assert_eq!(
+            origin.project_ned_f64([f64::NAN, f64::INFINITY, f64::NEG_INFINITY], 0.0),
+            origin.project_ned_f64([0.0, 0.0, 0.0], 0.0)
+        );
+
+        // 1. Public-API Rover probe reproducing `~1.2 km` sprint followed by `10 s` (`10,000` ticks
+        //    at `1_000 us`) of `0.05 m/s` North travel (`0.00005 m/tick < 0.5 ULP` of `f32` at `1.2 km`):
+        let mut rover = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+        let sprint = armed_vel(6.0, 0.0, 0.0, 0.0);
+        for _ in 0..2_000 {
+            let _ = rover.step(100_000, &sprint);
+        }
+        let hold = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true);
+        for _ in 0..50 {
+            let _ = rover.step(100_000, &hold);
+        }
+        assert!(rover.state().vel_ned_m_s[0].abs() < 1.0e-4);
+        let p_f32_start = rover.state().pos_ned_m[0];
+        let p_f64_start = rover.pos_ned_f64()[0];
+        let wgs_start = rover.wgs84_pose();
+        assert!(
+            p_f32_start > 1_190.0,
+            "expected > 1.19 km offset, got {p_f32_start}"
+        );
+
+        let creep_rover = armed_vel(0.05, 0.0, 0.0, 0.0);
+        for _ in 0..10_000 {
+            let _ = rover.step(1_000, &creep_rover);
+        }
+        let d_f64_r = rover.pos_ned_f64()[0] - p_f64_start;
+        let d_f32_r = rover.state().pos_ned_m[0] - p_f32_start;
+        let d_lat_e7_r = rover.wgs84_pose().lat_deg_e7 - wgs_start.lat_deg_e7;
+        assert!(
+            (d_f64_r - 0.50).abs() < 0.02,
+            "expected ~0.50 m f64 North advance at ~1.2 km, got {d_f64_r}"
+        );
+        assert!(
+            (d_f32_r - 0.50).abs() < 0.02,
+            "expected ~0.50 m f32 pos_ned_m North advance at ~1.2 km, got {d_f32_r}"
+        );
+        assert!(
+            (42..=48).contains(&d_lat_e7_r),
+            "expected ~45 degE7 (~0.50 m) WGS84 latitude advance, got {d_lat_e7_r}"
+        );
+
+        // 2. SurfaceBoat slow 2D diagonal creep (`[0.05, -0.05] m/s` for `4 s` = `4_000` ticks)
+        //    at `[12_500 m, -14_200 m]` (`f32` `0.5 ULP == 0.000488 m`, 10x larger than `0.00005 m/tick`):
+        let mut boat = SitlVehicle::new(VehicleDomain::SurfaceBoat, SitlConfig::default());
+        boat.pos_ned_f64 = [12_500.0, -14_200.0, 0.0];
+        boat.state.pos_ned_m = [12_500.0, -14_200.0, 0.0];
+        boat.state.quat_wxyz = yaw_only_quat(-core::f32::consts::FRAC_PI_4);
+        let b_wgs0 = boat.wgs84_pose();
+        let creep_boat = armed_vel(0.05, -0.05, 0.0, 0.0);
+        for _ in 0..4_000 {
+            let _ = boat.step(1_000, &creep_boat);
+        }
+        assert!((boat.pos_ned_f64()[0] - 12_500.0 - 0.20).abs() < 0.03);
+        assert!((boat.pos_ned_f64()[1] - (-14_200.0) - (-0.20)).abs() < 0.03);
+        assert!((boat.state().pos_ned_m[0] - 12_500.0 - 0.20).abs() < 0.03);
+        assert!((boat.state().pos_ned_m[1] - (-14_200.0) - (-0.20)).abs() < 0.03);
+        let b_wgs1 = boat.wgs84_pose();
+        assert!(b_wgs1.lat_deg_e7 >= b_wgs0.lat_deg_e7 + 15);
+        assert!(b_wgs1.lon_deg_e7 <= b_wgs0.lon_deg_e7 - 15);
+
+        // 3. Quadcopter slow 3D creep (`[0.05, -0.05, -0.05] m/s` for `4 s` = `4_000` ticks)
+        //    at `[15_000 m, -15_000 m, -2_500 m]`:
+        let mut quad = SitlVehicle::new(VehicleDomain::Quadcopter, SitlConfig::default());
+        quad.pos_ned_f64 = [15_000.0, -15_000.0, -2_500.0];
+        quad.state.pos_ned_m = [15_000.0, -15_000.0, -2_500.0];
+        let q_wgs0 = quad.wgs84_pose();
+        let creep_quad = armed_vel(0.05, -0.05, -0.05, 0.0);
+        for _ in 0..4_000 {
+            let _ = quad.step(1_000, &creep_quad);
+        }
+        assert!((quad.pos_ned_f64()[0] - 15_000.0 - 0.18).abs() < 0.04);
+        assert!((quad.pos_ned_f64()[1] - (-15_000.0) - (-0.18)).abs() < 0.04);
+        assert!((quad.pos_ned_f64()[2] - (-2_500.0) - (-0.18)).abs() < 0.04);
+        assert!(quad.state().pos_ned_m[0] > 15_000.14);
+        assert!(quad.state().pos_ned_m[1] < -15_000.14);
+        assert!(quad.state().pos_ned_m[2] < -2_500.14);
+        let q_wgs1 = quad.wgs84_pose();
+        assert!(q_wgs1.lat_deg_e7 >= q_wgs0.lat_deg_e7 + 12);
+        assert!(q_wgs1.lon_deg_e7 <= q_wgs0.lon_deg_e7 - 12);
+        assert!(q_wgs1.relative_alt_mm >= q_wgs0.relative_alt_mm + 140);
     }
 }

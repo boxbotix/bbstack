@@ -70,7 +70,7 @@ impl VirtualReflexNode {
             domain,
             wire_rx: FrameDecoder::new(),
             crsf_rx: CrsfParser::new(),
-            mux: CommandMux::new(),
+            mux: CommandMux::for_domain(domain),
             physics: None,
             crsf_link_quality: 0,
             last_crsf_channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
@@ -1460,6 +1460,67 @@ mod tests {
                 }
                 prev_surge = Some(surge);
             }
+        }
+
+        // 4. Surface pre-arm latch over raw CRSF bytes (`CommandMux::for_domain` -> `SafeEnvelope` -> `SitlVehicle`):
+        //    Even with `throttle = 172` (`0.0`), deflected forward (`1811`) or reverse (`172`) pitch on `Rover`
+        //    and forward/reverse pitch or differential yaw/roll on `SurfaceBoat` MUST stay disarmed (`[0.0; 9]`
+        //    actuators) until neutral (`992`) disarm -> neutral arm is cycled.
+        let stats = LinkStatistics {
+            uplink_rssi_ant1: 42,
+            uplink_rssi_ant2: 44,
+            uplink_link_quality: 100,
+            uplink_snr_db: 10,
+            active_antenna: 0,
+            rf_mode: 2,
+            uplink_tx_power: 3,
+            downlink_rssi: 48,
+            downlink_link_quality: 99,
+            downlink_snr_db: 9,
+        };
+        for &(domain, roll_bad, pitch_bad, yaw_bad) in &[
+            (VehicleDomain::Rover, 992_u16, 1811_u16, 992_u16),
+            (VehicleDomain::Rover, 992, 172, 992),
+            (VehicleDomain::SurfaceBoat, 992, 1811, 992),
+            (VehicleDomain::SurfaceBoat, 992, 172, 992),
+            (VehicleDomain::SurfaceBoat, 1811, 992, 992),
+            (VehicleDomain::SurfaceBoat, 992, 992, 172),
+        ] {
+            let mut guard_node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+            guard_node.feed_crsf_bytes(
+                1_000,
+                encode_link_statistics(&stats, &mut crsf_buf).unwrap(),
+            );
+            // Clean disarm at `1_000 us`, then attempt to arm with deflected propulsion at `2_000 us`:
+            guard_node.feed_crsf_bytes(
+                1_000,
+                build_crsf_rc_bytes(992, 992, 172, 992, false, true, &mut crsf_buf),
+            );
+            let _ = guard_node.step_1khz(1_000, false);
+            guard_node.feed_crsf_bytes(
+                2_000,
+                build_crsf_rc_bytes(roll_bad, pitch_bad, 172, yaw_bad, true, true, &mut crsf_buf),
+            );
+            let (_, env_rej) = guard_node.step_1khz(2_000, false);
+            assert!(
+                !env_rej.armed,
+                "{domain:?} must reject arming with CRSF (roll={roll_bad}, pitch={pitch_bad}, yaw={yaw_bad})"
+            );
+            assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
+
+            // Cycling back through neutral disarm -> neutral arm succeeds with zero uncommanded thrust:
+            guard_node.feed_crsf_bytes(
+                3_000,
+                build_crsf_rc_bytes(992, 992, 992, 992, false, true, &mut crsf_buf),
+            );
+            let _ = guard_node.step_1khz(3_000, false);
+            guard_node.feed_crsf_bytes(
+                4_000,
+                build_crsf_rc_bytes(992, 992, 992, 992, true, true, &mut crsf_buf),
+            );
+            let (_, env_ok) = guard_node.step_1khz(4_000, false);
+            assert!(env_ok.armed);
+            assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
         }
     }
 }

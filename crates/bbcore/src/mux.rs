@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use bbwire::{CompanionCommand, CompanionMode, ControlAuthority};
+use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, VehicleDomain};
 
 pub const CRSF_TIMEOUT_US: u64 = 150_000;
 pub const COMPANION_TIMEOUT_US: u64 = 200_000;
@@ -20,8 +20,14 @@ pub(crate) const fn is_fresh(now_us: u64, stamp_us: u64, timeout_us: u64) -> boo
 }
 
 #[inline]
-fn is_idle_throttle(throttle_norm: f32) -> bool {
-    (0.0..=IDLE_THROTTLE_MAX_NORM).contains(&throttle_norm)
+fn is_propulsion_idle(domain: VehicleDomain, rc: &CrsfInput) -> bool {
+    match domain {
+        VehicleDomain::Quadcopter => (0.0..=IDLE_THROTTLE_MAX_NORM).contains(&rc.throttle_norm),
+        VehicleDomain::Rover => rc.pitch_norm.abs() <= IDLE_THROTTLE_MAX_NORM,
+        VehicleDomain::SurfaceBoat => {
+            rc.pitch_norm.abs() + rc.roll_norm.abs() + rc.yaw_norm.abs() <= IDLE_THROTTLE_MAX_NORM
+        }
+    }
 }
 
 /// Normalized RC link snapshot fed into [`CommandMux`] and [`arbitrate_authority`].
@@ -299,11 +305,14 @@ pub fn arbitrate_authority(
 /// - `P3` [`ControlAuthority::CompanionAutonomous`] (`last_companion_heartbeat_us <= 200_000 us`
 ///   and command age `<= 200_000 us`)
 /// - `P4` [`ControlAuthority::McuFailsafe`] (`CompanionMode::HoldPosition`)
-/// - Pre-arm safety latch requiring at least one fresh CRSF frame with
-///   `!arm_switch_active && throttle_norm <= 0.05` before latching `armed = true` on
-///   `arm_switch_active && throttle_norm <= 0.05`.
+/// - Domain-aware pre-arm safety latch requiring at least one fresh CRSF frame with
+///   `!arm_switch_active` and neutral domain propulsion (`throttle_norm in 0.0..=0.05` on
+///   [`VehicleDomain::Quadcopter`], `|pitch_norm| <= 0.05` on [`VehicleDomain::Rover`], and
+///   `|pitch_norm| + |roll_norm| + |yaw_norm| <= 0.05` on [`VehicleDomain::SurfaceBoat`]) before
+///   latching `armed = true` on `arm_switch_active` with neutral domain propulsion.
 #[derive(Debug, Clone)]
 pub struct CommandMux {
+    domain: VehicleDomain,
     crsf: Option<CrsfInput>,
     last_valid_crsf_us: Option<u64>,
     last_companion_heartbeat_us: Option<u64>,
@@ -324,7 +333,14 @@ impl Default for CommandMux {
 
 impl CommandMux {
     pub const fn new() -> Self {
+        Self::for_domain(VehicleDomain::Quadcopter)
+    }
+
+    /// Creates a [`CommandMux`] whose pre-arm propulsion-neutral latch matches `domain`'s manual
+    /// RC mixer channels.
+    pub const fn for_domain(domain: VehicleDomain) -> Self {
         Self {
+            domain,
             crsf: None,
             last_valid_crsf_us: None,
             last_companion_heartbeat_us: None,
@@ -345,8 +361,22 @@ impl CommandMux {
         }
     }
 
+    pub const fn domain(&self) -> VehicleDomain {
+        self.domain
+    }
+
+    /// Updates the configured [`VehicleDomain`], clearing `armed` and `seen_clean_disarm` whenever
+    /// the domain changes so a latch established under another domain's stick mapping cannot carry over.
+    pub fn set_domain(&mut self, domain: VehicleDomain) {
+        if self.domain != domain {
+            self.domain = domain;
+            self.armed = false;
+            self.seen_clean_disarm = false;
+        }
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self::for_domain(self.domain);
     }
 
     pub const fn active_authority(&self) -> ControlAuthority {
@@ -388,16 +418,16 @@ impl CommandMux {
             self.seen_clean_disarm = false;
         }
 
-        let idle_throttle = is_idle_throttle(rc.throttle_norm);
+        let idle_propulsion = is_propulsion_idle(self.domain, &rc);
         if !rc.arm_switch_active {
             self.armed = false;
-            self.seen_clean_disarm = idle_throttle;
+            self.seen_clean_disarm = idle_propulsion;
         } else if !self.armed {
-            if self.seen_clean_disarm && idle_throttle {
+            if self.seen_clean_disarm && idle_propulsion {
                 self.armed = true;
             } else {
-                // Reject hot-switch boot/reconnect or raised-throttle arm attempts; pilot must
-                // cycle arm_switch_active back to false at idle throttle before arming.
+                // Reject hot-switch boot/reconnect or non-neutral propulsion arm attempts; pilot
+                // must cycle arm_switch_active back to false at neutral propulsion before arming.
                 self.seen_clean_disarm = false;
             }
         }
@@ -1453,5 +1483,184 @@ mod tests {
         assert_eq!(imu_completed_at_us.get(), Some(12_050));
         assert_eq!(session.health().drdy_timeouts, 1);
         assert_eq!(session.health().spi_errors, 0);
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
+    #[test]
+    fn surface_and_quad_pre_arm_propulsion_latch_blocks_forward_reverse_and_differential_thrust() {
+        use crate::ACTUATOR_CHANNELS;
+        use crate::mixer::{BodyFeedback, mix_safe_envelope};
+
+        let make_rc =
+            |t_us: u64, arm: bool, ovr: bool, roll: f32, pitch: f32, yaw: f32, throttle: f32| {
+                CrsfInput {
+                    last_frame_us: t_us,
+                    link_quality: 99,
+                    arm_switch_active: arm,
+                    override_switch_active: ovr,
+                    roll_norm: roll,
+                    pitch_norm: pitch,
+                    yaw_norm: yaw,
+                    throttle_norm: throttle,
+                }
+            };
+
+        // 1. Quadcopter (`CommandMux::new()` / `default()`): preserves unipolar throttle `[0.0, 0.05]`
+        //    latch while permitting non-zero roll/pitch/yaw trim sticks on pre-arm and arm frames.
+        let mut quad_mux = CommandMux::default();
+        assert_eq!(quad_mux.domain(), VehicleDomain::Quadcopter);
+        quad_mux.update_crsf(make_rc(1_000, false, true, 0.6, -0.7, 0.5, -0.001));
+        assert!(!quad_mux.seen_clean_disarm());
+        quad_mux.update_crsf(make_rc(2_000, false, true, 0.6, -0.7, 0.5, 0.05));
+        assert!(quad_mux.seen_clean_disarm());
+        quad_mux.update_crsf(make_rc(3_000, true, true, 0.6, -0.7, 0.5, 0.05));
+        assert!(quad_mux.is_armed());
+
+        // `set_domain` is a no-op when setting the same domain, and clears `armed` + `seen_clean_disarm`
+        // whenever switching domains so no latch carries across different propulsion mappings.
+        quad_mux.set_domain(VehicleDomain::Quadcopter);
+        assert!(quad_mux.is_armed());
+        assert!(quad_mux.seen_clean_disarm());
+        quad_mux.set_domain(VehicleDomain::Rover);
+        assert_eq!(quad_mux.domain(), VehicleDomain::Rover);
+        assert!(!quad_mux.is_armed());
+        assert!(!quad_mux.seen_clean_disarm());
+
+        quad_mux.update_crsf(make_rc(4_000, false, true, 0.0, 0.0, 0.0, 0.5));
+        assert!(quad_mux.seen_clean_disarm());
+        quad_mux.set_domain(VehicleDomain::SurfaceBoat);
+        assert_eq!(quad_mux.domain(), VehicleDomain::SurfaceBoat);
+        assert!(!quad_mux.seen_clean_disarm());
+
+        // 2. Rover (`CommandMux::for_domain(VehicleDomain::Rover)`):
+        //    Rejects forward (`> +0.05`) and reverse (`< -0.05`) pitch on BOTH clean-disarm and arm
+        //    frames even when `throttle_norm == 0.0`, preventing `0 -> ±1` throttle jumps on arming.
+        for bad_pitch in [1.0_f32, 0.050_01, -0.050_01, -1.0] {
+            let mut rover_mux = CommandMux::for_domain(VehicleDomain::Rover);
+            assert_eq!(rover_mux.domain(), VehicleDomain::Rover);
+
+            // (a) Deflected pitch on clean-disarm frame followed by neutral arm frame MUST NOT arm:
+            rover_mux.update_crsf(make_rc(1_000, false, true, 0.0, bad_pitch, 0.0, 0.0));
+            assert!(!rover_mux.seen_clean_disarm());
+            rover_mux.update_crsf(make_rc(2_000, true, true, 0.0, 0.0, 0.0, 0.0));
+            let env_a = rover_mux.step(2_000).safe_envelope();
+            assert!(!env_a.armed);
+            let mix_a = mix_safe_envelope(VehicleDomain::Rover, &env_a, BodyFeedback::default());
+            assert_eq!(mix_a.actuators, [0.0; ACTUATOR_CHANNELS]);
+
+            // (b) Neutral clean-disarm frame followed by deflected pitch on arm frame MUST NOT arm:
+            rover_mux.update_crsf(make_rc(3_000, false, true, 0.0, 0.0, 0.0, 0.0));
+            assert!(rover_mux.seen_clean_disarm());
+            rover_mux.update_crsf(make_rc(4_000, true, true, 0.0, bad_pitch, 0.0, 0.0));
+            assert!(!rover_mux.is_armed());
+            assert!(!rover_mux.seen_clean_disarm());
+            let env_b = rover_mux.step(4_000).safe_envelope();
+            let mix_b = mix_safe_envelope(VehicleDomain::Rover, &env_b, BodyFeedback::default());
+            assert_eq!(mix_b.actuators, [0.0; ACTUATOR_CHANNELS]);
+        }
+
+        // Neutral Rover pitch (`0.0`, `+0.05`, `-0.05`) arms cleanly even when spring-centered
+        // `throttle_norm == 0.5` and steering sticks (`roll`/`yaw`) are non-zero:
+        for ok_pitch in [0.0_f32, 0.05, -0.05] {
+            let mut rover_mux = CommandMux::for_domain(VehicleDomain::Rover);
+            rover_mux.update_crsf(make_rc(1_000, false, true, 0.4, ok_pitch, -0.25, 0.5));
+            assert!(rover_mux.seen_clean_disarm());
+            rover_mux.update_crsf(make_rc(2_000, true, true, 0.4, ok_pitch, -0.25, 0.5));
+            let env = rover_mux.step(2_000).safe_envelope();
+            assert!(env.armed);
+            let mix = mix_safe_envelope(VehicleDomain::Rover, &env, BodyFeedback::default());
+            assert!(mix.armed);
+            assert!(
+                mix.actuators[1].abs() <= IDLE_THROTTLE_MAX_NORM + 1.0e-6,
+                "rover drive on arming tick must stay <= 0.05, got {}",
+                mix.actuators[1]
+            );
+            rover_mux.reset();
+            assert_eq!(rover_mux.domain(), VehicleDomain::Rover);
+            assert!(!rover_mux.is_armed());
+            assert!(!rover_mux.seen_clean_disarm());
+        }
+
+        // 3. SurfaceBoat (`CommandMux::for_domain(VehicleDomain::SurfaceBoat)`):
+        //    Rejects forward/reverse surge (`pitch`) AND port/starboard differential thrust (`roll`/`yaw`)
+        //    on BOTH clean-disarm and arm frames even when `throttle_norm == 0.0`.
+        let rejected_boat_axes = [
+            (0.0_f32, 1.0_f32, 0.0_f32),
+            (0.0, -1.0, 0.0),
+            (0.0, 0.06, 0.0),
+            (0.0, -0.06, 0.0),
+            (1.0, 0.0, 0.0),
+            (-1.0, 0.0, 0.0),
+            (0.06, 0.0, 0.0),
+            (-0.06, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+            (0.0, 0.0, 0.06),
+            (0.0, 0.0, -0.06),
+            (0.03, 0.03, 0.0),
+            (0.0, 0.03, 0.03),
+            (0.03, 0.0, 0.03),
+            (0.5, 0.0, -0.5),
+        ];
+        for (roll, pitch, yaw) in rejected_boat_axes {
+            let mut boat_mux = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
+            assert_eq!(boat_mux.domain(), VehicleDomain::SurfaceBoat);
+
+            // (a) Non-neutral sticks on clean-disarm frame:
+            boat_mux.update_crsf(make_rc(1_000, false, true, roll, pitch, yaw, 0.0));
+            assert!(
+                !boat_mux.seen_clean_disarm(),
+                "boat clean-disarm must reject ({roll}, {pitch}, {yaw})"
+            );
+            boat_mux.update_crsf(make_rc(2_000, true, true, 0.0, 0.0, 0.0, 0.0));
+            let env_a = boat_mux.step(2_000).safe_envelope();
+            assert!(!env_a.armed);
+            let mix_a =
+                mix_safe_envelope(VehicleDomain::SurfaceBoat, &env_a, BodyFeedback::default());
+            assert_eq!(mix_a.actuators, [0.0; ACTUATOR_CHANNELS]);
+
+            // (b) Neutral clean-disarm frame followed by non-neutral sticks on arm frame:
+            boat_mux.update_crsf(make_rc(3_000, false, true, 0.0, 0.0, 0.0, 0.0));
+            assert!(boat_mux.seen_clean_disarm());
+            boat_mux.update_crsf(make_rc(4_000, true, true, roll, pitch, yaw, 0.0));
+            assert!(
+                !boat_mux.is_armed(),
+                "boat arm frame must reject ({roll}, {pitch}, {yaw})"
+            );
+            assert!(!boat_mux.seen_clean_disarm());
+            let env_b = boat_mux.step(4_000).safe_envelope();
+            let mix_b =
+                mix_safe_envelope(VehicleDomain::SurfaceBoat, &env_b, BodyFeedback::default());
+            assert_eq!(mix_b.actuators, [0.0; ACTUATOR_CHANNELS]);
+        }
+
+        // Neutral / boundary (`<= 0.05` total propulsion + differential thrust) SurfaceBoat frames
+        // arm cleanly with both thrusters bounded within `[-0.05, +0.05]`:
+        let accepted_boat_axes = [
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            (0.0, 0.05, 0.0),
+            (0.0, -0.05, 0.0),
+            (0.05, 0.0, 0.0),
+            (-0.05, 0.0, 0.0),
+            (0.0, 0.0, 0.05),
+            (0.0, 0.0, -0.05),
+            (0.02, 0.02, 0.01),
+        ];
+        for (roll, pitch, yaw) in accepted_boat_axes {
+            let mut boat_mux = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
+            boat_mux.update_crsf(make_rc(1_000, false, true, roll, pitch, yaw, 0.5));
+            assert!(boat_mux.seen_clean_disarm());
+            boat_mux.update_crsf(make_rc(2_000, true, true, roll, pitch, yaw, 0.5));
+            let env = boat_mux.step(2_000).safe_envelope();
+            assert!(env.armed);
+            let mix = mix_safe_envelope(VehicleDomain::SurfaceBoat, &env, BodyFeedback::default());
+            assert!(mix.armed);
+            assert!(mix.actuators[0].abs() <= IDLE_THROTTLE_MAX_NORM + 1.0e-6);
+            assert!(mix.actuators[1].abs() <= IDLE_THROTTLE_MAX_NORM + 1.0e-6);
+            boat_mux.reset();
+            assert_eq!(boat_mux.domain(), VehicleDomain::SurfaceBoat);
+            assert!(!boat_mux.is_armed());
+        }
     }
 }
