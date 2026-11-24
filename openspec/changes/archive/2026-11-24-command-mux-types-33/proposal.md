@@ -3,7 +3,7 @@
 Track: `design` (modifies `bbcore` authority, failsafe, pre-arm propulsion-idle, and mixer envelope types on the safety path)
 Addresses: #33 (Parent epic: #30 — Pre-bench safety & architecture hardening; unblocks #31 and #32)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-24) sha256:e856e8a2909e
 
 ## Why
 

@@ -32,9 +32,11 @@ pub use mixer::{
 };
 
 pub use mux::{
-    COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput, IDLE_THROTTLE_MAX_NORM,
-    MuxOutput, MuxTransitions, SafeEnvelope, TELEOP_DEADMAN_US, arbitrate_authority,
-    await_step_servicing_rc, mode_is_finite,
+    AutonomousAction, BoatManualControl, COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux,
+    CrsfInput, DomainManualControl, FailsafeAction, IDLE_THROTTLE_MAX_NORM, MuxCommand, MuxOutput,
+    MuxTransitions, QuadManualControl, RoverManualControl, SafeAutonomousDemand, SafeDemand,
+    SafeEnvelope, SanitizedRcSticks, TELEOP_DEADMAN_US, VelocitySetpoint, await_step_servicing_rc,
+    mode_is_finite,
 };
 
 pub use param::{
@@ -52,6 +54,7 @@ mod tests {
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
     #[test]
     fn crsf_override_preempts_companion() {
+        let mut mux = CommandMux::new();
         let crsf = CrsfInput {
             last_frame_us: 950_000,
             link_quality: 99,
@@ -72,13 +75,27 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
-        let (auth, _) = arbitrate_authority(1_000_000, Some(&crsf), Some(&cmd));
-        assert_eq!(auth, ControlAuthority::DirectCrsfOverride);
+        mux.update_crsf(crsf);
+        mux.update_companion_command(990_000, cmd);
+
+        let out_at_150ms = mux.step(1_100_000);
+        assert_eq!(
+            out_at_150ms.authority(),
+            ControlAuthority::DirectCrsfOverride
+        );
+        assert_eq!(out_at_150ms.command, MuxCommand::DirectCrsfOverride(crsf));
+
+        let out_past_150ms = mux.step(1_100_001);
+        assert_eq!(
+            out_past_150ms.authority(),
+            ControlAuthority::CompanionAutonomous
+        );
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
     #[test]
     fn stale_companion_triggers_mcu_failsafe() {
+        let mut mux = CommandMux::new();
         let cmd = CompanionCommand {
             seq: 2,
             timestamp_us: 500_000,
@@ -89,9 +106,13 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
-        let (auth, mode) = arbitrate_authority(1_000_000, None, Some(&cmd));
-        assert_eq!(auth, ControlAuthority::McuFailsafe);
-        assert_eq!(mode, CompanionMode::HoldPosition);
+        mux.update_companion_command(500_000, cmd);
+        let stale_auto = mux.step(1_000_000);
+        assert_eq!(stale_auto.authority(), ControlAuthority::McuFailsafe);
+        assert_eq!(
+            stale_auto.command,
+            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+        );
 
         let teleop_cmd = CompanionCommand {
             seq: 3,
@@ -103,13 +124,47 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
+        mux.update_companion_command(800_000, teleop_cmd);
+        let expected_vel = VelocitySetpoint {
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+        let teleop_at_200ms = mux.step(1_000_000);
         assert_eq!(
-            arbitrate_authority(1_000_000, None, Some(&teleop_cmd)),
-            (ControlAuthority::CompanionTeleop, teleop_cmd.mode)
+            teleop_at_200ms.authority(),
+            ControlAuthority::CompanionTeleop
         );
         assert_eq!(
-            arbitrate_authority(1_000_001, None, Some(&teleop_cmd)),
-            (ControlAuthority::McuFailsafe, CompanionMode::HoldPosition)
+            teleop_at_200ms.command,
+            MuxCommand::CompanionTeleop {
+                velocity: expected_vel,
+                deadman_active: false,
+            }
+        );
+
+        let teleop_hb_expired = mux.step(1_000_001);
+        assert_eq!(teleop_hb_expired.authority(), ControlAuthority::McuFailsafe);
+        assert_eq!(
+            teleop_hb_expired.command,
+            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+        );
+
+        mux.note_companion_heartbeat(1_000_000);
+        assert_eq!(
+            mux.step(1_100_000).command,
+            MuxCommand::CompanionTeleop {
+                velocity: expected_vel,
+                deadman_active: false,
+            }
+        );
+        assert_eq!(
+            mux.step(1_100_001).command,
+            MuxCommand::CompanionTeleop {
+                velocity: VelocitySetpoint::ZERO,
+                deadman_active: true,
+            }
         );
     }
 }

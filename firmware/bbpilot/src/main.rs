@@ -142,7 +142,7 @@ async fn main(spawner: Spawner) {
             trunk::publish_mcu_telemetry(McuTelemetry {
                 uptime_us: now_mcu_us,
                 domain,
-                active_authority: mux_out.authority,
+                active_authority: mux_out.authority(),
                 armed: board.is_armed(),
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 body_rates_rad_s,
@@ -154,7 +154,7 @@ async fn main(spawner: Spawner) {
             });
         }
 
-        if tick_1khz.is_multiple_of(500) && !safe.armed {
+        if tick_1khz.is_multiple_of(500) && !safe.is_armed() {
             board.heartbeat_disarmed();
         }
         if tick_1khz.is_multiple_of(1_000)
@@ -172,7 +172,7 @@ async fn main(spawner: Spawner) {
                 rc::rc_uplink_frames_ok(),
                 rc::rc_rx_error_count(),
                 rc_locked,
-                safe.armed,
+                safe.is_armed(),
                 sample.gyro_rad_s[0],
                 sample.gyro_rad_s[1],
                 sample.gyro_rad_s[2],

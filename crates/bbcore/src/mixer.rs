@@ -14,8 +14,11 @@
 //!   priority over surge throttle during saturation.
 
 use crate::actuator::{ACTUATOR_CHANNELS, ActuatorConfig, ChannelProfile, DEFAULT_PERIOD_US};
-use crate::mux::SafeEnvelope;
-use bbwire::{ControlAuthority, VehicleDomain};
+use crate::mux::{
+    DomainManualControl, FailsafeAction, SafeAutonomousDemand, SafeDemand, SafeEnvelope,
+    SanitizedRcSticks, VelocitySetpoint,
+};
+use bbwire::VehicleDomain;
 // Needed on the Cortex-M target; unused wherever `std`'s inherent float methods are visible
 // (tests, and host builds on Linux), so the lint cannot be satisfied by a `cfg` alone.
 #[allow(unused_imports)]
@@ -249,11 +252,17 @@ pub fn normalize_quat(quat_wxyz: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+#[derive(Clone, Copy)]
+enum ActiveMixerInput {
+    Manual(SanitizedRcSticks),
+    Velocity(VelocitySetpoint),
+}
+
 /// Maps a sanitized [`SafeEnvelope`] and [`BodyFeedback`] onto a [`DomainMixOutput`] across
 /// [`VehicleDomain::Quadcopter`], [`VehicleDomain::Rover`], and [`VehicleDomain::SurfaceBoat`].
 ///
 /// Safety & allocation invariants:
-/// - Whenever `!safe.armed`, `!safe.is_all_finite()`, or `!feedback.is_valid()`, returns
+/// - Whenever `!safe.is_armed()`, `!safe.is_all_finite()`, or `!feedback.is_valid()`, returns
 ///   [`DomainMixOutput::disarmed()`] (`armed == false`, exact `0.0` wrench and `[0.0; 9]` channels).
 /// - Roll/pitch (`Quadcopter`) and yaw/steering (`SurfaceBoat`) differential demands take
 ///   desaturation priority over collective throttle/surge so attitude/heading authority is
@@ -264,39 +273,53 @@ pub fn mix_safe_envelope(
     safe: &SafeEnvelope,
     feedback: BodyFeedback,
 ) -> DomainMixOutput {
-    if !safe.armed || !safe.is_all_finite() || !feedback.is_valid() {
+    if !safe.is_all_finite() || !feedback.is_valid() {
         return DomainMixOutput::disarmed();
     }
 
+    let input = match safe.demand() {
+        SafeDemand::Disarmed => return DomainMixOutput::disarmed(),
+        SafeDemand::DirectCrsf(sticks) => ActiveMixerInput::Manual(sticks),
+        SafeDemand::CompanionTeleop(vel)
+        | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => {
+            ActiveMixerInput::Velocity(vel)
+        }
+        SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition)
+        | SafeDemand::McuFailsafe(FailsafeAction::HoldPosition) => {
+            ActiveMixerInput::Velocity(VelocitySetpoint::ZERO)
+        }
+    };
+
     match domain {
-        VehicleDomain::Quadcopter => mix_quadcopter(safe, feedback),
-        VehicleDomain::Rover => mix_rover(safe, feedback),
-        VehicleDomain::SurfaceBoat => mix_surface_boat(safe, feedback),
+        VehicleDomain::Quadcopter => mix_quadcopter(input, feedback),
+        VehicleDomain::Rover => mix_rover(input, feedback),
+        VehicleDomain::SurfaceBoat => mix_surface_boat(input, feedback),
     }
 }
 
-fn mix_quadcopter(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
+fn mix_quadcopter(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput {
     let (roll_rad, pitch_rad, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
     let [p, q, r] = feedback.body_rates_rad_s;
 
-    let (throttle_sp, roll_sp_rad, pitch_sp_rad, yaw_rate_sp) = match safe.authority {
-        ControlAuthority::DirectCrsfOverride => (
-            safe.rc_throttle_norm.clamp(0.0, 1.0),
-            safe.rc_roll_norm.clamp(-1.0, 1.0) * QUAD_MAX_TILT_RAD,
-            safe.rc_pitch_norm.clamp(-1.0, 1.0) * QUAD_MAX_TILT_RAD,
-            safe.rc_yaw_norm.clamp(-1.0, 1.0) * QUAD_MAX_YAW_RATE_RAD_S,
-        ),
-        ControlAuthority::CompanionTeleop
-        | ControlAuthority::CompanionAutonomous
-        | ControlAuthority::McuFailsafe => {
+    let (throttle_sp, roll_sp_rad, pitch_sp_rad, yaw_rate_sp) = match input {
+        ActiveMixerInput::Manual(sticks) => {
+            let manual = DomainManualControl::quadcopter(&sticks);
+            (
+                manual.throttle_norm,
+                manual.roll_norm * QUAD_MAX_TILT_RAD,
+                manual.pitch_norm * QUAD_MAX_TILT_RAD,
+                manual.yaw_norm * QUAD_MAX_YAW_RATE_RAD_S,
+            )
+        }
+        ActiveMixerInput::Velocity(vel) => {
             // Compute NED velocity error `(v_sp - v_est)` and heading rotation in `f64` so
             // extreme finite `±f32::MAX` inputs never overflow before subtraction/projection.
             let err_n =
-                clamp_vel_err_f64(f64::from(safe.vx_m_s) - f64::from(feedback.vel_ned_m_s[0]));
+                clamp_vel_err_f64(f64::from(vel.vx_m_s) - f64::from(feedback.vel_ned_m_s[0]));
             let err_e =
-                clamp_vel_err_f64(f64::from(safe.vy_m_s) - f64::from(feedback.vel_ned_m_s[1]));
+                clamp_vel_err_f64(f64::from(vel.vy_m_s) - f64::from(feedback.vel_ned_m_s[1]));
             let err_d =
-                clamp_vel_err_f64(f64::from(safe.vz_m_s) - f64::from(feedback.vel_ned_m_s[2]));
+                clamp_vel_err_f64(f64::from(vel.vz_m_s) - f64::from(feedback.vel_ned_m_s[2]));
             let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
             let err_fwd = (cos_y * err_n + sin_y * err_e) as f32;
             let err_right = (-sin_y * err_n + cos_y * err_e) as f32;
@@ -310,7 +333,7 @@ fn mix_quadcopter(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutpu
             let cos_tilt = (roll_rad.cos() * pitch_rad.cos()).clamp(0.7, 1.0);
             let hover_comp = QUAD_HOVER_THROTTLE_NORM / cos_tilt;
             let thr_cmd = (hover_comp - QUAD_VEL_Z_KP * (err_d as f32)).clamp(0.05, 0.95);
-            let yr_cmd = safe
+            let yr_cmd = vel
                 .yaw_rate_rad_s
                 .clamp(-QUAD_MAX_YAW_RATE_RAD_S, QUAD_MAX_YAW_RATE_RAD_S);
             (thr_cmd, roll_cmd, pitch_cmd, yr_cmd)
@@ -407,32 +430,23 @@ pub fn allocate_quad_x(
     ]
 }
 
-fn mix_rover(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
+fn mix_rover(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput {
     let (_, _, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
 
-    let (throttle_cmd, steer_cmd) = match safe.authority {
-        ControlAuthority::DirectCrsfOverride => {
-            // Manual RC: `rc_pitch_norm` (`Ch 2` bipolar `[-1, 1]`) is the single continuous
-            // forward/reverse throttle source so 1-tick CRSF jitter around center (`992`) never
-            // jumps to `rc_throttle_norm`; `rc_roll_norm` + `rc_yaw_norm` drive steering.
-            let fwd = clean_zero(safe.rc_pitch_norm.clamp(-1.0, 1.0));
-            let steer = clean_zero(
-                (safe.rc_roll_norm.clamp(-1.0, 1.0) + safe.rc_yaw_norm.clamp(-1.0, 1.0))
-                    .clamp(-1.0, 1.0),
-            );
-            (fwd, steer)
+    let (throttle_cmd, steer_cmd) = match input {
+        ActiveMixerInput::Manual(sticks) => {
+            let manual = DomainManualControl::rover(&sticks);
+            (manual.drive_norm, manual.steer_norm)
         }
-        ControlAuthority::CompanionTeleop
-        | ControlAuthority::CompanionAutonomous
-        | ControlAuthority::McuFailsafe => {
+        ActiveMixerInput::Velocity(vel) => {
             // Project NED velocity command onto body forward/lateral axes in `f64`. When a
             // translational course (`hypot(vx, vy) > 1/32 m/s`) is commanded, steer toward the
             // requested NED course heading (`atan2(v_lat_sp, v_fwd_sp)`) with `yaw_rate_rad_s`
             // curvature feed-forward and ramp forward speed once aligned (`v_fwd_proj >= 0`);
             // when stopped / in `HoldPosition`, brake `v_fwd_est` directly to `0.0`.
             let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
-            let vx_sp = f64::from(safe.vx_m_s);
-            let vy_sp = f64::from(safe.vy_m_s);
+            let vx_sp = f64::from(vel.vx_m_s);
+            let vy_sp = f64::from(vel.vy_m_s);
             let v_fwd_proj = cos_y * vx_sp + sin_y * vy_sp;
             let v_lat_proj = -sin_y * vx_sp + cos_y * vy_sp;
             let v_fwd_est = cos_y * f64::from(feedback.vel_ned_m_s[0])
@@ -453,7 +467,7 @@ fn mix_rover(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
             let fb = f64::from(ROVER_SPEED_KP) * clamp_vel_err_f64(v_fwd_sp - v_fwd_est);
             let thr = clean_zero((ff + fb).clamp(-1.0, 1.0) as f32);
 
-            let yr_sp = (f64::from(safe.yaw_rate_rad_s) + course_yr).clamp(-max_yr, max_yr);
+            let yr_sp = (f64::from(vel.yaw_rate_rad_s) + course_yr).clamp(-max_yr, max_yr);
             let r_est = f64::from(feedback.body_rates_rad_s[2]);
             let steer_ff = yr_sp / max_yr;
             let steer_fb = f64::from(ROVER_YAW_RATE_KP) * (yr_sp - r_est);
@@ -478,25 +492,20 @@ fn mix_rover(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
     }
 }
 
-fn mix_surface_boat(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
+fn mix_surface_boat(input: ActiveMixerInput, feedback: BodyFeedback) -> DomainMixOutput {
     let (_, _, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
 
-    let (surge_raw, yaw_raw) = match safe.authority {
-        ControlAuthority::DirectCrsfOverride => {
-            // Manual RC: `rc_pitch_norm` (`Ch 2` bipolar `[-1, 1]`) is the single continuous
-            // forward/reverse surge source; `rc_yaw_norm` + `rc_roll_norm` drive differential yaw.
-            let surge = safe.rc_pitch_norm;
-            let yaw = safe.rc_yaw_norm.clamp(-1.0, 1.0) + safe.rc_roll_norm.clamp(-1.0, 1.0);
-            (surge, yaw)
+    let (surge_raw, yaw_raw) = match input {
+        ActiveMixerInput::Manual(sticks) => {
+            let manual = DomainManualControl::surface_boat(&sticks);
+            (manual.surge_norm, manual.yaw_norm)
         }
-        ControlAuthority::CompanionTeleop
-        | ControlAuthority::CompanionAutonomous
-        | ControlAuthority::McuFailsafe => {
+        ActiveMixerInput::Velocity(vel) => {
             // Compute surge and lateral NED velocity errors in `f64` so matching extreme finite
             // inputs (`±f32::MAX`) subtract cleanly before projection without `Inf - Inf = NaN`.
             let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
-            let vx_sp = f64::from(safe.vx_m_s);
-            let vy_sp = f64::from(safe.vy_m_s);
+            let vx_sp = f64::from(vel.vx_m_s);
+            let vy_sp = f64::from(vel.vy_m_s);
             let vx_est = f64::from(feedback.vel_ned_m_s[0]);
             let vy_est = f64::from(feedback.vel_ned_m_s[1]);
 
@@ -516,13 +525,13 @@ fn mix_surface_boat(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOut
             let err_e = vy_sp - vy_est;
             let v_lat_err = clamp_vel_err_f64(-sin_y * err_n + cos_y * err_e);
             let trim_sign = if surge_f64 < -0.062_5 { -1.0 } else { 1.0 };
-            let course_trim_yr = if safe.yaw_rate_rad_s.abs() <= BOAT_YAW_RATE_TRIM_GATE_RAD_S {
+            let course_trim_yr = if vel.yaw_rate_rad_s.abs() <= BOAT_YAW_RATE_TRIM_GATE_RAD_S {
                 trim_sign * f64::from(BOAT_LAT_TRIM_KP) * v_lat_err
             } else {
                 0.0
             };
             let max_yr = f64::from(BOAT_MAX_YAW_RATE_RAD_S);
-            let yr_sp = (f64::from(safe.yaw_rate_rad_s) + course_trim_yr).clamp(-max_yr, max_yr);
+            let yr_sp = (f64::from(vel.yaw_rate_rad_s) + course_trim_yr).clamp(-max_yr, max_yr);
             let r_est = f64::from(feedback.body_rates_rad_s[2]);
             let yaw = (yr_sp / max_yr + f64::from(BOAT_YAW_RATE_KP) * (yr_sp - r_est))
                 .clamp(-1.0, 1.0) as f32;
@@ -584,16 +593,11 @@ fn clean_zero(v: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::actuator::{DEFAULT_CENTER_PULSE_US, DEFAULT_DISARMED_MOTOR_US};
+    use bbwire::ControlAuthority;
     use core::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
-    fn armed_auto(vx_m_s: f32, vy_m_s: f32, vz_m_s: f32, yaw_rate_rad_s: f32) -> SafeEnvelope {
-        SafeEnvelope {
-            authority: ControlAuthority::CompanionAutonomous,
-            armed: true,
-            rc_roll_norm: 0.0,
-            rc_pitch_norm: 0.0,
-            rc_yaw_norm: 0.0,
-            rc_throttle_norm: 0.0,
+    fn vel_sp(vx_m_s: f32, vy_m_s: f32, vz_m_s: f32, yaw_rate_rad_s: f32) -> VelocitySetpoint {
+        VelocitySetpoint {
             vx_m_s,
             vy_m_s,
             vz_m_s,
@@ -601,19 +605,22 @@ mod tests {
         }
     }
 
+    fn armed_auto(vx_m_s: f32, vy_m_s: f32, vz_m_s: f32, yaw_rate_rad_s: f32) -> SafeEnvelope {
+        SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(vel_sp(
+            vx_m_s,
+            vy_m_s,
+            vz_m_s,
+            yaw_rate_rad_s,
+        )))
+    }
+
     fn armed_rc(roll: f32, pitch: f32, yaw: f32, throttle: f32) -> SafeEnvelope {
-        SafeEnvelope {
-            authority: ControlAuthority::DirectCrsfOverride,
-            armed: true,
-            rc_roll_norm: roll,
-            rc_pitch_norm: pitch,
-            rc_yaw_norm: yaw,
-            rc_throttle_norm: throttle,
-            vx_m_s: 0.0,
-            vy_m_s: 0.0,
-            vz_m_s: 0.0,
-            yaw_rate_rad_s: 0.0,
-        }
+        SafeEnvelope::direct_crsf(SanitizedRcSticks {
+            roll_norm: roll,
+            pitch_norm: pitch,
+            yaw_norm: yaw,
+            throttle_norm: throttle,
+        })
     }
 
     fn euler_to_quat_zyx(roll: f32, pitch: f32, yaw: f32) -> [f32; 4] {
@@ -642,11 +649,22 @@ mod tests {
 
         for domain in domains {
             let cfg = domain_actuator_config(domain);
-            let mut disarmed_env = armed_rc(0.8, -0.6, 0.4, 1.0);
-            disarmed_env.armed = false;
-            let out = mix_safe_envelope(domain, &disarmed_env, BodyFeedback::level_at_rest());
-            assert_eq!(out, DomainMixOutput::disarmed());
+            for auth in [
+                ControlAuthority::DirectCrsfOverride,
+                ControlAuthority::CompanionTeleop,
+                ControlAuthority::CompanionAutonomous,
+                ControlAuthority::McuFailsafe,
+            ] {
+                let disarmed_env = SafeEnvelope::disarmed(auth);
+                let out = mix_safe_envelope(domain, &disarmed_env, BodyFeedback::level_at_rest());
+                assert_eq!(out, DomainMixOutput::disarmed());
+            }
 
+            let out = mix_safe_envelope(
+                domain,
+                &SafeEnvelope::disarmed(ControlAuthority::DirectCrsfOverride),
+                BodyFeedback::level_at_rest(),
+            );
             let pulses = cfg.map_pulses_us(out.armed, &out.actuators);
             match domain {
                 VehicleDomain::Quadcopter => {
@@ -659,16 +677,17 @@ mod tests {
                 }
             }
 
-            let mut nan_env = armed_auto(f32::NAN, 0.0, 0.0, 0.0);
-            assert_eq!(
-                mix_safe_envelope(domain, &nan_env, BodyFeedback::level_at_rest()),
-                DomainMixOutput::disarmed()
-            );
-            nan_env.vx_m_s = f32::INFINITY;
-            assert_eq!(
-                mix_safe_envelope(domain, &nan_env, BodyFeedback::level_at_rest()),
-                DomainMixOutput::disarmed()
-            );
+            for bad_env in [
+                armed_auto(f32::NAN, 0.0, 0.0, 0.0),
+                armed_auto(f32::INFINITY, 0.0, 0.0, 0.0),
+                SafeEnvelope::companion_teleop(vel_sp(0.0, f32::NEG_INFINITY, 0.0, 0.0)),
+                armed_rc(f32::NAN, 0.0, 0.0, 0.5),
+            ] {
+                assert_eq!(
+                    mix_safe_envelope(domain, &bad_env, BodyFeedback::level_at_rest()),
+                    DomainMixOutput::disarmed()
+                );
+            }
 
             let valid_env = armed_auto(2.0, 0.0, 0.0, 0.3);
             for bad_fb in [
@@ -793,33 +812,37 @@ mod tests {
     // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
     #[test]
     fn hold_position_and_failsafe_command_opposing_braking_effort_across_all_domains() {
-        let hold_env = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true);
         let moving_north = BodyFeedback {
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             body_rates_rad_s: [0.2, -0.15, 0.4],
             vel_ned_m_s: [3.0, 0.0, 1.0],
         };
 
-        let quad = mix_safe_envelope(VehicleDomain::Quadcopter, &hold_env, moving_north);
-        assert!(quad.armed);
-        assert!(quad.wrench.pitch_torque_norm > 0.05);
-        assert!(quad.wrench.throttle_or_surge_norm > QUAD_HOVER_THROTTLE_NORM);
-        assert!(quad.wrench.roll_torque_norm < 0.0);
-        assert!(quad.wrench.yaw_or_steer_norm < 0.0);
-        assert!(quad.actuators[0] + quad.actuators[2] > quad.actuators[1] + quad.actuators[3]);
+        for hold_env in [
+            SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition),
+            SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+        ] {
+            let quad = mix_safe_envelope(VehicleDomain::Quadcopter, &hold_env, moving_north);
+            assert!(quad.armed);
+            assert!(quad.wrench.pitch_torque_norm > 0.05);
+            assert!(quad.wrench.throttle_or_surge_norm > QUAD_HOVER_THROTTLE_NORM);
+            assert!(quad.wrench.roll_torque_norm < 0.0);
+            assert!(quad.wrench.yaw_or_steer_norm < 0.0);
+            assert!(quad.actuators[0] + quad.actuators[2] > quad.actuators[1] + quad.actuators[3]);
 
-        let rover = mix_safe_envelope(VehicleDomain::Rover, &hold_env, moving_north);
-        assert!(rover.armed);
-        assert!(rover.actuators[1] < -0.5);
-        assert!(rover.actuators[0] < -0.05);
-        assert_eq!(&rover.actuators[2..], &[0.0; 7]);
+            let rover = mix_safe_envelope(VehicleDomain::Rover, &hold_env, moving_north);
+            assert!(rover.armed);
+            assert!(rover.actuators[1] < -0.5);
+            assert!(rover.actuators[0] < -0.05);
+            assert_eq!(&rover.actuators[2..], &[0.0; 7]);
 
-        let boat = mix_safe_envelope(VehicleDomain::SurfaceBoat, &hold_env, moving_north);
-        assert!(boat.armed);
-        assert!(boat.wrench.throttle_or_surge_norm < -0.5);
-        assert!(boat.wrench.yaw_or_steer_norm < -0.05);
-        assert!(0.5 * (boat.actuators[0] + boat.actuators[1]) < -0.4);
-        assert!(boat.actuators[0] < boat.actuators[1]);
+            let boat = mix_safe_envelope(VehicleDomain::SurfaceBoat, &hold_env, moving_north);
+            assert!(boat.armed);
+            assert!(boat.wrench.throttle_or_surge_norm < -0.5);
+            assert!(boat.wrench.yaw_or_steer_norm < -0.05);
+            assert!(0.5 * (boat.actuators[0] + boat.actuators[1]) < -0.4);
+            assert!(boat.actuators[0] < boat.actuators[1]);
+        }
     }
 
     // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
@@ -923,12 +946,21 @@ mod tests {
             body_rates_rad_s: [0.31, -0.27, 0.42],
             vel_ned_m_s: [1.15, -0.85, 0.45],
         };
-        let cmd_3d = armed_auto(2.4, 0.9, -0.5, -0.75);
+        let sp_3d = vel_sp(2.4, 0.9, -0.5, -0.75);
+        let cmd_3d = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(sp_3d));
         let quad_3d = mix_safe_envelope(VehicleDomain::Quadcopter, &cmd_3d, fb_3d);
+        assert_eq!(
+            mix_safe_envelope(
+                VehicleDomain::Quadcopter,
+                &SafeEnvelope::companion_teleop(sp_3d),
+                fb_3d
+            ),
+            quad_3d
+        );
 
-        let err_n = cmd_3d.vx_m_s - fb_3d.vel_ned_m_s[0];
-        let err_e = cmd_3d.vy_m_s - fb_3d.vel_ned_m_s[1];
-        let err_d = cmd_3d.vz_m_s - fb_3d.vel_ned_m_s[2];
+        let err_n = sp_3d.vx_m_s - fb_3d.vel_ned_m_s[0];
+        let err_e = sp_3d.vy_m_s - fb_3d.vel_ned_m_s[1];
+        let err_d = sp_3d.vz_m_s - fb_3d.vel_ned_m_s[2];
         let err_fwd = y0.cos() * err_n + y0.sin() * err_e;
         let err_right = -y0.sin() * err_n + y0.cos() * err_e;
         let roll_sp = (QUAD_VEL_XY_KP * err_right).clamp(-QUAD_MAX_TILT_RAD, QUAD_MAX_TILT_RAD);
@@ -941,7 +973,7 @@ mod tests {
         let exp_pt = (QUAD_RATE_RP_KP
             * (QUAD_ATT_KP * (pitch_sp - p0) - fb_3d.body_rates_rad_s[1]))
             .clamp(-0.5, 0.5);
-        let exp_yt = (QUAD_RATE_YAW_KP * (cmd_3d.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]))
+        let exp_yt = (QUAD_RATE_YAW_KP * (sp_3d.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]))
             .clamp(-0.35, 0.35);
         assert!((quad_3d.wrench.throttle_or_surge_norm - thr_sp).abs() <= 1.0e-5);
         assert!((quad_3d.wrench.roll_torque_norm - exp_rt).abs() <= 1.0e-5);
@@ -1043,11 +1075,17 @@ mod tests {
             }
         }
 
-        // 4. Rover & SurfaceBoat CompanionAutonomous heading/feedback oracle (both saturated and interior):
-        let cmd_unsat = armed_auto(1.1, -0.4, 0.0, 0.25);
-        let cmd_rover_interior = armed_auto(1.5, 1.35, 0.0, 0.15);
-        for c in [cmd_3d, cmd_unsat, cmd_rover_interior] {
-            let rover_3d = mix_safe_envelope(VehicleDomain::Rover, &c, fb_3d);
+        // 4. Rover & SurfaceBoat CompanionAutonomous + CompanionTeleop heading/feedback oracle (both saturated and interior):
+        let sp_unsat = vel_sp(1.1, -0.4, 0.0, 0.25);
+        let sp_rover_interior = vel_sp(1.5, 1.35, 0.0, 0.15);
+        for c in [sp_3d, sp_unsat, sp_rover_interior] {
+            let auto_env = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(c));
+            let teleop_env = SafeEnvelope::companion_teleop(c);
+            let rover_3d = mix_safe_envelope(VehicleDomain::Rover, &auto_env, fb_3d);
+            assert_eq!(
+                mix_safe_envelope(VehicleDomain::Rover, &teleop_env, fb_3d),
+                rover_3d
+            );
             let v_fwd_est = y0.cos() * fb_3d.vel_ned_m_s[0] + y0.sin() * fb_3d.vel_ned_m_s[1];
             let v_fwd_proj = y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s;
             let v_lat_proj = -y0.sin() * c.vx_m_s + y0.cos() * c.vy_m_s;
@@ -1065,7 +1103,11 @@ mod tests {
             assert!((rover_3d.wrench.yaw_or_steer_norm - exp_r_str).abs() <= 1.0e-5);
 
             // SurfaceBoat with explicit yaw_rate (`|yaw_rate_rad_s| > 2^-10` -> `course_trim_yr == 0.0`):
-            let boat_3d = mix_safe_envelope(VehicleDomain::SurfaceBoat, &c, fb_3d);
+            let boat_3d = mix_safe_envelope(VehicleDomain::SurfaceBoat, &auto_env, fb_3d);
+            assert_eq!(
+                mix_safe_envelope(VehicleDomain::SurfaceBoat, &teleop_env, fb_3d),
+                boat_3d
+            );
             let v_fwd_sp_b = (y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s)
                 .clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
             let exp_b_surge_raw = (v_fwd_sp_b / BOAT_MAX_SURGE_M_S
@@ -1124,7 +1166,7 @@ mod tests {
         // 6. SurfaceBoat `course_trim_yr` in zero-setpoint `McuFailsafe` cross-current AND exact `2^-10` (`0.000_976_562_5`) yaw-rate gate:
         let boat_fs_beam = mix_safe_envelope(
             VehicleDomain::SurfaceBoat,
-            &SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true),
+            &SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition),
             BodyFeedback {
                 vel_ned_m_s: [0.0, 1.0, 0.0],
                 ..BodyFeedback::level_at_rest()

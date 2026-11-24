@@ -263,21 +263,21 @@ impl SoakTransport for SimulatedMcuEndpoint {
         let safe = out.safe_envelope();
         if !safe.is_all_finite()
             || (!out.armed && !safe.is_zero_motion())
-            || (out.authority == ControlAuthority::McuFailsafe && !safe.is_zero_motion())
+            || (out.authority() == ControlAuthority::McuFailsafe && !safe.is_zero_motion())
         {
             self.envelope_violations += 1;
         }
 
-        let authority_changed = out.authority != self.prev_authority;
-        self.prev_authority = out.authority;
+        let authority_changed = out.authority() != self.prev_authority;
+        self.prev_authority = out.authority();
 
         // Emit McuTelemetry at 50 Hz (every 20 ms) and immediately on any authority transition
         if authority_changed || (mcu_step_us / 1_000).is_multiple_of(20) {
             let telem = McuTelemetry {
                 uptime_us: mcu_step_us,
                 domain: VehicleDomain::SurfaceBoat,
-                active_authority: out.authority,
-                armed: safe.armed,
+                active_authority: out.authority(),
+                armed: safe.is_armed(),
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 body_rates_rad_s: [0.0; 3],
                 accel_body_m_s2: [0.0, 0.0, -9.806_65],
