@@ -1,0 +1,83 @@
+# `bbstack` Internal Architecture: Radio Abstraction & 1 kHz Command Mux
+
+## 1. Crate Boundaries (`bbstack` Workspace)
+
+To keep the STM32H743 firmware small, deterministic, and completely decoupled from IP networking, MAVLink v2, or Reticulum cryptography, `bbstack` splits responsibilities across strict `#![no_std]` bare-metal and Linux `std` crate boundaries:
+
+* **`crates/bbcore` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap):** Pure math & deterministic state machines shared identically between Cortex-M7 (`bbpilot`) and host SITL (`bbsim`): 24-state SymForce EKF (`M2.1`), cascaded Attitude/Rate PIDs & surface controllers, 4-state `CommandMux` (`P1..P4`), and multi-domain `SafeEnvelope` control-allocation mixers.
+* **`crates/bbwire` (`#![no_std]`, `#![forbid(unsafe_code)]`):** Shared `serde` + `postcard` + COBS board-to-board framing (`WireEnvelope`, `CompanionCommand`, `CompanionMode`, `McuTelemetry`, `LinkStatus`, `Ping`/`Pong`), `CRC-32C` integrity, and four-timestamp `ClockSync` compiled into both the STM32H743 and the CM5 Linux companion.
+* **`crates/bbcrsf` (`#![no_std]`, `#![forbid(unsafe_code)]`):** Unified `420,000` baud serial RC parser, link-quality tracker (`McuRcEndpoint`), and telemetry packer supporting both **ImmersionRC / Orqa `GHST`** (12-bit primary flight channels + multiplexed aux banks, single-wire half-duplex) and **ExpressLRS / TBS `CRSF`** (11-bit `0x16` packed channels + `0x14` `LinkStatistics`, full-duplex). Both normalize into an identical `RcMuxSnapshot` / `bbcore::CrsfInput` struct before reaching `CommandMux`.
+* **`firmware/bbpilot` (`#![no_std]`, `embassy-stm32`):** Bare-metal MCU flight/helm binary on the ARK FPV (`STM32H743IIK6`, `bsp-ark-h7`; alternate `bsp-lucid-h7`). Houses `SPI1` DMA IMU sampling, `UART7` DMA companion trunk, `USART6` DMA RC ingest, `TIM5`/`TIM8`/`TIM4` actuator timers, Bank 2 Flash parameter storage, and `FDCAN1` (`M2.2`). *(Watchdog/fault-handler hardening tracked in `#36`.)*
+* **`crates/bbnav` (`std`, `tokio` on CM5 8GB/32GB):** Companion mission & trajectory orchestrator, async `/dev/ttyAMA3` `bbwire` trunk, `.mcap` flight logger + Foxglove WebSocket server (`M0.4`), and clean-room zero-dependency **MAVLink v2 (`0xB1`)** edge codec (`bbnav::mavlink`).
+* **`crates/bblink` (`std`, `tokio` on CM5):** **Reticulum** mesh transport daemon (`Phase 4`) managing adaptive `TeleopVelocity` rate-limiting (`300 ms` deadman) and supervisory fallback across Wi-Fi, 900 MHz HaLow, and US915 LoRa.
+* **`crates/bbsim` (`std` on host):** Deterministic 6-DOF Quad/Rover/USV SITL physics engine (`SitlVehicle`) and `1 kHz` virtual reflex harness (`VirtualReflexNode`).
+
+---
+
+## 2. Pluggable Safety Radio Layer (`GHST` vs. `ELRS / CRSF`)
+
+```mermaid
+flowchart LR
+    subgraph Hardware ["ARK FPV RC Port (USART6 @ 420k 8N1)"]
+        GHST_HW["Ghost Átto RX (Pin 3 PC6 Half-Duplex)"]
+        ELRS_HW["ELRS / CRSF 2.4GHz RX (Pin 2 PC7 RX + Pin 3 PC6 TX Full-Duplex)"]
+    end
+
+    subgraph Driver ["crates/bbcrsf (Auto-Scan or Fixed ParamBlock Mode)"]
+        GHST_DEC["GhstParser + GhstLinkTracker: 12-bit CH1-4 + Aux, CRC-8 (0xD5), 0x23/0x25-0x26 TX"]
+        CRSF_DEC["CrsfParser + CrsfLinkTracker: 11-bit 0x16 16-ch, 0x14 LQ/RSSI, 0x08/0x02/0x21 TX"]
+    end
+
+    NORM["RcMuxSnapshot -> bbcore::CrsfInput (roll/pitch/yaw [-1..1], throttle [0..1], arm_sw, override_sw, lq 0..100, last_frame_us)"]
+
+    GHST_HW <--> GHST_DEC
+    ELRS_HW <--> CRSF_DEC
+    GHST_DEC --> NORM
+    CRSF_DEC --> NORM
+```
+
+* **Zero GNC Impact on Radio Swap:** Switching a vehicle build between Orqa/Ghost and 2.4 GHz ELRS/Tracer requires zero GNC changes. `RcReceiverMode` (`ParamBlock` byte `40`) defaults to `Auto` (`250 ms` passive scan across `PC6` half-duplex `GHST` and `PC6`/`PC7` full-duplex `CRSF`, or pinned to a fixed bus via modes `1..=3`). All downstream freshness timers (`150 ms` channel timeout, `300 ms` CRSF `0x14` link-stats expiry, immediate `link_quality == 0` disconnect) and normalized channel/switch mappings remain identical. *(Note: `bbcrsf` includes the telemetry encoders today; `USART6` TX injection on `bbpilot` stays passive RX-only until `M2.2` battery/GNSS sources are active.)*
+
+---
+
+## 3. Deterministic 1 kHz Priority Command Multiplexer (`CommandMux`)
+
+Evaluated on every `1 kHz` reflex tick inside `bbcore::CommandMux` (plus immediate wake on `USART6` RC edges in `bbpilot`). Higher-priority authorities preempt lower-priority authorities deterministically (`P1 > P2 > P3 > P4`):
+
+```mermaid
+stateDiagram-v2
+    [*] --> DISARMED
+    DISARMED --> DirectCrsfOverride : Clean Arm Cycle + Idle Propulsion + Override SW ON + RC Fresh (<=150ms)
+    DISARMED --> CompanionTeleop : Clean Arm Gate + Override SW OFF + Fresh TeleopVelocity (<=300ms, HB <=200ms)
+    DISARMED --> CompanionAutonomous : Clean Arm Gate + Override SW OFF + Fresh Autonomous / Hold (<=200ms)
+
+    state Armed_Active {
+        DirectCrsfOverride : P1 — DirectCrsfOverride (GHST / CRSF) — Bypasses CM5; direct manual stick mixing
+        CompanionTeleop : P2 — CompanionTeleop (Reticulum / MAVLink) — TeleopVelocity w/ 300ms zero-velocity deadman
+        CompanionAutonomous : P3 — CompanionAutonomous (CM5 Mission / Hold) — AutonomousVelocity / HoldPosition (<=200ms)
+        McuFailsafe : P4 — McuFailsafe (H743 Standalone Reflex) — Quad descent / Rover brake / Boat zero-thrust -> Disarm
+
+        CompanionAutonomous --> CompanionTeleop : Fresh TeleopVelocity (<=300ms)
+        CompanionTeleop --> CompanionTeleop : Teleop Stale (>300ms, HB <=200ms) -> Clamp 0.0 m/s Deadman
+        CompanionTeleop --> CompanionAutonomous : Companion sends AutonomousVelocity / HoldPosition
+
+        CompanionAutonomous --> DirectCrsfOverride : Pilot flips Override SW ON (RC Fresh <=150ms)
+        CompanionTeleop --> DirectCrsfOverride : Pilot flips Override SW ON (RC Fresh <=150ms)
+        McuFailsafe --> DirectCrsfOverride : RC Link Healthy + Override SW ON
+
+        CompanionAutonomous --> McuFailsafe : CM5 Heartbeat or Cmd > 200ms
+        CompanionTeleop --> McuFailsafe : CM5 Heartbeat > 200ms
+        DirectCrsfOverride --> McuFailsafe : RC Lost (>150ms) — Default RC-Required Vehicle
+        DirectCrsfOverride --> CompanionAutonomous : RC Lost (>150ms) & CM5 Autonomous Healthy — RC-Optional Vehicle
+        DirectCrsfOverride --> CompanionTeleop : RC Lost (>150ms) & CM5 Teleop Healthy — RC-Optional Vehicle
+    }
+```
+
+### Key Arbitration & Safety Laws ([`ARCHITECTURE.md §5`](../ARCHITECTURE.md#5-rf-spectrum--adaptive-mesh-teleop))
+
+1. **Decoupled `300 ms` Teleop Deadman vs. `200 ms` Companion Trunk Timeout:**
+   * When `CompanionMode::TeleopVelocity` goes stale (`> 300 ms`) while `bbnav`'s `40 Hz` `Ping` heartbeats remain healthy (`<= 200 ms`), `CommandMux` stays in **`CompanionTeleop` (`P2`)** with `teleop_deadman_active = true` and clamps velocity setpoints to exact `0.0 m/s` (`0.0 rad/s`).
+   * If the companion UART trunk itself goes silent (`> 200 ms`) or sends a non-finite (`NaN`/`±Inf`) command, authority drops immediately to **`McuFailsafe` (`P4`)**.
+2. **Target Architecture (`#31` / `#32` Owner Rulings) vs. Current Pre-Bench Code (`mux.rs`):**
+   * **RC Loss While Armed (`#31`):** Under the owner-ruled architecture, losing the `2.4 GHz` link while armed **never cuts motors directly**—by default (RC-required vehicle) authority drops to **`P4` (`McuFailsafe`)** to execute a controlled domain failsafe, while on a provisioned **RC-optional vehicle** a healthy companion retains `P2`/`P3` authority (and can arm from the ground via an explicit one-shot arm request when stationary, clock-locked, and un-vetoed by RC). When RC returns with the Override switch ON, `P1` resumes immediately without re-cycling the arm switch. *(Implementation note: pre-`#31` `crates/bbcore/src/mux.rs` currently clears `armed = false` on `> 150 ms` RC timeout; `#31` updates `CommandMux` before `bbpilot` unlocks physical `PE6` actuation.)*
+   * **`P4` Domain Failsafe Actions (`#32`):** Target `P4` actions are **Quad** attitude-only level descent → touchdown disarm, **Rover** zero-throttle brake → stop-timeout disarm, and **Boat** zero thrust → disarm (with on-ground `P4` disarming immediately rather than holding hover throttle). *(Implementation note: pre-`#32` `CommandMux` currently maps `McuFailsafe` to `HoldPosition`, while `firmware/bbpilot` keeps physical `PE6` `nARMED` locked high-Z on hardware until `#31`–`#36` and `M2.1` land.)*
