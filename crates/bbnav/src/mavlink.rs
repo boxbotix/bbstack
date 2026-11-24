@@ -1271,17 +1271,40 @@ pub struct GlobalPositionSample {
     pub hdg_cdeg: u16,
 }
 
+/// Ingress bind trust classification for [`MavlinkEdgeAdapter`] (`#41` / `OPEN-Q-5` Option A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeIngress {
+    /// Local loopback (`127.0.0.1`) or authenticated `bblink` loopback delivery: inbound commands
+    /// and velocity setpoints are evaluated under normal `LinkTier` rules.
+    LoopbackTrusted,
+    /// Unsigned non-loopback network UDP bind (`#41`): outbound telemetry only; every inbound
+    /// `#76 COMMAND_LONG` is denied (`MAV_RESULT_DENIED`), `#84` setpoints are dropped, and
+    /// unsigned `#0` GCS liveness updates are ignored until MAVLink v2 message signing lands.
+    // shortcut: unsigned non-loopback binds reject all inbound commands/setpoints, lift when MAVLink v2 packet signing (MAVLINK_IFLAG_SIGNED) lands
+    UntrustedNetworkTelemetryOnly,
+}
+
+/// Explicit ground-contact observation state with companion monotonic receipt timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundContact {
+    Unknown,
+    OnGround { observed_us: u64 },
+    Airborne { observed_us: u64 },
+}
+
 /// Point-in-time vehicle & trunk state fed into [`MavlinkEdgeAdapter::poll_outbound`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EdgeStateInput {
     pub link_tier: LinkTier,
     pub telemetry: McuTelemetry,
+    /// Companion monotonic timestamp (`rx_companion_us`) when `telemetry` was actually received on
+    /// the serial trunk (`trunk.rs:499`). Polling an unchanged snapshot with advancing `now_us`
+    /// never refreshes `telemetry_rx_us`.
+    pub telemetry_rx_us: u64,
+    pub ground_contact: GroundContact,
     pub clock_sync_locked: bool,
     pub crsf_link_healthy: bool,
     pub companion_trunk_healthy: bool,
-    /// True while the vehicle is airborne; blocks remote hard disarm (`CompanionMode::Disarmed`)
-    /// until `#32`/`#33`/`#34` land MCU-owned airborne detection and P4 controlled descent.
-    pub airborne: bool,
     pub last_rtt_us: Option<u64>,
     pub local_position: Option<LocalPositionSample>,
     pub global_position: Option<GlobalPositionSample>,
@@ -1323,14 +1346,15 @@ pub struct MavlinkEdgeAdapter {
     component_id: u8,
     domain: VehicleDomain,
     link_tier: LinkTier,
+    ingress: EdgeIngress,
     tx_seq: u8,
     cmd_seq: u32,
-    staged_mode: CompanionMode,
+    staged_mode: Option<CompanionMode>,
     last_teleop_rx_us: Option<u64>,
     teleop_deadman_clamped: bool,
     last_gcs_heartbeat_us: Option<u64>,
     latest_attitude: Option<(u64, [f32; 4])>,
-    latest_airborne: Option<(u64, bool)>,
+    latest_ground_contact: GroundContact,
     last_emitted_hb: Option<EmittedHeartbeatState>,
     last_heartbeat_tx_us: Option<u64>,
     last_sys_status_tx_us: Option<u64>,
@@ -1340,13 +1364,30 @@ pub struct MavlinkEdgeAdapter {
 }
 
 impl MavlinkEdgeAdapter {
-    /// Creates a new sans-I/O `0xB1` edge adapter (`system_id` must be in `1..=254`, defaulting
-    /// `component_id` to `MAV_COMP_ID_AUTOPILOT1 = 1`).
+    /// Creates a new loopback-trusted sans-I/O `0xB1` edge adapter (`system_id` in `1..=254`,
+    /// `component_id != 0`). Use [`Self::new_with_ingress`] for explicit network-bind policies.
     pub const fn new(
         system_id: u8,
         component_id: u8,
         domain: VehicleDomain,
         link_tier: LinkTier,
+    ) -> Result<Self, MavlinkError> {
+        Self::new_with_ingress(
+            system_id,
+            component_id,
+            domain,
+            link_tier,
+            EdgeIngress::LoopbackTrusted,
+        )
+    }
+
+    /// Creates a new sans-I/O `0xB1` edge adapter with explicit [`EdgeIngress`] bind trust.
+    pub const fn new_with_ingress(
+        system_id: u8,
+        component_id: u8,
+        domain: VehicleDomain,
+        link_tier: LinkTier,
+        ingress: EdgeIngress,
     ) -> Result<Self, MavlinkError> {
         if system_id == 0 || system_id == u8::MAX || component_id == 0 {
             return Err(MavlinkError::InvalidEndpointIds {
@@ -1359,14 +1400,15 @@ impl MavlinkEdgeAdapter {
             component_id,
             domain,
             link_tier,
+            ingress,
             tx_seq: 0,
             cmd_seq: 0,
-            staged_mode: CompanionMode::Disarmed,
+            staged_mode: None,
             last_teleop_rx_us: None,
             teleop_deadman_clamped: false,
             last_gcs_heartbeat_us: None,
             latest_attitude: None,
-            latest_airborne: None,
+            latest_ground_contact: GroundContact::Unknown,
             last_emitted_hb: None,
             last_heartbeat_tx_us: None,
             last_sys_status_tx_us: None,
@@ -1396,6 +1438,15 @@ impl MavlinkEdgeAdapter {
     }
 
     #[must_use]
+    pub const fn ingress(&self) -> EdgeIngress {
+        self.ingress
+    }
+
+    pub const fn set_ingress(&mut self, ingress: EdgeIngress) {
+        self.ingress = ingress;
+    }
+
+    #[must_use]
     pub const fn last_gcs_heartbeat_us(&self) -> Option<u64> {
         self.last_gcs_heartbeat_us
     }
@@ -1405,21 +1456,41 @@ impl MavlinkEdgeAdapter {
         self.teleop_deadman_clamped
     }
 
-    /// Updates `now_us` teleop deadman expiry (`> 300_000 us`) and returns the current sanitized
-    /// [`CompanionMode`] to stream over the `bbwire` trunk.
-    pub fn current_companion_mode(&mut self, now_us: u64) -> CompanionMode {
+    /// Returns the most recent trunk-validated [`GroundContact`] observation, if fresh within
+    /// `COMPANION_TIMEOUT_US` (`200_000 us`) at `now_us`, or [`GroundContact::Unknown`] otherwise.
+    #[must_use]
+    pub const fn fresh_ground_contact(&self, now_us: u64) -> GroundContact {
+        match self.latest_ground_contact {
+            GroundContact::OnGround { observed_us }
+                if is_fresh_sample(now_us, observed_us, COMPANION_TIMEOUT_US) =>
+            {
+                GroundContact::OnGround { observed_us }
+            }
+            GroundContact::Airborne { observed_us }
+                if is_fresh_sample(now_us, observed_us, COMPANION_TIMEOUT_US) =>
+            {
+                GroundContact::Airborne { observed_us }
+            }
+            _ => GroundContact::Unknown,
+        }
+    }
+
+    /// Updates `now_us` teleop deadman expiry (`> 300_000 us`) and returns the active sanitized
+    /// [`CompanionMode`] to stream over the `bbwire` trunk, or `None` when no active companion
+    /// command has been staged (`OPEN-Q-4` Option A: never emits an implicit `Disarmed` command).
+    pub fn current_companion_mode(&mut self, now_us: u64) -> Option<CompanionMode> {
         self.expire_teleop_deadman(now_us);
         self.staged_mode
     }
 
     fn expire_teleop_deadman(&mut self, now_us: u64) {
-        if matches!(self.staged_mode, CompanionMode::TeleopVelocity { .. })
+        if matches!(self.staged_mode, Some(CompanionMode::TeleopVelocity { .. }))
             && !self.teleop_deadman_clamped
             && self
                 .last_teleop_rx_us
                 .is_some_and(|last_rx_us| now_us.saturating_sub(last_rx_us) > TELEOP_DEADMAN_US)
         {
-            self.staged_mode = CompanionModeKind::TeleopVelocity.into_zeroed_mode();
+            self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
             self.teleop_deadman_clamped = true;
         }
     }
@@ -1437,7 +1508,7 @@ impl MavlinkEdgeAdapter {
 
     fn stage_command(&mut self, now_us: u64, mode: CompanionMode) -> CompanionCommand {
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
-        self.staged_mode = mode;
+        self.staged_mode = Some(mode);
         CompanionCommand {
             seq: self.cmd_seq,
             timestamp_us: now_us,
@@ -1450,26 +1521,47 @@ impl MavlinkEdgeAdapter {
     pub fn poll_outbound(&mut self, now_us: u64, input: &EdgeStateInput) -> Vec<MavlinkFrame> {
         self.link_tier = input.link_tier;
         self.domain = input.telemetry.domain;
-        self.latest_attitude =
-            if input.companion_trunk_healthy && quat_is_usable(input.telemetry.quat_wxyz) {
-                Some((now_us, input.telemetry.quat_wxyz))
-            } else {
-                None
-            };
-        self.latest_airborne = input
-            .companion_trunk_healthy
-            .then_some((now_us, input.airborne));
+        // Record sample receipt timestamps verbatim from `input` without stamping `now_us`, so
+        // repeated polls on an unchanged snapshot while trunk Pongs keep link health alive never
+        // make stale attitude or ground observations appear fresh again.
+        self.latest_attitude = if input.companion_trunk_healthy
+            && input.telemetry_rx_us <= now_us
+            && quat_is_usable(input.telemetry.quat_wxyz)
+        {
+            Some((input.telemetry_rx_us, input.telemetry.quat_wxyz))
+        } else {
+            None
+        };
+        self.latest_ground_contact = if input.companion_trunk_healthy {
+            match input.ground_contact {
+                GroundContact::OnGround { observed_us }
+                | GroundContact::Airborne { observed_us }
+                    if observed_us <= now_us =>
+                {
+                    input.ground_contact
+                }
+                _ => GroundContact::Unknown,
+            }
+        } else {
+            GroundContact::Unknown
+        };
         self.expire_teleop_deadman(now_us);
 
         // Hardware pilot preemption or MCU failsafe clears active teleop velocity latches.
         if matches!(
             input.telemetry.active_authority,
             ControlAuthority::DirectCrsfOverride | ControlAuthority::McuFailsafe
-        ) && matches!(self.staged_mode, CompanionMode::TeleopVelocity { .. })
+        ) && matches!(self.staged_mode, Some(CompanionMode::TeleopVelocity { .. }))
         {
-            self.staged_mode = CompanionModeKind::TeleopVelocity.into_zeroed_mode();
+            self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
             self.last_teleop_rx_us = None;
         }
+
+        let hb_companion_mode = match self.staged_mode {
+            Some(ref mode) => CompanionModeKind::from_mode(mode),
+            None if input.telemetry.armed => CompanionModeKind::HoldPosition,
+            None => CompanionModeKind::Disarmed,
+        };
 
         let current_hb = EmittedHeartbeatState {
             armed: input.telemetry.armed,
@@ -1482,7 +1574,7 @@ impl MavlinkEdgeAdapter {
                     companion_trunk_healthy: input.companion_trunk_healthy,
                 },
                 domain: self.domain,
-                companion_mode: CompanionModeKind::from_mode(&self.staged_mode),
+                companion_mode: hb_companion_mode,
                 control_authority: input.telemetry.active_authority,
             },
         };
@@ -1619,6 +1711,31 @@ impl MavlinkEdgeAdapter {
     /// Processes a decoded inbound [`MavlinkFrame`] at monotonic `now_us`.
     pub fn handle_inbound_frame(&mut self, now_us: u64, frame: &MavlinkFrame) -> InboundOutcome {
         self.expire_teleop_deadman(now_us);
+        if self.ingress == EdgeIngress::UntrustedNetworkTelemetryOnly {
+            if let MavlinkMessage::CommandLong(cmd) = &frame.message
+                && self.targets_this_node(cmd.target_system, cmd.target_component)
+            {
+                let ack = self.next_frame(MavlinkMessage::CommandAck(CommandAckMsg {
+                    command: cmd.command,
+                    result: MAV_RESULT_DENIED,
+                    progress: 0,
+                    result_param2: 0,
+                    target_system: frame.system_id,
+                    target_component: frame.component_id,
+                }));
+                return InboundOutcome {
+                    command: None,
+                    outbound_frames: vec![ack],
+                    sitl_fault: None,
+                };
+            }
+            return InboundOutcome {
+                command: None,
+                outbound_frames: Vec::new(),
+                sitl_fault: None,
+            };
+        }
+
         match &frame.message {
             MavlinkMessage::Heartbeat(hb) => {
                 if hb.mav_type == MAV_TYPE_GCS {
@@ -1704,8 +1821,8 @@ impl MavlinkEdgeAdapter {
         let (vx_ned, vy_ned) = match sp.coordinate_frame {
             MAV_FRAME_LOCAL_NED => (clean_zero(sp.vx), clean_zero(sp.vy)),
             MAV_FRAME_BODY_NED => {
-                let (att_us, quat_wxyz) = self.latest_attitude?;
-                if !is_fresh_sample(now_us, att_us, COMPANION_TIMEOUT_US) {
+                let (att_rx_us, quat_wxyz) = self.latest_attitude?;
+                if !is_fresh_sample(now_us, att_rx_us, COMPANION_TIMEOUT_US) {
                     return None;
                 }
                 let (_, _, yaw_rad) = quat_to_euler_rad(quat_wxyz);
@@ -1743,20 +1860,8 @@ impl MavlinkEdgeAdapter {
         }
         match cmd.command {
             MAV_CMD_COMPONENT_ARM_DISARM => {
-                // shortcut: CompanionCommand cannot arm CommandMux until #31/#34 add one-shot bbwire ArmRequest (gated to SitlLocal unless operator override per #41), and airborne disarm awaits #32/#33/#34 MCU P4 controlled descent; reject unsupported/force transitions with MAV_RESULT_DENIED so #77 COMMAND_ACK matches actual MCU outcome
-                if cmd.param1 == 0.0
-                    && cmd.param2 == 0.0
-                    && self.latest_airborne.is_some_and(|(sample_us, airborne)| {
-                        !airborne && is_fresh_sample(now_us, sample_us, COMPANION_TIMEOUT_US)
-                    })
-                {
-                    self.last_teleop_rx_us = None;
-                    self.teleop_deadman_clamped = false;
-                    let staged = self.stage_command(now_us, CompanionMode::Disarmed);
-                    (MAV_RESULT_ACCEPTED, Some(staged), None)
-                } else {
-                    (MAV_RESULT_DENIED, None, None)
-                }
+                // shortcut: deny both companion ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink until Epic #30 (#31-#34) adds one-shot bbwire ArmRequest and MCU execution-time ground disarm / airborne P4 descent enforcement
+                (MAV_RESULT_DENIED, None, None)
             }
             MAV_CMD_NAV_LOITER_UNLIM => {
                 self.last_teleop_rx_us = None;
@@ -2031,10 +2136,11 @@ mod tests {
         EdgeStateInput {
             link_tier,
             telemetry: sample_telemetry(),
+            telemetry_rx_us: 0,
+            ground_contact: GroundContact::OnGround { observed_us: 0 },
             clock_sync_locked: true,
             crsf_link_healthy: true,
             companion_trunk_healthy: true,
-            airborne: false,
             last_rtt_us: Some(420),
             local_position: Some(LocalPositionSample {
                 pos_ned_m: [12.5, -4.25, 0.0],
@@ -2913,6 +3019,7 @@ mod tests {
         let mut state = sample_edge_input(LinkTier::SitlLocal);
         let s = std::f32::consts::FRAC_1_SQRT_2;
         state.telemetry.quat_wxyz = [s, 0.0, 0.0, s];
+        state.telemetry_rx_us = 1_000_000;
         let _ = adapter.poll_outbound(1_000_000, &state);
 
         // 1. GCS HEARTBEAT (#0) records liveness, while non-GCS HEARTBEAT does not overwrite:
@@ -3069,18 +3176,20 @@ mod tests {
         // At 1_030_000 + 300_000 = 1_330_000 us (exact boundary), velocity is still active!
         assert!(!adapter.teleop_deadman_clamped());
         match adapter.current_companion_mode(1_330_000) {
-            CompanionMode::TeleopVelocity { vy_m_s, .. } => assert!((vy_m_s - 2.0).abs() <= 1e-5),
+            Some(CompanionMode::TeleopVelocity { vy_m_s, .. }) => {
+                assert!((vy_m_s - 2.0).abs() <= 1e-5);
+            }
             other => panic!("expected active TeleopVelocity at 300ms boundary, got {other:?}"),
         }
         // At 1_330_001 us (+1 us past 300ms), velocity clamps to exact [0.0; 4] and triggers instant #0 + #253 burst!
         assert_eq!(
             adapter.current_companion_mode(1_330_001),
-            CompanionMode::TeleopVelocity {
+            Some(CompanionMode::TeleopVelocity {
                 vx_m_s: 0.0,
                 vy_m_s: 0.0,
                 vz_m_s: 0.0,
                 yaw_rate_rad_s: 0.0,
-            }
+            })
         );
         assert!(adapter.teleop_deadman_clamped());
         let deadman_burst = adapter.poll_outbound(1_330_001, &state);
@@ -3226,12 +3335,23 @@ mod tests {
                 .is_none()
         );
 
-        // ARM_DISARM (400): param1 = 0 on confirmed ground -> Disarmed; param1 = 1 -> DENIED (until #31/#34); param1 = 2 -> DENIED:
+        // ARM_DISARM (400): OPEN-Q-4 Option A denies both param1 = 0 and param1 = 1 until Epic #30 (#31-#34):
         let disarm_out = adapter.handle_inbound_frame(
             1_520_000,
             &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0, 0.0, 0.0),
         );
-        assert_eq!(disarm_out.command.unwrap().mode, CompanionMode::Disarmed);
+        assert!(disarm_out.command.is_none());
+        assert_eq!(
+            disarm_out.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                command: MAV_CMD_COMPONENT_ARM_DISARM,
+                result: MAV_RESULT_DENIED,
+                progress: 0,
+                result_param2: 0,
+                target_system: 255,
+                target_component: 190,
+            })
+        );
         let arm_out = adapter.handle_inbound_frame(
             1_525_000,
             &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0, 0.0, 0.0),
@@ -3605,6 +3725,7 @@ mod tests {
 
         // Asymmetric yaw = +60 deg (pi/3) BODY_NED teleop frame clears deadman and matches f64 trig:
         let half_yaw = std::f64::consts::FRAC_PI_6;
+        inp.telemetry_rx_us = 750_000;
         inp.telemetry.quat_wxyz = [half_yaw.cos() as f32, 0.0, 0.0, half_yaw.sin() as f32];
         let _ = adapter.poll_outbound(750_000, &inp);
         let make_sp = |frame: u8, vx: f32, vy: f32, vz: f32, yr: f32| MavlinkFrame {
@@ -4160,7 +4281,13 @@ mod tests {
 
     // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
     #[test]
-    fn body_ned_velocity_requires_fresh_valid_attitude_while_local_ned_is_independent() {
+    fn body_ned_velocity_and_ground_contact_require_explicit_fresh_receipt_without_poll_refresh() {
+        use crate::trunk::CompanionTrunkCore;
+        use bbwire::{
+            DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, FrameDecoder, MAX_WIRE_FRAME_LEN, PongFrame,
+            WireEnvelope, WireFrame, encode_frame,
+        };
+
         let mut adapter = MavlinkEdgeAdapter::new(
             1,
             MAV_COMP_ID_AUTOPILOT1,
@@ -4193,7 +4320,9 @@ mod tests {
             }),
         };
 
-        // 1. Startup (before any attitude sample): BODY_NED is rejected; LOCAL_NED is accepted!
+        // 1. Startup (before any attitude/ground sample): BODY_NED is rejected; LOCAL_NED is accepted;
+        // fresh_ground_contact is Unknown.
+        assert_eq!(adapter.fresh_ground_contact(10_000), GroundContact::Unknown);
         assert!(
             adapter
                 .handle_inbound_frame(10_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
@@ -4215,16 +4344,86 @@ mod tests {
             }
         );
 
-        // 2. Valid nonzero yaw (+90 deg East, q = [cos(pi/4), 0, 0, sin(pi/4)]): BODY_NED rotates:
+        // 2. Codex unchanged-snapshot probe: sample received at t = 100 us while trunk Pongs keep
+        // CompanionTrunkCore::snapshot(...).state == Healthy past +200_000 us without new McuTelemetry.
+        let mut trunk = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut mcu_rx = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        let ping_pong = |trunk: &mut CompanionTrunkCore,
+                         mcu_rx: &mut FrameDecoder<MAX_WIRE_FRAME_LEN>,
+                         wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN],
+                         t_us: u64| {
+            let ping_bytes = trunk.encode_ping(t_us, wire_buf).expect("encode ping");
+            let mut decoded_ping = None;
+            for &b in ping_bytes {
+                if let Some(res) = mcu_rx.push_byte(b) {
+                    decoded_ping = Some(res.expect("valid ping"));
+                }
+            }
+            trunk.note_ping_sent();
+            let WireFrame::Ping(p) = decoded_ping.expect("ping frame").frame else {
+                panic!("expected Ping");
+            };
+            let pong_env = WireEnvelope::new(
+                p.ping_seq,
+                t_us + 10,
+                WireFrame::Pong(PongFrame {
+                    ping_seq: p.ping_seq,
+                    t1_companion_tx_us: p.t1_companion_tx_us,
+                    t2_mcu_rx_us: t_us + 5,
+                    t3_mcu_tx_us: t_us + 10,
+                }),
+            );
+            let pong_bytes = encode_frame(&pong_env, wire_buf).expect("encode pong");
+            assert!(trunk.ingest_rx_bytes(t_us + 20, pong_bytes).is_none());
+        };
+
         let s = std::f32::consts::FRAC_1_SQRT_2;
         let mut state = sample_edge_input(LinkTier::SitlLocal);
-        state.telemetry.quat_wxyz = [s, 0.0, 0.0, s];
-        let _ = adapter.poll_outbound(100_000, &state);
+        state.telemetry.uptime_us = 100;
+        state.telemetry.quat_wxyz = [s, 0.0, 0.0, s]; // +90 deg East
+        state.telemetry_rx_us = 100;
+        state.ground_contact = GroundContact::OnGround { observed_us: 100 };
 
+        let telem_env = WireEnvelope::new(1, 100, WireFrame::McuTelemetry(state.telemetry));
+        let telem_bytes = encode_frame(&telem_env, &mut wire_buf).expect("encode telem");
+        assert!(trunk.ingest_rx_bytes(100, telem_bytes).is_some());
+        ping_pong(&mut trunk, &mut mcu_rx, &mut wire_buf, 100);
+        assert_eq!(
+            trunk.snapshot(120).state,
+            crate::trunk::LinkHealthState::Healthy
+        );
+
+        let _ = adapter.poll_outbound(100, &state);
+        assert_eq!(
+            adapter.fresh_ground_contact(100),
+            GroundContact::OnGround { observed_us: 100 }
+        );
+        // Querying backwards (< observed_us) returns Unknown and rejects BODY_NED:
+        assert_eq!(adapter.fresh_ground_contact(99), GroundContact::Unknown);
+        assert!(
+            adapter
+                .handle_inbound_frame(99, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none()
+        );
+        // Exact +200_000 us boundary (200_100 us) is still fresh:
+        assert_eq!(
+            adapter.fresh_ground_contact(100 + COMPANION_TIMEOUT_US),
+            GroundContact::OnGround { observed_us: 100 }
+        );
         let east_cmd = adapter
-            .handle_inbound_frame(150_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+            .handle_inbound_frame(
+                100 + COMPANION_TIMEOUT_US,
+                &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5),
+            )
             .command
-            .expect("BODY_NED accepted with fresh +90 deg attitude");
+            .expect("BODY_NED accepted at exact +200_000 us boundary");
         match east_cmd.mode {
             CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
                 assert!((vx_m_s - (-0.5)).abs() <= 1e-5, "vx_m_s={vx_m_s}");
@@ -4232,33 +4431,97 @@ mod tests {
             }
             other => panic!("expected TeleopVelocity, got {other:?}"),
         }
+        // +1 us past boundary (200_101 us) expires:
+        assert_eq!(
+            adapter.fresh_ground_contact(100 + COMPANION_TIMEOUT_US + 1),
+            GroundContact::Unknown
+        );
 
-        // 3. Invalidation via non-unit/zero quaternion: must NOT retain previous +90 deg heading!
-        state.telemetry.quat_wxyz = [0.0, 0.0, 0.0, 0.0];
-        let _ = adapter.poll_outbound(160_000, &state);
+        // Keep trunk Healthy via Pongs at 150_000 us and 300_000 us WITHOUT any new McuTelemetry,
+        // and re-poll the UNCHANGED EdgeStateInput (`telemetry_rx_us = 100`, `observed_us = 100`)
+        // at 300_100 us and 300_101 us:
+        ping_pong(&mut trunk, &mut mcu_rx, &mut wire_buf, 150_000);
+        ping_pong(&mut trunk, &mut mcu_rx, &mut wire_buf, 300_000);
+        let snap_300k = trunk.snapshot(300_100);
+        assert_eq!(snap_300k.state, crate::trunk::LinkHealthState::Healthy);
+        state.companion_trunk_healthy = snap_300k.state == crate::trunk::LinkHealthState::Healthy;
+
+        let _ = adapter.poll_outbound(300_100, &state);
+        let _ = adapter.poll_outbound(300_101, &state);
+
+        // Neither ground contact nor attitude may be refreshed by polling an unchanged snapshot!
+        assert_eq!(
+            adapter.fresh_ground_contact(300_102),
+            GroundContact::Unknown,
+            "unchanged GroundContact snapshot must remain expired despite healthy trunk Pongs"
+        );
         assert!(
             adapter
-                .handle_inbound_frame(165_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .handle_inbound_frame(300_103, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
                 .command
                 .is_none(),
-            "BODY_NED must be rejected after invalid quaternion sample"
+            "unchanged attitude snapshot must remain expired despite poll_outbound at 300_101 us"
         );
         assert!(
             adapter
-                .handle_inbound_frame(166_000, &make_sp(MAV_FRAME_LOCAL_NED, 1.0, 0.25))
+                .handle_inbound_frame(300_103, &make_sp(MAV_FRAME_LOCAL_NED, 0.8, -0.4))
                 .command
                 .is_some(),
-            "LOCAL_NED must remain independent when quaternion is invalid"
+            "LOCAL_NED must remain independent when attitude is stale"
         );
 
-        // 4. Recovery with nonzero yaw (-90 deg West, q = [cos(pi/4), 0, 0, -sin(pi/4)]), then
-        // invalidation via companion_trunk_healthy = false:
+        // 3. Future receipt timestamps (`> now_us` at poll time) are discarded outright rather
+        // than becoming valid once `now_us` catches up to `observed_us`:
+        state.telemetry_rx_us = 300_500;
+        state.ground_contact = GroundContact::Airborne {
+            observed_us: 300_500,
+        };
+        let _ = adapter.poll_outbound(300_499, &state);
+        assert_eq!(
+            adapter.fresh_ground_contact(300_499),
+            GroundContact::Unknown
+        );
+        assert_eq!(
+            adapter.fresh_ground_contact(300_500),
+            GroundContact::Unknown,
+            "future-stamped GroundContact at poll_outbound must be discarded, not cached"
+        );
+        assert!(
+            adapter
+                .handle_inbound_frame(300_500, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none(),
+            "future-stamped telemetry_rx_us at poll_outbound must be discarded, not cached"
+        );
+
+        // 4. Genuine new sample at 300_500 us (`Airborne` + `-90 deg` West) restores both immediately,
+        // and Airborne also honors exact +200_000 us / +200_001 us and backwards-timestamp boundaries:
         state.telemetry.quat_wxyz = [s, 0.0, 0.0, -s];
-        let _ = adapter.poll_outbound(200_000, &state);
+        let _ = adapter.poll_outbound(300_500, &state);
+        assert_eq!(
+            adapter.fresh_ground_contact(300_499),
+            GroundContact::Unknown
+        );
+        assert_eq!(
+            adapter.fresh_ground_contact(300_500),
+            GroundContact::Airborne {
+                observed_us: 300_500
+            }
+        );
+        assert_eq!(
+            adapter.fresh_ground_contact(300_500 + COMPANION_TIMEOUT_US),
+            GroundContact::Airborne {
+                observed_us: 300_500
+            }
+        );
+        assert_eq!(
+            adapter.fresh_ground_contact(300_500 + COMPANION_TIMEOUT_US + 1),
+            GroundContact::Unknown
+        );
         let west_cmd = adapter
-            .handle_inbound_frame(210_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+            .handle_inbound_frame(300_510, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
             .command
-            .expect("BODY_NED recovers with -90 deg West attitude");
+            .expect("BODY_NED recovers on genuinely fresh -90 deg West attitude");
         match west_cmd.mode {
             CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
                 assert!((vx_m_s - 0.5).abs() <= 1e-5, "vx_m_s={vx_m_s}");
@@ -4267,95 +4530,99 @@ mod tests {
             other => panic!("expected TeleopVelocity, got {other:?}"),
         }
 
-        state.companion_trunk_healthy = false;
-        let _ = adapter.poll_outbound(220_000, &state);
+        // 5. Invalid quaternion & unhealthy trunk each clear cached state cleanly:
+        state.telemetry_rx_us = 310_000;
+        state.telemetry.quat_wxyz = [0.0, 0.0, 0.0, 0.0];
+        state.ground_contact = GroundContact::OnGround {
+            observed_us: 310_000,
+        };
+        let _ = adapter.poll_outbound(310_000, &state);
         assert!(
             adapter
-                .handle_inbound_frame(225_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .handle_inbound_frame(310_010, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none(),
+            "BODY_NED must be rejected after invalid quaternion sample"
+        );
+        assert_eq!(
+            adapter.fresh_ground_contact(310_010),
+            GroundContact::OnGround {
+                observed_us: 310_000
+            }
+        );
+
+        let yaw_120 = 2.0 * std::f64::consts::FRAC_PI_3;
+        let half_120 = 0.5 * yaw_120;
+        state.telemetry_rx_us = 320_000;
+        state.telemetry.quat_wxyz = [half_120.cos() as f32, 0.0, 0.0, half_120.sin() as f32];
+        state.companion_trunk_healthy = false;
+        let _ = adapter.poll_outbound(320_000, &state);
+        assert_eq!(
+            adapter.fresh_ground_contact(320_000),
+            GroundContact::Unknown
+        );
+        assert!(
+            adapter
+                .handle_inbound_frame(320_010, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
                 .command
                 .is_none(),
             "BODY_NED must be rejected when companion trunk is unhealthy"
-        );
-
-        // 5. Recovery at +120 deg yaw (2*pi/3), exact 200_000 us COMPANION_TIMEOUT_US boundary,
-        // backwards timestamp rejection, +200_001 us expiry, and post-expiry recovery:
-        let yaw_120 = 2.0 * std::f64::consts::FRAC_PI_3;
-        let half_120 = 0.5 * yaw_120;
-        state.companion_trunk_healthy = true;
-        state.telemetry.quat_wxyz = [half_120.cos() as f32, 0.0, 0.0, half_120.sin() as f32];
-        let _ = adapter.poll_outbound(500_000, &state);
-
-        // Backwards timestamp (now_us < att_us) is rejected:
-        assert!(
-            adapter
-                .handle_inbound_frame(499_999, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
-                .command
-                .is_none()
-        );
-
-        // Exact +200_000 us boundary (500_000 + COMPANION_TIMEOUT_US = 700_000) is accepted:
-        let exact_boundary_cmd = adapter
-            .handle_inbound_frame(
-                500_000 + COMPANION_TIMEOUT_US,
-                &make_sp(MAV_FRAME_BODY_NED, 2.0, 1.0),
-            )
-            .command
-            .expect("BODY_NED accepted at exact COMPANION_TIMEOUT_US boundary");
-        let want_vx = (2.0 * yaw_120.cos() - 1.0 * yaw_120.sin()) as f32;
-        let want_vy = (2.0 * yaw_120.sin() + 1.0 * yaw_120.cos()) as f32;
-        match exact_boundary_cmd.mode {
-            CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
-                assert!((vx_m_s - want_vx).abs() <= 1e-5);
-                assert!((vy_m_s - want_vy).abs() <= 1e-5);
-            }
-            other => panic!("expected TeleopVelocity, got {other:?}"),
-        }
-
-        // +1 us past COMPANION_TIMEOUT_US (700_001) expires BODY_NED while LOCAL_NED still works:
-        assert!(
-            adapter
-                .handle_inbound_frame(
-                    500_000 + COMPANION_TIMEOUT_US + 1,
-                    &make_sp(MAV_FRAME_BODY_NED, 2.0, 1.0),
-                )
-                .command
-                .is_none(),
-            "BODY_NED must expire 1 us after COMPANION_TIMEOUT_US"
-        );
-        assert!(
-            adapter
-                .handle_inbound_frame(
-                    500_000 + COMPANION_TIMEOUT_US + 1,
-                    &make_sp(MAV_FRAME_LOCAL_NED, 0.8, -0.4),
-                )
-                .command
-                .is_some(),
-            "LOCAL_NED must remain independent after attitude expiry"
-        );
-
-        // Subsequent fresh attitude sample restores BODY_NED immediately:
-        let _ = adapter.poll_outbound(800_000, &state);
-        assert!(
-            adapter
-                .handle_inbound_frame(810_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 1.0))
-                .command
-                .is_some()
         );
     }
 
     // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
     #[test]
-    fn arm_disarm_and_set_mode_match_command_mux_oracle_across_ground_and_airborne() {
+    fn startup_p1_handover_and_denied_arm_disarm_match_trunk_and_command_mux_oracle() {
+        use crate::trunk::CompanionTrunkCore;
         use bbcore::{CommandMux, CrsfInput};
+        use bbwire::{
+            DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, FrameDecoder, MAX_WIRE_FRAME_LEN, PongFrame,
+            WireEnvelope, WireFrame, encode_frame,
+        };
 
         let mut mux = CommandMux::for_domain(VehicleDomain::Quadcopter);
-        let mut adapter = MavlinkEdgeAdapter::new(
-            1,
-            MAV_COMP_ID_AUTOPILOT1,
-            VehicleDomain::Quadcopter,
-            LinkTier::SitlLocal,
-        )
-        .expect("adapter");
+        let mut trunk = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut mcu_rx = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        let feed_crsf = |mux: &mut CommandMux, now_us: u64, arm: bool, ovr: bool, thr: f32| {
+            mux.update_crsf(CrsfInput {
+                last_frame_us: now_us,
+                link_quality: 100,
+                arm_switch_active: arm,
+                override_switch_active: ovr,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: thr,
+            });
+        };
+
+        let deliver_companion_bytes_to_mux = |mux: &mut CommandMux,
+                                              mcu_rx: &mut FrameDecoder<MAX_WIRE_FRAME_LEN>,
+                                              now_mcu_us: u64,
+                                              bytes: &[u8]|
+         -> Vec<WireFrame> {
+            let mut frames = Vec::new();
+            for &b in bytes {
+                if let Some(res) = mcu_rx.push_byte(b) {
+                    let env = res.expect("valid companion->MCU wire frame");
+                    match env.frame {
+                        WireFrame::Ping(_) => mux.note_companion_heartbeat(now_mcu_us),
+                        WireFrame::CompanionCommand(cmd) => {
+                            mux.update_companion_command(now_mcu_us, cmd);
+                        }
+                        other => panic!("unexpected companion->MCU frame: {other:?}"),
+                    }
+                    frames.push(env.frame);
+                }
+            }
+            frames
+        };
 
         let make_cmd = |command: u16, p1: f32, p2: f32| MavlinkFrame {
             sequence: 1,
@@ -4380,190 +4647,450 @@ mod tests {
             other => panic!("expected CommandAck, got {other:?}"),
         };
 
-        // 0. Before any telemetry arrives, even ground disarm is DENIED because ground state is unknown:
-        let pre_telem_disarm =
-            adapter.handle_inbound_frame(5_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0));
-        assert_eq!(ack_result(&pre_telem_disarm), MAV_RESULT_DENIED);
-        assert!(pre_telem_disarm.command.is_none());
+        // 1. Hardware pilot arms Quadcopter via clean zero-throttle CRSF false->true edge in
+        // DirectCrsfOverride (P1), then climbs at 0.45 throttle:
+        feed_crsf(&mut mux, 10_000, false, true, 0.0);
+        assert!(!mux.step(10_000).armed);
+        feed_crsf(&mut mux, 20_000, true, true, 0.0);
+        assert!(mux.step(20_000).armed);
+        feed_crsf(&mut mux, 30_000, true, true, 0.45);
+        let p1_flying = mux.step(30_000);
+        assert!(p1_flying.armed);
+        assert_eq!(p1_flying.authority, ControlAuthority::DirectCrsfOverride);
 
-        // 1. Denied arming while CommandMux is disarmed across all LinkTiers (ACK == DENIED, mux stays disarmed):
+        // 2. Companion boots/restarts mid-flight while aircraft is armed & airborne in P1:
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+        )
+        .expect("adapter");
+        assert_eq!(adapter.current_companion_mode(50_000), None);
+
+        // Lock trunk ClockSync via Ping -> MCU Pong:
+        let ping_wire = trunk.encode_ping(50_000, &mut wire_buf).expect("ping");
+        let rx_frames = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 50_000, ping_wire);
+        trunk.note_ping_sent();
+        let WireFrame::Ping(p) = rx_frames[0] else {
+            panic!("expected Ping");
+        };
+        let pong_env = WireEnvelope::new(
+            1,
+            50_010,
+            WireFrame::Pong(PongFrame {
+                ping_seq: p.ping_seq,
+                t1_companion_tx_us: p.t1_companion_tx_us,
+                t2_mcu_rx_us: 50_005,
+                t3_mcu_tx_us: 50_010,
+            }),
+        );
+        let pong_wire = encode_frame(&pong_env, &mut wire_buf).expect("pong");
+        trunk.ingest_rx_bytes(50_020, pong_wire);
+
         let mut state = sample_edge_input(LinkTier::SitlLocal);
         state.telemetry.domain = VehicleDomain::Quadcopter;
-        state.telemetry.armed = false;
-        state.airborne = false;
-
-        let feed_crsf = |mux: &mut CommandMux, now_us: u64, arm: bool, ovr: bool| {
-            mux.update_crsf(CrsfInput {
-                last_frame_us: now_us,
-                link_quality: 100,
-                arm_switch_active: arm,
-                override_switch_active: ovr,
-                roll_norm: 0.0,
-                pitch_norm: 0.0,
-                yaw_norm: 0.0,
-                throttle_norm: 0.0,
-            });
+        state.telemetry.uptime_us = 60_000;
+        state.telemetry.armed = true;
+        state.telemetry.active_authority = ControlAuthority::DirectCrsfOverride;
+        state.telemetry_rx_us = 60_000;
+        state.ground_contact = GroundContact::Airborne {
+            observed_us: 60_000,
         };
+        let telem_env = WireEnvelope::new(2, 60_000, WireFrame::McuTelemetry(state.telemetry));
+        let telem_wire = encode_frame(&telem_env, &mut wire_buf).expect("telem");
+        assert!(trunk.ingest_rx_bytes(60_000, telem_wire).is_some());
+        assert_eq!(
+            trunk.snapshot(60_000).state,
+            crate::trunk::LinkHealthState::Healthy
+        );
 
-        feed_crsf(&mut mux, 10_000, false, false);
-        assert!(!mux.step(10_000).armed);
+        let boot_frames = adapter.poll_outbound(60_000, &state);
+        assert_eq!(
+            adapter.current_companion_mode(60_000),
+            None,
+            "fresh companion must never stage an implicit CompanionMode::Disarmed"
+        );
+        // Armed HEARTBEAT when staged_mode is None reports HoldPosition (3), never Disarmed (0):
+        let hb_msg = boot_frames
+            .iter()
+            .find_map(|f| match &f.message {
+                MavlinkMessage::Heartbeat(h) => Some(h),
+                _ => None,
+            })
+            .expect("boot heartbeat");
+        let boot_hb = decode_vehicle_heartbeat(*hb_msg).expect("decode boot heartbeat");
+        assert!(boot_hb.armed);
+        assert_eq!(
+            boot_hb.custom.companion_mode,
+            CompanionModeKind::HoldPosition
+        );
 
+        // Because current_companion_mode is None, companion sends Ping heartbeats only (zero
+        // CompanionCommand frames), and when pilot flips override_switch_active off (P1 -> companion
+        // handover), CommandMux enters McuFailsafe (HoldPosition) with propulsion ARMED!
+        let ping_wire_2 = trunk.encode_ping(80_000, &mut wire_buf).expect("ping 2");
+        let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 80_000, ping_wire_2);
+        trunk.note_ping_sent();
+        if let Some(mode) = adapter.current_companion_mode(80_000) {
+            panic!("unexpected staged mode before operator command: {mode:?}");
+        }
+        feed_crsf(&mut mux, 80_000, true, false, 0.45); // P1 override released mid-air!
+        let handover_out = mux.step(80_000);
+        assert!(
+            handover_out.armed,
+            "releasing P1 after companion restart with zero commands must preserve propulsion (McuFailsafe HoldPosition), never disarm mid-air"
+        );
+        assert_eq!(handover_out.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(handover_out.mode, CompanionMode::HoldPosition);
+
+        state.telemetry.active_authority = handover_out.authority;
+        state.telemetry_rx_us = 80_000;
+        state.ground_contact = GroundContact::Airborne {
+            observed_us: 80_000,
+        };
+        let handover_frames = adapter.poll_outbound(80_000, &state);
+        assert!(handover_frames.iter().any(|f| matches!(
+            &f.message,
+            MavlinkMessage::StatusText(s) if s.text == "bbnav: authority -> McuFailsafe"
+        )));
+
+        // 3. OPEN-Q-4 Option A: BOTH ARM_DISARM(1.0) and ARM_DISARM(0.0) (plus force magic &
+        // DO_SET_MODE Disarmed bypasses) are DENIED across every LinkTier and every GroundContact
+        // state (Unknown, Airborne, and fresh OnGround), emitting zero Disarmed frames:
         for tier in [
             LinkTier::SitlLocal,
             LinkTier::DirectBench,
             LinkTier::MeshHighRate,
             LinkTier::MeshSupervisory,
         ] {
-            state.link_tier = tier;
-            let _ = adapter.poll_outbound(20_000, &state);
-            let arm_attempt = adapter
-                .handle_inbound_frame(25_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0));
-            assert_eq!(ack_result(&arm_attempt), MAV_RESULT_DENIED);
-            assert!(arm_attempt.command.is_none());
-            feed_crsf(&mut mux, 25_000, false, false);
-            mux.note_companion_heartbeat(25_000);
-            assert!(!mux.step(25_000).armed, "CommandMux must remain disarmed");
+            for gc in [
+                GroundContact::Unknown,
+                GroundContact::Airborne {
+                    observed_us: 90_000,
+                },
+                GroundContact::OnGround {
+                    observed_us: 90_000,
+                },
+            ] {
+                state.link_tier = tier;
+                state.telemetry_rx_us = 90_000;
+                state.ground_contact = gc;
+                let _ = adapter.poll_outbound(90_000, &state);
+
+                for attempt in [
+                    make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0),
+                    make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+                    make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 21_196.0),
+                    make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, -1.0, 0.0),
+                    make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 2.0, 0.0),
+                    make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0.0),
+                    make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0000u32 as f32),
+                ] {
+                    let res = adapter.handle_inbound_frame(95_000, &attempt);
+                    assert_eq!(ack_result(&res), MAV_RESULT_DENIED);
+                    assert!(res.command.is_none());
+                    assert_eq!(adapter.current_companion_mode(95_000), None);
+                }
+            }
         }
 
-        // 2. Hardware pilot arms CommandMux via clean CRSF arm cycle and hands authority to companion HoldPosition:
+        // Physical RC disarm (`arm_switch_active = false`) cleanly disarms CommandMux, and while
+        // staged_mode is None, disarmed HEARTBEAT reports CompanionModeKind::Disarmed (0):
+        feed_crsf(&mut mux, 100_000, false, false, 0.0);
+        let rc_disarmed = mux.step(100_000);
+        assert!(!rc_disarmed.armed);
         state.link_tier = LinkTier::SitlLocal;
-        feed_crsf(&mut mux, 100_000, false, false);
-        let _ = mux.step(100_000);
-        feed_crsf(&mut mux, 110_000, true, false);
-        let hold_init = adapter
-            .handle_inbound_frame(110_000, &make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0))
-            .command
-            .expect("HoldPosition");
-        mux.update_companion_command(110_000, hold_init);
-        let armed_out = mux.step(110_000);
-        assert!(armed_out.armed);
-        assert_eq!(armed_out.authority, ControlAuthority::CompanionAutonomous);
-
-        // 3. Airborne disarm & mode-bypass attempts MUST be DENIED and keep CommandMux armed:
-        state.telemetry.armed = true;
-        state.airborne = true;
-        let _ = adapter.poll_outbound(120_000, &state);
-
-        for attempt in [
-            make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
-            make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 21_196.0), // MAVLink force-disarm magic rejected
-            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0.0),               // bare Disarmed bypass rejected
-            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0000u32 as f32), // 0xB1 Disarmed bypass rejected
-        ] {
-            let res = adapter.handle_inbound_frame(130_000, &attempt);
-            assert_eq!(ack_result(&res), MAV_RESULT_DENIED);
-            assert!(res.command.is_none());
-        }
-        // Stream current_companion_mode into CommandMux while airborne -> CommandMux stays ARMED!
-        feed_crsf(&mut mux, 130_000, true, false);
-        mux.update_companion_command(
-            130_000,
-            CompanionCommand {
-                seq: 99,
-                timestamp_us: 130_000,
-                mode: adapter.current_companion_mode(130_000),
-            },
-        );
-        let still_flying = mux.step(130_000);
-        assert!(
-            still_flying.armed,
-            "airborne CommandMux must stay armed when disarm/mode-bypass requests are denied"
-        );
-        assert_eq!(still_flying.mode, CompanionMode::HoldPosition);
-
-        // 4. Unhealthy trunk, backwards timestamp, and expired (> 200_000 us) ground state ALSO deny disarm:
-        state.airborne = false;
-        state.companion_trunk_healthy = false;
-        let _ = adapter.poll_outbound(200_000, &state);
+        state.telemetry.armed = false;
+        state.telemetry.active_authority = ControlAuthority::McuFailsafe;
+        state.telemetry_rx_us = 100_000;
+        state.ground_contact = GroundContact::OnGround {
+            observed_us: 100_000,
+        };
+        let disarmed_frames = adapter.poll_outbound(100_000, &state);
+        let disarmed_hb = disarmed_frames
+            .iter()
+            .find_map(|f| match &f.message {
+                MavlinkMessage::Heartbeat(h) => Some(decode_vehicle_heartbeat(*h).unwrap()),
+                _ => None,
+            })
+            .expect("disarmed edge heartbeat");
+        assert!(!disarmed_hb.armed);
         assert_eq!(
-            ack_result(
-                &adapter.handle_inbound_frame(
-                    205_000,
-                    &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
-                )
-            ),
-            MAV_RESULT_DENIED
+            disarmed_hb.custom.companion_mode,
+            CompanionModeKind::Disarmed
         );
+        assert!(disarmed_frames.iter().any(|f| matches!(
+            &f.message,
+            MavlinkMessage::StatusText(s) if s.text == "bbnav: vehicle disarmed"
+        )));
 
-        state.companion_trunk_healthy = true;
-        let _ = adapter.poll_outbound(300_000, &state);
-        // Backwards timestamp (< 300_000):
-        assert_eq!(
-            ack_result(
-                &adapter.handle_inbound_frame(
-                    299_999,
-                    &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
-                )
-            ),
-            MAV_RESULT_DENIED
-        );
-        // Expired (+200_001 us):
-        assert_eq!(
-            ack_result(&adapter.handle_inbound_frame(
-                300_000 + COMPANION_TIMEOUT_US + 1,
-                &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
-            )),
-            MAV_RESULT_DENIED
-        );
+        // 4. Pilot re-arms in P1, operator stages HoldPosition via NAV_LOITER_UNLIM, trunk streams
+        // CompanionCommand over COBS, and releasing P1 hands directly into CompanionAutonomous:
+        feed_crsf(&mut mux, 110_000, true, true, 0.0);
+        assert!(mux.step(110_000).armed);
+        let hold_res =
+            adapter.handle_inbound_frame(115_000, &make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0));
+        assert_eq!(ack_result(&hold_res), MAV_RESULT_ACCEPTED);
+        assert!(hold_res.command.is_some());
+        let staged = adapter
+            .current_companion_mode(115_000)
+            .expect("staged HoldPosition");
+        assert_eq!(staged, CompanionMode::HoldPosition);
 
-        // 5. Confirmed ground contact (`!airborne` within `<= COMPANION_TIMEOUT_US`) with active/clamped
-        // teleop latch: force-disarm param2 != 0 is still DENIED, while clean ARM_DISARM(0.0, 0.0)
-        // at exact +200_000 us boundary returns ACCEPTED, clears teleop deadman state, and disarms CommandMux!
+        let cmd_wire = trunk
+            .encode_command(115_000, staged, &mut wire_buf)
+            .expect("encode_command ok")
+            .expect("clock locked");
+        let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 115_000, cmd_wire);
+        trunk.note_command_sent();
+        feed_crsf(&mut mux, 120_000, true, false, 0.45);
+        let auto_out = mux.step(120_000);
+        assert!(auto_out.armed);
+        assert_eq!(auto_out.authority, ControlAuthority::CompanionAutonomous);
+        assert_eq!(auto_out.mode, CompanionMode::HoldPosition);
+
+        // Even after TeleopVelocity deadman clamp, denied ARM_DISARM(0.0) on fresh OnGround must
+        // keep staged_mode at zeroed TeleopVelocity (never CompanionMode::Disarmed) and keep mux armed:
         assert!(
             adapter
-                .handle_inbound_frame(510_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
+                .handle_inbound_frame(130_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
                 .command
                 .is_some()
         );
-        let _ = adapter.current_companion_mode(820_000);
+        let clamped_mode = adapter
+            .current_companion_mode(130_000 + TELEOP_DEADMAN_US + 1)
+            .expect("clamped teleop");
         assert!(adapter.teleop_deadman_clamped());
-
-        let _ = adapter.poll_outbound(900_000, &state);
-        for bad_force in [21_196.0f32, -1.0] {
-            let denied_force = adapter.handle_inbound_frame(
-                910_000,
-                &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, bad_force),
-            );
-            assert_eq!(ack_result(&denied_force), MAV_RESULT_DENIED);
-            assert!(denied_force.command.is_none());
-        }
-        for bad_p1 in [-1.0f32, 1.0, 2.0] {
-            let denied_p1 = adapter.handle_inbound_frame(
-                910_000,
-                &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, bad_p1, 0.0),
-            );
-            assert_eq!(ack_result(&denied_p1), MAV_RESULT_DENIED);
-            assert!(denied_p1.command.is_none());
-        }
-
-        let disarm_tick = 900_000 + COMPANION_TIMEOUT_US; // exact +200_000 us boundary
-        let ground_disarm = adapter.handle_inbound_frame(
-            disarm_tick,
-            &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
-        );
-        assert_eq!(ack_result(&ground_disarm), MAV_RESULT_ACCEPTED);
-        assert!(!adapter.teleop_deadman_clamped());
-        let disarm_cmd = ground_disarm.command.expect("ground disarm command");
-        assert_eq!(disarm_cmd.mode, CompanionMode::Disarmed);
-
-        // Even > 300 ms later, last_teleop_rx_us was cleared so deadman does not re-latch:
         assert_eq!(
-            adapter.current_companion_mode(disarm_tick + TELEOP_DEADMAN_US + 10_000),
-            CompanionMode::Disarmed
+            clamped_mode,
+            CompanionModeKind::TeleopVelocity.into_zeroed_mode()
+        );
+
+        state.telemetry.armed = true;
+        state.telemetry.active_authority = ControlAuthority::CompanionTeleop;
+        state.telemetry_rx_us = 440_000;
+        state.ground_contact = GroundContact::OnGround {
+            observed_us: 440_000,
+        };
+        let _ = adapter.poll_outbound(440_000, &state);
+        let denied_disarm = adapter
+            .handle_inbound_frame(445_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0));
+        assert_eq!(ack_result(&denied_disarm), MAV_RESULT_DENIED);
+        assert!(denied_disarm.command.is_none());
+        let mode_after_deny = adapter
+            .current_companion_mode(445_000)
+            .expect("still TeleopVelocity");
+        assert_eq!(
+            mode_after_deny,
+            CompanionModeKind::TeleopVelocity.into_zeroed_mode()
+        );
+    }
+
+    // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
+    #[test]
+    fn untrusted_network_telemetry_only_blocks_all_inbound_mutations_while_streaming_telemetry() {
+        // Endpoint ID validation also applies to new_with_ingress:
+        assert_eq!(
+            MavlinkEdgeAdapter::new_with_ingress(
+                0,
+                1,
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                EdgeIngress::UntrustedNetworkTelemetryOnly,
+            )
+            .unwrap_err(),
+            MavlinkError::InvalidEndpointIds {
+                system_id: 0,
+                component_id: 1,
+            }
+        );
+
+        let mut adapter = MavlinkEdgeAdapter::new_with_ingress(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+        )
+        .expect("untrusted adapter");
+        assert_eq!(
+            adapter.ingress(),
+            EdgeIngress::UntrustedNetworkTelemetryOnly
+        );
+
+        // Outbound telemetry schedules normally on UntrustedNetworkTelemetryOnly:
+        let mut state = sample_edge_input(LinkTier::SitlLocal);
+        state.telemetry_rx_us = 10_000;
+        let outbound = adapter.poll_outbound(10_000, &state);
+        assert!(
+            outbound
+                .iter()
+                .any(|f| matches!(&f.message, MavlinkMessage::Heartbeat(_))),
+            "outbound telemetry must remain active on UntrustedNetworkTelemetryOnly"
+        );
+
+        // 1. Unsigned #0 GCS HEARTBEAT is ignored (does NOT update last_gcs_heartbeat_us):
+        let gcs_hb = MavlinkFrame {
+            sequence: 3,
+            system_id: 250,
+            component_id: 190,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0,
+                mav_type: MAV_TYPE_GCS,
+                autopilot: 8,
+                base_mode: 0,
+                system_status: MAV_STATE_ACTIVE,
+                mavlink_version: MAVLINK_VERSION_V2,
+            }),
+        };
+        let hb_out = adapter.handle_inbound_frame(15_000, &gcs_hb);
+        assert!(hb_out.command.is_none());
+        assert!(hb_out.outbound_frames.is_empty());
+        assert!(hb_out.sitl_fault.is_none());
+        assert_eq!(adapter.last_gcs_heartbeat_us(), None);
+
+        // 2. Inbound #84 velocity setpoints (LOCAL_NED & BODY_NED) are silently dropped:
+        for coord_frame in [MAV_FRAME_LOCAL_NED, MAV_FRAME_BODY_NED] {
+            let sp_frame = MavlinkFrame {
+                sequence: 4,
+                system_id: 250,
+                component_id: 190,
+                message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                    time_boot_ms: 20,
+                    target_system: 1,
+                    target_component: 1,
+                    coordinate_frame: coord_frame,
+                    type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    vx: 1.5,
+                    vy: -0.5,
+                    vz: 0.0,
+                    afx: 0.0,
+                    afy: 0.0,
+                    afz: 0.0,
+                    yaw: 0.0,
+                    yaw_rate: 0.2,
+                }),
+            };
+            let sp_out = adapter.handle_inbound_frame(20_000, &sp_frame);
+            assert!(sp_out.command.is_none());
+            assert!(sp_out.outbound_frames.is_empty());
+            assert_eq!(adapter.current_companion_mode(20_000), None);
+        }
+
+        // 3. Addressed #76 COMMAND_LONG frames (including SitlLocal MAV_CMD_USER_1) return
+        // MAV_RESULT_DENIED with exact sender addressing and zero state mutation:
+        for (cmd_id, p1, p2, tgt_sys, tgt_comp) in [
+            (MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0, 1u8, 1u8),
+            (MAV_CMD_DO_SET_MODE, 1.0, 3.0, 0, 0),
+            (MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0, 1, 1),
+            (MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0, 1, 1),
+            (MAV_CMD_USER_1, 250.0, 1.0, 1, 1),
+        ] {
+            let cmd_frame = MavlinkFrame {
+                sequence: 9,
+                system_id: 250,
+                component_id: 190,
+                message: MavlinkMessage::CommandLong(CommandLongMsg {
+                    param1: p1,
+                    param2: p2,
+                    param3: 0.5,
+                    param4: -0.25,
+                    param5: 0.0,
+                    param6: 0.0,
+                    param7: 0.0,
+                    command: cmd_id,
+                    target_system: tgt_sys,
+                    target_component: tgt_comp,
+                    confirmation: 0,
+                }),
+            };
+            let out = adapter.handle_inbound_frame(25_000, &cmd_frame);
+            assert!(out.command.is_none());
+            assert!(out.sitl_fault.is_none());
+            assert_eq!(out.outbound_frames.len(), 1);
+            assert_eq!(out.outbound_frames[0].system_id, 1);
+            assert_eq!(out.outbound_frames[0].component_id, MAV_COMP_ID_AUTOPILOT1);
+            assert_eq!(
+                out.outbound_frames[0].message,
+                MavlinkMessage::CommandAck(CommandAckMsg {
+                    command: cmd_id,
+                    result: MAV_RESULT_DENIED,
+                    progress: 0,
+                    result_param2: 0,
+                    target_system: 250,
+                    target_component: 190,
+                })
+            );
+            assert_eq!(adapter.current_companion_mode(25_000), None);
+        }
+
+        // 4. Unaddressed #76 COMMAND_LONG frames produce zero outbound frames (no ACK storm):
+        for (tgt_sys, tgt_comp) in [(2u8, 1u8), (1u8, 99u8)] {
+            let other_cmd = MavlinkFrame {
+                sequence: 10,
+                system_id: 250,
+                component_id: 190,
+                message: MavlinkMessage::CommandLong(CommandLongMsg {
+                    param1: 0.0,
+                    param2: 0.0,
+                    param3: 0.0,
+                    param4: 0.0,
+                    param5: 0.0,
+                    param6: 0.0,
+                    param7: 0.0,
+                    command: MAV_CMD_NAV_LOITER_UNLIM,
+                    target_system: tgt_sys,
+                    target_component: tgt_comp,
+                    confirmation: 0,
+                }),
+            };
+            let out = adapter.handle_inbound_frame(26_000, &other_cmd);
+            assert!(out.command.is_none());
+            assert!(out.outbound_frames.is_empty());
+        }
+
+        // 5. Switching to LoopbackTrusted restores normal acceptance, and switching back to
+        // UntrustedNetworkTelemetryOnly still advances teleop deadman expiry on inbound frames:
+        adapter.set_ingress(EdgeIngress::LoopbackTrusted);
+        assert_eq!(adapter.ingress(), EdgeIngress::LoopbackTrusted);
+        let _ = adapter.handle_inbound_frame(30_000, &gcs_hb);
+        assert_eq!(adapter.last_gcs_heartbeat_us(), Some(30_000));
+
+        let teleop_mode = MavlinkFrame {
+            sequence: 11,
+            system_id: 250,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                param1: 1.0,
+                param2: 1.0,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+                command: MAV_CMD_DO_SET_MODE,
+                target_system: 1,
+                target_component: 1,
+                confirmation: 0,
+            }),
+        };
+        assert!(
+            adapter
+                .handle_inbound_frame(40_000, &teleop_mode)
+                .command
+                .is_some()
         );
         assert!(!adapter.teleop_deadman_clamped());
 
-        // Keep CRSF fresh across the timeline and apply disarm_cmd to CommandMux -> disarms cleanly!
-        for t in (200_000..=disarm_tick).step_by(100_000) {
-            feed_crsf(&mut mux, t, true, false);
-        }
-        feed_crsf(&mut mux, disarm_tick, true, false);
-        mux.update_companion_command(disarm_tick, disarm_cmd);
-        let disarmed_out = mux.step(disarm_tick);
+        adapter.set_ingress(EdgeIngress::UntrustedNetworkTelemetryOnly);
+        let _ = adapter.handle_inbound_frame(40_000 + TELEOP_DEADMAN_US + 1, &gcs_hb);
         assert!(
-            !disarmed_out.armed,
-            "confirmed ground ARM_DISARM(0.0) must disarm CommandMux"
+            adapter.teleop_deadman_clamped(),
+            "handle_inbound_frame must still expire teleop deadman under UntrustedNetworkTelemetryOnly"
         );
-        assert!(!mux.is_armed());
     }
 }

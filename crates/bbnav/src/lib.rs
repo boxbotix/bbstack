@@ -5,9 +5,9 @@ pub mod soak;
 pub mod trunk;
 
 pub use mavlink::{
-    BBSTACK_CUSTOM_MODE_MAGIC, CompanionModeKind, CustomMode, CustomModeError, EdgeStateInput,
-    GlobalPositionSample, HealthFlags, InboundOutcome, LinkTier, LocalPositionSample,
-    MAV_AUTOPILOT_GENERIC, MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MODE,
+    BBSTACK_CUSTOM_MODE_MAGIC, CompanionModeKind, CustomMode, CustomModeError, EdgeIngress,
+    EdgeStateInput, GlobalPositionSample, GroundContact, HealthFlags, InboundOutcome, LinkTier,
+    LocalPositionSample, MAV_AUTOPILOT_GENERIC, MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MODE,
     MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1, MAV_FRAME_BODY_NED,
     MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_MODE_FLAG_SAFETY_ARMED,
     MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_UNSUPPORTED, MAV_TYPE_GCS,

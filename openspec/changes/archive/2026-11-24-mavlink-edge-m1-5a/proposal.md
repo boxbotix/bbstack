@@ -3,7 +3,7 @@
 Track: `design` (introduces canonical `openspec/specs/mavlink-edge/spec.md`, defines the `bbnav` <-> `boxbotix/bbops` `0xB1` wire contract, and governs companion command staging into the trunk/mux safety path)
 Addresses: #23, #41 (Parent epic: #21 — Milestone `M1.5a`; cross-repo contract with `boxbotix/bbops#4`–`bbops#11`)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-24) sha256:83399003106f
 
 ## Why
 
