@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::param::RcPolicy;
 use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, VehicleDomain};
 
 pub const CRSF_TIMEOUT_US: u64 = 150_000;
 pub const COMPANION_TIMEOUT_US: u64 = 200_000;
 pub const TELEOP_DEADMAN_US: u64 = 300_000;
 pub const IDLE_THROTTLE_MAX_NORM: f32 = 0.05;
+
+/// Sustained launch-intent dwell (`500 ms`) required to latch `has_launched = true`.
+pub const LAUNCH_DWELL_US: u64 = 500_000;
+/// Maximum time (`10 s`) a vehicle may remain armed on the ground (`!has_launched`) before auto-disarming.
+pub const GROUND_IDLE_DISARM_US: u64 = 10_000_000;
+/// Maximum airborne [`FailsafeAction::LevelDescent`] duration (`30 s`) on [`VehicleDomain::Quadcopter`].
+pub const QUAD_FAILSAFE_DESCENT_TIMEOUT_US: u64 = 30_000_000;
+/// Maximum [`FailsafeAction::SurfaceBrake`] duration (`2 s`) on [`VehicleDomain::Rover`].
+pub const ROVER_FAILSAFE_BRAKE_TIMEOUT_US: u64 = 2_000_000;
+/// Maximum [`FailsafeAction::ZeroThrust`] duration (`1 s`) on [`VehicleDomain::SurfaceBoat`].
+pub const BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US: u64 = 1_000_000;
+/// Minimum manual quadrotor throttle (`0.25`) counted toward [`LAUNCH_DWELL_US`].
+pub const QUAD_LAUNCH_THROTTLE_MIN_NORM: f32 = 0.25;
+/// Minimum companion climb/planar speed (`m/s`) or surface yaw-rate (`rad/s`) counted toward [`LAUNCH_DWELL_US`].
+pub const COMPANION_LAUNCH_MIN_M_S: f32 = 0.05;
 
 #[inline]
 pub(crate) const fn is_fresh(now_us: u64, stamp_us: u64, timeout_us: u64) -> bool {
@@ -94,6 +110,29 @@ impl VelocitySetpoint {
     #[inline]
     pub fn is_zero(&self) -> bool {
         self.vx_m_s == 0.0 && self.vy_m_s == 0.0 && self.vz_m_s == 0.0 && self.yaw_rate_rad_s == 0.0
+    }
+
+    /// Returns `true` when planar NED speed exceeds [`COMPANION_LAUNCH_MIN_M_S`].
+    #[inline]
+    pub fn has_planar_launch_speed(&self) -> bool {
+        let vx = f64::from(self.vx_m_s);
+        let vy = f64::from(self.vy_m_s);
+        let min = f64::from(COMPANION_LAUNCH_MIN_M_S);
+        vx * vx + vy * vy > min * min
+    }
+
+    /// Returns `true` when this setpoint commands climb (`vz_m_s < -0.05`) or planar motion (`> 0.05 m/s`)
+    /// on [`VehicleDomain::Quadcopter`].
+    #[inline]
+    pub fn is_quad_launch_demand(&self) -> bool {
+        self.vz_m_s < -COMPANION_LAUNCH_MIN_M_S || self.has_planar_launch_speed()
+    }
+
+    /// Returns `true` when this setpoint commands planar motion (`> 0.05 m/s`) or steering yaw-rate
+    /// (`> 0.05 rad/s`) on surface domains.
+    #[inline]
+    pub fn is_surface_launch_demand(&self) -> bool {
+        self.has_planar_launch_speed() || self.yaw_rate_rad_s.abs() > COMPANION_LAUNCH_MIN_M_S
     }
 
     #[inline]
@@ -393,7 +432,60 @@ impl DomainManualControl {
 /// actions never modify `bbwire`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailsafeAction {
-    HoldPosition,
+    /// Immediate actuator disarm (on-ground `P4`, touchdown during `P4`, or expired `P4` timer).
+    Disarm,
+    /// Attitude-only level sub-hover collective descent on [`VehicleDomain::Quadcopter`].
+    LevelDescent,
+    /// Zero-speed active braking on [`VehicleDomain::Rover`].
+    SurfaceBrake,
+    /// Neutral zero-thrust coasting on [`VehicleDomain::SurfaceBoat`].
+    ZeroThrust,
+}
+
+impl FailsafeAction {
+    /// Post-launch `P4` action for `domain` before touchdown or timeout disarm.
+    #[inline]
+    #[must_use]
+    pub const fn post_launch_for_domain(domain: VehicleDomain) -> Self {
+        match domain {
+            VehicleDomain::Quadcopter => Self::LevelDescent,
+            VehicleDomain::Rover => Self::SurfaceBrake,
+            VehicleDomain::SurfaceBoat => Self::ZeroThrust,
+        }
+    }
+
+    /// Bounded post-launch `P4` timeout (`us`) before automatic disarm for `domain`.
+    #[inline]
+    #[must_use]
+    pub const fn timeout_us_for_domain(domain: VehicleDomain) -> u64 {
+        match domain {
+            VehicleDomain::Quadcopter => QUAD_FAILSAFE_DESCENT_TIMEOUT_US,
+            VehicleDomain::Rover => ROVER_FAILSAFE_BRAKE_TIMEOUT_US,
+            VehicleDomain::SurfaceBoat => BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US,
+        }
+    }
+}
+
+/// One-shot headless companion arm request evaluated by [`CommandMux::request_network_arm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkArmRequest {
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub clock_locked: bool,
+    pub vehicle_stationary: bool,
+}
+
+/// Deterministic fail-closed rejection reason from [`CommandMux::request_network_arm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkArmReject {
+    RcPolicyRequired,
+    AlreadyArmed,
+    RcSwitchVeto,
+    ReplayOrStaleRequest,
+    CompanionUnhealthyOrUnlocked,
+    MissingPriorDisarmCommand,
+    SetpointNotNeutral,
+    VehicleNotStationary,
 }
 
 /// MCU-internal `P3` ([`ControlAuthority::CompanionAutonomous`]) action decoded at the wire boundary.
@@ -407,6 +499,8 @@ pub enum AutonomousAction {
 /// Armed `P3` ([`ControlAuthority::CompanionAutonomous`]) demand carried inside [`SafeEnvelope`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SafeAutonomousDemand {
+    /// Armed on-ground idle (`!has_launched`): suppresses collective quad hover thrust until climb/motion.
+    GroundIdle,
     HoldPosition,
     Velocity(VelocitySetpoint),
 }
@@ -464,6 +558,7 @@ pub enum SafeDemand {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SafeEnvelope {
     authority: ControlAuthority,
+    has_launched: bool,
     demand: SafeDemand,
 }
 
@@ -472,6 +567,7 @@ impl SafeEnvelope {
     pub const fn disarmed(authority: ControlAuthority) -> Self {
         Self {
             authority,
+            has_launched: false,
             demand: SafeDemand::Disarmed,
         }
     }
@@ -480,6 +576,7 @@ impl SafeEnvelope {
     pub const fn direct_crsf(sticks: SanitizedRcSticks) -> Self {
         Self {
             authority: ControlAuthority::DirectCrsfOverride,
+            has_launched: true,
             demand: SafeDemand::DirectCrsf(sticks),
         }
     }
@@ -488,29 +585,45 @@ impl SafeEnvelope {
     pub const fn companion_teleop(velocity: VelocitySetpoint) -> Self {
         Self {
             authority: ControlAuthority::CompanionTeleop,
+            has_launched: true,
             demand: SafeDemand::CompanionTeleop(velocity),
         }
     }
 
     #[inline]
     pub const fn companion_autonomous(demand: SafeAutonomousDemand) -> Self {
+        let has_launched = !matches!(demand, SafeAutonomousDemand::GroundIdle);
         Self {
             authority: ControlAuthority::CompanionAutonomous,
+            has_launched,
             demand: SafeDemand::CompanionAutonomous(demand),
         }
     }
 
     #[inline]
     pub const fn mcu_failsafe(action: FailsafeAction) -> Self {
+        let has_launched = !matches!(action, FailsafeAction::Disarm);
         Self {
             authority: ControlAuthority::McuFailsafe,
+            has_launched,
             demand: SafeDemand::McuFailsafe(action),
         }
     }
 
     #[inline]
+    const fn with_launch_state(mut self, has_launched: bool) -> Self {
+        self.has_launched = has_launched;
+        self
+    }
+
+    #[inline]
     pub const fn authority(&self) -> ControlAuthority {
         self.authority
+    }
+
+    #[inline]
+    pub const fn has_launched(&self) -> bool {
+        self.has_launched
     }
 
     #[inline]
@@ -520,15 +633,20 @@ impl SafeEnvelope {
 
     #[inline]
     pub const fn is_armed(&self) -> bool {
-        !matches!(self.demand, SafeDemand::Disarmed)
+        !matches!(
+            self.demand,
+            SafeDemand::Disarmed | SafeDemand::McuFailsafe(FailsafeAction::Disarm)
+        )
     }
 
     #[inline]
     pub const fn is_all_finite(&self) -> bool {
         match self.demand {
             SafeDemand::Disarmed
-            | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition)
-            | SafeDemand::McuFailsafe(FailsafeAction::HoldPosition) => true,
+            | SafeDemand::CompanionAutonomous(
+                SafeAutonomousDemand::GroundIdle | SafeAutonomousDemand::HoldPosition,
+            )
+            | SafeDemand::McuFailsafe(_) => true,
             SafeDemand::DirectCrsf(sticks) => sticks.is_all_finite(),
             SafeDemand::CompanionTeleop(vel)
             | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => {
@@ -541,8 +659,10 @@ impl SafeEnvelope {
     pub fn is_zero_motion(&self) -> bool {
         match self.demand {
             SafeDemand::Disarmed
-            | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition)
-            | SafeDemand::McuFailsafe(FailsafeAction::HoldPosition) => true,
+            | SafeDemand::CompanionAutonomous(
+                SafeAutonomousDemand::GroundIdle | SafeAutonomousDemand::HoldPosition,
+            )
+            | SafeDemand::McuFailsafe(_) => true,
             SafeDemand::DirectCrsf(sticks) => sticks.is_zero(),
             SafeDemand::CompanionTeleop(vel)
             | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => vel.is_zero(),
@@ -565,6 +685,7 @@ pub struct MuxTransitions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MuxOutput {
     pub armed: bool,
+    pub has_launched: bool,
     pub command: MuxCommand,
 }
 
@@ -580,7 +701,7 @@ impl MuxOutput {
     }
 
     /// Projects [`MuxOutput`] onto a strictly finite [`SafeEnvelope`] enforcing [`SafeDemand::Disarmed`]
-    /// whenever `!self.armed` or [`AutonomousAction::Disarm`] is selected.
+    /// whenever `!self.armed`, [`AutonomousAction::Disarm`], or [`FailsafeAction::Disarm`] is selected.
     pub fn safe_envelope(&self) -> SafeEnvelope {
         if !self.armed {
             return SafeEnvelope::disarmed(self.authority());
@@ -588,28 +709,48 @@ impl MuxOutput {
 
         match self.command {
             MuxCommand::DirectCrsfOverride(rc) => match SanitizedRcSticks::from_crsf(&rc) {
-                Some(sticks) => SafeEnvelope::direct_crsf(sticks),
+                Some(sticks) => {
+                    SafeEnvelope::direct_crsf(sticks).with_launch_state(self.has_launched)
+                }
                 None => SafeEnvelope::disarmed(ControlAuthority::McuFailsafe),
             },
             MuxCommand::CompanionTeleop { velocity, .. } => match velocity.sanitized() {
-                Some(clean) => SafeEnvelope::companion_teleop(clean),
-                None => SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition),
+                Some(clean) => {
+                    SafeEnvelope::companion_teleop(clean).with_launch_state(self.has_launched)
+                }
+                None => SafeEnvelope::disarmed(ControlAuthority::McuFailsafe),
             },
             MuxCommand::CompanionAutonomous(action) => match action {
                 AutonomousAction::Disarm => {
                     SafeEnvelope::disarmed(ControlAuthority::CompanionAutonomous)
                 }
                 AutonomousAction::HoldPosition => {
-                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition)
+                    if self.has_launched {
+                        SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition)
+                    } else {
+                        SafeEnvelope::companion_autonomous(SafeAutonomousDemand::GroundIdle)
+                    }
                 }
                 AutonomousAction::Velocity(velocity) => match velocity.sanitized() {
                     Some(clean) => {
-                        SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(clean))
+                        if !self.has_launched && clean.is_zero() {
+                            SafeEnvelope::companion_autonomous(SafeAutonomousDemand::GroundIdle)
+                        } else {
+                            SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(
+                                clean,
+                            ))
+                            .with_launch_state(self.has_launched)
+                        }
                     }
-                    None => SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition),
+                    None => SafeEnvelope::disarmed(ControlAuthority::McuFailsafe),
                 },
             },
-            MuxCommand::McuFailsafe(action) => SafeEnvelope::mcu_failsafe(action),
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm) => {
+                SafeEnvelope::disarmed(ControlAuthority::McuFailsafe)
+            }
+            MuxCommand::McuFailsafe(action) => {
+                SafeEnvelope::mcu_failsafe(action).with_launch_state(self.has_launched)
+            }
         }
     }
 }
@@ -671,29 +812,37 @@ struct StampedCompanionCmd {
     intent: CompanionIntent,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CandidateCmd {
+    DirectCrsf(CrsfInput),
+    CompanionTeleop {
+        velocity: VelocitySetpoint,
+        deadman_active: bool,
+    },
+    CompanionAutonomous(AutonomousAction),
+    McuFailsafe {
+        from_companion_disarm: bool,
+    },
+}
+
 /// Stateful 1 kHz 4-state safety command multiplexer (`P1 > P2 > P3 > P4`).
-///
-/// Enforces:
-/// - `P1` [`ControlAuthority::DirectCrsfOverride`] (`<= 150_000 us`, `link_quality > 0`,
-///   `override_switch_active == true`)
-/// - `P2` [`ControlAuthority::CompanionTeleop`] (`last_companion_heartbeat_us <= 200_000 us`;
-///   clamps `CompanionTeleop` velocity to zero once command age exceeds `300_000 us`)
-/// - `P3` [`ControlAuthority::CompanionAutonomous`] (`last_companion_heartbeat_us <= 200_000 us`
-///   and command age `<= 200_000 us`)
-/// - `P4` [`ControlAuthority::McuFailsafe`] ([`FailsafeAction::HoldPosition`])
-/// - Domain-aware pre-arm safety latch via [`DomainManualControl::is_raw_propulsion_idle`] requiring
-///   at least one fresh CRSF frame with `!arm_switch_active` and neutral domain propulsion before
-///   latching `armed = true` on `arm_switch_active` with neutral domain propulsion.
 #[derive(Debug, Clone)]
 pub struct CommandMux {
     domain: VehicleDomain,
+    rc_policy: RcPolicy,
     crsf: Option<CrsfInput>,
     last_valid_crsf_us: Option<u64>,
     last_companion_heartbeat_us: Option<u64>,
     last_companion_cmd: Option<StampedCompanionCmd>,
     last_step_us: Option<u64>,
     seen_clean_disarm: bool,
+    seen_companion_disarm: bool,
+    last_arm_request_seq: Option<u32>,
     armed: bool,
+    armed_since_us: Option<u64>,
+    launch_dwell_us: u64,
+    has_launched: bool,
+    failsafe_started_us: Option<u64>,
     active_authority: ControlAuthority,
     teleop_deadman_active: bool,
     transitions: MuxTransitions,
@@ -710,18 +859,30 @@ impl CommandMux {
         Self::for_domain(VehicleDomain::Quadcopter)
     }
 
-    /// Creates a [`CommandMux`] whose pre-arm propulsion-neutral latch matches `domain`'s manual
-    /// RC mixer channels via [`DomainManualControl`].
+    /// Creates a [`CommandMux`] whose pre-arm propulsion-neutral latch and failsafe actions match
+    /// `domain`, using [`RcPolicy::Required`].
     pub const fn for_domain(domain: VehicleDomain) -> Self {
+        Self::with_rc_policy(domain, RcPolicy::Required)
+    }
+
+    /// Creates a [`CommandMux`] for `domain` with explicit provisioning [`RcPolicy`].
+    pub const fn with_rc_policy(domain: VehicleDomain, rc_policy: RcPolicy) -> Self {
         Self {
             domain,
+            rc_policy,
             crsf: None,
             last_valid_crsf_us: None,
             last_companion_heartbeat_us: None,
             last_companion_cmd: None,
             last_step_us: None,
             seen_clean_disarm: false,
+            seen_companion_disarm: false,
+            last_arm_request_seq: None,
             armed: false,
+            armed_since_us: None,
+            launch_dwell_us: 0,
+            has_launched: false,
+            failsafe_started_us: None,
             active_authority: ControlAuthority::McuFailsafe,
             teleop_deadman_active: false,
             transitions: MuxTransitions {
@@ -739,18 +900,32 @@ impl CommandMux {
         self.domain
     }
 
-    /// Updates the configured [`VehicleDomain`], clearing `armed` and `seen_clean_disarm` whenever
-    /// the domain changes so a latch established under another domain's stick mapping cannot carry over.
+    pub const fn rc_policy(&self) -> RcPolicy {
+        self.rc_policy
+    }
+
+    /// Updates the configured [`VehicleDomain`], disarming and clearing pre-arm latches whenever
+    /// the domain changes so no latch established under another domain's stick mapping carries over.
     pub fn set_domain(&mut self, domain: VehicleDomain) {
         if self.domain != domain {
             self.domain = domain;
-            self.armed = false;
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+        }
+    }
+
+    /// Updates the provisioning [`RcPolicy`], disarming and clearing pre-arm latches whenever
+    /// the policy changes.
+    pub fn set_rc_policy(&mut self, rc_policy: RcPolicy) {
+        if self.rc_policy != rc_policy {
+            self.rc_policy = rc_policy;
+            self.disarm_now();
             self.seen_clean_disarm = false;
         }
     }
 
     pub fn reset(&mut self) {
-        *self = Self::for_domain(self.domain);
+        *self = Self::with_rc_policy(self.domain, self.rc_policy);
     }
 
     pub const fn active_authority(&self) -> ControlAuthority {
@@ -761,6 +936,10 @@ impl CommandMux {
         self.armed
     }
 
+    pub const fn has_launched(&self) -> bool {
+        self.has_launched
+    }
+
     pub const fn seen_clean_disarm(&self) -> bool {
         self.seen_clean_disarm
     }
@@ -769,14 +948,175 @@ impl CommandMux {
         self.transitions
     }
 
+    /// Reports ground/surface touchdown to [`CommandMux`].
+    ///
+    /// When executing a post-launch `P4` failsafe action, touchdown disarms immediately; under
+    /// normal controlled landing (`P1`/`P2`/`P3`), clears `has_launched` and restarts the `10 s`
+    /// on-ground idle auto-disarm window.
+    pub fn note_touchdown(&mut self) {
+        if self.failsafe_started_us.is_some() {
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+        } else {
+            self.has_launched = false;
+            self.launch_dwell_us = 0;
+            if self.armed {
+                self.armed_since_us = self.last_step_us;
+            }
+        }
+    }
+
+    fn disarm_now(&mut self) {
+        self.armed = false;
+        self.armed_since_us = None;
+        self.launch_dwell_us = 0;
+        self.has_launched = false;
+        self.failsafe_started_us = None;
+        self.seen_companion_disarm = false;
+    }
+
+    fn has_fresh_active_companion_command(&self, now_us: u64) -> bool {
+        let heartbeat_fresh = matches!(
+            self.last_companion_heartbeat_us,
+            Some(hb_us) if is_fresh(now_us, hb_us, COMPANION_TIMEOUT_US)
+        );
+        if !heartbeat_fresh {
+            return false;
+        }
+        match self.last_companion_cmd {
+            Some(cmd) => match cmd.intent {
+                CompanionIntent::Teleop(_) => true,
+                CompanionIntent::Autonomous(
+                    AutonomousAction::HoldPosition | AutonomousAction::Velocity(_),
+                ) => is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US),
+                CompanionIntent::Autonomous(AutonomousAction::Disarm)
+                | CompanionIntent::InvalidNonFinite => false,
+            },
+            None => false,
+        }
+    }
+
+    fn command_has_launch_demand(domain: VehicleDomain, command: &MuxCommand) -> bool {
+        match *command {
+            MuxCommand::DirectCrsfOverride(rc) => match domain {
+                VehicleDomain::Quadcopter => rc.throttle_norm > QUAD_LAUNCH_THROTTLE_MIN_NORM,
+                VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
+                    !DomainManualControl::is_raw_propulsion_idle(domain, &rc)
+                }
+            },
+            MuxCommand::CompanionTeleop { velocity, .. }
+            | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(velocity)) => match domain
+            {
+                VehicleDomain::Quadcopter => velocity.is_quad_launch_demand(),
+                VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
+                    velocity.is_surface_launch_demand()
+                }
+            },
+            MuxCommand::CompanionAutonomous(
+                AutonomousAction::HoldPosition | AutonomousAction::Disarm,
+            )
+            | MuxCommand::McuFailsafe(_) => false,
+        }
+    }
+
+    /// Evaluates a one-shot headless companion arm request against all `#31` safety preconditions.
+    pub fn request_network_arm(
+        &mut self,
+        rx_us: u64,
+        req: NetworkArmRequest,
+    ) -> Result<(), NetworkArmReject> {
+        if self.rc_policy != RcPolicy::Optional {
+            return Err(NetworkArmReject::RcPolicyRequired);
+        }
+        if self.armed {
+            return Err(NetworkArmReject::AlreadyArmed);
+        }
+
+        let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
+        if self.last_arm_request_seq == Some(req.seq) {
+            return Err(NetworkArmReject::ReplayOrStaleRequest);
+        }
+        self.last_arm_request_seq = Some(req.seq);
+
+        if !is_fresh(
+            eval_now_us,
+            req.timestamp_us.min(rx_us),
+            COMPANION_TIMEOUT_US,
+        ) {
+            return Err(NetworkArmReject::ReplayOrStaleRequest);
+        }
+
+        let fresh_rc = self.crsf.filter(|rc| {
+            rc.link_quality > 0
+                && rc.has_finite_axes()
+                && is_fresh(eval_now_us, rc.last_frame_us, CRSF_TIMEOUT_US)
+        });
+        if let Some(rc) = fresh_rc {
+            if !rc.arm_switch_active {
+                return Err(NetworkArmReject::RcSwitchVeto);
+            }
+            if rc.override_switch_active
+                && !DomainManualControl::is_raw_propulsion_idle(self.domain, &rc)
+            {
+                return Err(NetworkArmReject::SetpointNotNeutral);
+            }
+        }
+
+        let heartbeat_fresh = matches!(
+            self.last_companion_heartbeat_us,
+            Some(hb_us) if is_fresh(eval_now_us, hb_us, COMPANION_TIMEOUT_US)
+        );
+        if !req.clock_locked || !heartbeat_fresh {
+            return Err(NetworkArmReject::CompanionUnhealthyOrUnlocked);
+        }
+
+        if !self.seen_companion_disarm {
+            return Err(NetworkArmReject::MissingPriorDisarmCommand);
+        }
+
+        let neutral_cmd_fresh = match self.last_companion_cmd {
+            Some(cmd) if is_fresh(eval_now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) => {
+                match cmd.intent {
+                    CompanionIntent::Autonomous(AutonomousAction::HoldPosition) => true,
+                    CompanionIntent::Teleop(vel)
+                    | CompanionIntent::Autonomous(AutonomousAction::Velocity(vel)) => vel.is_zero(),
+                    CompanionIntent::Autonomous(AutonomousAction::Disarm)
+                    | CompanionIntent::InvalidNonFinite => false,
+                }
+            }
+            _ => false,
+        };
+        if !neutral_cmd_fresh {
+            return Err(NetworkArmReject::SetpointNotNeutral);
+        }
+
+        if !req.vehicle_stationary {
+            return Err(NetworkArmReject::VehicleNotStationary);
+        }
+
+        self.armed = true;
+        self.armed_since_us = Some(eval_now_us);
+        self.launch_dwell_us = 0;
+        self.has_launched = false;
+        self.failsafe_started_us = None;
+        self.seen_companion_disarm = false;
+        Ok(())
+    }
+
     /// Feeds a decoded CRSF RC/link snapshot and updates the hardware pre-arm safety latch.
     pub fn update_crsf(&mut self, rc: CrsfInput) {
+        let eval_now_us = self
+            .last_step_us
+            .unwrap_or(rc.last_frame_us)
+            .max(rc.last_frame_us);
         let already_stale = matches!(
             self.last_step_us,
-            Some(step_us) if !is_fresh(step_us.max(rc.last_frame_us), rc.last_frame_us, CRSF_TIMEOUT_US)
+            Some(step_us) if step_us.saturating_sub(rc.last_frame_us) > CRSF_TIMEOUT_US
         );
         if rc.link_quality == 0 || !rc.has_finite_axes() || already_stale {
-            self.armed = false;
+            if self.rc_policy == RcPolicy::Required && !self.has_launched {
+                self.disarm_now();
+            }
             self.seen_clean_disarm = false;
             self.last_valid_crsf_us = None;
             self.crsf = Some(rc);
@@ -788,20 +1128,29 @@ impl CommandMux {
             Some(prev_valid_us) if is_fresh(rc.last_frame_us, prev_valid_us, CRSF_TIMEOUT_US)
         );
         if !connected_without_gap {
-            self.armed = false;
+            if self.rc_policy == RcPolicy::Required && !self.has_launched {
+                self.disarm_now();
+            }
             self.seen_clean_disarm = false;
         }
 
         let idle_propulsion = DomainManualControl::is_raw_propulsion_idle(self.domain, &rc);
         if !rc.arm_switch_active {
-            self.armed = false;
+            self.disarm_now();
             self.seen_clean_disarm = idle_propulsion;
         } else if !self.armed {
-            if self.seen_clean_disarm && idle_propulsion {
+            let can_command_at_arm =
+                rc.override_switch_active || self.has_fresh_active_companion_command(eval_now_us);
+            if self.seen_clean_disarm && idle_propulsion && can_command_at_arm {
                 self.armed = true;
+                self.armed_since_us = Some(eval_now_us);
+                self.launch_dwell_us = 0;
+                self.has_launched = false;
+                self.failsafe_started_us = None;
+                self.seen_companion_disarm = false;
             } else {
-                // Reject hot-switch boot/reconnect or non-neutral propulsion arm attempts; pilot
-                // must cycle arm_switch_active back to false at neutral propulsion before arming.
+                // Reject hot-switch boot/reconnect, non-neutral propulsion, or arming without an
+                // active command source; pilot must cycle arm_switch_active back to false first.
                 self.seen_clean_disarm = false;
             }
         }
@@ -822,14 +1171,24 @@ impl CommandMux {
     /// mesh timestamps (`timestamp_us <= rx_us`).
     pub fn update_companion_command(&mut self, rx_us: u64, cmd: CompanionCommand) {
         self.last_companion_heartbeat_us = Some(rx_us);
+        let intent = CompanionIntent::from_wire(cmd.mode);
+        if !self.armed
+            && matches!(
+                intent,
+                CompanionIntent::Autonomous(AutonomousAction::Disarm)
+            )
+        {
+            self.seen_companion_disarm = true;
+        }
         self.last_companion_cmd = Some(StampedCompanionCmd {
             timestamp_us: cmd.timestamp_us.min(rx_us),
-            intent: CompanionIntent::from_wire(cmd.mode),
+            intent,
         });
     }
 
     /// Evaluates the 1 kHz 4-state safety multiplexer at MCU monotonic timestamp `now_us`.
     pub fn step(&mut self, now_us: u64) -> MuxOutput {
+        let prev_step_us = self.last_step_us;
         self.last_step_us = Some(now_us);
 
         let fresh_crsf = match self.crsf {
@@ -843,14 +1202,19 @@ impl CommandMux {
             _ => None,
         };
         if fresh_crsf.is_none() {
-            self.armed = false;
+            if self.rc_policy == RcPolicy::Required && !self.has_launched {
+                self.disarm_now();
+            }
             self.seen_clean_disarm = false;
             self.last_valid_crsf_us = None;
         }
 
-        let command = if let Some(rc) = fresh_crsf.filter(|rc| rc.override_switch_active) {
-            MuxCommand::DirectCrsfOverride(rc)
-        } else {
+        let companion_allowed =
+            !self.armed || fresh_crsf.is_some() || self.rc_policy == RcPolicy::Optional;
+
+        let candidate = if let Some(rc) = fresh_crsf.filter(|rc| rc.override_switch_active) {
+            CandidateCmd::DirectCrsf(rc)
+        } else if companion_allowed {
             let heartbeat_fresh = matches!(
                 self.last_companion_heartbeat_us,
                 Some(hb_us) if is_fresh(now_us, hb_us, COMPANION_TIMEOUT_US)
@@ -859,29 +1223,120 @@ impl CommandMux {
                 Some(cmd) if heartbeat_fresh => match cmd.intent {
                     CompanionIntent::Teleop(velocity) => {
                         if is_fresh(now_us, cmd.timestamp_us, TELEOP_DEADMAN_US) {
-                            MuxCommand::CompanionTeleop {
+                            CandidateCmd::CompanionTeleop {
                                 velocity,
                                 deadman_active: false,
                             }
                         } else {
-                            MuxCommand::CompanionTeleop {
+                            CandidateCmd::CompanionTeleop {
                                 velocity: VelocitySetpoint::ZERO,
                                 deadman_active: true,
                             }
                         }
                     }
+                    CompanionIntent::Autonomous(AutonomousAction::Disarm)
+                        if is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) =>
+                    {
+                        if self.armed && self.has_launched {
+                            CandidateCmd::McuFailsafe {
+                                from_companion_disarm: true,
+                            }
+                        } else {
+                            CandidateCmd::CompanionAutonomous(AutonomousAction::Disarm)
+                        }
+                    }
                     CompanionIntent::Autonomous(action)
                         if is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) =>
                     {
-                        MuxCommand::CompanionAutonomous(action)
+                        CandidateCmd::CompanionAutonomous(action)
                     }
                     CompanionIntent::Autonomous(_) | CompanionIntent::InvalidNonFinite => {
-                        MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+                        CandidateCmd::McuFailsafe {
+                            from_companion_disarm: false,
+                        }
                     }
                 },
-                _ => MuxCommand::McuFailsafe(FailsafeAction::HoldPosition),
+                _ => CandidateCmd::McuFailsafe {
+                    from_companion_disarm: false,
+                },
+            }
+        } else {
+            CandidateCmd::McuFailsafe {
+                from_companion_disarm: false,
             }
         };
+
+        let command = match candidate {
+            CandidateCmd::DirectCrsf(rc) => {
+                self.failsafe_started_us = None;
+                MuxCommand::DirectCrsfOverride(rc)
+            }
+            CandidateCmd::CompanionTeleop {
+                velocity,
+                deadman_active,
+            } => {
+                self.failsafe_started_us = None;
+                MuxCommand::CompanionTeleop {
+                    velocity,
+                    deadman_active,
+                }
+            }
+            CandidateCmd::CompanionAutonomous(AutonomousAction::Disarm) => {
+                self.disarm_now();
+                self.seen_clean_disarm = false;
+                self.seen_companion_disarm = true;
+                MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+            }
+            CandidateCmd::CompanionAutonomous(action) => {
+                self.failsafe_started_us = None;
+                MuxCommand::CompanionAutonomous(action)
+            }
+            CandidateCmd::McuFailsafe {
+                from_companion_disarm,
+            } => {
+                if !self.armed {
+                    MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                } else if !self.has_launched {
+                    self.disarm_now();
+                    self.seen_clean_disarm = false;
+                    MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                } else {
+                    let start_us = *self.failsafe_started_us.get_or_insert(now_us);
+                    let timeout_us = FailsafeAction::timeout_us_for_domain(self.domain);
+                    if is_fresh(now_us, start_us, timeout_us) {
+                        MuxCommand::McuFailsafe(FailsafeAction::post_launch_for_domain(self.domain))
+                    } else {
+                        self.disarm_now();
+                        self.seen_clean_disarm = false;
+                        if from_companion_disarm {
+                            self.seen_companion_disarm = true;
+                        }
+                        MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                    }
+                }
+            }
+        };
+
+        if self.armed
+            && !self.has_launched
+            && let Some(armed_since_us) = self.armed_since_us
+        {
+            let step_start_us = prev_step_us.unwrap_or(now_us).max(armed_since_us);
+            let armed_dt_us = now_us.saturating_sub(step_start_us);
+            if Self::command_has_launch_demand(self.domain, &command) {
+                self.launch_dwell_us = self.launch_dwell_us.saturating_add(armed_dt_us);
+                if self.launch_dwell_us >= LAUNCH_DWELL_US {
+                    self.has_launched = true;
+                }
+            } else {
+                self.launch_dwell_us = 0;
+            }
+
+            if !self.has_launched && !is_fresh(now_us, armed_since_us, GROUND_IDLE_DISARM_US) {
+                self.disarm_now();
+                self.seen_clean_disarm = false;
+            }
+        }
 
         let authority = command.authority();
         if authority != self.active_authority {
@@ -916,16 +1371,9 @@ impl CommandMux {
         }
         self.teleop_deadman_active = deadman_active;
 
-        if matches!(
-            command,
-            MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
-        ) {
-            self.armed = false;
-            self.seen_clean_disarm = false;
-        }
-
         MuxOutput {
             armed: self.armed,
+            has_launched: self.has_launched,
             command,
         }
     }
@@ -1109,12 +1557,12 @@ mod tests {
             assert!(out.teleop_deadman_active());
         }
 
-        // At +200_001 us companion heartbeat age (1_450_001), transitions to McuFailsafe (HoldPosition)
+        // At +200_001 us companion heartbeat age (1_450_001), transitions to McuFailsafe (Disarm while disarmed)
         let out_failsafe = mux.step(1_450_001);
         assert_eq!(out_failsafe.authority(), ControlAuthority::McuFailsafe);
         assert_eq!(
             out_failsafe.command,
-            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
         assert!(!out_failsafe.teleop_deadman_active());
 
@@ -1146,7 +1594,7 @@ mod tests {
         assert_eq!(auto_stale.authority(), ControlAuthority::McuFailsafe);
         assert_eq!(
             auto_stale.command,
-            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
 
         // Future / corrupted timestamps fail safe or clamp to rx_us rather than becoming immortal
@@ -1213,7 +1661,7 @@ mod tests {
         mux.update_crsf(rc_frame(280_000, 99, true, true, 0.85));
         assert!(mux.step(280_000).armed);
 
-        // 6. Companion Disarmed mode forces output armed == false when not overriding
+        // 6. Pre-launch Companion Disarmed mode forces output armed == false when not overriding
         mux.update_companion_command(
             290_000,
             CompanionCommand {
@@ -1247,14 +1695,22 @@ mod tests {
     fn companion_disarm_clears_latches_across_heartbeat_expiry_until_idle_switch_cycle() {
         let mut mux = CommandMux::new();
 
-        // 1. Clean RC arm at idle throttle with override OFF
+        // 1. Clean RC arm at idle throttle with override OFF and active HoldPosition companion command
+        mux.update_companion_command(
+            0,
+            CompanionCommand {
+                seq: 0,
+                timestamp_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
         mux.update_crsf(rc_frame(0, 99, false, false, 0.0));
         assert!(!mux.step(0).armed);
         mux.update_crsf(rc_frame(1_000, 99, true, false, 0.0));
         assert!(mux.step(1_000).armed);
         assert!(mux.is_armed());
 
-        // 2. Effective companion Disarmed at 2_000 us clears both armed and seen_clean_disarm latches
+        // 2. Effective pre-launch companion Disarmed at 2_000 us clears both armed and seen_clean_disarm latches
         mux.update_companion_command(
             2_000,
             CompanionCommand {
@@ -1284,14 +1740,14 @@ mod tests {
             assert!(!out.armed, "must remain disarmed at {t_us} us");
         }
 
-        // 4. At 202_001 us, companion heartbeat expires into McuFailsafe / HoldPosition:
+        // 4. At 202_001 us, companion heartbeat expires into McuFailsafe / Disarm:
         // output MUST stay disarmed rather than silently re-arming from the held RC switch!
         mux.update_crsf(rc_frame(202_001, 99, true, false, 0.0));
         let failsafe_out = mux.step(202_001);
         assert_eq!(failsafe_out.authority(), ControlAuthority::McuFailsafe);
         assert_eq!(
             failsafe_out.command,
-            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
         assert!(!failsafe_out.armed);
 
@@ -1347,57 +1803,35 @@ mod tests {
         let mut ref_last_valid_crsf_us: Option<u64> = None;
         let mut ref_hb_us: Option<u64> = None;
         let mut ref_cmd: Option<CompanionCommand> = None;
+        let mut ref_last_step_us: Option<u64> = None;
         let mut ref_seen_clean_disarm = false;
         let mut ref_armed = false;
+        let mut ref_armed_since_us: Option<u64> = None;
+        let mut ref_launch_dwell_us = 0u64;
+        let mut ref_has_launched = false;
+        let mut ref_failsafe_started_us: Option<u64> = None;
         let mut ref_auth = ControlAuthority::McuFailsafe;
         let mut ref_deadman = false;
         let mut ref_transitions = MuxTransitions::default();
 
+        let ref_disarm = |armed: &mut bool,
+                          armed_since: &mut Option<u64>,
+                          dwell: &mut u64,
+                          launched: &mut bool,
+                          fs_start: &mut Option<u64>| {
+            *armed = false;
+            *armed_since = None;
+            *dwell = 0;
+            *launched = false;
+            *fs_start = None;
+        };
+
         let mut now_us = 10_000u64;
-        for step_idx in 0..250u32 {
-            now_us += (next_u64() % 90_000) + 5_000;
+        for step_idx in 0..350u32 {
+            now_us += (next_u64() % 65_000) + 5_000;
             let draw = next_u64();
 
-            // Randomly inject a CRSF packet
-            if draw & 0b11 != 0 {
-                let lq = if (draw >> 2) % 10 == 0 { 0 } else { 95 };
-                let arm = ((draw >> 6) & 1) == 1;
-                let ovr = ((draw >> 7) & 1) == 1;
-                let thr = match (draw >> 8) % 4 {
-                    0 => 0.0,
-                    1 => 0.05,
-                    2 => 0.12,
-                    _ => 0.75,
-                };
-                let rc = rc_frame(now_us, lq, arm, ovr, thr);
-                mux.update_crsf(rc);
-
-                if lq == 0 {
-                    ref_armed = false;
-                    ref_seen_clean_disarm = false;
-                    ref_last_valid_crsf_us = None;
-                } else {
-                    if !matches!(ref_last_valid_crsf_us, Some(p) if now_us - p <= 150_000) {
-                        ref_armed = false;
-                        ref_seen_clean_disarm = false;
-                    }
-                    let idle = (0.0..=0.05).contains(&thr);
-                    if !arm {
-                        ref_armed = false;
-                        ref_seen_clean_disarm = idle;
-                    } else if !ref_armed {
-                        if ref_seen_clean_disarm && idle {
-                            ref_armed = true;
-                        } else {
-                            ref_seen_clean_disarm = false;
-                        }
-                    }
-                    ref_last_valid_crsf_us = Some(now_us);
-                }
-                ref_crsf = Some(rc);
-            }
-
-            // Randomly inject companion heartbeat or command
+            // Randomly inject companion heartbeat or command BEFORE CRSF so arm-with-companion is exercised
             match (draw >> 12) % 4 {
                 0 => {
                     mux.note_companion_heartbeat(now_us);
@@ -1443,18 +1877,115 @@ mod tests {
                 _ => {}
             }
 
+            // Randomly inject a CRSF packet
+            if draw & 0b11 != 0 {
+                let lq = if (draw >> 2) % 10 == 0 { 0 } else { 95 };
+                let arm = ((draw >> 6) & 1) == 1;
+                let ovr = ((draw >> 7) & 1) == 1;
+                let thr = match (draw >> 8) % 4 {
+                    0 => 0.0,
+                    1 => 0.05,
+                    2 => 0.12,
+                    _ => 0.75,
+                };
+                let rc = rc_frame(now_us, lq, arm, ovr, thr);
+                mux.update_crsf(rc);
+
+                if lq == 0 {
+                    if !ref_has_launched {
+                        ref_disarm(
+                            &mut ref_armed,
+                            &mut ref_armed_since_us,
+                            &mut ref_launch_dwell_us,
+                            &mut ref_has_launched,
+                            &mut ref_failsafe_started_us,
+                        );
+                    }
+                    ref_seen_clean_disarm = false;
+                    ref_last_valid_crsf_us = None;
+                } else {
+                    if !matches!(ref_last_valid_crsf_us, Some(p) if now_us - p <= 150_000) {
+                        if !ref_has_launched {
+                            ref_disarm(
+                                &mut ref_armed,
+                                &mut ref_armed_since_us,
+                                &mut ref_launch_dwell_us,
+                                &mut ref_has_launched,
+                                &mut ref_failsafe_started_us,
+                            );
+                        }
+                        ref_seen_clean_disarm = false;
+                    }
+                    let idle = (0.0..=0.05).contains(&thr);
+                    if !arm {
+                        ref_disarm(
+                            &mut ref_armed,
+                            &mut ref_armed_since_us,
+                            &mut ref_launch_dwell_us,
+                            &mut ref_has_launched,
+                            &mut ref_failsafe_started_us,
+                        );
+                        ref_seen_clean_disarm = idle;
+                    } else if !ref_armed {
+                        let comp_active = matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
+                            && match ref_cmd {
+                                Some(c) => match c.mode {
+                                    CompanionMode::TeleopVelocity { .. } => true,
+                                    CompanionMode::HoldPosition
+                                    | CompanionMode::AutonomousVelocity { .. } => {
+                                        now_us - c.timestamp_us <= 200_000
+                                    }
+                                    CompanionMode::Disarmed => false,
+                                },
+                                None => false,
+                            };
+                        if ref_seen_clean_disarm && idle && (ovr || comp_active) {
+                            ref_armed = true;
+                            ref_armed_since_us = Some(now_us);
+                            ref_launch_dwell_us = 0;
+                            ref_has_launched = false;
+                            ref_failsafe_started_us = None;
+                        } else {
+                            ref_seen_clean_disarm = false;
+                        }
+                    }
+                    ref_last_valid_crsf_us = Some(now_us);
+                }
+                ref_crsf = Some(rc);
+            }
+
             let actual = mux.step(now_us);
+
+            let prev_step_us = ref_last_step_us;
+            ref_last_step_us = Some(now_us);
 
             let crsf_ok =
                 ref_crsf.filter(|rc| rc.link_quality > 0 && now_us - rc.last_frame_us <= 150_000);
             if crsf_ok.is_none() {
-                ref_armed = false;
+                if !ref_has_launched {
+                    ref_disarm(
+                        &mut ref_armed,
+                        &mut ref_armed_since_us,
+                        &mut ref_launch_dwell_us,
+                        &mut ref_has_launched,
+                        &mut ref_failsafe_started_us,
+                    );
+                }
                 ref_seen_clean_disarm = false;
                 ref_last_valid_crsf_us = None;
             }
-            let exp_command = if let Some(rc) = crsf_ok.filter(|rc| rc.override_switch_active) {
-                MuxCommand::DirectCrsfOverride(rc)
-            } else if matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000) {
+            let companion_allowed = !ref_armed || crsf_ok.is_some();
+
+            enum RefCand {
+                Direct(CrsfInput),
+                Teleop(VelocitySetpoint, bool),
+                Auto(AutonomousAction),
+                Failsafe,
+            }
+
+            let cand = if let Some(rc) = crsf_ok.filter(|rc| rc.override_switch_active) {
+                RefCand::Direct(rc)
+            } else if companion_allowed && matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000) {
                 match ref_cmd {
                     Some(cmd) => match cmd.mode {
                         CompanionMode::TeleopVelocity {
@@ -1464,20 +1995,17 @@ mod tests {
                             yaw_rate_rad_s,
                         } => {
                             if now_us - cmd.timestamp_us <= 300_000 {
-                                MuxCommand::CompanionTeleop {
-                                    velocity: VelocitySetpoint {
+                                RefCand::Teleop(
+                                    VelocitySetpoint {
                                         vx_m_s,
                                         vy_m_s,
                                         vz_m_s,
                                         yaw_rate_rad_s,
                                     },
-                                    deadman_active: false,
-                                }
+                                    false,
+                                )
                             } else {
-                                MuxCommand::CompanionTeleop {
-                                    velocity: VelocitySetpoint::ZERO,
-                                    deadman_active: true,
-                                }
+                                RefCand::Teleop(VelocitySetpoint::ZERO, true)
                             }
                         }
                         CompanionMode::AutonomousVelocity {
@@ -1486,28 +2014,126 @@ mod tests {
                             vz_m_s,
                             yaw_rate_rad_s,
                         } if now_us - cmd.timestamp_us <= 200_000 => {
-                            MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(
-                                VelocitySetpoint {
-                                    vx_m_s,
-                                    vy_m_s,
-                                    vz_m_s,
-                                    yaw_rate_rad_s,
-                                },
-                            ))
+                            RefCand::Auto(AutonomousAction::Velocity(VelocitySetpoint {
+                                vx_m_s,
+                                vy_m_s,
+                                vz_m_s,
+                                yaw_rate_rad_s,
+                            }))
                         }
                         CompanionMode::HoldPosition if now_us - cmd.timestamp_us <= 200_000 => {
-                            MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+                            RefCand::Auto(AutonomousAction::HoldPosition)
                         }
                         CompanionMode::Disarmed if now_us - cmd.timestamp_us <= 200_000 => {
-                            MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+                            if ref_armed && ref_has_launched {
+                                RefCand::Failsafe
+                            } else {
+                                RefCand::Auto(AutonomousAction::Disarm)
+                            }
                         }
-                        _ => MuxCommand::McuFailsafe(FailsafeAction::HoldPosition),
+                        _ => RefCand::Failsafe,
                     },
-                    None => MuxCommand::McuFailsafe(FailsafeAction::HoldPosition),
+                    None => RefCand::Failsafe,
                 }
             } else {
-                MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+                RefCand::Failsafe
             };
+
+            let exp_command = match cand {
+                RefCand::Direct(rc) => {
+                    ref_failsafe_started_us = None;
+                    MuxCommand::DirectCrsfOverride(rc)
+                }
+                RefCand::Teleop(velocity, deadman_active) => {
+                    ref_failsafe_started_us = None;
+                    MuxCommand::CompanionTeleop {
+                        velocity,
+                        deadman_active,
+                    }
+                }
+                RefCand::Auto(AutonomousAction::Disarm) => {
+                    ref_disarm(
+                        &mut ref_armed,
+                        &mut ref_armed_since_us,
+                        &mut ref_launch_dwell_us,
+                        &mut ref_has_launched,
+                        &mut ref_failsafe_started_us,
+                    );
+                    ref_seen_clean_disarm = false;
+                    MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+                }
+                RefCand::Auto(action) => {
+                    ref_failsafe_started_us = None;
+                    MuxCommand::CompanionAutonomous(action)
+                }
+                RefCand::Failsafe => {
+                    if !ref_armed {
+                        MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                    } else if !ref_has_launched {
+                        ref_disarm(
+                            &mut ref_armed,
+                            &mut ref_armed_since_us,
+                            &mut ref_launch_dwell_us,
+                            &mut ref_has_launched,
+                            &mut ref_failsafe_started_us,
+                        );
+                        ref_seen_clean_disarm = false;
+                        MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                    } else {
+                        let start = *ref_failsafe_started_us.get_or_insert(now_us);
+                        if now_us - start <= 30_000_000 {
+                            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+                        } else {
+                            ref_disarm(
+                                &mut ref_armed,
+                                &mut ref_armed_since_us,
+                                &mut ref_launch_dwell_us,
+                                &mut ref_has_launched,
+                                &mut ref_failsafe_started_us,
+                            );
+                            ref_seen_clean_disarm = false;
+                            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                        }
+                    }
+                }
+            };
+
+            if ref_armed
+                && !ref_has_launched
+                && let Some(armed_since) = ref_armed_since_us
+            {
+                let step_start = prev_step_us.unwrap_or(now_us).max(armed_since);
+                let dt = now_us.saturating_sub(step_start);
+                let launch_demand = match exp_command {
+                    MuxCommand::DirectCrsfOverride(rc) => rc.throttle_norm > 0.25,
+                    MuxCommand::CompanionTeleop { velocity, .. }
+                    | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(velocity)) => {
+                        velocity.vz_m_s < -0.05
+                            || (f64::from(velocity.vx_m_s).powi(2)
+                                + f64::from(velocity.vy_m_s).powi(2))
+                                > 0.05_f64.powi(2)
+                    }
+                    _ => false,
+                };
+                if launch_demand {
+                    ref_launch_dwell_us += dt;
+                    if ref_launch_dwell_us >= 500_000 {
+                        ref_has_launched = true;
+                    }
+                } else {
+                    ref_launch_dwell_us = 0;
+                }
+                if !ref_has_launched && now_us - armed_since > 10_000_000 {
+                    ref_disarm(
+                        &mut ref_armed,
+                        &mut ref_armed_since_us,
+                        &mut ref_launch_dwell_us,
+                        &mut ref_has_launched,
+                        &mut ref_failsafe_started_us,
+                    );
+                    ref_seen_clean_disarm = false;
+                }
+            }
 
             let exp_auth = exp_command.authority();
             let exp_deadman = exp_command.teleop_deadman_active();
@@ -1534,16 +2160,9 @@ mod tests {
             }
             ref_deadman = exp_deadman;
 
-            if matches!(
-                exp_command,
-                MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
-            ) {
-                ref_armed = false;
-                ref_seen_clean_disarm = false;
-            }
-
             let expected = MuxOutput {
                 armed: ref_armed,
+                has_launched: ref_has_launched,
                 command: exp_command,
             };
 
@@ -1594,9 +2213,8 @@ mod tests {
                     };
 
                     let mut mux = CommandMux::new();
-                    // Arm cleanly first with override OFF and nominal companion velocity
+                    // Arm cleanly first with override OFF and nominal companion velocity present at arm time
                     mux.update_crsf(rc_frame(90_000, 99, false, false, 0.0));
-                    mux.update_crsf(rc_frame(95_000, 99, true, false, 0.0));
                     mux.update_companion_command(
                         95_000,
                         CompanionCommand {
@@ -1610,6 +2228,7 @@ mod tests {
                             },
                         },
                     );
+                    mux.update_crsf(rc_frame(95_000, 99, true, false, 0.0));
                     let nominal = mux.step(95_000);
                     assert_eq!(nominal.authority(), ControlAuthority::CompanionAutonomous);
                     let nom_env = nominal.safe_envelope();
@@ -1630,12 +2249,11 @@ mod tests {
                     mux.update_companion_command(100_000, bad_cmd);
                     let out = mux.step(100_000);
                     assert_eq!(out.authority(), ControlAuthority::McuFailsafe);
-                    assert_eq!(
-                        out.command,
-                        MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
-                    );
+                    assert_eq!(out.command, MuxCommand::McuFailsafe(FailsafeAction::Disarm));
+                    assert!(!out.armed);
                     assert_eq!(mux.transitions().to_mcu_failsafe, before_fs + 1);
                     let env = out.safe_envelope();
+                    assert!(!env.is_armed());
                     assert!(env.is_all_finite());
                     assert!(env.is_zero_motion());
 
@@ -2338,6 +2956,7 @@ mod tests {
             // Direct defense-in-depth fallbacks on manually constructed `MuxOutput::safe_envelope()`:
             let manual_rc_out = MuxOutput {
                 armed: true,
+                has_launched: true,
                 command: MuxCommand::DirectCrsfOverride(bad_crsf),
             };
             assert_eq!(
@@ -2347,6 +2966,7 @@ mod tests {
 
             let manual_teleop_out = MuxOutput {
                 armed: true,
+                has_launched: true,
                 command: MuxCommand::CompanionTeleop {
                     velocity: bad_v,
                     deadman_active: false,
@@ -2354,23 +2974,25 @@ mod tests {
             };
             assert_eq!(
                 manual_teleop_out.safe_envelope(),
-                SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition)
+                SafeEnvelope::disarmed(ControlAuthority::McuFailsafe)
             );
 
             let manual_auto_vel_out = MuxOutput {
                 armed: true,
+                has_launched: true,
                 command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(bad_v)),
             };
             assert_eq!(
                 manual_auto_vel_out.safe_envelope(),
-                SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition)
+                SafeEnvelope::disarmed(ControlAuthority::McuFailsafe)
             );
         }
 
-        // 3. Defense-in-depth `MuxOutput { armed: true, command: CompanionAutonomous(Disarm) }`
-        //    and `HoldPosition` / `McuFailsafe` zero-motion invariants.
+        // 3. Defense-in-depth `MuxOutput { armed: true, command: CompanionAutonomous(Disarm) }`,
+        //    pre-launch `GroundIdle`, post-launch `HoldPosition`, and `McuFailsafe` invariants.
         let manual_disarm = MuxOutput {
             armed: true,
+            has_launched: true,
             command: MuxCommand::CompanionAutonomous(AutonomousAction::Disarm),
         };
         let env_disarm = manual_disarm.safe_envelope();
@@ -2383,12 +3005,34 @@ mod tests {
         assert!(env_disarm.is_all_finite());
         assert!(env_disarm.is_zero_motion());
 
+        for prelaunch_cmd in [
+            MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition),
+            MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(VelocitySetpoint::ZERO)),
+        ] {
+            let env_ground = MuxOutput {
+                armed: true,
+                has_launched: false,
+                command: prelaunch_cmd,
+            }
+            .safe_envelope();
+            assert!(env_ground.is_armed());
+            assert!(!env_ground.has_launched());
+            assert_eq!(
+                env_ground.demand(),
+                SafeDemand::CompanionAutonomous(SafeAutonomousDemand::GroundIdle)
+            );
+            assert!(env_ground.is_all_finite());
+            assert!(env_ground.is_zero_motion());
+        }
+
         let env_hold = MuxOutput {
             armed: true,
+            has_launched: true,
             command: MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition),
         }
         .safe_envelope();
         assert!(env_hold.is_armed());
+        assert!(env_hold.has_launched());
         assert_eq!(env_hold.authority(), ControlAuthority::CompanionAutonomous);
         assert_eq!(
             env_hold.demand(),
@@ -2397,15 +3041,34 @@ mod tests {
         assert!(env_hold.is_all_finite());
         assert!(env_hold.is_zero_motion());
 
-        let env_fs = SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition);
-        assert!(env_fs.is_armed());
-        assert_eq!(env_fs.authority(), ControlAuthority::McuFailsafe);
+        let env_fs_disarm = SafeEnvelope::mcu_failsafe(FailsafeAction::Disarm);
+        assert!(!env_fs_disarm.is_armed());
+        assert!(!env_fs_disarm.has_launched());
+        assert!(env_fs_disarm.is_all_finite());
+        assert!(env_fs_disarm.is_zero_motion());
         assert_eq!(
-            env_fs.demand(),
-            SafeDemand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxOutput {
+                armed: true,
+                has_launched: true,
+                command: MuxCommand::McuFailsafe(FailsafeAction::Disarm),
+            }
+            .safe_envelope(),
+            SafeEnvelope::disarmed(ControlAuthority::McuFailsafe)
         );
-        assert!(env_fs.is_all_finite());
-        assert!(env_fs.is_zero_motion());
+
+        for action in [
+            FailsafeAction::LevelDescent,
+            FailsafeAction::SurfaceBrake,
+            FailsafeAction::ZeroThrust,
+        ] {
+            let env_fs = SafeEnvelope::mcu_failsafe(action);
+            assert!(env_fs.is_armed());
+            assert!(env_fs.has_launched());
+            assert_eq!(env_fs.authority(), ControlAuthority::McuFailsafe);
+            assert_eq!(env_fs.demand(), SafeDemand::McuFailsafe(action));
+            assert!(env_fs.is_all_finite());
+            assert!(env_fs.is_zero_motion());
+        }
 
         assert!(VelocitySetpoint::ZERO.is_zero());
         assert!(
@@ -2590,5 +3253,1087 @@ mod tests {
                 }
             }
         }
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn rc_loss_while_armed_obeys_rc_policy_and_rc_return_retakes_p1_or_vetoes_immediately() {
+        let launch_quad = |policy: RcPolicy| {
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, policy);
+            assert_eq!(mux.rc_policy(), policy);
+            mux.update_crsf(rc_frame(10_000, 99, false, true, 0.0));
+            let _ = mux.step(10_000);
+            mux.update_crsf(rc_frame(20_000, 99, true, true, 0.0));
+            assert!(mux.step(20_000).armed);
+            for &t_us in &[30_000_u64, 130_000, 230_000, 330_000, 430_000, 530_000] {
+                mux.update_crsf(rc_frame(t_us, 99, true, true, 0.5));
+                let _ = mux.step(t_us);
+            }
+            assert!(mux.is_armed() && mux.has_launched());
+            mux
+        };
+
+        // 1. RcPolicy::Required: airborne RC loss (lq == 0, NaN axis, already_stale, or > 150 ms gap)
+        //    NEVER disarms directly; drops to LevelDescent even with a healthy companion, retakes P1
+        //    immediately on returning arm=true && ovr=true without a switch cycle, resumes P3 on
+        //    returning arm=true && ovr=false, and disarms immediately on returning arm=false!
+        let mut mux_req = launch_quad(RcPolicy::Required);
+        mux_req.update_companion_command(
+            540_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 540_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 1.5,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        mux_req.update_crsf(rc_frame(540_000, 99, true, false, 0.0));
+        assert_eq!(
+            mux_req.step(540_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+
+        // Exact 150_000 us RC age stays in CompanionAutonomous; 150_001 us drops to LevelDescent!
+        mux_req.note_companion_heartbeat(690_000);
+        mux_req.update_companion_command(
+            690_000,
+            CompanionCommand {
+                seq: 2,
+                timestamp_us: 690_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            mux_req.step(690_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+        let req_lost = mux_req.step(690_001);
+        assert!(req_lost.armed && req_lost.has_launched);
+        assert_eq!(
+            req_lost.command,
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+        );
+
+        // Returning RC with arm=true, ovr=true retakes DirectCrsfOverride immediately (no switch cycle)!
+        mux_req.update_crsf(rc_frame(700_000, 99, true, true, 0.4));
+        let req_p1 = mux_req.step(700_000);
+        assert!(req_p1.armed && req_p1.has_launched);
+        assert_eq!(req_p1.authority(), ControlAuthority::DirectCrsfOverride);
+
+        // Explicit lq == 0 and NaN axis while airborne also enter LevelDescent without disarming:
+        mux_req.update_crsf(rc_frame(710_000, 0, true, true, 0.4));
+        let req_lq0 = mux_req.step(710_000);
+        assert!(req_lq0.armed);
+        assert_eq!(
+            req_lq0.command,
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+        );
+
+        // Already-stale frame (last_frame_us older than last_step_us by > 150_000 us) stays in failsafe:
+        mux_req.update_crsf(rc_frame(559_999, 99, true, true, 0.4));
+        assert_eq!(
+            mux_req.step(710_000).command,
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+        );
+
+        // Returning RC with arm=true, ovr=false resumes healthy CompanionAutonomous:
+        mux_req.update_companion_command(
+            720_000,
+            CompanionCommand {
+                seq: 3,
+                timestamp_us: 720_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        mux_req.update_crsf(rc_frame(720_000, 99, true, false, 0.0));
+        let req_p3 = mux_req.step(720_000);
+        assert!(req_p3.armed);
+        assert_eq!(req_p3.authority(), ControlAuthority::CompanionAutonomous);
+
+        let mut bad_rc = rc_frame(730_000, 99, true, true, 0.4);
+        bad_rc.roll_norm = f32::NAN;
+        mux_req.update_crsf(bad_rc);
+        assert_eq!(
+            mux_req.step(730_000).command,
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+        );
+
+        // Returning RC with arm=false immediately hard-disarms!
+        mux_req.update_crsf(rc_frame(740_000, 99, false, false, 0.0));
+        let req_veto = mux_req.step(740_000);
+        assert!(!req_veto.armed && !req_veto.has_launched);
+
+        // 2. RcPolicy::Optional: retains healthy CompanionTeleop / CompanionAutonomous across RC loss,
+        //    drops to LevelDescent only when companion goes stale, retakes P1 on arm=true && ovr=true,
+        //    and hard-disarms immediately on arm=false!
+        let mut mux_opt = launch_quad(RcPolicy::Optional);
+        mux_opt.update_companion_command(
+            540_000,
+            CompanionCommand {
+                seq: 10,
+                timestamp_us: 540_000,
+                mode: CompanionMode::TeleopVelocity {
+                    vx_m_s: 1.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        mux_opt.update_crsf(rc_frame(540_000, 0, true, false, 0.0));
+        let opt_p2 = mux_opt.step(540_000);
+        assert!(opt_p2.armed && opt_p2.has_launched);
+        assert_eq!(opt_opt_auth(&opt_p2), ControlAuthority::CompanionTeleop);
+
+        // 1 second later with zero RC packets, fresh companion P3 still holds authority:
+        mux_opt.update_companion_command(
+            1_540_000,
+            CompanionCommand {
+                seq: 11,
+                timestamp_us: 1_540_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        let opt_p3 = mux_opt.step(1_540_000);
+        assert!(opt_p3.armed && opt_p3.has_launched);
+        assert_eq!(opt_p3.authority(), ControlAuthority::CompanionAutonomous);
+
+        // Companion also goes stale at +200_001 us -> LevelDescent (still armed):
+        let opt_fs = mux_opt.step(1_740_001);
+        assert!(opt_fs.armed);
+        assert_eq!(
+            opt_fs.command,
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+        );
+
+        // Returning RC with arm=true, ovr=true retakes P1 immediately:
+        mux_opt.update_crsf(rc_frame(1_750_000, 99, true, true, 0.45));
+        assert_eq!(
+            mux_opt.step(1_750_000).authority(),
+            ControlAuthority::DirectCrsfOverride
+        );
+
+        // set_rc_policy: no-op when unchanged; disarms and clears latch when changed:
+        mux_opt.set_rc_policy(RcPolicy::Optional);
+        assert!(mux_opt.is_armed());
+        mux_opt.set_rc_policy(RcPolicy::Required);
+        assert_eq!(mux_opt.rc_policy(), RcPolicy::Required);
+        assert!(!mux_opt.is_armed() && !mux_opt.seen_clean_disarm());
+
+        // Under RcPolicy::Optional on ground (!has_launched), fresh RC arm=false also vetoes immediately:
+        let mut mux_opt2 =
+            CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        mux_opt2.update_crsf(rc_frame(1_000, 99, false, true, 0.0));
+        mux_opt2.update_crsf(rc_frame(2_000, 99, true, true, 0.0));
+        assert!(mux_opt2.step(2_000).armed);
+        // Pre-launch RC loss under RcPolicy::Optional retains armed companion!
+        mux_opt2.update_companion_command(
+            2_500,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 2_500,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        mux_opt2.update_crsf(rc_frame(2_500, 0, true, false, 0.0));
+        assert!(mux_opt2.step(2_500).armed);
+        mux_opt2.update_crsf(rc_frame(3_000, 99, false, false, 0.5));
+        assert!(!mux_opt2.step(3_000).armed);
+
+        fn opt_opt_auth(out: &MuxOutput) -> ControlAuthority {
+            out.authority()
+        }
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn network_arm_request_enforces_all_preconditions_one_shot_seq_and_rc_veto() {
+        // 1. Rejected under default RcPolicy::Required:
+        let mut mux_req = CommandMux::new();
+        assert_eq!(
+            mux_req.request_network_arm(
+                10_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 10_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::RcPolicyRequired)
+        );
+
+        let mut mux = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        let _ = mux.step(1_000_000);
+
+        // 2. Stale request (> 200_000 us) and duplicate seq rejected:
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 799_999,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::ReplayOrStaleRequest)
+        );
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::ReplayOrStaleRequest)
+        );
+
+        // 3. Companion unhealthy / clock unlocked / corrupted future heartbeat rejected:
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 2,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::CompanionUnhealthyOrUnlocked)
+        );
+        mux.note_companion_heartbeat(799_999);
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 3,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::CompanionUnhealthyOrUnlocked)
+        );
+        mux.note_companion_heartbeat(u64::MAX);
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 4,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::CompanionUnhealthyOrUnlocked)
+        );
+        mux.note_companion_heartbeat(800_000); // exact 200_000 us boundary is fresh!
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 5,
+                    timestamp_us: 1_000_000,
+                    clock_locked: false,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::CompanionUnhealthyOrUnlocked)
+        );
+
+        // 4. Missing prior CompanionMode::Disarmed command rejected:
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 1_000_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 6,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::MissingPriorDisarmCommand)
+        );
+
+        // Send CompanionMode::Disarmed -> satisfies seen_companion_disarm, but current setpoint is Disarm (not neutral active):
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 2,
+                timestamp_us: 1_000_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 7,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::SetpointNotNeutral)
+        );
+
+        // 5. Non-zero velocity, non-finite velocity, or stale neutral command (> 200_000 us) rejected:
+        for bad_mode in [
+            CompanionMode::AutonomousVelocity {
+                vx_m_s: 0.1,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+            CompanionMode::TeleopVelocity {
+                vx_m_s: 0.0,
+                vy_m_s: 0.0,
+                vz_m_s: -0.1,
+                yaw_rate_rad_s: 0.0,
+            },
+            CompanionMode::AutonomousVelocity {
+                vx_m_s: f32::NAN,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        ] {
+            mux.update_companion_command(
+                1_000_000,
+                CompanionCommand {
+                    seq: 3,
+                    timestamp_us: 1_000_000,
+                    mode: bad_mode,
+                },
+            );
+            assert_eq!(
+                mux.request_network_arm(
+                    1_000_000,
+                    NetworkArmRequest {
+                        seq: 80
+                            + u32::from(matches!(bad_mode, CompanionMode::TeleopVelocity { .. }))
+                            + if mode_is_finite(&bad_mode) { 0 } else { 2 },
+                        timestamp_us: 1_000_000,
+                        clock_locked: true,
+                        vehicle_stationary: true,
+                    }
+                ),
+                Err(NetworkArmReject::SetpointNotNeutral)
+            );
+        }
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 4,
+                timestamp_us: 799_999,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 9,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::SetpointNotNeutral)
+        );
+
+        // 6. Fresh RC veto (`arm_switch_active == false`) and fresh RC override non-neutral stick rejected,
+        //    while stale RC (> 150_000 us) or lq == 0 does NOT veto!
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 5,
+                timestamp_us: 800_000, // exact 200_000 us neutral cmd boundary
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        mux.update_crsf(rc_frame(850_000, 99, false, false, 0.0)); // exact 150_000 us RC age -> fresh veto!
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 10,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::RcSwitchVeto)
+        );
+        // Re-establish seen_companion_disarm + HoldPosition after RC arm=false cleared disarm_now():
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 6,
+                timestamp_us: 1_000_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 7,
+                timestamp_us: 1_000_000,
+                mode: CompanionMode::TeleopVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        // Fresh RC with arm=true, ovr=true, non-idle throttle (0.06) -> SetpointNotNeutral:
+        mux.update_crsf(rc_frame(990_000, 99, true, true, 0.06));
+        assert_eq!(
+            mux.request_network_arm(
+                1_000_000,
+                NetworkArmRequest {
+                    seq: 11,
+                    timestamp_us: 1_000_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::SetpointNotNeutral)
+        );
+        // Clear RC to stale (> 150_000 us at 1_150_001) and test VehicleNotStationary:
+        let _ = mux.step(1_150_001);
+        mux.update_companion_command(
+            1_150_001,
+            CompanionCommand {
+                seq: 8,
+                timestamp_us: 1_150_001,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        mux.update_companion_command(
+            1_150_001,
+            CompanionCommand {
+                seq: 9,
+                timestamp_us: 1_150_001,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        assert_eq!(
+            mux.request_network_arm(
+                1_150_001,
+                NetworkArmRequest {
+                    seq: 12,
+                    timestamp_us: 1_150_001,
+                    clock_locked: true,
+                    vehicle_stationary: false,
+                }
+            ),
+            Err(NetworkArmReject::VehicleNotStationary)
+        );
+
+        // 7. Exact 200_000 us request age + positive ClockSync skew clamp (`timestamp_us = u64::MAX`) succeeds!
+        assert_eq!(
+            mux.request_network_arm(
+                1_150_001,
+                NetworkArmRequest {
+                    seq: 13,
+                    timestamp_us: 950_001,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Ok(())
+        );
+        assert!(mux.is_armed() && !mux.has_launched());
+        assert_eq!(
+            mux.request_network_arm(
+                1_150_001,
+                NetworkArmRequest {
+                    seq: 14,
+                    timestamp_us: u64::MAX,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::AlreadyArmed)
+        );
+
+        // Disarming clears seen_companion_disarm so a second arm requires another Disarmed command first:
+        mux.update_crsf(rc_frame(1_160_000, 99, false, false, 0.0));
+        let _ = mux.step(1_320_000); // expire RC veto
+        mux.update_companion_command(
+            1_320_000,
+            CompanionCommand {
+                seq: 10,
+                timestamp_us: 1_320_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            mux.request_network_arm(
+                1_320_000,
+                NetworkArmRequest {
+                    seq: 15,
+                    timestamp_us: u64::MAX,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Err(NetworkArmReject::MissingPriorDisarmCommand)
+        );
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn active_command_source_prearm_gate_launch_dwell_ground_auto_disarm_and_domain_p4_timeouts() {
+        // 1. Pre-arm active-command-source gate (override == false requires fresh active companion command):
+        let mut mux = CommandMux::new();
+        // (a) No companion command -> rejected and clears seen_clean_disarm:
+        mux.update_crsf(rc_frame(10_000, 99, false, false, 0.0));
+        assert!(mux.seen_clean_disarm());
+        mux.update_crsf(rc_frame(20_000, 99, true, false, 0.0));
+        assert!(!mux.is_armed() && !mux.seen_clean_disarm());
+
+        // (b) CompanionMode::Disarmed, non-finite velocity, stale command (200_001 us), or stale heartbeat -> rejected:
+        for (hb_us, cmd_ts, mode) in [
+            (100_000_u64, 100_000_u64, CompanionMode::Disarmed),
+            (
+                100_000,
+                100_000,
+                CompanionMode::AutonomousVelocity {
+                    vx_m_s: f32::NAN,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            ),
+            (300_001, 100_000, CompanionMode::HoldPosition),
+            (100_000, 100_000, CompanionMode::HoldPosition),
+        ] {
+            let mut m = CommandMux::new();
+            m.update_companion_command(
+                100_000,
+                CompanionCommand {
+                    seq: 1,
+                    timestamp_us: cmd_ts,
+                    mode,
+                },
+            );
+            m.note_companion_heartbeat(hb_us);
+            let arm_t = if hb_us == 100_000 && matches!(mode, CompanionMode::HoldPosition) {
+                300_001
+            } else {
+                hb_us
+            };
+            m.update_crsf(rc_frame(arm_t - 1_000, 99, false, false, 0.0));
+            let _ = m.step(arm_t - 1_000);
+            m.update_crsf(rc_frame(arm_t, 99, true, false, 0.0));
+            assert!(!m.is_armed() && !m.seen_clean_disarm());
+        }
+
+        // Exact 200_000 us command + heartbeat age WITH override == false arms cleanly!
+        let mut mux_ok = CommandMux::new();
+        mux_ok.update_companion_command(
+            100_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 100_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        mux_ok.update_crsf(rc_frame(290_000, 99, false, false, 0.0));
+        mux_ok.update_crsf(rc_frame(300_000, 99, true, false, 0.0));
+        assert!(mux_ok.step(300_000).armed);
+
+        // 2. Ground idle 10_000_000 us auto-disarm boundary (10_000_000 us stays armed, 10_000_001 us disarms):
+        let mut t = 300_000_u64;
+        while t < 10_300_000 {
+            t = (t + 100_000).min(10_300_000);
+            mux_ok.update_crsf(rc_frame(t, 99, true, false, 0.0));
+            mux_ok.update_companion_command(
+                t,
+                CompanionCommand {
+                    seq: 2,
+                    timestamp_us: t,
+                    mode: CompanionMode::HoldPosition,
+                },
+            );
+            let out = mux_ok.step(t);
+            assert!(out.armed && !out.has_launched);
+            assert_eq!(
+                out.safe_envelope().demand(),
+                SafeDemand::CompanionAutonomous(SafeAutonomousDemand::GroundIdle)
+            );
+        }
+        mux_ok.update_crsf(rc_frame(10_300_001, 99, true, false, 0.0));
+        mux_ok.update_companion_command(
+            10_300_001,
+            CompanionCommand {
+                seq: 3,
+                timestamp_us: 10_300_001,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        let auto_disarmed = mux_ok.step(10_300_001);
+        assert!(!auto_disarmed.armed && !mux_ok.seen_clean_disarm());
+
+        // 3. Exact 500_000 us launch dwell & threshold boundaries across Quadcopter, Rover, and SurfaceBoat:
+        // (a) Quadcopter manual throttle == 0.25 does NOT count; interruption resets dwell; 0.250_1 latches at 500_000 us!
+        let mut q = CommandMux::new();
+        q.update_crsf(rc_frame(0, 99, false, true, 0.0));
+        let _ = q.step(0);
+        q.update_crsf(rc_frame(10_000, 99, true, true, 0.0));
+        let _ = q.step(10_000);
+        for dt in [150_000_u64, 300_000, 450_000, 600_000] {
+            q.update_crsf(rc_frame(10_000 + dt, 99, true, true, 0.25));
+            assert!(!q.step(10_000 + dt).has_launched);
+        }
+        // Hold 0.30 for 400_000 us, drop to 0.25 for 10_000 us (resets dwell), then verify 499_999 vs 500_000 us!
+        for dt in [150_000_u64, 300_000, 400_000] {
+            q.update_crsf(rc_frame(610_000 + dt, 99, true, true, 0.30));
+            assert!(!q.step(610_000 + dt).has_launched);
+        }
+        q.update_crsf(rc_frame(1_020_000, 99, true, true, 0.25));
+        assert!(!q.step(1_020_000).has_launched);
+        for dt in [150_000_u64, 300_000, 450_000, 499_999] {
+            q.update_crsf(rc_frame(1_020_000 + dt, 99, true, true, 0.250_1));
+            assert!(!q.step(1_020_000 + dt).has_launched);
+        }
+        q.update_crsf(rc_frame(1_520_000, 99, true, true, 0.250_1));
+        assert!(q.step(1_520_000).has_launched);
+
+        // Controlled landing via note_touchdown() keeps armed == true, clears has_launched, and restarts 10 s window:
+        q.update_crsf(rc_frame(2_000_000, 99, true, true, 0.0));
+        let _ = q.step(2_000_000);
+        q.note_touchdown();
+        assert!(q.is_armed() && !q.has_launched());
+        let mut t_land = 2_000_000_u64;
+        while t_land < 12_000_000 {
+            t_land = (t_land + 100_000).min(12_000_000);
+            q.update_crsf(rc_frame(t_land, 99, true, true, 0.0));
+            assert!(q.step(t_land).armed);
+        }
+        q.update_crsf(rc_frame(12_000_001, 99, true, true, 0.0));
+        assert!(!q.step(12_000_001).armed);
+
+        // (b) Airborne CompanionMode::Disarmed enters LevelDescent without resetting countdown on repeated frames,
+        //     and expires to Disarm at exact +30_000_001 us (setting seen_companion_disarm = true)!
+        let mut q_air = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        q_air.update_crsf(rc_frame(0, 99, false, false, 0.0));
+        q_air.update_companion_command(
+            0,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 0,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -0.06,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        q_air.update_crsf(rc_frame(10_000, 99, true, false, 0.0));
+        let _ = q_air.step(10_000);
+        for t_climb in [200_000_u64, 400_000, 509_999] {
+            q_air.update_companion_command(
+                t_climb,
+                CompanionCommand {
+                    seq: 2,
+                    timestamp_us: t_climb,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -0.06,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                },
+            );
+            assert!(!q_air.step(t_climb).has_launched);
+        }
+        q_air.update_companion_command(
+            510_000,
+            CompanionCommand {
+                seq: 3,
+                timestamp_us: 510_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: -0.06,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        assert!(q_air.step(510_000).has_launched);
+
+        // Airborne Disarmed at 1_000_000 us starts 30 s LevelDescent; repeated Disarmed at +10 s / +20 s / +30 s keep original deadline!
+        for &t_dis in &[1_000_000_u64, 11_000_000, 21_000_000, 31_000_000] {
+            q_air.update_companion_command(
+                t_dis,
+                CompanionCommand {
+                    seq: 10,
+                    timestamp_us: t_dis,
+                    mode: CompanionMode::Disarmed,
+                },
+            );
+            let out = q_air.step(t_dis);
+            assert!(out.armed);
+            assert_eq!(
+                out.command,
+                MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+            );
+        }
+        q_air.update_companion_command(
+            31_000_001,
+            CompanionCommand {
+                seq: 11,
+                timestamp_us: 31_000_001,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        let expired = q_air.step(31_000_001);
+        assert!(!expired.armed);
+        assert_eq!(
+            expired.command,
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+        );
+        // Because from_companion_disarm was true, seen_companion_disarm is latched for subsequent network arming:
+        q_air.update_companion_command(
+            31_010_000,
+            CompanionCommand {
+                seq: 12,
+                timestamp_us: 31_010_000,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            q_air.request_network_arm(
+                31_010_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 31_010_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                }
+            ),
+            Ok(())
+        );
+
+        // (c) Rover SurfaceBrake (2_000_000 us timeout) + touchdown during P4 immediate disarm,
+        //     and SurfaceBoat ZeroThrust (1_000_000 us timeout):
+        for (domain, expected_action, timeout_us) in [
+            (
+                VehicleDomain::Rover,
+                FailsafeAction::SurfaceBrake,
+                ROVER_FAILSAFE_BRAKE_TIMEOUT_US,
+            ),
+            (
+                VehicleDomain::SurfaceBoat,
+                FailsafeAction::ZeroThrust,
+                BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US,
+            ),
+        ] {
+            let mut m = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+            let neutral_rc = |last_frame_us: u64, arm_switch_active: bool| CrsfInput {
+                last_frame_us,
+                link_quality: 99,
+                arm_switch_active,
+                override_switch_active: false,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            };
+            m.update_crsf(neutral_rc(0, false));
+            // Verify yaw_rate == 0.05 boundary does NOT launch, while 0.06 launches at 500_000 us:
+            m.update_companion_command(
+                10_000,
+                CompanionCommand {
+                    seq: 1,
+                    timestamp_us: 10_000,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.03,
+                        vy_m_s: 0.04,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.05,
+                    },
+                },
+            );
+            m.update_crsf(neutral_rc(10_000, true));
+            assert!(m.step(10_000).armed);
+            for t_idle in [200_000_u64, 400_000, 600_000] {
+                m.update_companion_command(
+                    t_idle,
+                    CompanionCommand {
+                        seq: 2,
+                        timestamp_us: t_idle,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.03,
+                            vy_m_s: 0.04,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: -0.05,
+                        },
+                    },
+                );
+                assert!(!m.step(t_idle).has_launched);
+            }
+            for t_go in [750_000_u64, 950_000, 1_100_000] {
+                m.update_companion_command(
+                    t_go,
+                    CompanionCommand {
+                        seq: 3,
+                        timestamp_us: t_go,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.06,
+                        },
+                    },
+                );
+                let _ = m.step(t_go);
+            }
+            assert!(m.has_launched());
+
+            // Enter P4 at 1_300_001 us (200_001 us after 1_100_000):
+            let fs_start = 1_300_001_u64;
+            let out_start = m.step(fs_start);
+            assert!(out_start.armed);
+            assert_eq!(out_start.command, MuxCommand::McuFailsafe(expected_action));
+
+            let out_edge = m.step(fs_start + timeout_us);
+            assert!(out_edge.armed);
+            assert_eq!(out_edge.command, MuxCommand::McuFailsafe(expected_action));
+
+            if domain == VehicleDomain::Rover {
+                // Also verify note_touchdown() during active P4 disarms immediately on a clone:
+                let mut m_td = m.clone();
+                m_td.note_touchdown();
+                assert!(!m_td.is_armed() && !m_td.seen_clean_disarm());
+            }
+
+            let out_after = m.step(fs_start + timeout_us + 1);
+            assert!(!out_after.armed);
+            assert_eq!(
+                out_after.command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+        }
+
+        // 4. Planar launch speed boundaries, surface manual CRSF launch dwell, immediate update_crsf
+        //    pre-step ground disarm under RcPolicy::Required vs Optional, network-arm RC edge cases,
+        //    and stale CompanionMode::Disarmed 200_000 vs 200_001 us expiry:
+        assert!(
+            !VelocitySetpoint {
+                vx_m_s: 0.05,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }
+            .has_planar_launch_speed()
+        );
+        assert!(
+            !VelocitySetpoint {
+                vx_m_s: 0.0,
+                vy_m_s: 0.05,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }
+            .has_planar_launch_speed()
+        );
+        assert!(
+            VelocitySetpoint {
+                vx_m_s: 0.0,
+                vy_m_s: 0.050_1,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }
+            .has_planar_launch_speed()
+        );
+        assert!(
+            VelocitySetpoint {
+                vx_m_s: 0.036,
+                vy_m_s: 0.036,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }
+            .has_planar_launch_speed()
+        );
+
+        // Surface manual DirectCrsfOverride launch dwell (idle pitch == 0.05 stays unlaunched; 0.06 launches):
+        let mut rov_rc = CommandMux::for_domain(VehicleDomain::Rover);
+        rov_rc.update_crsf(CrsfInput {
+            last_frame_us: 0,
+            link_quality: 99,
+            arm_switch_active: false,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        rov_rc.update_crsf(CrsfInput {
+            last_frame_us: 10_000,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        assert!(rov_rc.step(10_000).armed);
+        for t_us in [150_000_u64, 300_000, 450_000, 550_000] {
+            rov_rc.update_crsf(CrsfInput {
+                last_frame_us: t_us,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: 0.05,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+            assert!(!rov_rc.step(t_us).has_launched);
+        }
+        for t_us in [700_000_u64, 850_000, 1_000_000, 1_050_000] {
+            rov_rc.update_crsf(CrsfInput {
+                last_frame_us: t_us,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: 0.06,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+            let _ = rov_rc.step(t_us);
+        }
+        assert!(rov_rc.has_launched());
+
+        // Immediate update_crsf (before step) ground-disarm checks under RcPolicy::Required vs Optional:
+        let mut g_req = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Required);
+        g_req.update_crsf(rc_frame(10_000, 99, false, true, 0.0));
+        g_req.update_crsf(rc_frame(20_000, 99, true, true, 0.0));
+        let _ = g_req.step(200_000);
+        // Refresh at 200_000 first? Wait: at step(200_000), 20_000 was > 150_000 so step disarmed it!
+        // Re-arm cleanly at 210_000 -> 220_000, step at 220_000:
+        g_req.update_crsf(rc_frame(210_000, 99, false, true, 0.0));
+        g_req.update_crsf(rc_frame(220_000, 99, true, true, 0.0));
+        assert!(g_req.step(220_000).armed);
+
+        let mut c_lq0 = g_req.clone();
+        c_lq0.update_crsf(rc_frame(230_000, 0, true, true, 0.0));
+        assert!(!c_lq0.is_armed());
+
+        let mut c_nan = g_req.clone();
+        let mut nan_rc = rc_frame(230_000, 99, true, true, 0.0);
+        nan_rc.pitch_norm = f32::NAN;
+        c_nan.update_crsf(nan_rc);
+        assert!(!c_nan.is_armed());
+
+        let mut c_stale = g_req.clone();
+        // Advance last_step_us to 300_000 while keeping RC fresh at 300_000, then feed already_stale frame (149_999):
+        c_stale.update_crsf(rc_frame(300_000, 99, true, true, 0.0));
+        assert!(c_stale.step(300_000).armed);
+        c_stale.update_crsf(rc_frame(149_999, 99, true, true, 0.0));
+        assert!(!c_stale.is_armed());
+
+        let mut c_gap = g_req.clone();
+        c_gap.update_crsf(rc_frame(220_000 + CRSF_TIMEOUT_US + 1, 99, true, true, 0.0));
+        assert!(!c_gap.is_armed());
+
+        let mut g_opt = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        g_opt.update_crsf(rc_frame(10_000, 99, false, true, 0.0));
+        g_opt.update_crsf(rc_frame(20_000, 99, true, true, 0.0));
+        assert!(g_opt.step(20_000).armed);
+        g_opt.update_crsf(rc_frame(20_000 + CRSF_TIMEOUT_US + 1, 99, true, true, 0.0));
+        assert!(g_opt.is_armed());
+
+        // Network-arm RC edge cases:
+        // (i) lq == 0 with arm_switch_active == false does NOT veto network arm (link is disconnected)
+        // (ii) fresh hot-switch arm=true with override=false and throttle=0.8 succeeds (override is off)
+        // (iii) fresh hot-switch arm=true with override=true and idle throttle=0.0 succeeds
+        for rc_case in [
+            rc_frame(10_000, 0, false, false, 0.0),
+            rc_frame(10_000, 99, true, false, 0.8),
+            rc_frame(10_000, 99, true, true, 0.0),
+        ] {
+            let mut na = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            na.update_crsf(rc_case);
+            assert!(!na.is_armed());
+            na.update_companion_command(
+                10_000,
+                CompanionCommand {
+                    seq: 1,
+                    timestamp_us: 10_000,
+                    mode: CompanionMode::Disarmed,
+                },
+            );
+            na.update_companion_command(
+                11_000,
+                CompanionCommand {
+                    seq: 2,
+                    timestamp_us: 11_000,
+                    mode: CompanionMode::HoldPosition,
+                },
+            );
+            assert_eq!(
+                na.request_network_arm(
+                    11_000,
+                    NetworkArmRequest {
+                        seq: 1,
+                        timestamp_us: 11_000,
+                        clock_locked: true,
+                        vehicle_stationary: true,
+                    }
+                ),
+                Ok(())
+            );
+        }
+
+        // Stale CompanionMode::Disarmed (200_000 vs 200_001 us) with fresh Ping heartbeat:
+        let mut stale_dis =
+            CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        stale_dis.update_companion_command(
+            50_000,
+            CompanionCommand {
+                seq: 1,
+                timestamp_us: 50_000,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        stale_dis.note_companion_heartbeat(250_000);
+        assert_eq!(
+            stale_dis.step(250_000).command,
+            MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+        );
+        stale_dis.note_companion_heartbeat(250_001);
+        assert_eq!(
+            stale_dis.step(250_001).command,
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+        );
     }
 }

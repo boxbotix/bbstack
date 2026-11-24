@@ -79,6 +79,45 @@ impl RcReceiverMode {
     }
 }
 
+/// Provisioning-only RC link policy governing armed RC-loss behavior and network arming.
+///
+/// Stored at [`ParamBlock`] payload byte `41` (`0x00` = [`RcPolicy::Required`] default, binary-compatible
+/// with existing `BBPM` v1 records) with zero write path over the companion trunk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RcPolicy {
+    /// RC link is required while armed: RC loss drops authority to `McuFailsafe`, and network
+    /// arming is rejected (`0x00` default).
+    #[default]
+    Required,
+    /// RC link is optional: a healthy companion retains authority across RC loss, and network
+    /// arming is permitted when all safety preconditions hold (`0x01`). Any fresh RC frame with
+    /// `arm_switch_active == false` still hard-disarms immediately.
+    Optional,
+}
+
+impl RcPolicy {
+    /// Wire byte representation in [`ParamBlock`] payload byte `41` (`0..=1`).
+    #[inline]
+    #[must_use]
+    pub const fn to_raw(self) -> u8 {
+        match self {
+            Self::Required => 0,
+            Self::Optional => 1,
+        }
+    }
+
+    /// Decodes [`RcPolicy`] from [`ParamBlock`] payload byte `41`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Required),
+            1 => Some(Self::Optional),
+            _ => None,
+        }
+    }
+}
+
 /// Non-volatile flight-controller calibration and board configuration parameters (`48`-byte payload).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParamBlock {
@@ -96,6 +135,8 @@ pub struct ParamBlock {
     pub vehicle_domain: u8,
     /// Configured `USART6` RC receiver topology (`Auto` = `0` default, backwards-compatible with v1).
     pub rc_receiver_mode: RcReceiverMode,
+    /// Provisioning-only RC link policy (`Required` = `0` default, backwards-compatible with v1).
+    pub rc_policy: RcPolicy,
 }
 
 impl Default for ParamBlock {
@@ -116,6 +157,7 @@ impl ParamBlock {
             actuator_pwm_hz: 400,
             vehicle_domain: 0,
             rc_receiver_mode: RcReceiverMode::Auto,
+            rc_policy: RcPolicy::Required,
         }
     }
 
@@ -158,7 +200,8 @@ impl ParamBlock {
         buf[pos + 1] = self.vehicle_domain;
         buf[pos + 2..pos + 4].copy_from_slice(&self.actuator_pwm_hz.to_le_bytes());
         buf[pos + 4] = self.rc_receiver_mode.to_raw();
-        // Remaining 7 bytes (`buf[41..48]`) stay deterministic `0x00` reserved padding.
+        buf[pos + 5] = self.rc_policy.to_raw();
+        // Remaining 6 bytes (`buf[42..48]`) stay deterministic `0x00` reserved padding.
         buf
     }
 
@@ -183,9 +226,10 @@ impl ParamBlock {
         let vehicle_domain = buf[37];
         let actuator_pwm_hz = u16::from_le_bytes([buf[38], buf[39]]);
         let rc_receiver_mode = RcReceiverMode::from_raw(buf[40])?;
+        let rc_policy = RcPolicy::from_raw(buf[41])?;
 
-        // Reserved tail bytes (`buf[41..48]`) must remain zeroed.
-        if buf[41..48].iter().any(|&b| b != 0) {
+        // Reserved tail bytes (`buf[42..48]`) must remain zeroed.
+        if buf[42..48].iter().any(|&b| b != 0) {
             return None;
         }
 
@@ -197,6 +241,7 @@ impl ParamBlock {
             actuator_pwm_hz,
             vehicle_domain,
             rc_receiver_mode,
+            rc_policy,
         };
         block.is_valid().then_some(block)
     }
@@ -2099,8 +2144,9 @@ mod tests {
         );
         let (_, decoded_legacy) = decode_record(&legacy_rec).unwrap();
         assert_eq!(decoded_legacy.rc_receiver_mode, RcReceiverMode::Auto);
+        assert_eq!(decoded_legacy.rc_policy, RcPolicy::Required);
 
-        // Out-of-range raw RcReceiverMode values (`4..=255`) and non-zero reserved tail bytes (`41..48`) fail closed:
+        // Out-of-range raw RcReceiverMode values (`4..=255`) and non-zero reserved tail bytes (`42..48`) fail closed:
         for bad_raw in [4_u8, 5_u8, 0xFF_u8] {
             assert_eq!(RcReceiverMode::from_raw(bad_raw), None);
             let mut bad_rec = legacy_rec;
@@ -2113,13 +2159,66 @@ mod tests {
             );
         }
 
-        for reserved_idx in 41..48 {
+        for reserved_idx in 42..48 {
             let mut bad_tail = legacy_rec;
             bad_tail[PAYLOAD_OFFSET + reserved_idx] = 1;
             let crc = CRC32C.checksum(&bad_tail[..CRC_OFFSET]);
             bad_tail[CRC_OFFSET..64].copy_from_slice(&crc.to_le_bytes());
             assert_eq!(
                 decode_record(&bad_tail),
+                Err(ParamRecordError::InvalidPayload)
+            );
+        }
+    }
+
+    // spec: param-store / Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
+    #[test]
+    fn rc_policy_roundtrip_legacy_default_and_invalid_raw_rejection() {
+        assert_eq!(RcPolicy::default(), RcPolicy::Required);
+        for (raw, policy) in [(0_u8, RcPolicy::Required), (1_u8, RcPolicy::Optional)] {
+            assert_eq!(policy.to_raw(), raw);
+            assert_eq!(RcPolicy::from_raw(raw), Some(policy));
+
+            let block = ParamBlock {
+                rc_policy: policy,
+                ..ParamBlock::default()
+            };
+            let rec = encode_record(9, &block);
+            assert_eq!(rec[PAYLOAD_OFFSET + 41], raw);
+            assert_eq!(&rec[PAYLOAD_OFFSET + 42..PAYLOAD_OFFSET + 48], &[0u8; 6]);
+            assert_eq!(decode_record(&rec), Ok((9, block)));
+        }
+
+        let mut flash = StrictH7SimFlash::new(512);
+        let mut store = ParamStore::new(0, 256, 256).unwrap();
+        let defaults = ParamBlock::default();
+        let boot = store.load_or_init(&mut flash, &defaults).unwrap();
+        assert_eq!(boot.params.rc_policy, RcPolicy::Required);
+
+        let opt_block = ParamBlock {
+            rc_policy: RcPolicy::Optional,
+            ..defaults
+        };
+        assert!(store.save_if_changed(&mut flash, &opt_block).unwrap());
+        assert!(!store.save_if_changed(&mut flash, &opt_block).unwrap());
+
+        let mut reload_store = ParamStore::new(0, 256, 256).unwrap();
+        let writes_before = flash.write_calls;
+        let erases_before = flash.erase_calls;
+        let reloaded = reload_store.load_or_init(&mut flash, &defaults).unwrap();
+        assert_eq!(reloaded.params.rc_policy, RcPolicy::Optional);
+        assert_eq!(flash.write_calls, writes_before);
+        assert_eq!(flash.erase_calls, erases_before);
+
+        let base_rec = encode_record(1, &defaults);
+        for bad_policy in [2_u8, 3_u8, 128_u8, 0xFF_u8] {
+            assert_eq!(RcPolicy::from_raw(bad_policy), None);
+            let mut bad_rec = base_rec;
+            bad_rec[PAYLOAD_OFFSET + 41] = bad_policy;
+            let crc = CRC32C.checksum(&bad_rec[..CRC_OFFSET]);
+            bad_rec[CRC_OFFSET..64].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                decode_record(&bad_rec),
                 Err(ParamRecordError::InvalidPayload)
             );
         }

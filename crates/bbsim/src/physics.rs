@@ -884,7 +884,32 @@ mod tests {
             -sim.state().pos_ned_m[2]
         );
 
-        // 4. Disarm in midair -> falls under gravity and clamps cleanly onto ground `z == 0.0` (never `z > 0.0` underground):
+        // 4. Armed `McuFailsafe` (`FailsafeAction::LevelDescent`) from altitude levels roll/pitch/yaw-rate
+        //    and descends smoothly at sub-hover thrust (`< 0.50`) until landing cleanly at `z == 0.0`:
+        let level_descent = SafeEnvelope::mcu_failsafe(FailsafeAction::LevelDescent);
+        let alt_before_descent_m = -sim.state().pos_ned_m[2];
+        assert!(alt_before_descent_m > 2.0);
+        for step in 0..8_000 {
+            let mix = sim.step(1_000, &level_descent);
+            assert!(
+                sim.state().pos_ned_m[2] <= 0.0,
+                "quadcopter must never tunnel below ground z=0 during LevelDescent: {}",
+                sim.state().pos_ned_m[2]
+            );
+            if step == 500 {
+                let (r_rad, p_rad, _) = quat_to_euler_rad(sim.state().quat_wxyz);
+                assert!(r_rad.abs() < 0.05 && p_rad.abs() < 0.05);
+                assert!(mix.actuators[0] > 0.30 && mix.actuators[0] < 0.46);
+            }
+        }
+        assert_eq!(sim.state().pos_ned_m[2], 0.0);
+        assert_eq!(sim.state().vel_ned_m_s[2], 0.0);
+
+        // 5. Climb again, then disarm in midair -> falls under gravity and clamps cleanly onto ground `z == 0.0`:
+        for _ in 0..1_500 {
+            let _ = sim.step(1_000, &climb);
+        }
+        assert!(-sim.state().pos_ned_m[2] > 1.0);
         let disarmed = SafeEnvelope::disarmed(ControlAuthority::McuFailsafe);
         for _ in 0..5_000 {
             let _ = sim.step(1_000, &disarmed);
@@ -1056,43 +1081,50 @@ mod tests {
         }
         assert!((boat_drift.state().vel_ned_m_s[1] - 1.5).abs() < 0.02);
 
-        // 4. Armed North-facing `SurfaceBoat` in `McuFailsafe` (`HoldPosition`, zero velocity setpoint)
+        // 4. Armed North-facing `SurfaceBoat` in `CompanionAutonomous` (`HoldPosition`)
         //    in a `[0.0, 1.0] m/s` pure Eastward beam current weathervanes its bow Westward into the
-        //    current and actively opposes drift (markedly below passive disarmed drift at both 1.0 s and steady state):
+        //    current and actively opposes drift, whereas `McuFailsafe` (`ZeroThrust`) outputs `[0.0; 9]`
+        //    and coasts passively with the current:
         let beam_cfg = SitlConfig {
             origin: Wgs84Origin::default(),
             current_ned_m_s: [0.0, 1.0],
             wind_ned_m_s: [0.0; 3],
         };
-        let mut boat_fs = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
+        let mut boat_hold = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
+        let mut boat_zero_fs = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
         let mut boat_passive = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
-        let armed_fs = SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition);
+        let armed_hold = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition);
+        let armed_zero_fs = SafeEnvelope::mcu_failsafe(FailsafeAction::ZeroThrust);
         for _ in 0..1_000 {
-            let _ = boat_fs.step(1_000, &armed_fs);
+            let _ = boat_hold.step(1_000, &armed_hold);
+            let fs_mix = boat_zero_fs.step(1_000, &armed_zero_fs);
+            assert_eq!(fs_mix.actuators, [0.0; 9]);
             let _ = boat_passive.step(1_000, &disarmed);
         }
+        assert_eq!(boat_zero_fs.state(), boat_passive.state());
         assert!(
-            boat_fs.state().yaw_rad() < -0.5,
-            "armed McuFailsafe boat must weathervane bow Westward within 1.0 s, got {}",
-            boat_fs.state().yaw_rad()
+            boat_hold.state().yaw_rad() < -0.5,
+            "armed HoldPosition boat must weathervane bow Westward within 1.0 s, got {}",
+            boat_hold.state().yaw_rad()
         );
         assert!(
-            boat_fs.state().actuators[0].abs() > 0.1 || boat_fs.state().actuators[1].abs() > 0.1,
-            "armed McuFailsafe boat must command non-zero opposing thrusters at 1.0 s"
+            boat_hold.state().actuators[0].abs() > 0.1
+                || boat_hold.state().actuators[1].abs() > 0.1,
+            "armed HoldPosition boat must command non-zero opposing thrusters at 1.0 s"
         );
         assert!(
-            boat_fs.state().vel_ned_m_s[1] < boat_passive.state().vel_ned_m_s[1] - 0.15,
-            "armed McuFailsafe 1.0 s East drift ({}) must be markedly below passive drift ({})",
-            boat_fs.state().vel_ned_m_s[1],
+            boat_hold.state().vel_ned_m_s[1] < boat_passive.state().vel_ned_m_s[1] - 0.15,
+            "armed HoldPosition 1.0 s East drift ({}) must be markedly below passive drift ({})",
+            boat_hold.state().vel_ned_m_s[1],
             boat_passive.state().vel_ned_m_s[1]
         );
         for _ in 0..3_000 {
-            let _ = boat_fs.step(1_000, &armed_fs);
+            let _ = boat_hold.step(1_000, &armed_hold);
         }
         assert!(
-            boat_fs.state().vel_ned_m_s[1].abs() < 0.35,
-            "steady-state armed McuFailsafe East drift ({}) must remain well below 1.0 m/s current",
-            boat_fs.state().vel_ned_m_s[1]
+            boat_hold.state().vel_ned_m_s[1].abs() < 0.35,
+            "steady-state armed HoldPosition East drift ({}) must remain well below 1.0 m/s current",
+            boat_hold.state().vel_ned_m_s[1]
         );
     }
 
@@ -1260,7 +1292,13 @@ mod tests {
                             }
                         }
                         ControlAuthority::McuFailsafe => {
-                            SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition)
+                            let action = [
+                                FailsafeAction::Disarm,
+                                FailsafeAction::LevelDescent,
+                                FailsafeAction::SurfaceBrake,
+                                FailsafeAction::ZeroThrust,
+                            ][((r >> 44) as usize) % 4];
+                            SafeEnvelope::mcu_failsafe(action)
                         }
                     }
                 };
@@ -1783,7 +1821,7 @@ mod tests {
         for _ in 0..2_000 {
             let _ = rover.step(100_000, &sprint);
         }
-        let hold = SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition);
+        let hold = SafeEnvelope::mcu_failsafe(FailsafeAction::SurfaceBrake);
         for _ in 0..50 {
             let _ = rover.step(100_000, &hold);
         }

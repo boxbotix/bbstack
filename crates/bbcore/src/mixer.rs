@@ -28,6 +28,14 @@ use num_traits::Float as _;
 /// Hover collective throttle normalization for [`VehicleDomain::Quadcopter`] (`1g` equilibrium at `0.5`).
 pub const QUAD_HOVER_THROTTLE_NORM: f32 = 0.5;
 
+/// Fixed open-loop sub-hover collective throttle (`0.35 < QUAD_HOVER_THROTTLE_NORM`) for airborne
+/// [`FailsafeAction::LevelDescent`] on [`VehicleDomain::Quadcopter`].
+pub const QUAD_DESCENT_THROTTLE_NORM: f32 = 0.35;
+
+/// Upper bound (`0.45 < QUAD_HOVER_THROTTLE_NORM`) on tilt-boosted collective throttle during
+/// [`FailsafeAction::LevelDescent`] so banked recovery stays strictly sub-hover.
+pub const QUAD_DESCENT_MAX_THROTTLE_NORM: f32 = 0.45;
+
 /// Maximum manual tilt setpoint (`rad`, `~35 deg`) mapped from full-deflection CRSF roll/pitch sticks.
 pub const QUAD_MAX_TILT_RAD: f32 = 0.610_865_24;
 
@@ -178,6 +186,15 @@ impl DomainMixOutput {
             actuators: [0.0; ACTUATOR_CHANNELS],
         }
     }
+
+    #[must_use]
+    pub const fn armed_idle() -> Self {
+        Self {
+            armed: true,
+            wrench: DomainWrench::zeroed(),
+            actuators: [0.0; ACTUATOR_CHANNELS],
+        }
+    }
 }
 
 /// Returns the canonical `9`-channel [`ActuatorConfig`] profile layout for `domain`:
@@ -273,12 +290,17 @@ pub fn mix_safe_envelope(
     safe: &SafeEnvelope,
     feedback: BodyFeedback,
 ) -> DomainMixOutput {
-    if !safe.is_all_finite() || !feedback.is_valid() {
+    if !safe.is_armed() || !safe.is_all_finite() || !feedback.is_valid() {
         return DomainMixOutput::disarmed();
     }
 
     match safe.demand() {
-        SafeDemand::Disarmed => DomainMixOutput::disarmed(),
+        SafeDemand::Disarmed | SafeDemand::McuFailsafe(FailsafeAction::Disarm) => {
+            DomainMixOutput::disarmed()
+        }
+        SafeDemand::CompanionAutonomous(SafeAutonomousDemand::GroundIdle) => {
+            DomainMixOutput::armed_idle()
+        }
         SafeDemand::DirectCrsf(sticks) => match DomainManualControl::from_sticks(domain, &sticks) {
             DomainManualControl::Quadcopter(manual) => {
                 mix_quadcopter(ActiveMixerInput::Manual(manual), feedback)
@@ -292,12 +314,31 @@ pub fn mix_safe_envelope(
         },
         SafeDemand::CompanionTeleop(vel)
         | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => {
-            mix_velocity(domain, vel, feedback)
+            if domain == VehicleDomain::Quadcopter
+                && !safe.has_launched()
+                && !vel.is_quad_launch_demand()
+            {
+                DomainMixOutput::armed_idle()
+            } else {
+                mix_velocity(domain, vel, feedback)
+            }
         }
-        SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition)
-        | SafeDemand::McuFailsafe(FailsafeAction::HoldPosition) => {
+        SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition) => {
             mix_velocity(domain, VelocitySetpoint::ZERO, feedback)
         }
+        SafeDemand::McuFailsafe(
+            FailsafeAction::LevelDescent
+            | FailsafeAction::SurfaceBrake
+            | FailsafeAction::ZeroThrust,
+        ) => match domain {
+            VehicleDomain::Quadcopter => {
+                mix_quadcopter_level_descent(feedback.quat_wxyz, feedback.body_rates_rad_s)
+            }
+            VehicleDomain::Rover => {
+                mix_rover(ActiveMixerInput::Velocity(VelocitySetpoint::ZERO), feedback)
+            }
+            VehicleDomain::SurfaceBoat => DomainMixOutput::armed_idle(),
+        },
     }
 }
 
@@ -313,12 +354,31 @@ fn mix_velocity(
     }
 }
 
+/// Attitude-only airborne `P4` descent on [`VehicleDomain::Quadcopter`]: accepts only
+/// `(quat_wxyz, body_rates_rad_s)` so `vel_ned_m_s` can never be read or influence collective thrust.
+fn mix_quadcopter_level_descent(
+    quat_wxyz: [f32; 4],
+    body_rates_rad_s: [f32; 3],
+) -> DomainMixOutput {
+    let (roll_rad, pitch_rad, _) = quat_to_euler_rad(quat_wxyz);
+    let cos_tilt = (roll_rad.cos() * pitch_rad.cos()).max(0.5);
+    let throttle_sp = (QUAD_DESCENT_THROTTLE_NORM / cos_tilt).min(QUAD_DESCENT_MAX_THROTTLE_NORM);
+    mix_quadcopter_attitude(
+        throttle_sp,
+        0.0,
+        0.0,
+        0.0,
+        roll_rad,
+        pitch_rad,
+        body_rates_rad_s,
+    )
+}
+
 fn mix_quadcopter(
     input: ActiveMixerInput<QuadManualControl>,
     feedback: BodyFeedback,
 ) -> DomainMixOutput {
     let (roll_rad, pitch_rad, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
-    let [p, q, r] = feedback.body_rates_rad_s;
 
     let (throttle_sp, roll_sp_rad, pitch_sp_rad, yaw_rate_sp) = match input {
         ActiveMixerInput::Manual(manual) => (
@@ -356,6 +416,27 @@ fn mix_quadcopter(
         }
     };
 
+    mix_quadcopter_attitude(
+        throttle_sp,
+        roll_sp_rad,
+        pitch_sp_rad,
+        yaw_rate_sp,
+        roll_rad,
+        pitch_rad,
+        feedback.body_rates_rad_s,
+    )
+}
+
+fn mix_quadcopter_attitude(
+    throttle_sp: f32,
+    roll_sp_rad: f32,
+    pitch_sp_rad: f32,
+    yaw_rate_sp: f32,
+    roll_rad: f32,
+    pitch_rad: f32,
+    body_rates_rad_s: [f32; 3],
+) -> DomainMixOutput {
+    let [p, q, r] = body_rates_rad_s;
     let p_sp = f64::from(QUAD_ATT_KP) * (f64::from(roll_sp_rad) - f64::from(roll_rad));
     let q_sp = f64::from(QUAD_ATT_KP) * (f64::from(pitch_sp_rad) - f64::from(pitch_rad));
     let roll_torque =
@@ -828,38 +909,212 @@ mod tests {
 
     // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
     #[test]
-    fn hold_position_and_failsafe_command_opposing_braking_effort_across_all_domains() {
+    fn hold_position_commands_opposing_braking_effort_across_all_domains() {
         let moving_north = BodyFeedback {
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             body_rates_rad_s: [0.2, -0.15, 0.4],
             vel_ned_m_s: [3.0, 0.0, 1.0],
         };
 
-        for hold_env in [
-            SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition),
-            SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+        let hold_env = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition);
+        let quad = mix_safe_envelope(VehicleDomain::Quadcopter, &hold_env, moving_north);
+        assert!(quad.armed);
+        assert!(quad.wrench.pitch_torque_norm > 0.05);
+        assert!(quad.wrench.throttle_or_surge_norm > QUAD_HOVER_THROTTLE_NORM);
+        assert!(quad.wrench.roll_torque_norm < 0.0);
+        assert!(quad.wrench.yaw_or_steer_norm < 0.0);
+        assert!(quad.actuators[0] + quad.actuators[2] > quad.actuators[1] + quad.actuators[3]);
+
+        let rover = mix_safe_envelope(VehicleDomain::Rover, &hold_env, moving_north);
+        assert!(rover.armed);
+        assert!(rover.actuators[1] < -0.5);
+        assert!(rover.actuators[0] < -0.05);
+        assert_eq!(&rover.actuators[2..], &[0.0; 7]);
+
+        let boat = mix_safe_envelope(VehicleDomain::SurfaceBoat, &hold_env, moving_north);
+        assert!(boat.armed);
+        assert!(boat.wrench.throttle_or_surge_norm < -0.5);
+        assert!(boat.wrench.yaw_or_steer_norm < -0.05);
+        assert!(0.5 * (boat.actuators[0] + boat.actuators[1]) < -0.4);
+        assert!(boat.actuators[0] < boat.actuators[1]);
+    }
+
+    // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn domain_p4_failsafe_actions_and_prelaunch_ground_idle_avoid_unbounded_hover_or_ekf_velocity()
+    {
+        use crate::mux::{AutonomousAction, MuxCommand, MuxOutput};
+        use core::f32::consts::PI;
+
+        // 1. FailsafeAction::Disarm disarms all domains, while SafeAutonomousDemand::GroundIdle
+        //    keeps armed == true with exact zero wrench and [0.0; 9] actuators.
+        let disarm_fs = SafeEnvelope::mcu_failsafe(FailsafeAction::Disarm);
+        let ground_idle = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::GroundIdle);
+        for domain in [
+            VehicleDomain::Quadcopter,
+            VehicleDomain::Rover,
+            VehicleDomain::SurfaceBoat,
         ] {
-            let quad = mix_safe_envelope(VehicleDomain::Quadcopter, &hold_env, moving_north);
-            assert!(quad.armed);
-            assert!(quad.wrench.pitch_torque_norm > 0.05);
-            assert!(quad.wrench.throttle_or_surge_norm > QUAD_HOVER_THROTTLE_NORM);
-            assert!(quad.wrench.roll_torque_norm < 0.0);
-            assert!(quad.wrench.yaw_or_steer_norm < 0.0);
-            assert!(quad.actuators[0] + quad.actuators[2] > quad.actuators[1] + quad.actuators[3]);
-
-            let rover = mix_safe_envelope(VehicleDomain::Rover, &hold_env, moving_north);
-            assert!(rover.armed);
-            assert!(rover.actuators[1] < -0.5);
-            assert!(rover.actuators[0] < -0.05);
-            assert_eq!(&rover.actuators[2..], &[0.0; 7]);
-
-            let boat = mix_safe_envelope(VehicleDomain::SurfaceBoat, &hold_env, moving_north);
-            assert!(boat.armed);
-            assert!(boat.wrench.throttle_or_surge_norm < -0.5);
-            assert!(boat.wrench.yaw_or_steer_norm < -0.05);
-            assert!(0.5 * (boat.actuators[0] + boat.actuators[1]) < -0.4);
-            assert!(boat.actuators[0] < boat.actuators[1]);
+            assert_eq!(
+                mix_safe_envelope(domain, &disarm_fs, BodyFeedback::level_at_rest()),
+                DomainMixOutput::disarmed()
+            );
+            assert_eq!(
+                mix_safe_envelope(domain, &ground_idle, BodyFeedback::level_at_rest()),
+                DomainMixOutput::armed_idle()
+            );
         }
+
+        // 2. Pre-launch Quadcopter P2/P3 velocity commands without climb/planar launch demand
+        //    (planar hypot <= 0.05 m/s and vz_m_s >= -0.05 m/s, including deadman zero and yaw-only)
+        //    suppress 50% hover thrust via armed_idle(), whereas climb (vz_m_s < -0.05) activates thrust!
+        for non_climb_vz in [0.0_f32, -0.05, 0.5] {
+            let sp = vel_sp(0.03, 0.04, non_climb_vz, 0.3);
+            for cmd in [
+                MuxCommand::CompanionTeleop {
+                    velocity: sp,
+                    deadman_active: false,
+                },
+                MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(sp)),
+            ] {
+                let prelaunch_env = MuxOutput {
+                    armed: true,
+                    has_launched: false,
+                    command: cmd,
+                }
+                .safe_envelope();
+                assert!(!prelaunch_env.has_launched());
+                assert_eq!(
+                    mix_safe_envelope(
+                        VehicleDomain::Quadcopter,
+                        &prelaunch_env,
+                        BodyFeedback::level_at_rest()
+                    ),
+                    DomainMixOutput::armed_idle()
+                );
+                // SurfaceBoat with yaw_rate = 0.3 still responds immediately pre-launch:
+                let boat_pre = mix_safe_envelope(
+                    VehicleDomain::SurfaceBoat,
+                    &prelaunch_env,
+                    BodyFeedback::level_at_rest(),
+                );
+                assert!(boat_pre.actuators[0] > 0.05);
+            }
+        }
+        let climb_env = MuxOutput {
+            armed: true,
+            has_launched: false,
+            command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(vel_sp(
+                0.0, 0.0, -0.06, 0.0,
+            ))),
+        }
+        .safe_envelope();
+        let climb_out = mix_safe_envelope(
+            VehicleDomain::Quadcopter,
+            &climb_env,
+            BodyFeedback::level_at_rest(),
+        );
+        assert!(climb_out.armed);
+        assert!(climb_out.wrench.throttle_or_surge_norm > QUAD_HOVER_THROTTLE_NORM);
+
+        // 3. Quadcopter FailsafeAction::LevelDescent:
+        //    - Sub-hover 0.35 throttle when level (strictly < 0.50 hover),
+        //    - Exact 2-axis tilt boost 0.35 / (cos(r)*cos(p)) when moderately banked,
+        //    - Capped at 0.45 (< 0.50 hover) under steep or inverted attitudes,
+        //    - Bit-identical across arbitrary finite vel_ned_m_s (zero EKF velocity dependence).
+        let level_descent_env = SafeEnvelope::mcu_failsafe(FailsafeAction::LevelDescent);
+        let quad_level = mix_safe_envelope(
+            VehicleDomain::Quadcopter,
+            &level_descent_env,
+            BodyFeedback::level_at_rest(),
+        );
+        assert!(quad_level.armed);
+        assert!(
+            (quad_level.wrench.throttle_or_surge_norm - QUAD_DESCENT_THROTTLE_NORM).abs() <= 1e-6
+        );
+        assert!(quad_level.wrench.throttle_or_surge_norm < QUAD_HOVER_THROTTLE_NORM);
+        assert_eq!(&quad_level.actuators[..4], &[QUAD_DESCENT_THROTTLE_NORM; 4]);
+        assert_eq!(&quad_level.actuators[4..], &[0.0; 5]);
+
+        let (r_bank, p_bank) = (0.35_f32, -0.25_f32);
+        let fb_banked = BodyFeedback {
+            quat_wxyz: euler_to_quat_zyx(r_bank, p_bank, 0.9),
+            body_rates_rad_s: [0.25, -0.20, 0.40],
+            vel_ned_m_s: [0.0, 0.0, 0.0],
+        };
+        let quad_banked =
+            mix_safe_envelope(VehicleDomain::Quadcopter, &level_descent_env, fb_banked);
+        let exp_bank_thr = QUAD_DESCENT_THROTTLE_NORM / (r_bank.cos() * p_bank.cos());
+        let exp_bank_rt = (QUAD_RATE_RP_KP
+            * (QUAD_ATT_KP * -r_bank - fb_banked.body_rates_rad_s[0]))
+            .clamp(-0.5, 0.5);
+        let exp_bank_pt = (QUAD_RATE_RP_KP
+            * (QUAD_ATT_KP * -p_bank - fb_banked.body_rates_rad_s[1]))
+            .clamp(-0.5, 0.5);
+        let exp_bank_yt = (QUAD_RATE_YAW_KP * -fb_banked.body_rates_rad_s[2]).clamp(-0.35, 0.35);
+        assert!((quad_banked.wrench.throttle_or_surge_norm - exp_bank_thr).abs() <= 1e-5);
+        assert!((quad_banked.wrench.roll_torque_norm - exp_bank_rt).abs() <= 1e-5);
+        assert!((quad_banked.wrench.pitch_torque_norm - exp_bank_pt).abs() <= 1e-5);
+        assert!((quad_banked.wrench.yaw_or_steer_norm - exp_bank_yt).abs() <= 1e-5);
+
+        // Velocity-independence oracle: extreme NED velocities produce bit-identical output!
+        for arb_vel in [
+            [35.0_f32, -28.0, 19.0],
+            [-40.0, 12.0, -30.0],
+            [f32::MAX, -f32::MAX, f32::MAX],
+        ] {
+            let fb_arb_vel = BodyFeedback {
+                vel_ned_m_s: arb_vel,
+                ..fb_banked
+            };
+            assert_eq!(
+                mix_safe_envelope(VehicleDomain::Quadcopter, &level_descent_env, fb_arb_vel),
+                quad_banked
+            );
+        }
+
+        for (r_steep, p_steep) in [(1.0_f32, 0.8_f32), (PI, 0.0)] {
+            let quad_steep = mix_safe_envelope(
+                VehicleDomain::Quadcopter,
+                &level_descent_env,
+                BodyFeedback {
+                    quat_wxyz: euler_to_quat_zyx(r_steep, p_steep, 0.0),
+                    ..BodyFeedback::level_at_rest()
+                },
+            );
+            assert!(
+                (quad_steep.wrench.throttle_or_surge_norm - QUAD_DESCENT_MAX_THROTTLE_NORM).abs()
+                    <= 1e-6
+            );
+            assert!(quad_steep.wrench.throttle_or_surge_norm < QUAD_HOVER_THROTTLE_NORM);
+        }
+
+        // 4. Rover SurfaceBrake brakes forward motion and rests at zero when stationary;
+        //    SurfaceBoat ZeroThrust emits exact armed_idle() ([0.0; 9]) regardless of water drift.
+        let rover_brake = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &SafeEnvelope::mcu_failsafe(FailsafeAction::SurfaceBrake),
+            BodyFeedback {
+                vel_ned_m_s: [3.0, 0.0, 0.0],
+                body_rates_rad_s: [0.0, 0.0, 0.3],
+                ..BodyFeedback::level_at_rest()
+            },
+        );
+        assert!(rover_brake.armed);
+        assert!(rover_brake.actuators[1] < -0.5);
+        assert!(rover_brake.actuators[0] < -0.05);
+
+        let boat_zero = mix_safe_envelope(
+            VehicleDomain::SurfaceBoat,
+            &SafeEnvelope::mcu_failsafe(FailsafeAction::ZeroThrust),
+            BodyFeedback {
+                vel_ned_m_s: [3.5, 2.0, 0.0],
+                body_rates_rad_s: [0.1, -0.1, 0.6],
+                ..BodyFeedback::level_at_rest()
+            },
+        );
+        assert_eq!(boat_zero, DomainMixOutput::armed_idle());
     }
 
     // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
@@ -1180,10 +1435,10 @@ mod tests {
         );
         assert!((r_overspd.wrench.throttle_or_surge_norm - 0.55).abs() <= 1.0e-5);
 
-        // 6. SurfaceBoat `course_trim_yr` in zero-setpoint `McuFailsafe` cross-current AND exact `2^-10` (`0.000_976_562_5`) yaw-rate gate:
+        // 6. SurfaceBoat `course_trim_yr` in zero-setpoint `HoldPosition` cross-current AND exact `2^-10` (`0.000_976_562_5`) yaw-rate gate:
         let boat_fs_beam = mix_safe_envelope(
             VehicleDomain::SurfaceBoat,
-            &SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition),
+            &SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
             BodyFeedback {
                 vel_ned_m_s: [0.0, 1.0, 0.0],
                 ..BodyFeedback::level_at_rest()

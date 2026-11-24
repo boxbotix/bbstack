@@ -3,7 +3,7 @@
 Track: `design` (alters arming, RC-loss authority retention, airborne remote disarm, and `P4` failsafe actuation on the safety path)
 Addresses: #31, #32 (Parent epic: #30 — Pre-bench safety & architecture hardening)
 Author: `gemini` (`gemini-4-carbon`, `low`)
-Approved-by:
+Approved-by: coby (2026-11-24) sha256:cf2deea7c01f
 
 ## Why
 

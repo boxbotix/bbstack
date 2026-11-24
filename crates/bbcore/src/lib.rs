@@ -25,25 +25,29 @@ pub use imu::{
 
 pub use mixer::{
     BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback, DomainMixOutput,
-    DomainWrench, QUAD_HOVER_THROTTLE_NORM, QUAD_MAX_TILT_RAD, QUAD_MAX_YAW_RATE_RAD_S,
-    ROVER_COURSE_KP, ROVER_MAX_SPEED_M_S, ROVER_MAX_YAW_RATE_RAD_S,
-    allocate_differential_thrusters, allocate_quad_x, domain_actuator_config, mix_safe_envelope,
-    normalize_quat, quat_to_euler_rad,
+    DomainWrench, QUAD_DESCENT_MAX_THROTTLE_NORM, QUAD_DESCENT_THROTTLE_NORM,
+    QUAD_HOVER_THROTTLE_NORM, QUAD_MAX_TILT_RAD, QUAD_MAX_YAW_RATE_RAD_S, ROVER_COURSE_KP,
+    ROVER_MAX_SPEED_M_S, ROVER_MAX_YAW_RATE_RAD_S, allocate_differential_thrusters,
+    allocate_quad_x, domain_actuator_config, mix_safe_envelope, normalize_quat, quat_to_euler_rad,
 };
 
 pub use mux::{
-    AutonomousAction, BoatManualControl, COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux,
-    CrsfInput, DomainManualControl, FailsafeAction, IDLE_THROTTLE_MAX_NORM, MuxCommand, MuxOutput,
-    MuxTransitions, QuadManualControl, RoverManualControl, SafeAutonomousDemand, SafeDemand,
+    AutonomousAction, BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US, BoatManualControl,
+    COMPANION_LAUNCH_MIN_M_S, COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput,
+    DomainManualControl, FailsafeAction, GROUND_IDLE_DISARM_US, IDLE_THROTTLE_MAX_NORM,
+    LAUNCH_DWELL_US, MuxCommand, MuxOutput, MuxTransitions, NetworkArmReject, NetworkArmRequest,
+    QUAD_FAILSAFE_DESCENT_TIMEOUT_US, QUAD_LAUNCH_THROTTLE_MIN_NORM, QuadManualControl,
+    ROVER_FAILSAFE_BRAKE_TIMEOUT_US, RoverManualControl, SafeAutonomousDemand, SafeDemand,
     SafeEnvelope, SanitizedRcSticks, TELEOP_DEADMAN_US, VelocitySetpoint, await_step_servicing_rc,
     mode_is_finite,
 };
 
 pub use param::{
     FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore,
-    ParamStoreError, PlainNorFlash, RcReceiverMode, SlotReadFlash, Stm32h7FlashwordProbeDecision,
-    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe,
-    evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
+    ParamStoreError, PlainNorFlash, RcPolicy, RcReceiverMode, SlotReadFlash,
+    Stm32h7FlashwordProbeDecision, Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome,
+    classify_stm32h7_flashword_probe, evaluate_stm32h7_flashword_probe,
+    stm32h7_can_start_flashword_probe,
 };
 
 #[cfg(test)]
@@ -111,7 +115,7 @@ mod tests {
         assert_eq!(stale_auto.authority(), ControlAuthority::McuFailsafe);
         assert_eq!(
             stale_auto.command,
-            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
 
         let teleop_cmd = CompanionCommand {
@@ -148,7 +152,7 @@ mod tests {
         assert_eq!(teleop_hb_expired.authority(), ControlAuthority::McuFailsafe);
         assert_eq!(
             teleop_hb_expired.command,
-            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
 
         mux.note_companion_heartbeat(1_000_000);
