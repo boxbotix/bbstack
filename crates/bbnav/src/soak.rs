@@ -189,19 +189,6 @@ impl SoakTransport for SimulatedMcuEndpoint {
                 .push_back((arrival_mcu_us, tx_bytes.to_vec()));
         }
 
-        // Keep local 2.4 GHz safety pilot RC link healthy (armed, override OFF)
-        let arm_active = self.last_step_mcu_us.is_some();
-        self.mux.update_crsf(CrsfInput {
-            last_frame_us: mcu_step_us,
-            link_quality: 99,
-            arm_switch_active: arm_active,
-            override_switch_active: false,
-            roll_norm: 0.0,
-            pitch_norm: 0.0,
-            yaw_norm: 0.0,
-            throttle_norm: 0.0,
-        });
-
         // Drain all companion->MCU wire chunks that have arrived at or before `mcu_step_us`
         while let Some((arrival_mcu_us, _)) = self.inbound_queue.front() {
             if *arrival_mcu_us > mcu_step_us {
@@ -241,6 +228,20 @@ impl SoakTransport for SimulatedMcuEndpoint {
                 }
             }
         }
+
+        // Keep local 2.4 GHz safety pilot RC link healthy; arm once the first active companion
+        // command has arrived so the #32 active-command-source pre-arm gate is satisfied cleanly.
+        let arm_active = self.last_rx_cmd.is_some();
+        self.mux.update_crsf(CrsfInput {
+            last_frame_us: mcu_step_us,
+            link_quality: 99,
+            arm_switch_active: arm_active,
+            override_switch_active: false,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
 
         if self.failsafe_delay_fault_us > 0
             && let Some((rx_us, mut cached_cmd)) = self.last_rx_cmd

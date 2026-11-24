@@ -2,7 +2,7 @@
 
 use crate::physics::{SitlConfig, SitlVehicle};
 use bbcore::{
-    AutonomousAction, COMPANION_TIMEOUT_US, CommandMux, CrsfInput, MuxCommand, MuxOutput,
+    AutonomousAction, COMPANION_TIMEOUT_US, CommandMux, CrsfInput, MuxCommand, MuxOutput, RcPolicy,
     SafeDemand, SafeEnvelope, TELEOP_DEADMAN_US,
 };
 use bbcrsf::{
@@ -67,11 +67,15 @@ pub struct VirtualReflexNode {
 
 impl VirtualReflexNode {
     pub fn new(domain: VehicleDomain) -> Self {
+        Self::with_rc_policy(domain, RcPolicy::Required)
+    }
+
+    pub fn with_rc_policy(domain: VehicleDomain, rc_policy: RcPolicy) -> Self {
         Self {
             domain,
             wire_rx: FrameDecoder::new(),
             crsf_rx: CrsfParser::new(),
-            mux: CommandMux::for_domain(domain),
+            mux: CommandMux::with_rc_policy(domain, rc_policy),
             physics: None,
             crsf_link_quality: 0,
             last_crsf_channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
@@ -90,7 +94,15 @@ impl VirtualReflexNode {
     /// [`Self::step_1khz`] integrates multi-domain dynamics and populates live `McuTelemetry`
     /// attitude, angular rates, and specific-force acceleration.
     pub fn with_physics(domain: VehicleDomain, config: SitlConfig) -> Self {
-        let mut node = Self::new(domain);
+        Self::with_physics_and_rc_policy(domain, RcPolicy::Required, config)
+    }
+
+    pub fn with_physics_and_rc_policy(
+        domain: VehicleDomain,
+        rc_policy: RcPolicy,
+        config: SitlConfig,
+    ) -> Self {
+        let mut node = Self::with_rc_policy(domain, rc_policy);
         node.physics = Some(SitlVehicle::new(domain, config));
         node
     }
@@ -109,6 +121,10 @@ impl VirtualReflexNode {
 
     pub const fn mux(&self) -> &CommandMux {
         &self.mux
+    }
+
+    pub fn mux_mut(&mut self) -> &mut CommandMux {
+        &mut self.mux
     }
 
     pub const fn crc_error_count(&self) -> u32 {
@@ -247,8 +263,13 @@ impl VirtualReflexNode {
         let env = out.safe_envelope();
 
         let (quat_wxyz, body_rates_rad_s, accel_body_m_s2) = if let Some(sim) = &mut self.physics {
+            let was_airborne =
+                self.domain == VehicleDomain::Quadcopter && sim.state().pos_ned_m[2] < 0.0;
             let _ = sim.step(dt_u64, &env);
             let s = sim.state();
+            if was_airborne && s.pos_ned_m[2] >= 0.0 && s.vel_ned_m_s[2] >= 0.0 {
+                self.mux.note_touchdown();
+            }
             (s.quat_wxyz, s.body_rates_rad_s, s.accel_body_m_s2)
         } else {
             ([1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0, 0.0, -9.806_65])
@@ -259,7 +280,7 @@ impl VirtualReflexNode {
                 uptime_us: now_us,
                 domain: self.domain,
                 active_authority: out.authority(),
-                armed: env.is_armed(),
+                armed: self.mux.is_armed(),
                 quat_wxyz,
                 body_rates_rad_s,
                 accel_body_m_s2,
@@ -891,10 +912,11 @@ fn pitch_from_rng(rng: &mut SplitMix64, override_high: bool) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bbcore::SafeAutonomousDemand;
+    use bbcore::{FailsafeAction, SafeAutonomousDemand};
 
     fn arm_node_cleanly(node: &mut VirtualReflexNode) {
         let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let stats = LinkStatistics {
             uplink_rssi_ant1: 42,
             uplink_rssi_ant2: 44,
@@ -907,6 +929,16 @@ mod tests {
             downlink_link_quality: 99,
             downlink_snr_db: 9,
         };
+        let hold_env = WireEnvelope::new(
+            900_000,
+            1_000,
+            WireFrame::CompanionCommand(CompanionCommand {
+                seq: 900_000,
+                timestamp_us: 1_000,
+                mode: CompanionMode::HoldPosition,
+            }),
+        );
+        node.feed_companion_bytes(1_000, encode_frame(&hold_env, &mut wire_buf).unwrap());
         node.feed_crsf_bytes(
             1_000,
             encode_link_statistics(&stats, &mut crsf_buf).unwrap(),
@@ -976,6 +1008,7 @@ mod tests {
                 ));
             } else {
                 assert_eq!(out.authority(), ControlAuthority::McuFailsafe);
+                assert!(!safe.is_armed());
                 assert!(safe.is_zero_motion());
                 if first_failsafe_elapsed_us.is_none() {
                     first_failsafe_elapsed_us = Some(elapsed_us);
@@ -986,12 +1019,28 @@ mod tests {
         assert_eq!(fs_elapsed, 201_000);
         assert!(fs_elapsed > 200_000 && fs_elapsed <= 200_000 + 1_000);
 
-        // 2. Aligned 1_000 us ticks: TeleopVelocity stamped at 300_000 us with live 50 ms Ping
-        // heartbeats stays active through 600_000 us (age == 300_000 us), zeroes at 601_000 us
-        // (actual age == 301_000 us), and stays zeroed through 750_000 us (age == 450_000 us)
-        // even as frozen-timestamp TeleopVelocity frames continue arriving.
+        // 2. Aligned 1_000 us ticks: re-arm cleanly after on-ground P4 disarm, then verify
+        // TeleopVelocity stamped at 300_000 us with live 50 ms Ping heartbeats stays active
+        // through 600_000 us (age == 300_000 us), zeroes at 601_000 us (actual age == 301_000 us),
+        // and stays zeroed through 750_000 us (age == 450_000 us) even as frozen-timestamp
+        // TeleopVelocity frames continue arriving.
         for now_us in (216_000u64..=299_000).step_by(1_000) {
-            if (now_us / 1_000).is_multiple_of(20) {
+            if now_us == 260_000 {
+                let hold = WireEnvelope::new(
+                    901,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: 901,
+                        timestamp_us: now_us,
+                        mode: CompanionMode::HoldPosition,
+                    }),
+                );
+                node.feed_companion_bytes(now_us, encode_frame(&hold, &mut wire_buf).unwrap());
+                node.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, false, false, &mut crsf_buf),
+                );
+            } else if (now_us / 1_000).is_multiple_of(20) {
                 node.feed_crsf_bytes(
                     now_us,
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
@@ -1136,6 +1185,7 @@ mod tests {
                 ));
             } else {
                 assert_eq!(out.authority(), ControlAuthority::McuFailsafe);
+                assert!(!safe.is_armed());
                 assert!(safe.is_zero_motion());
                 if first_failsafe_elapsed_us.is_none() {
                     assert!(elapsed_us > 200_000 && elapsed_us <= 200_000 + step_dt_us);
@@ -1163,12 +1213,19 @@ mod tests {
         assert_eq!(t.max_loop_dt_us, 1_750);
         assert_eq!(t.failsafe_count, 1);
 
-        // 2. Jittered crossing over 300_000 us teleop deadman: command at 300_000 us, step to
-        // 599_500 us (age 299_500 us <= 300_000 us), then a 1_750 us jitter tick to 601_250 us
-        // (actual age 301_250 us), and hold zero motion on subsequent tick 602_250 us.
+        // 2. Jittered crossing over 300_000 us teleop deadman: cycle arm=false then re-arm at
+        // 300_000 us, step to 599_500 us (age 299_500 us <= 300_000 us), then a 1_750 us jitter
+        // tick to 601_250 us (actual age 301_250 us), and hold zero motion on 602_250 us.
+        let mut cycled_disarm = false;
         while now_us + 1_000 < 300_000 {
             now_us += 1_000;
-            if (now_us / 1_000).is_multiple_of(20) {
+            if !cycled_disarm && now_us >= 260_000 {
+                cycled_disarm = true;
+                node.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, false, false, &mut crsf_buf),
+                );
+            } else if !cycled_disarm && (now_us / 1_000).is_multiple_of(20) {
                 node.feed_crsf_bytes(
                     now_us,
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
@@ -1191,11 +1248,11 @@ mod tests {
                 },
             }),
         );
+        node.feed_companion_bytes(300_000, encode_frame(&teleop_env, &mut wire_buf).unwrap());
         node.feed_crsf_bytes(
             300_000,
             build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
         );
-        node.feed_companion_bytes(300_000, encode_frame(&teleop_env, &mut wire_buf).unwrap());
         let (out0, safe0) = node.step_1khz(300_000, false);
         assert_eq!(out0.authority(), ControlAuthority::CompanionTeleop);
         assert!(matches!(
@@ -1412,8 +1469,10 @@ mod tests {
 
         // 2. Halt companion traffic (`> 200 ms` blackout) while keeping RC alive (`override == false`)
         //    and keeping the `[0.0, 0.8] m/s` Eastward current active:
-        //    Node enters `McuFailsafe` (`HoldPosition`), weathervanes upstream into the current,
-        //    commands active opposing thrust, and holds ground drift well below passive `0.8 m/s`!
+        //    `SurfaceBoat` enters `McuFailsafe(FailsafeAction::ZeroThrust)` on tick `2_201` (`201 ms`
+        //    after last `2_000_000 us` command), outputs `[0.0; 9]` thrust through `3_201_000 us`,
+        //    and auto-disarms (`FailsafeAction::Disarm`) on tick `3_202`, damping yaw rate to `< 0.02`
+        //    while passively drifting toward the `[0.0, 0.8] m/s` current!
         tx_bytes.clear();
         let mut last_fs_telem = None;
         for step in 2_011..=7_500_u64 {
@@ -1424,7 +1483,20 @@ mod tests {
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
                 );
             }
-            let _ = node.step_1khz(now_us, step == 7_500);
+            let (out, safe) = node.step_1khz(now_us, step == 7_500);
+            if step == 2_500 {
+                assert!(out.armed);
+                assert_eq!(
+                    out.command,
+                    MuxCommand::McuFailsafe(FailsafeAction::ZeroThrust)
+                );
+                assert_eq!(node.physics().unwrap().state().actuators, [0.0; 9]);
+                assert!(safe.is_armed());
+            }
+            if step == 3_202 {
+                assert!(!out.armed);
+                assert_eq!(out.command, MuxCommand::McuFailsafe(FailsafeAction::Disarm));
+            }
         }
         node.drain_companion_tx(&mut tx_bytes);
         for &b in &tx_bytes {
@@ -1436,24 +1508,21 @@ mod tests {
                 last_fs_telem = Some(t);
             }
         }
-        let fs_t = last_fs_telem.expect("expected McuTelemetry after blackout station-keep");
+        let fs_t = last_fs_telem.expect("expected McuTelemetry after blackout auto-disarm");
         assert_eq!(fs_t.active_authority, ControlAuthority::McuFailsafe);
+        assert!(!fs_t.armed);
         assert_eq!(fs_t.failsafe_count, 1);
         assert!(
             fs_t.body_rates_rad_s[2].abs() < 0.02,
-            "expected settled upstream station-keep yaw rate < 0.02, got {}",
+            "expected damped yaw rate < 0.02 after ZeroThrust coast, got {}",
             fs_t.body_rates_rad_s[2]
         );
         let fs_state = node.physics().unwrap().state();
+        assert_eq!(fs_state.actuators, [0.0; 9]);
         assert!(
-            fs_state.actuators[0].abs() > 0.05 || fs_state.actuators[1].abs() > 0.05,
-            "McuFailsafe in cross-current must command active opposing thrust: {:?}",
-            fs_state.actuators
-        );
-        let drift_speed = fs_state.vel_ned_m_s[0].hypot(fs_state.vel_ned_m_s[1]);
-        assert!(
-            drift_speed < 0.30,
-            "McuFailsafe must hold ground drift speed ({drift_speed} m/s) well below 0.80 m/s current"
+            (fs_state.vel_ned_m_s[1] - 0.8).abs() < 0.05,
+            "SurfaceBoat ZeroThrust -> Disarm must coast passively toward 0.80 m/s East current, got {}",
+            fs_state.vel_ned_m_s[1]
         );
 
         // 3. Adjacent raw CRSF pitch ticks (`990..=994`) around center (`992`) with throttle stick held
@@ -1550,5 +1619,170 @@ mod tests {
             assert!(env_ok.is_armed());
             assert_eq!(guard_node.physics().unwrap().state().actuators, [0.0; 9]);
         }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn airborne_rc_loss_rc_policy_and_quad_level_descent_touchdown_disarm() {
+        let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Quadcopter under RcPolicy::Required: climb to altitude under CompanionAutonomous,
+        //    cut CRSF while keeping companion healthy -> enters LevelDescent (> 150 ms) without
+        //    midair motor cut, descends smoothly to z == 0.0, and disarms immediately on touchdown!
+        let mut quad_req =
+            VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
+        arm_node_cleanly(&mut quad_req);
+        for step in 10..=1_500_u64 {
+            let now_us = step * 1_000;
+            if step.is_multiple_of(20) {
+                quad_req.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                );
+                let climb = WireEnvelope::new(
+                    step as u32,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: step as u32,
+                        timestamp_us: now_us,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -2.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    }),
+                );
+                quad_req.feed_companion_bytes(now_us, encode_frame(&climb, &mut wire_buf).unwrap());
+            }
+            let _ = quad_req.step_1khz(now_us, false);
+        }
+        assert!(quad_req.mux().has_launched());
+        assert!(-quad_req.physics().unwrap().state().pos_ned_m[2] > 1.5);
+
+        // Stop CRSF after 1_500_000 us while keeping companion AutonomousVelocity streaming:
+        let mut entered_descent = false;
+        let mut touched_down_disarmed = false;
+        for step in 1_501..=7_000_u64 {
+            let now_us = step * 1_000;
+            if step.is_multiple_of(20) {
+                let hold = WireEnvelope::new(
+                    step as u32,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: step as u32,
+                        timestamp_us: now_us,
+                        mode: CompanionMode::HoldPosition,
+                    }),
+                );
+                quad_req.feed_companion_bytes(now_us, encode_frame(&hold, &mut wire_buf).unwrap());
+            }
+            let (out, _) = quad_req.step_1khz(now_us, false);
+            if step == 1_651 {
+                assert!(out.armed);
+                assert_eq!(
+                    out.command,
+                    MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+                );
+                entered_descent = true;
+            }
+            if !quad_req.mux().is_armed() {
+                assert_eq!(quad_req.physics().unwrap().state().pos_ned_m[2], 0.0);
+                touched_down_disarmed = true;
+                break;
+            }
+        }
+        assert!(entered_descent && touched_down_disarmed);
+
+        // 2. Quadcopter under RcPolicy::Optional: retains healthy CompanionAutonomous across RC loss,
+        //    and Rover under RcPolicy::Required brakes to rest via SurfaceBrake before 2 s auto-disarm!
+        let mut quad_opt = VirtualReflexNode::with_physics_and_rc_policy(
+            VehicleDomain::Quadcopter,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
+        arm_node_cleanly(&mut quad_opt);
+        for step in 10..=2_000_u64 {
+            let now_us = step * 1_000;
+            if step <= 600 && step.is_multiple_of(20) {
+                quad_opt.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                );
+            }
+            if step.is_multiple_of(20) {
+                let climb = WireEnvelope::new(
+                    step as u32,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: step as u32,
+                        timestamp_us: now_us,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -1.5,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    }),
+                );
+                quad_opt.feed_companion_bytes(now_us, encode_frame(&climb, &mut wire_buf).unwrap());
+            }
+            let (out, _) = quad_opt.step_1khz(now_us, false);
+            assert!(out.armed);
+            assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
+        }
+        assert!(-quad_opt.physics().unwrap().state().pos_ned_m[2] > 1.5);
+
+        let mut rover =
+            VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
+        arm_node_cleanly(&mut rover);
+        for step in 10..=1_000_u64 {
+            let now_us = step * 1_000;
+            if step.is_multiple_of(20) {
+                rover.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                );
+                let drive = WireEnvelope::new(
+                    step as u32,
+                    now_us,
+                    WireFrame::CompanionCommand(CompanionCommand {
+                        seq: step as u32,
+                        timestamp_us: now_us,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 3.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    }),
+                );
+                rover.feed_companion_bytes(now_us, encode_frame(&drive, &mut wire_buf).unwrap());
+            }
+            let _ = rover.step_1khz(now_us, false);
+        }
+        assert!(rover.physics().unwrap().state().vel_ned_m_s[0] > 1.5);
+        for step in 1_001..=3_210_u64 {
+            let now_us = step * 1_000;
+            if step.is_multiple_of(20) {
+                rover.feed_crsf_bytes(
+                    now_us,
+                    build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                );
+            }
+            let (out, _) = rover.step_1khz(now_us, false);
+            if step == 1_201 {
+                assert_eq!(
+                    out.command,
+                    MuxCommand::McuFailsafe(FailsafeAction::SurfaceBrake)
+                );
+            }
+            if step == 3_202 {
+                assert!(!out.armed);
+            }
+        }
+        assert!(rover.physics().unwrap().state().vel_ned_m_s[0].abs() < 0.05);
     }
 }

@@ -74,7 +74,7 @@ async fn main(spawner: Spawner) {
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
     let domain = decode_vehicle_domain(board.params().vehicle_domain);
-    let mut mux = CommandMux::for_domain(domain);
+    let mut mux = CommandMux::with_rc_policy(domain, board.params().rc_policy);
 
     defmt::info!(
         "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, param_gen={}, SAFE_DISARMED)",

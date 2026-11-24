@@ -5041,10 +5041,13 @@ mod tests {
         assert!(!mux.step(10_000).armed);
         feed_crsf(&mut mux, 20_000, true, true, 0.0);
         assert!(mux.step(20_000).armed);
-        feed_crsf(&mut mux, 30_000, true, true, 0.45);
-        let p1_flying = mux.step(30_000);
-        assert!(p1_flying.armed);
-        assert_eq!(p1_flying.authority(), ControlAuthority::DirectCrsfOverride);
+        for &t_us in &[30_000_u64, 130_000, 230_000, 330_000, 430_000, 530_000] {
+            feed_crsf(&mut mux, t_us, true, true, 0.45);
+            let p1_flying = mux.step(t_us);
+            assert!(p1_flying.armed);
+            assert_eq!(p1_flying.authority(), ControlAuthority::DirectCrsfOverride);
+        }
+        assert!(mux.has_launched());
 
         // 2. Companion boots/restarts mid-flight while aircraft is armed & airborne in P1:
         let mut adapter = MavlinkEdgeAdapter::new(
@@ -5054,48 +5057,48 @@ mod tests {
             LinkTier::SitlLocal,
         )
         .expect("adapter");
-        assert_eq!(adapter.current_companion_mode(50_000), None);
+        assert_eq!(adapter.current_companion_mode(550_000), None);
 
         // Lock trunk ClockSync via Ping -> MCU Pong:
-        let ping_wire = trunk.encode_ping(50_000, &mut wire_buf).expect("ping");
-        let rx_frames = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 50_000, ping_wire);
+        let ping_wire = trunk.encode_ping(550_000, &mut wire_buf).expect("ping");
+        let rx_frames = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 550_000, ping_wire);
         trunk.note_ping_sent();
         let WireFrame::Ping(p) = rx_frames[0] else {
             panic!("expected Ping");
         };
         let pong_env = WireEnvelope::new(
             1,
-            50_010,
+            550_010,
             WireFrame::Pong(PongFrame {
                 ping_seq: p.ping_seq,
                 t1_companion_tx_us: p.t1_companion_tx_us,
-                t2_mcu_rx_us: 50_005,
-                t3_mcu_tx_us: 50_010,
+                t2_mcu_rx_us: 550_005,
+                t3_mcu_tx_us: 550_010,
             }),
         );
         let pong_wire = encode_frame(&pong_env, &mut wire_buf).expect("pong");
-        trunk.ingest_rx_bytes(50_020, pong_wire);
+        trunk.ingest_rx_bytes(550_020, pong_wire);
 
         let mut state = sample_edge_input(LinkTier::SitlLocal);
         state.telemetry.domain = VehicleDomain::Quadcopter;
-        state.telemetry.uptime_us = 60_000;
+        state.telemetry.uptime_us = 560_000;
         state.telemetry.armed = true;
         state.telemetry.active_authority = ControlAuthority::DirectCrsfOverride;
-        state.telemetry_rx_us = 60_000;
+        state.telemetry_rx_us = 560_000;
         state.ground_contact = GroundContact::Airborne {
-            observed_us: 60_000,
+            observed_us: 560_000,
         };
-        let telem_env = WireEnvelope::new(2, 60_000, WireFrame::McuTelemetry(state.telemetry));
+        let telem_env = WireEnvelope::new(2, 560_000, WireFrame::McuTelemetry(state.telemetry));
         let telem_wire = encode_frame(&telem_env, &mut wire_buf).expect("telem");
-        assert!(trunk.ingest_rx_bytes(60_000, telem_wire).is_some());
+        assert!(trunk.ingest_rx_bytes(560_000, telem_wire).is_some());
         assert_eq!(
-            trunk.snapshot(60_000).state,
+            trunk.snapshot(560_000).state,
             crate::trunk::LinkHealthState::Healthy
         );
 
-        let boot_frames = adapter.poll_outbound(60_000, &state);
+        let boot_frames = adapter.poll_outbound(560_000, &state);
         assert_eq!(
-            adapter.current_companion_mode(60_000),
+            adapter.current_companion_mode(560_000),
             None,
             "fresh companion must never stage an implicit CompanionMode::Disarmed"
         );
@@ -5116,31 +5119,31 @@ mod tests {
 
         // Because current_companion_mode is None, companion sends Ping heartbeats only (zero
         // CompanionCommand frames), and when pilot flips override_switch_active off (P1 -> companion
-        // handover), CommandMux enters McuFailsafe (HoldPosition) with propulsion ARMED!
-        let ping_wire_2 = trunk.encode_ping(80_000, &mut wire_buf).expect("ping 2");
-        let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 80_000, ping_wire_2);
+        // handover), CommandMux enters McuFailsafe (LevelDescent) with propulsion ARMED!
+        let ping_wire_2 = trunk.encode_ping(580_000, &mut wire_buf).expect("ping 2");
+        let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 580_000, ping_wire_2);
         trunk.note_ping_sent();
-        if let Some(mode) = adapter.current_companion_mode(80_000) {
+        if let Some(mode) = adapter.current_companion_mode(580_000) {
             panic!("unexpected staged mode before operator command: {mode:?}");
         }
-        feed_crsf(&mut mux, 80_000, true, false, 0.45); // P1 override released mid-air!
-        let handover_out = mux.step(80_000);
+        feed_crsf(&mut mux, 580_000, true, false, 0.45); // P1 override released mid-air!
+        let handover_out = mux.step(580_000);
         assert!(
             handover_out.armed,
-            "releasing P1 after companion restart with zero commands must preserve propulsion (McuFailsafe HoldPosition), never disarm mid-air"
+            "releasing P1 after companion restart with zero commands must preserve propulsion (McuFailsafe LevelDescent), never disarm mid-air"
         );
         assert_eq!(handover_out.authority(), ControlAuthority::McuFailsafe);
         assert_eq!(
             handover_out.command,
-            MuxCommand::McuFailsafe(FailsafeAction::HoldPosition)
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
         );
 
         state.telemetry.active_authority = handover_out.authority();
-        state.telemetry_rx_us = 80_000;
+        state.telemetry_rx_us = 580_000;
         state.ground_contact = GroundContact::Airborne {
-            observed_us: 80_000,
+            observed_us: 580_000,
         };
-        let handover_frames = adapter.poll_outbound(80_000, &state);
+        let handover_frames = adapter.poll_outbound(580_000, &state);
         assert!(handover_frames.iter().any(|f| matches!(
             &f.message,
             MavlinkMessage::StatusText(s) if s.text == "bbnav: authority -> McuFailsafe"
@@ -5158,16 +5161,16 @@ mod tests {
             for gc in [
                 GroundContact::Unknown,
                 GroundContact::Airborne {
-                    observed_us: 90_000,
+                    observed_us: 590_000,
                 },
                 GroundContact::OnGround {
-                    observed_us: 90_000,
+                    observed_us: 590_000,
                 },
             ] {
                 state.link_tier = tier;
-                state.telemetry_rx_us = 90_000;
+                state.telemetry_rx_us = 590_000;
                 state.ground_contact = gc;
-                let _ = adapter.poll_outbound(90_000, &state);
+                let _ = adapter.poll_outbound(590_000, &state);
 
                 for attempt in [
                     make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0),
@@ -5178,27 +5181,27 @@ mod tests {
                     make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0.0),
                     make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0000u32 as f32),
                 ] {
-                    let res = adapter.handle_inbound_frame(95_000, &attempt);
+                    let res = adapter.handle_inbound_frame(595_000, &attempt);
                     assert_eq!(ack_result(&res), MAV_RESULT_DENIED);
                     assert!(res.command.is_none());
-                    assert_eq!(adapter.current_companion_mode(95_000), None);
+                    assert_eq!(adapter.current_companion_mode(595_000), None);
                 }
             }
         }
 
         // Physical RC disarm (`arm_switch_active = false`) cleanly disarms CommandMux, and while
         // staged_mode is None, disarmed HEARTBEAT reports CompanionModeKind::Disarmed (0):
-        feed_crsf(&mut mux, 100_000, false, false, 0.0);
-        let rc_disarmed = mux.step(100_000);
+        feed_crsf(&mut mux, 600_000, false, false, 0.0);
+        let rc_disarmed = mux.step(600_000);
         assert!(!rc_disarmed.armed);
         state.link_tier = LinkTier::SitlLocal;
         state.telemetry.armed = false;
         state.telemetry.active_authority = ControlAuthority::McuFailsafe;
-        state.telemetry_rx_us = 100_000;
+        state.telemetry_rx_us = 600_000;
         state.ground_contact = GroundContact::OnGround {
-            observed_us: 100_000,
+            observed_us: 600_000,
         };
-        let disarmed_frames = adapter.poll_outbound(100_000, &state);
+        let disarmed_frames = adapter.poll_outbound(600_000, &state);
         let disarmed_hb = disarmed_frames
             .iter()
             .find_map(|f| match &f.message {
@@ -5218,25 +5221,25 @@ mod tests {
 
         // 4. Pilot re-arms in P1, operator stages HoldPosition via NAV_LOITER_UNLIM, trunk streams
         // CompanionCommand over COBS, and releasing P1 hands directly into CompanionAutonomous:
-        feed_crsf(&mut mux, 110_000, true, true, 0.0);
-        assert!(mux.step(110_000).armed);
+        feed_crsf(&mut mux, 610_000, true, true, 0.0);
+        assert!(mux.step(610_000).armed);
         let hold_res =
-            adapter.handle_inbound_frame(115_000, &make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0));
+            adapter.handle_inbound_frame(615_000, &make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0));
         assert_eq!(ack_result(&hold_res), MAV_RESULT_ACCEPTED);
         assert!(hold_res.command.is_some());
         let staged = adapter
-            .current_companion_mode(115_000)
+            .current_companion_mode(615_000)
             .expect("staged HoldPosition");
         assert_eq!(staged, CompanionMode::HoldPosition);
 
         let cmd_wire = trunk
-            .encode_command(115_000, staged, &mut wire_buf)
+            .encode_command(615_000, staged, &mut wire_buf)
             .expect("encode_command ok")
             .expect("clock locked");
-        let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 115_000, cmd_wire);
+        let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 615_000, cmd_wire);
         trunk.note_command_sent();
-        feed_crsf(&mut mux, 120_000, true, false, 0.45);
-        let auto_out = mux.step(120_000);
+        feed_crsf(&mut mux, 620_000, true, false, 0.45);
+        let auto_out = mux.step(620_000);
         assert!(auto_out.armed);
         assert_eq!(auto_out.authority(), ControlAuthority::CompanionAutonomous);
         assert_eq!(
@@ -5248,12 +5251,12 @@ mod tests {
         // keep staged_mode at zeroed TeleopVelocity (never CompanionMode::Disarmed) and keep mux armed:
         assert!(
             adapter
-                .handle_inbound_frame(130_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
+                .handle_inbound_frame(630_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
                 .command
                 .is_some()
         );
         let clamped_mode = adapter
-            .current_companion_mode(130_000 + TELEOP_DEADMAN_US + 1)
+            .current_companion_mode(630_000 + TELEOP_DEADMAN_US + 1)
             .expect("clamped teleop");
         assert!(adapter.teleop_deadman_clamped());
         assert_eq!(
@@ -5263,17 +5266,17 @@ mod tests {
 
         state.telemetry.armed = true;
         state.telemetry.active_authority = ControlAuthority::CompanionTeleop;
-        state.telemetry_rx_us = 440_000;
+        state.telemetry_rx_us = 940_000;
         state.ground_contact = GroundContact::OnGround {
-            observed_us: 440_000,
+            observed_us: 940_000,
         };
-        let _ = adapter.poll_outbound(440_000, &state);
+        let _ = adapter.poll_outbound(940_000, &state);
         let denied_disarm = adapter
-            .handle_inbound_frame(445_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0));
+            .handle_inbound_frame(945_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0));
         assert_eq!(ack_result(&denied_disarm), MAV_RESULT_DENIED);
         assert!(denied_disarm.command.is_none());
         let mode_after_deny = adapter
-            .current_companion_mode(445_000)
+            .current_companion_mode(945_000)
             .expect("still TeleopVelocity");
         assert_eq!(
             mode_after_deny,
