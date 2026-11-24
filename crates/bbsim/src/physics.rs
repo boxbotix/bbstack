@@ -437,36 +437,28 @@ impl SitlVehicle {
             self.state.vel_ned_m_s[1] - self.config.wind_ned_m_s[1],
             self.state.vel_ned_m_s[2] - self.config.wind_ned_m_s[2],
         ];
-        let mut acc_ned = [
+        let acc_free = [
             thrust_ned[0] - QUAD_DRAG_XY_1_S * rel_air[0],
             thrust_ned[1] - QUAD_DRAG_XY_1_S * rel_air[1],
             STANDARD_GRAVITY_M_S2 + thrust_ned[2] - QUAD_DRAG_Z_1_S * rel_air[2],
         ];
 
+        let v_prev = self.state.vel_ned_m_s;
         let mut vel_next = [
-            clamp_speed(self.state.vel_ned_m_s[0] + acc_ned[0] * dt_s),
-            clamp_speed(self.state.vel_ned_m_s[1] + acc_ned[1] * dt_s),
-            clamp_speed(self.state.vel_ned_m_s[2] + acc_ned[2] * dt_s),
+            clamp_speed(v_prev[0] + acc_free[0] * dt_s),
+            clamp_speed(v_prev[1] + acc_free[1] * dt_s),
+            clamp_speed(v_prev[2] + acc_free[2] * dt_s),
         ];
-        let mut pos_next = [
-            clamp_pos(
-                self.state.pos_ned_m[0] + 0.5 * (self.state.vel_ned_m_s[0] + vel_next[0]) * dt_s,
-            ),
-            clamp_pos(
-                self.state.pos_ned_m[1] + 0.5 * (self.state.vel_ned_m_s[1] + vel_next[1]) * dt_s,
-            ),
-            clamp_pos(
-                self.state.pos_ned_m[2] + 0.5 * (self.state.vel_ned_m_s[2] + vel_next[2]) * dt_s,
-            ),
-        ];
+        let trial_z = clamp_pos(self.state.pos_ned_m[2] + 0.5 * (v_prev[2] + vel_next[2]) * dt_s);
 
-        // 3. Ground-contact normal constraint (`z_ned <= 0.0` — cannot tunnel below ground `z = 0`):
+        // 3. Ground-contact normal & friction constraints (`z_ned <= 0.0`) applied BEFORE
+        //    horizontal position integration so sub-breakaway wind never creeps `pos_ned_m` and
+        //    reported `accel_body_m_s2` matches observed `(vel_next - v_prev) / dt_s`.
         let mut final_quat = quat_next;
         let mut final_rates = [p, q, r];
-        if pos_next[2] >= 0.0 && vel_next[2] >= 0.0 {
-            pos_next[2] = 0.0;
+        let on_ground = trial_z >= 0.0 && vel_next[2] >= 0.0;
+        if on_ground {
             vel_next[2] = 0.0;
-            acc_ned[2] = acc_ned[2].min(0.0);
             // Coulomb (`8.0 m/s^2`) + viscous ground friction arrests slide and levels disarmed airframe when below hover throttle (`0.5`):
             if avg_thr < 0.5 {
                 let horiz_speed = (vel_next[0] * vel_next[0] + vel_next[1] * vel_next[1]).sqrt();
@@ -479,8 +471,6 @@ impl SitlVehicle {
                     vel_next[0] = clean_f32(vel_next[0] * scale);
                     vel_next[1] = clean_f32(vel_next[1] * scale);
                 }
-                acc_ned[0] = 0.0;
-                acc_ned[1] = 0.0;
                 let (_, _, yaw) = quat_to_euler_rad(final_quat);
                 if !mix.armed {
                     final_quat = yaw_only_quat(yaw);
@@ -488,6 +478,18 @@ impl SitlVehicle {
                 }
             }
         }
+
+        let pos_next = [
+            clamp_pos(self.state.pos_ned_m[0] + 0.5 * (v_prev[0] + vel_next[0]) * dt_s),
+            clamp_pos(self.state.pos_ned_m[1] + 0.5 * (v_prev[1] + vel_next[1]) * dt_s),
+            if on_ground { 0.0 } else { trial_z },
+        ];
+
+        let acc_ned = [
+            clean_f32((vel_next[0] - v_prev[0]) / dt_s),
+            clean_f32((vel_next[1] - v_prev[1]) / dt_s),
+            clean_f32((vel_next[2] - v_prev[2]) / dt_s),
+        ];
 
         // Proper specific force measured by a body-mounted IMU: `a_meas = R_nb^T * (a_ned - g_ned)`
         let specific_ned = [acc_ned[0], acc_ned[1], acc_ned[2] - STANDARD_GRAVITY_M_S2];
@@ -861,6 +863,27 @@ mod tests {
         }
         assert_eq!(sim.state().pos_ned_m[2], 0.0);
         assert_eq!(sim.state().vel_ned_m_s, [0.0; 3]);
+
+        // 5. Disarmed quadcopter on ground in sub-breakaway horizontal wind (`[4.0, -3.0, 0.0] m/s`,
+        //    aerodynamic drag `1.25 m/s^2 < 8.0 m/s^2` Coulomb friction) remains at exact rest with
+        //    zero position creep and exact `[0, 0, -g]` body specific force:
+        let mut windy_rest = SitlVehicle::new(
+            VehicleDomain::Quadcopter,
+            SitlConfig {
+                origin: Wgs84Origin::default(),
+                current_ned_m_s: [0.0; 2],
+                wind_ned_m_s: [4.0, -3.0, 0.0],
+            },
+        );
+        for _ in 0..1_000 {
+            let _ = windy_rest.step(1_000, &disarmed);
+        }
+        assert_eq!(windy_rest.state().pos_ned_m, [0.0, 0.0, 0.0]);
+        assert_eq!(windy_rest.state().vel_ned_m_s, [0.0, 0.0, 0.0]);
+        assert_eq!(
+            windy_rest.state().accel_body_m_s2,
+            [0.0, 0.0, -STANDARD_GRAVITY_M_S2]
+        );
     }
 
     // spec: sitl-physics / Deterministic fixed-timestep 6-DOF multi-domain SITL dynamics and USV crab-angle drift
@@ -868,11 +891,11 @@ mod tests {
     fn rover_planar_circular_turn_matches_kinematic_radius_oracle() {
         // Independent circular-motion oracle:
         // Steady planar speed `v` and constant yaw rate `omega` trace a circle of radius `R = v / omega`.
-        // Using manual RC (`DirectCrsfOverride` with `throttle = 0.5 -> v_ss = 3.0 m/s`,
+        // Using manual RC (`DirectCrsfOverride` with `pitch = 0.5 -> v_ss = 3.0 m/s`,
         // `steer = 0.5 -> omega_ss = 1.0 rad/s`), steady-state radius is `R = 3.0 / 1.0 = 3.0 m`
         // and centripetal body-Y specific force is `a_y_body ≈ v * omega = +3.0 m/s^2`!
         let mut sim = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
-        let rc_circle = armed_rc(0.5, 0.0, 0.0, 0.5);
+        let rc_circle = armed_rc(0.5, 0.5, 0.0, 0.0);
 
         // Let speed & yaw rate settle for 4.0 s (`4_000` ticks):
         for _ in 0..4_000 {
@@ -910,6 +933,31 @@ mod tests {
         );
         // Centripetal acceleration in body +Y (`v * omega ≈ +3.0 m/s^2`):
         assert!((sim.state().accel_body_m_s2[1] - speed * omega).abs() < 0.25);
+
+        // North-facing rover (`yaw == 0`) commanded pure Eastward NED velocity (`vx = 0, vy = 2.0, yaw_rate = 0`)
+        // steers right onto the Eastward course and builds > 1.0 m/s Eastward velocity within 1.0 s (`1_000` ticks):
+        let mut east_rover = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+        let east_vel = armed_vel(0.0, 2.0, 0.0, 0.0);
+        let first_mix = east_rover.step(1_000, &east_vel);
+        assert!(
+            first_mix.actuators[0] > 0.9,
+            "North-facing rover commanded East must steer right immediately, got {}",
+            first_mix.actuators[0]
+        );
+        for _ in 1..1_000 {
+            let _ = east_rover.step(1_000, &east_vel);
+        }
+        assert!(
+            east_rover.state().vel_ned_m_s[1] > 1.0,
+            "expected Eastward velocity > 1.0 m/s after 1.0 s, got {:?}",
+            east_rover.state().vel_ned_m_s
+        );
+        assert!(
+            east_rover.state().pos_ned_m[1] > 0.4,
+            "expected Eastward displacement > 0.4 m after 1.0 s, got {:?}",
+            east_rover.state().pos_ned_m
+        );
+        assert!((east_rover.state().yaw_rad() - FRAC_PI_2).abs() < 0.35);
     }
 
     // spec: sitl-physics / Deterministic fixed-timestep 6-DOF multi-domain SITL dynamics and USV crab-angle drift
@@ -974,6 +1022,45 @@ mod tests {
             let _ = boat_drift.step(1_000, &disarmed);
         }
         assert!((boat_drift.state().vel_ned_m_s[1] - 1.5).abs() < 0.02);
+
+        // 4. Armed North-facing `SurfaceBoat` in `McuFailsafe` (`HoldPosition`, zero velocity setpoint)
+        //    in a `[0.0, 1.0] m/s` pure Eastward beam current weathervanes its bow Westward into the
+        //    current and actively opposes drift (markedly below passive disarmed drift at both 1.0 s and steady state):
+        let beam_cfg = SitlConfig {
+            origin: Wgs84Origin::default(),
+            current_ned_m_s: [0.0, 1.0],
+            wind_ned_m_s: [0.0; 3],
+        };
+        let mut boat_fs = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
+        let mut boat_passive = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
+        let armed_fs = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true);
+        for _ in 0..1_000 {
+            let _ = boat_fs.step(1_000, &armed_fs);
+            let _ = boat_passive.step(1_000, &disarmed);
+        }
+        assert!(
+            boat_fs.state().yaw_rad() < -0.5,
+            "armed McuFailsafe boat must weathervane bow Westward within 1.0 s, got {}",
+            boat_fs.state().yaw_rad()
+        );
+        assert!(
+            boat_fs.state().actuators[0].abs() > 0.1 || boat_fs.state().actuators[1].abs() > 0.1,
+            "armed McuFailsafe boat must command non-zero opposing thrusters at 1.0 s"
+        );
+        assert!(
+            boat_fs.state().vel_ned_m_s[1] < boat_passive.state().vel_ned_m_s[1] - 0.15,
+            "armed McuFailsafe 1.0 s East drift ({}) must be markedly below passive drift ({})",
+            boat_fs.state().vel_ned_m_s[1],
+            boat_passive.state().vel_ned_m_s[1]
+        );
+        for _ in 0..3_000 {
+            let _ = boat_fs.step(1_000, &armed_fs);
+        }
+        assert!(
+            boat_fs.state().vel_ned_m_s[1].abs() < 0.35,
+            "steady-state armed McuFailsafe East drift ({}) must remain well below 1.0 m/s current",
+            boat_fs.state().vel_ned_m_s[1]
+        );
     }
 
     // spec: sitl-physics / WGS84 local-tangent projection and VirtualReflexNode telemetry coupling
@@ -1242,6 +1329,8 @@ mod tests {
         // `SitlVehicle` accessors, `dt_us == 0`, `2_500 us` substep split, and `100_000 us` cap:
         let mut sim_zero = SitlVehicle::new(VehicleDomain::Quadcopter, SitlConfig::default());
         assert_eq!(sim_zero.domain(), VehicleDomain::Quadcopter);
+        sim_zero.set_current_ned_m_s([-1.25, 2.5]);
+        assert_eq!(sim_zero.config().current_ned_m_s, [-1.25, 2.5]);
         sim_zero.set_wind_ned_m_s([4.0, -3.0, 1.5]);
         assert_eq!(sim_zero.config().wind_ned_m_s, [4.0, -3.0, 1.5]);
 
@@ -1378,11 +1467,26 @@ mod tests {
         let vy_pre = -0.8 + (t_slide[1] - 0.25 * (-0.8)) * dt;
         let h_spd = vx_pre.hypot(vy_pre);
         let scale = ((h_spd - 8.0 * dt) / h_spd) * (1.0 - 8.0 * dt);
+        let vx_slide = vx_pre * scale;
+        let vy_slide = vy_pre * scale;
         assert_vec3_close(
             quad_slide_armed.state().vel_ned_m_s,
-            [vx_pre * scale, vy_pre * scale, 0.0],
+            [vx_slide, vy_slide, 0.0],
             1.0e-5,
         );
+        assert_vec3_close(
+            quad_slide_armed.state().pos_ned_m,
+            [
+                1.0 + 0.5 * (0.6 + vx_slide) * dt,
+                -2.0 + 0.5 * (-0.8 + vy_slide) * dt,
+                0.0,
+            ],
+            1.0e-6,
+        );
+        let acc_slide = [(vx_slide - 0.6) / dt, (vy_slide - (-0.8)) / dt, -0.2 / dt];
+        let spec_slide =
+            dcm_ned_to_body_f64(q_slide, [acc_slide[0], acc_slide[1], acc_slide[2] - g]);
+        assert_vec3_close(quad_slide_armed.state().accel_body_m_s2, spec_slide, 1.0e-2);
         assert_quat_close(quad_slide_armed.state().quat_wxyz, q_slide, 1.0e-5);
         assert!(quad_slide_armed.state().body_rates_rad_s[0].abs() > 0.3);
 
@@ -1416,7 +1520,7 @@ mod tests {
         };
         let mut rover_dis = rover.clone();
 
-        let _ = rover.step(dt_us, &armed_rc(-0.4, 0.0, 0.0, 0.65));
+        let _ = rover.step(dt_us, &armed_rc(-0.4, 0.65, 0.0, 0.0));
         let yr0 = f64::from(rover_dis.state().yaw_rad());
         let (sy0, cy0) = yr0.sin_cos();
         let u0 = cy0 * 2.4 + sy0 * (-0.9);

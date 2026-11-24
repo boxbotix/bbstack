@@ -56,6 +56,9 @@ pub const ROVER_SPEED_KP: f32 = 0.45;
 /// Yaw-rate steering proportional gain (`steer_norm / (rad/s error)`) for [`VehicleDomain::Rover`].
 pub const ROVER_YAW_RATE_KP: f32 = 0.35;
 
+/// Course heading-error proportional gain (`(rad/s) / rad`) aligning [`VehicleDomain::Rover`] onto NED velocity commands.
+pub const ROVER_COURSE_KP: f32 = 2.0;
+
 /// Maximum reference water-relative surge speed (`m/s`) for [`VehicleDomain::SurfaceBoat`].
 pub const BOAT_MAX_SURGE_M_S: f32 = 4.0;
 
@@ -67,6 +70,15 @@ pub const BOAT_SURGE_KP: f32 = 0.55;
 
 /// Yaw-rate differential proportional gain (`yaw_norm / (rad/s error)`) for [`VehicleDomain::SurfaceBoat`].
 pub const BOAT_YAW_RATE_KP: f32 = 0.45;
+
+/// Lateral velocity-error weathervane gain (`(rad/s) / (m/s)`) opposing cross-track and beamwise drift on [`VehicleDomain::SurfaceBoat`].
+pub const BOAT_LAT_TRIM_KP: f32 = 1.25;
+
+/// Exact dyadic `2^-5 = 1/32 m/s` horizontal setpoint threshold above which [`VehicleDomain::Rover`] steers onto the commanded NED course.
+const ROVER_COURSE_MIN_SPEED_M_S: f64 = 0.031_25;
+
+/// Exact dyadic `2^-10 rad/s` explicit yaw-rate threshold below which [`VehicleDomain::SurfaceBoat`] applies lateral drift weathervaning.
+const BOAT_YAW_RATE_TRIM_GATE_RAD_S: f32 = 0.000_976_562_5;
 
 /// Exact dyadic `2^-20 = (1/1024)^2` minimum valid quaternion norm-squared threshold.
 const QUAT_NORM_MIN_SQ: f64 = 0.000_000_953_674_316_406_25;
@@ -275,15 +287,17 @@ fn mix_quadcopter(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutpu
         ControlAuthority::CompanionTeleop
         | ControlAuthority::CompanionAutonomous
         | ControlAuthority::McuFailsafe => {
-            // Rotate NED velocity error `(v_sp - v_est)` into horizontal body-heading frame
-            // `(v_fwd_err, v_right_err)` so forward velocity error commands nose-down (`-pitch`)
-            // and rightward velocity error commands right-wing-down (`+roll`).
-            let err_n = clamp_vel_err(safe.vx_m_s - feedback.vel_ned_m_s[0]);
-            let err_e = clamp_vel_err(safe.vy_m_s - feedback.vel_ned_m_s[1]);
-            let err_d = clamp_vel_err(safe.vz_m_s - feedback.vel_ned_m_s[2]);
-            let (sin_y, cos_y) = yaw_rad.sin_cos();
-            let err_fwd = cos_y * err_n + sin_y * err_e;
-            let err_right = -sin_y * err_n + cos_y * err_e;
+            // Compute NED velocity error `(v_sp - v_est)` and heading rotation in `f64` so
+            // extreme finite `±f32::MAX` inputs never overflow before subtraction/projection.
+            let err_n =
+                clamp_vel_err_f64(f64::from(safe.vx_m_s) - f64::from(feedback.vel_ned_m_s[0]));
+            let err_e =
+                clamp_vel_err_f64(f64::from(safe.vy_m_s) - f64::from(feedback.vel_ned_m_s[1]));
+            let err_d =
+                clamp_vel_err_f64(f64::from(safe.vz_m_s) - f64::from(feedback.vel_ned_m_s[2]));
+            let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
+            let err_fwd = (cos_y * err_n + sin_y * err_e) as f32;
+            let err_right = (-sin_y * err_n + cos_y * err_e) as f32;
 
             let pitch_cmd =
                 (-QUAD_VEL_XY_KP * err_fwd).clamp(-QUAD_MAX_TILT_RAD, QUAD_MAX_TILT_RAD);
@@ -293,7 +307,7 @@ fn mix_quadcopter(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutpu
             // Tilt compensation boosts collective throttle by `1 / cos(tilt)` (capped at `1.4x`) to hold altitude.
             let cos_tilt = (roll_rad.cos() * pitch_rad.cos()).clamp(0.7, 1.0);
             let hover_comp = QUAD_HOVER_THROTTLE_NORM / cos_tilt;
-            let thr_cmd = (hover_comp - QUAD_VEL_Z_KP * err_d).clamp(0.05, 0.95);
+            let thr_cmd = (hover_comp - QUAD_VEL_Z_KP * (err_d as f32)).clamp(0.05, 0.95);
             let yr_cmd = safe
                 .yaw_rate_rad_s
                 .clamp(-QUAD_MAX_YAW_RATE_RAD_S, QUAD_MAX_YAW_RATE_RAD_S);
@@ -301,11 +315,16 @@ fn mix_quadcopter(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutpu
         }
     };
 
-    let p_sp = QUAD_ATT_KP * (roll_sp_rad - roll_rad);
-    let q_sp = QUAD_ATT_KP * (pitch_sp_rad - pitch_rad);
-    let roll_torque = clean_zero((QUAD_RATE_RP_KP * (p_sp - p)).clamp(-0.5, 0.5));
-    let pitch_torque = clean_zero((QUAD_RATE_RP_KP * (q_sp - q)).clamp(-0.5, 0.5));
-    let yaw_torque = clean_zero((QUAD_RATE_YAW_KP * (yaw_rate_sp - r)).clamp(-0.35, 0.35));
+    let p_sp = f64::from(QUAD_ATT_KP) * (f64::from(roll_sp_rad) - f64::from(roll_rad));
+    let q_sp = f64::from(QUAD_ATT_KP) * (f64::from(pitch_sp_rad) - f64::from(pitch_rad));
+    let roll_torque =
+        clean_zero((f64::from(QUAD_RATE_RP_KP) * (p_sp - f64::from(p))).clamp(-0.5, 0.5) as f32);
+    let pitch_torque =
+        clean_zero((f64::from(QUAD_RATE_RP_KP) * (q_sp - f64::from(q))).clamp(-0.5, 0.5) as f32);
+    let yaw_torque = clean_zero(
+        (f64::from(QUAD_RATE_YAW_KP) * (f64::from(yaw_rate_sp) - f64::from(r))).clamp(-0.35, 0.35)
+            as f32,
+    );
 
     let motors = allocate_quad_x(throttle_sp, roll_torque, pitch_torque, yaw_torque);
     let mut actuators = [0.0; ACTUATOR_CHANNELS];
@@ -339,12 +358,21 @@ pub fn allocate_quad_x(
     pitch_torque: f32,
     yaw_torque: f32,
 ) -> [f32; 4] {
-    // 1. Roll/pitch differential mix (`[-1.0, 1.0]` span must fit inside `[0.0, 1.0]`, i.e., `max - min <= 1.0`).
+    if !throttle_norm.is_finite()
+        || !roll_torque.is_finite()
+        || !pitch_torque.is_finite()
+        || !yaw_torque.is_finite()
+    {
+        return [0.0; 4];
+    }
+    // 1. Roll/pitch differential mix in `f64` (`[-1.0, 1.0]` span must fit inside `[0.0, 1.0]`, i.e., `max - min <= 1.0`).
+    let r = f64::from(roll_torque);
+    let p = f64::from(pitch_torque);
     let mut rp = [
-        -roll_torque + pitch_torque, // Ch 1: Front-Right (CCW, +yaw)
-        roll_torque - pitch_torque,  // Ch 2: Back-Left   (CCW, +yaw)
-        roll_torque + pitch_torque,  // Ch 3: Front-Left  (CW,  -yaw)
-        -roll_torque - pitch_torque, // Ch 4: Back-Right  (CW,  -yaw)
+        -r + p, // Ch 1: Front-Right (CCW, +yaw)
+        r - p,  // Ch 2: Back-Left   (CCW, +yaw)
+        r + p,  // Ch 3: Front-Left  (CW,  -yaw)
+        -r - p, // Ch 4: Back-Right  (CW,  -yaw)
     ];
     let rp_min = rp[0].min(rp[1]).min(rp[2]).min(rp[3]);
     let rp_max = rp[0].max(rp[1]).max(rp[2]).max(rp[3]);
@@ -357,7 +385,7 @@ pub fn allocate_quad_x(
     //    so roll/pitch differential authority never clips!
     let rp_min_s = rp[0].min(rp[1]).min(rp[2]).min(rp[3]);
     let rp_max_s = rp[0].max(rp[1]).max(rp[2]).max(rp[3]);
-    let thr_shifted = throttle_norm.clamp(-rp_min_s, 1.0 - rp_max_s);
+    let thr_shifted = f64::from(throttle_norm).clamp(-rp_min_s, 1.0 - rp_max_s);
 
     // 3. Project yaw onto the exact linear headroom interval `[yaw_min, yaw_max]` (`yaw_min <= 0 <= yaw_max`)
     //    that keeps all four motors in `[0.0, 1.0]` without clipping roll or pitch.
@@ -367,52 +395,67 @@ pub fn allocate_quad_x(
     let b3 = thr_shifted + rp[3];
     let yaw_min = (-b0).max(-b1).max(b2 - 1.0).max(b3 - 1.0);
     let yaw_max = (1.0 - b0).min(1.0 - b1).min(b2).min(b3);
-    let yaw_eff = yaw_torque.clamp(yaw_min, yaw_max);
+    let yaw_eff = f64::from(yaw_torque).clamp(yaw_min, yaw_max);
 
     [
-        clean_zero((b0 + yaw_eff).clamp(0.0, 1.0)),
-        clean_zero((b1 + yaw_eff).clamp(0.0, 1.0)),
-        clean_zero((b2 - yaw_eff).clamp(0.0, 1.0)),
-        clean_zero((b3 - yaw_eff).clamp(0.0, 1.0)),
+        clean_zero((b0 + yaw_eff).clamp(0.0, 1.0) as f32),
+        clean_zero((b1 + yaw_eff).clamp(0.0, 1.0) as f32),
+        clean_zero((b2 - yaw_eff).clamp(0.0, 1.0) as f32),
+        clean_zero((b3 - yaw_eff).clamp(0.0, 1.0) as f32),
     ]
 }
 
 fn mix_rover(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
     let (_, _, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
-    let (sin_y, cos_y) = yaw_rad.sin_cos();
-    let v_fwd_est = cos_y * feedback.vel_ned_m_s[0] + sin_y * feedback.vel_ned_m_s[1];
-    let r_est = feedback.body_rates_rad_s[2];
 
     let (throttle_cmd, steer_cmd) = match safe.authority {
         ControlAuthority::DirectCrsfOverride => {
-            // Manual RC: `rc_pitch_norm` drives bidirectional forward/reverse throttle (`[-1, 1]`)
-            // when `rc_pitch_norm` is deflected, or `rc_throttle_norm` drives unipolar forward
-            // cruise if pitch is centered (`0.0`). `rc_roll_norm` + `rc_yaw_norm` steer.
-            let fwd = if safe.rc_pitch_norm.abs() > 1.0e-4 {
-                safe.rc_pitch_norm
-            } else {
-                safe.rc_throttle_norm
-            };
-            let steer = (safe.rc_roll_norm + safe.rc_yaw_norm).clamp(-1.0, 1.0);
-            (clean_zero(fwd.clamp(-1.0, 1.0)), clean_zero(steer))
+            // Manual RC: `rc_pitch_norm` (`Ch 2` bipolar `[-1, 1]`) is the single continuous
+            // forward/reverse throttle source so 1-tick CRSF jitter around center (`992`) never
+            // jumps to `rc_throttle_norm`; `rc_roll_norm` + `rc_yaw_norm` drive steering.
+            let fwd = clean_zero(safe.rc_pitch_norm.clamp(-1.0, 1.0));
+            let steer = clean_zero(
+                (safe.rc_roll_norm.clamp(-1.0, 1.0) + safe.rc_yaw_norm.clamp(-1.0, 1.0))
+                    .clamp(-1.0, 1.0),
+            );
+            (fwd, steer)
         }
         ControlAuthority::CompanionTeleop
         | ControlAuthority::CompanionAutonomous
         | ControlAuthority::McuFailsafe => {
-            // Project NED velocity command onto body forward axis (`vx_body_sp`), plus closed-loop
-            // damping against `v_fwd_est` so `HoldPosition` (`0.0 m/s`) actively brakes motion.
-            let v_fwd_sp = (cos_y * safe.vx_m_s + sin_y * safe.vy_m_s)
-                .clamp(-ROVER_MAX_SPEED_M_S, ROVER_MAX_SPEED_M_S);
-            let ff = v_fwd_sp / ROVER_MAX_SPEED_M_S;
-            let fb = ROVER_SPEED_KP * clamp_vel_err(v_fwd_sp - v_fwd_est);
-            let thr = clean_zero((ff + fb).clamp(-1.0, 1.0));
+            // Project NED velocity command onto body forward/lateral axes in `f64`. When a
+            // translational course (`hypot(vx, vy) > 1/32 m/s`) is commanded, steer toward the
+            // requested NED course heading (`atan2(v_lat_sp, v_fwd_sp)`) with `yaw_rate_rad_s`
+            // curvature feed-forward and ramp forward speed once aligned (`v_fwd_proj >= 0`);
+            // when stopped / in `HoldPosition`, brake `v_fwd_est` directly to `0.0`.
+            let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
+            let vx_sp = f64::from(safe.vx_m_s);
+            let vy_sp = f64::from(safe.vy_m_s);
+            let v_fwd_proj = cos_y * vx_sp + sin_y * vy_sp;
+            let v_lat_proj = -sin_y * vx_sp + cos_y * vy_sp;
+            let v_fwd_est = cos_y * f64::from(feedback.vel_ned_m_s[0])
+                + sin_y * f64::from(feedback.vel_ned_m_s[1]);
 
-            let yr_sp = safe
-                .yaw_rate_rad_s
-                .clamp(-ROVER_MAX_YAW_RATE_RAD_S, ROVER_MAX_YAW_RATE_RAD_S);
-            let steer_ff = yr_sp / ROVER_MAX_YAW_RATE_RAD_S;
-            let steer_fb = ROVER_YAW_RATE_KP * (yr_sp - r_est);
-            let steer = clean_zero((steer_ff + steer_fb).clamp(-1.0, 1.0));
+            let max_spd = f64::from(ROVER_MAX_SPEED_M_S);
+            let max_yr = f64::from(ROVER_MAX_YAW_RATE_RAD_S);
+            let (v_fwd_sp, course_yr) = if vx_sp.hypot(vy_sp) > ROVER_COURSE_MIN_SPEED_M_S {
+                (
+                    v_fwd_proj.clamp(0.0, max_spd),
+                    f64::from(ROVER_COURSE_KP) * v_lat_proj.atan2(v_fwd_proj),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+
+            let ff = v_fwd_sp / max_spd;
+            let fb = f64::from(ROVER_SPEED_KP) * clamp_vel_err_f64(v_fwd_sp - v_fwd_est);
+            let thr = clean_zero((ff + fb).clamp(-1.0, 1.0) as f32);
+
+            let yr_sp = (f64::from(safe.yaw_rate_rad_s) + course_yr).clamp(-max_yr, max_yr);
+            let r_est = f64::from(feedback.body_rates_rad_s[2]);
+            let steer_ff = yr_sp / max_yr;
+            let steer_fb = f64::from(ROVER_YAW_RATE_KP) * (yr_sp - r_est);
+            let steer = clean_zero((steer_ff + steer_fb).clamp(-1.0, 1.0) as f32);
             (thr, steer)
         }
     };
@@ -435,43 +478,52 @@ fn mix_rover(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
 
 fn mix_surface_boat(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOutput {
     let (_, _, yaw_rad) = quat_to_euler_rad(feedback.quat_wxyz);
-    let (sin_y, cos_y) = yaw_rad.sin_cos();
-    let v_fwd_est = cos_y * feedback.vel_ned_m_s[0] + sin_y * feedback.vel_ned_m_s[1];
-    let r_est = feedback.body_rates_rad_s[2];
 
     let (surge_raw, yaw_raw) = match safe.authority {
         ControlAuthority::DirectCrsfOverride => {
-            let surge = if safe.rc_pitch_norm.abs() > 1.0e-4 {
-                safe.rc_pitch_norm
-            } else {
-                safe.rc_throttle_norm
-            };
-            let yaw = safe.rc_yaw_norm + safe.rc_roll_norm;
+            // Manual RC: `rc_pitch_norm` (`Ch 2` bipolar `[-1, 1]`) is the single continuous
+            // forward/reverse surge source; `rc_yaw_norm` + `rc_roll_norm` drive differential yaw.
+            let surge = safe.rc_pitch_norm;
+            let yaw = safe.rc_yaw_norm.clamp(-1.0, 1.0) + safe.rc_roll_norm.clamp(-1.0, 1.0);
             (surge, yaw)
         }
         ControlAuthority::CompanionTeleop
         | ControlAuthority::CompanionAutonomous
         | ControlAuthority::McuFailsafe => {
-            let v_fwd_sp = (cos_y * safe.vx_m_s + sin_y * safe.vy_m_s)
-                .clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
-            let surge =
-                v_fwd_sp / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * clamp_vel_err(v_fwd_sp - v_fwd_est);
+            // Compute surge and lateral NED velocity errors in `f64` so matching extreme finite
+            // inputs (`±f32::MAX`) subtract cleanly before projection without `Inf - Inf = NaN`.
+            let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
+            let vx_sp = f64::from(safe.vx_m_s);
+            let vy_sp = f64::from(safe.vy_m_s);
+            let vx_est = f64::from(feedback.vel_ned_m_s[0]);
+            let vy_est = f64::from(feedback.vel_ned_m_s[1]);
 
-            // When holding a pure translational course (`yaw_rate_rad_s == 0` with forward/horizontal
-            // command, e.g. holding North against an East cross-current), weathervane/align the bow
-            // into lateral NED velocity error so twin-thruster surge cancels drift; when an explicit
-            // `yaw_rate_rad_s` is commanded, track `yaw_rate_rad_s` directly without cross-track fight.
-            let v_lat_sp = -sin_y * safe.vx_m_s + cos_y * safe.vy_m_s;
-            let v_lat_est = -sin_y * feedback.vel_ned_m_s[0] + cos_y * feedback.vel_ned_m_s[1];
-            let has_horiz_sp = (safe.vx_m_s * safe.vx_m_s + safe.vy_m_s * safe.vy_m_s) > 1.0e-4;
-            let course_trim_yr = if safe.yaw_rate_rad_s.abs() <= 1.0e-4 && has_horiz_sp {
-                0.35 * clamp_vel_err(v_lat_sp - v_lat_est)
+            let max_surge = f64::from(BOAT_MAX_SURGE_M_S);
+            let v_fwd_sp = (cos_y * vx_sp + sin_y * vy_sp).clamp(-max_surge, max_surge);
+            let v_fwd_est = cos_y * vx_est + sin_y * vy_est;
+            let surge_f64 = v_fwd_sp / max_surge
+                + f64::from(BOAT_SURGE_KP) * clamp_vel_err_f64(v_fwd_sp - v_fwd_est);
+            let surge = surge_f64.clamp(-1.0, 1.0) as f32;
+
+            // Weathervane into lateral velocity error `v_lat_err = -sin(yaw)*err_n + cos(yaw)*err_e`
+            // in BOTH translational cruise and zero-setpoint `HoldPosition` / `McuFailsafe` whenever
+            // no explicit `yaw_rate_rad_s` override (`|yaw_rate_rad_s| <= 2^-10`) is commanded.
+            // When reversing astern (`surge_f64 < -0.0625`), steering sense flips (`-1.0`) so stern-into-current
+            // braking is asymptotically stable without an unstable 180-degree saddle turn!
+            let err_n = vx_sp - vx_est;
+            let err_e = vy_sp - vy_est;
+            let v_lat_err = clamp_vel_err_f64(-sin_y * err_n + cos_y * err_e);
+            let trim_sign = if surge_f64 < -0.062_5 { -1.0 } else { 1.0 };
+            let course_trim_yr = if safe.yaw_rate_rad_s.abs() <= BOAT_YAW_RATE_TRIM_GATE_RAD_S {
+                trim_sign * f64::from(BOAT_LAT_TRIM_KP) * v_lat_err
             } else {
                 0.0
             };
-            let yr_sp = (safe.yaw_rate_rad_s + course_trim_yr)
-                .clamp(-BOAT_MAX_YAW_RATE_RAD_S, BOAT_MAX_YAW_RATE_RAD_S);
-            let yaw = yr_sp / BOAT_MAX_YAW_RATE_RAD_S + BOAT_YAW_RATE_KP * (yr_sp - r_est);
+            let max_yr = f64::from(BOAT_MAX_YAW_RATE_RAD_S);
+            let yr_sp = (f64::from(safe.yaw_rate_rad_s) + course_trim_yr).clamp(-max_yr, max_yr);
+            let r_est = f64::from(feedback.body_rates_rad_s[2]);
+            let yaw = (yr_sp / max_yr + f64::from(BOAT_YAW_RATE_KP) * (yr_sp - r_est))
+                .clamp(-1.0, 1.0) as f32;
             (surge, yaw)
         }
     };
@@ -500,16 +552,24 @@ fn mix_surface_boat(safe: &SafeEnvelope, feedback: BodyFeedback) -> DomainMixOut
 ///   `0.0` into `[-(1.0 - |yaw|), 1.0 - |yaw|]` so `port - starboard == 2 * yaw` holds!
 #[must_use]
 pub fn allocate_differential_thrusters(surge_norm: f32, yaw_norm: f32) -> (f32, f32, f32, f32) {
-    let yaw = clean_zero(yaw_norm.clamp(-1.0, 1.0));
+    if !surge_norm.is_finite() || !yaw_norm.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let yaw = f64::from(yaw_norm).clamp(-1.0, 1.0);
     let max_surge = 1.0 - yaw.abs();
-    let surge = clean_zero(surge_norm.clamp(-max_surge, max_surge));
-    let port = clean_zero(surge + yaw);
-    let starboard = clean_zero(surge - yaw);
-    (port, starboard, surge, yaw)
+    let surge = f64::from(surge_norm).clamp(-max_surge, max_surge);
+    let port = clean_zero((surge + yaw) as f32);
+    let starboard = clean_zero((surge - yaw) as f32);
+    (
+        port,
+        starboard,
+        clean_zero(surge as f32),
+        clean_zero(yaw as f32),
+    )
 }
 
 #[inline]
-fn clamp_vel_err(err: f32) -> f32 {
+fn clamp_vel_err_f64(err: f64) -> f64 {
     err.clamp(-20.0, 20.0)
 }
 
@@ -929,71 +989,89 @@ mod tests {
         );
         assert!((quad_vel_clamp_a.wrench.throttle_or_surge_norm - 0.05).abs() <= 1.0e-6);
 
-        // 3. Rover & SurfaceBoat DirectCrsfOverride deadband (`1.0e-4`) and stick clamping:
+        // 3. Rover & SurfaceBoat DirectCrsfOverride continuous `rc_pitch_norm` (independent of `rc_throttle_norm`) & per-stick clamping:
         for domain in [VehicleDomain::Rover, VehicleDomain::SurfaceBoat] {
-            // Pitch at exact `1.0e-4` falls back to `rc_throttle_norm` (`0.42`)
-            let at_db = mix_safe_envelope(
+            // Center pitch (`0.0`) with half throttle (`0.5`) yields exact `0.0` surge/throttle (`+0.0` bits):
+            let center_rc = mix_safe_envelope(
                 domain,
-                &armed_rc(0.2, 1.0e-4, 0.15, 0.42),
+                &armed_rc(0.0, -0.0, 0.0, 0.5),
                 BodyFeedback::level_at_rest(),
             );
-            assert!((at_db.wrench.throttle_or_surge_norm - 0.42).abs() <= 1.0e-6);
-            assert!((at_db.wrench.yaw_or_steer_norm - 0.35).abs() <= 1.0e-6);
+            assert_eq!(
+                center_rc.wrench.throttle_or_surge_norm.to_bits(),
+                0.0_f32.to_bits()
+            );
+            assert_eq!(
+                center_rc.wrench.yaw_or_steer_norm.to_bits(),
+                0.0_f32.to_bits()
+            );
 
-            // Pitch above `1.0e-4` (`2.0e-4` and `-0.55` and `-1.8`) overrides `rc_throttle_norm`
-            let above_db = mix_safe_envelope(
-                domain,
-                &armed_rc(-0.6, 2.0e-4, -0.7, 0.42),
-                BodyFeedback::level_at_rest(),
-            );
-            assert!((above_db.wrench.yaw_or_steer_norm - (-1.0)).abs() <= 1.0e-6);
-            if domain == VehicleDomain::Rover {
-                assert!((above_db.wrench.throttle_or_surge_norm - 2.0e-4).abs() <= 1.0e-7);
-            } else {
-                // At full -1.0 yaw on SurfaceBoat, surge is desaturated to 0.0
-                assert_eq!(above_db.wrench.throttle_or_surge_norm, 0.0);
+            // Adjacent tiny negative/positive pitch ticks (`±0.00122`, `±1.0e-4`) track `rc_pitch_norm` continuously without jumping to `rc_throttle_norm`:
+            for pitch_in in [-0.001_22_f32, -1.0e-4, 1.0e-4, 0.001_22, -0.55, 0.65] {
+                let rc_out = mix_safe_envelope(
+                    domain,
+                    &armed_rc(0.1, pitch_in, 0.15, 0.5),
+                    BodyFeedback::level_at_rest(),
+                );
+                assert!((rc_out.wrench.throttle_or_surge_norm - pitch_in).abs() <= 1.0e-6);
+                assert!((rc_out.wrench.yaw_or_steer_norm - 0.25).abs() <= 1.0e-6);
             }
 
-            let rev_rc = mix_safe_envelope(
-                domain,
-                &armed_rc(0.1, -0.55, 0.15, 0.8),
-                BodyFeedback::level_at_rest(),
-            );
-            assert!((rev_rc.wrench.throttle_or_surge_norm - (-0.55)).abs() <= 1.0e-6);
-            assert!((rev_rc.wrench.yaw_or_steer_norm - 0.25).abs() <= 1.0e-6);
-
-            let clamp_neg_rc = mix_safe_envelope(
-                domain,
-                &armed_rc(0.0, -1.8, 0.0, 0.8),
-                BodyFeedback::level_at_rest(),
-            );
-            assert!((clamp_neg_rc.wrench.throttle_or_surge_norm - (-1.0)).abs() <= 1.0e-6);
+            // Per-stick `[-1.0, 1.0]` clamping on `rc_roll_norm`, `rc_yaw_norm`, and `rc_pitch_norm` + combined sum clamp:
+            for (r_s, p_s, y_s, exp_fwd, exp_steer) in [
+                (2.0_f32, 0.3_f32, -0.5_f32, 0.3_f32, 0.5_f32),
+                (-2.0, -0.3, 0.5, -0.3, -0.5),
+                (-0.5, 1.8, 2.0, 1.0, 0.5),
+                (0.5, -1.8, -2.0, -1.0, -0.5),
+                (0.6, 0.0, 0.7, 0.0, 1.0),
+                (-0.6, 0.0, -0.7, 0.0, -1.0),
+            ] {
+                let clamped = mix_safe_envelope(
+                    domain,
+                    &armed_rc(r_s, p_s, y_s, 0.8),
+                    BodyFeedback::level_at_rest(),
+                );
+                assert!((clamped.wrench.yaw_or_steer_norm - exp_steer).abs() <= 1.0e-6);
+                if domain == VehicleDomain::Rover {
+                    assert!((clamped.wrench.throttle_or_surge_norm - exp_fwd).abs() <= 1.0e-6);
+                } else {
+                    let (_, _, exp_s, _) = allocate_differential_thrusters(exp_fwd, exp_steer);
+                    assert!((clamped.wrench.throttle_or_surge_norm - exp_s).abs() <= 1.0e-6);
+                }
+            }
         }
 
         // 4. Rover & SurfaceBoat CompanionAutonomous heading/feedback oracle (both saturated and interior):
         let cmd_unsat = armed_auto(1.1, -0.4, 0.0, 0.25);
-        for c in [cmd_3d, cmd_unsat] {
+        let cmd_rover_interior = armed_auto(1.5, 1.35, 0.0, 0.15);
+        for c in [cmd_3d, cmd_unsat, cmd_rover_interior] {
             let rover_3d = mix_safe_envelope(VehicleDomain::Rover, &c, fb_3d);
             let v_fwd_est = y0.cos() * fb_3d.vel_ned_m_s[0] + y0.sin() * fb_3d.vel_ned_m_s[1];
-            let v_fwd_sp_r = (y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s)
-                .clamp(-ROVER_MAX_SPEED_M_S, ROVER_MAX_SPEED_M_S);
+            let v_fwd_proj = y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s;
+            let v_lat_proj = -y0.sin() * c.vx_m_s + y0.cos() * c.vy_m_s;
+            let v_fwd_sp_r = v_fwd_proj.clamp(0.0, ROVER_MAX_SPEED_M_S);
+            let course_yr = ROVER_COURSE_KP * v_lat_proj.atan2(v_fwd_proj);
+            let yr_sp_r = (c.yaw_rate_rad_s + course_yr)
+                .clamp(-ROVER_MAX_YAW_RATE_RAD_S, ROVER_MAX_YAW_RATE_RAD_S);
             let exp_r_thr = (v_fwd_sp_r / ROVER_MAX_SPEED_M_S
                 + ROVER_SPEED_KP * (v_fwd_sp_r - v_fwd_est))
                 .clamp(-1.0, 1.0);
-            let exp_r_str = (c.yaw_rate_rad_s / ROVER_MAX_YAW_RATE_RAD_S
-                + ROVER_YAW_RATE_KP * (c.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]))
+            let exp_r_str = (yr_sp_r / ROVER_MAX_YAW_RATE_RAD_S
+                + ROVER_YAW_RATE_KP * (yr_sp_r - fb_3d.body_rates_rad_s[2]))
                 .clamp(-1.0, 1.0);
             assert!((rover_3d.wrench.throttle_or_surge_norm - exp_r_thr).abs() <= 1.0e-5);
             assert!((rover_3d.wrench.yaw_or_steer_norm - exp_r_str).abs() <= 1.0e-5);
 
-            // SurfaceBoat with explicit yaw_rate (`|yaw_rate_rad_s| > 1e-4` -> `course_trim_yr == 0.0`):
+            // SurfaceBoat with explicit yaw_rate (`|yaw_rate_rad_s| > 2^-10` -> `course_trim_yr == 0.0`):
             let boat_3d = mix_safe_envelope(VehicleDomain::SurfaceBoat, &c, fb_3d);
             let v_fwd_sp_b = (y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s)
                 .clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
-            let exp_b_surge_raw =
-                v_fwd_sp_b / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * (v_fwd_sp_b - v_fwd_est);
-            let exp_b_yaw_raw = c.yaw_rate_rad_s / BOAT_MAX_YAW_RATE_RAD_S
-                + BOAT_YAW_RATE_KP * (c.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]);
+            let exp_b_surge_raw = (v_fwd_sp_b / BOAT_MAX_SURGE_M_S
+                + BOAT_SURGE_KP * (v_fwd_sp_b - v_fwd_est))
+                .clamp(-1.0, 1.0);
+            let exp_b_yaw_raw = (c.yaw_rate_rad_s / BOAT_MAX_YAW_RATE_RAD_S
+                + BOAT_YAW_RATE_KP * (c.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]))
+                .clamp(-1.0, 1.0);
             let (_, _, exp_bs, exp_by) =
                 allocate_differential_thrusters(exp_b_surge_raw, exp_b_yaw_raw);
             assert!((boat_3d.wrench.throttle_or_surge_norm - exp_bs).abs() <= 1.0e-5);
@@ -1001,51 +1079,222 @@ mod tests {
         }
         let v_fwd_est = y0.cos() * fb_3d.vel_ned_m_s[0] + y0.sin() * fb_3d.vel_ned_m_s[1];
 
-        // SurfaceBoat `course_trim_yr` exact boundaries (`has_horiz_sp` at `1.0e-4` and `yaw_rate_rad_s` at `1.0e-4`):
-        // - `vx^2 + vy^2 == 1.0e-4` (`(0.01, 0.0)` and `(0.0, -0.01)`) -> `has_horiz_sp == false` (`course_trim_yr == 0.0`)
-        for (vx_b, vy_b) in [(0.01_f32, 0.0_f32), (0.0, -0.01)] {
-            let b_at = mix_safe_envelope(
-                VehicleDomain::SurfaceBoat,
-                &armed_auto(vx_b, vy_b, 0.0, 0.0),
-                fb_3d,
+        // 5. Rover course-steering boundaries (`ROVER_COURSE_MIN_SPEED_M_S = 0.031_25`, Eastward turn, reverse pivot, speed cap):
+        // - Exact `hypot(vx, vy) == 0.031_25` (`1/32 m/s`) stays in hold/brake branch (`v_fwd_sp == 0`, `course_yr == 0`):
+        for (vx_r, vy_r) in [(0.0_f32, 0.031_25_f32), (0.031_25, 0.0)] {
+            let r_at_min = mix_safe_envelope(
+                VehicleDomain::Rover,
+                &armed_auto(vx_r, vy_r, 0.0, 0.0),
+                BodyFeedback::level_at_rest(),
             );
-            let exp_y = -BOAT_YAW_RATE_KP * fb_3d.body_rates_rad_s[2];
-            assert!((b_at.wrench.yaw_or_steer_norm - exp_y).abs() <= 1.0e-5);
+            assert_eq!(r_at_min.wrench.throttle_or_surge_norm, 0.0);
+            assert_eq!(r_at_min.wrench.yaw_or_steer_norm, 0.0);
         }
+        // - Above `0.031_25` on pure East (`(0.0, 0.032)` and `(0.0, 2.0)`) when facing North steers right (`+1.0`):
+        for vy_east in [0.032_f32, 2.0] {
+            let r_east = mix_safe_envelope(
+                VehicleDomain::Rover,
+                &armed_auto(0.0, vy_east, 0.0, 0.0),
+                BodyFeedback::level_at_rest(),
+            );
+            assert_eq!(r_east.wrench.yaw_or_steer_norm, 1.0);
+            assert_eq!(r_east.wrench.throttle_or_surge_norm, 0.0);
+        }
+        // - Opposing rearward command (`vx = -2.0, vy = -0.5`) clamps `v_fwd_sp` at `0.0` while pivoting left (`-1.0`):
+        let r_rear = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(-2.0, -0.5, 0.0, 0.0),
+            BodyFeedback::level_at_rest(),
+        );
+        assert_eq!(r_rear.wrench.throttle_or_surge_norm, 0.0);
+        assert_eq!(r_rear.wrench.yaw_or_steer_norm, -1.0);
+        // - Forward command above `ROVER_MAX_SPEED_M_S` (`vx = 10.0` when `vel_x = 7.0`) clamps `v_fwd_sp` at `6.0` (`thr = 1.0 - 0.45 = 0.55`):
+        let r_overspd = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(10.0, 0.0, 0.0, 0.0),
+            BodyFeedback {
+                vel_ned_m_s: [7.0, 0.0, 0.0],
+                ..BodyFeedback::level_at_rest()
+            },
+        );
+        assert!((r_overspd.wrench.throttle_or_surge_norm - 0.55).abs() <= 1.0e-5);
 
-        // - `vx^2 + vy^2 > 1.0e-4` on negative single-axis inputs (`(-0.02, 0.0)` and `(0.0, -0.02)`)
-        //   and at exact `yaw_rate_rad_s == 1.0e-4` -> `course_trim_yr` active!
+        // 6. SurfaceBoat `course_trim_yr` in zero-setpoint `McuFailsafe` cross-current AND exact `2^-10` (`0.000_976_562_5`) yaw-rate gate:
+        let boat_fs_beam = mix_safe_envelope(
+            VehicleDomain::SurfaceBoat,
+            &SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true),
+            BodyFeedback {
+                vel_ned_m_s: [0.0, 1.0, 0.0],
+                ..BodyFeedback::level_at_rest()
+            },
+        );
+        // Drifting East (`+1.0 m/s`) while facing North (`yaw == 0`) commands strong port/Westward differential yaw!
+        let exp_beam_yaw = (-BOAT_LAT_TRIM_KP / BOAT_MAX_YAW_RATE_RAD_S
+            - BOAT_YAW_RATE_KP * BOAT_LAT_TRIM_KP)
+            .clamp(-1.0, 1.0);
+        assert!((boat_fs_beam.wrench.yaw_or_steer_norm - exp_beam_yaw).abs() <= 1.0e-5);
+        assert!((boat_fs_beam.actuators[0] - exp_beam_yaw).abs() <= 1.0e-5);
+        assert!((boat_fs_beam.actuators[1] + exp_beam_yaw).abs() <= 1.0e-5);
+
+        // Exact dyadic `surge_f64 == -0.062_5` (`-0.25 / 4.0 = -1/16`) vs `-0.065` boundary on `trim_sign`:
+        let b_at_thresh = mix_safe_envelope(
+            VehicleDomain::SurfaceBoat,
+            &armed_auto(-0.25, 0.0, 0.0, 0.0),
+            BodyFeedback {
+                vel_ned_m_s: [-0.25, 0.2, 0.0],
+                ..BodyFeedback::level_at_rest()
+            },
+        );
+        let b_below_thresh = mix_safe_envelope(
+            VehicleDomain::SurfaceBoat,
+            &armed_auto(-0.26, 0.0, 0.0, 0.0),
+            BodyFeedback {
+                vel_ned_m_s: [-0.26, 0.2, 0.0],
+                ..BodyFeedback::level_at_rest()
+            },
+        );
+        assert!(b_at_thresh.wrench.yaw_or_steer_norm < -0.2);
+        assert!(b_below_thresh.wrench.yaw_or_steer_norm > 0.2);
+
         for (vx_b, vy_b, yr_b) in [
-            (-0.02_f32, 0.0_f32, 0.0_f32),
-            (0.0, -0.02, 1.0e-4),
-            (1.5, -0.8, 1.0e-4),
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            (-0.02, 0.0, 0.000_976_562_5),
+            (1.5, -0.8, -0.000_976_562_5),
         ] {
             let b_on = mix_safe_envelope(
                 VehicleDomain::SurfaceBoat,
                 &armed_auto(vx_b, vy_b, 0.0, yr_b),
                 fb_3d,
             );
-            let v_lat_sp = -y0.sin() * vx_b + y0.cos() * vy_b;
-            let v_lat_est = -y0.sin() * fb_3d.vel_ned_m_s[0] + y0.cos() * fb_3d.vel_ned_m_s[1];
-            let trim_yr = 0.35 * (v_lat_sp - v_lat_est);
-            let yr_tot = (yr_b + trim_yr).clamp(-BOAT_MAX_YAW_RATE_RAD_S, BOAT_MAX_YAW_RATE_RAD_S);
-            let exp_yaw_raw = yr_tot / BOAT_MAX_YAW_RATE_RAD_S
-                + BOAT_YAW_RATE_KP * (yr_tot - fb_3d.body_rates_rad_s[2]);
+            let err_n = vx_b - fb_3d.vel_ned_m_s[0];
+            let err_e = vy_b - fb_3d.vel_ned_m_s[1];
+            let v_lat_err = (-y0.sin() * err_n + y0.cos() * err_e).clamp(-20.0, 20.0);
             let v_f_sp =
                 (y0.cos() * vx_b + y0.sin() * vy_b).clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
-            let exp_s_raw = v_f_sp / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * (v_f_sp - v_fwd_est);
-            let (_, _, _, exp_yw) = allocate_differential_thrusters(exp_s_raw, exp_yaw_raw);
+            let s_unclamped = v_f_sp / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * (v_f_sp - v_fwd_est);
+            let t_sign = if s_unclamped < -0.062_5 { -1.0 } else { 1.0 };
+            let trim_yr = t_sign * BOAT_LAT_TRIM_KP * v_lat_err;
+            let yr_tot = (yr_b + trim_yr).clamp(-BOAT_MAX_YAW_RATE_RAD_S, BOAT_MAX_YAW_RATE_RAD_S);
+            let exp_yaw_raw = (yr_tot / BOAT_MAX_YAW_RATE_RAD_S
+                + BOAT_YAW_RATE_KP * (yr_tot - fb_3d.body_rates_rad_s[2]))
+                .clamp(-1.0, 1.0);
+            let exp_s_raw = s_unclamped.clamp(-1.0, 1.0);
+            let (_, _, exp_sw, exp_yw) = allocate_differential_thrusters(exp_s_raw, exp_yaw_raw);
+            assert!((b_on.wrench.throttle_or_surge_norm - exp_sw).abs() <= 1.0e-5);
             assert!((b_on.wrench.yaw_or_steer_norm - exp_yw).abs() <= 1.0e-5);
         }
 
-        // - `yaw_rate_rad_s == 2.0e-4 > 1.0e-4` disables `course_trim_yr`:
-        let b_above_yr = mix_safe_envelope(
-            VehicleDomain::SurfaceBoat,
-            &armed_auto(1.5, -0.8, 0.0, 2.0e-4),
-            fb_3d,
+        // - `|yaw_rate_rad_s| == 0.001 > 2^-10` disables `course_trim_yr`:
+        for yr_above in [0.001_f32, -0.001] {
+            let b_above_yr = mix_safe_envelope(
+                VehicleDomain::SurfaceBoat,
+                &armed_auto(1.5, -0.8, 0.0, yr_above),
+                fb_3d,
+            );
+            let exp_yaw_no_trim = (yr_above / BOAT_MAX_YAW_RATE_RAD_S
+                + BOAT_YAW_RATE_KP * (yr_above - fb_3d.body_rates_rad_s[2]))
+                .clamp(-1.0, 1.0);
+            let v_f_sp =
+                (y0.cos() * 1.5 + y0.sin() * (-0.8)).clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
+            let exp_s_raw = (v_f_sp / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * (v_f_sp - v_fwd_est))
+                .clamp(-1.0, 1.0);
+            let (_, _, _, exp_yw) = allocate_differential_thrusters(exp_s_raw, exp_yaw_no_trim);
+            assert!((b_above_yr.wrench.yaw_or_steer_norm - exp_yw).abs() <= 1.0e-5);
+        }
+    }
+
+    // spec: sitl-physics / Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
+    #[test]
+    fn extreme_finite_f32_max_diagonal_projections_and_allocator_guards_never_panic_or_overflow() {
+        // Direct non-finite guards on public `allocate_quad_x` and `allocate_differential_thrusters`:
+        assert_eq!(allocate_quad_x(f32::NAN, 0.2, 0.1, 0.1), [0.0; 4]);
+        assert_eq!(allocate_quad_x(0.5, f32::INFINITY, 0.1, 0.1), [0.0; 4]);
+        assert_eq!(allocate_quad_x(0.5, 0.2, f32::NEG_INFINITY, 0.1), [0.0; 4]);
+        assert_eq!(allocate_quad_x(0.5, 0.2, 0.1, f32::NAN), [0.0; 4]);
+        assert_eq!(
+            allocate_differential_thrusters(f32::NAN, 0.4),
+            (0.0, 0.0, 0.0, 0.0)
         );
-        let exp_yaw_no_trim = 2.0e-4 / BOAT_MAX_YAW_RATE_RAD_S
-            + BOAT_YAW_RATE_KP * (2.0e-4 - fb_3d.body_rates_rad_s[2]);
-        assert!((b_above_yr.wrench.yaw_or_steer_norm - exp_yaw_no_trim).abs() <= 1.0e-5);
+        assert_eq!(
+            allocate_differential_thrusters(0.4, f32::INFINITY),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            allocate_differential_thrusters(f32::NEG_INFINITY, -0.4),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
+        // Extreme finite `±f32::MAX` allocator inputs remain finite and bounded:
+        let q_max = allocate_quad_x(f32::MAX, f32::MAX, -f32::MAX, f32::MAX);
+        assert!(
+            q_max
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        let (p_m, s_m, sg_m, yw_m) = allocate_differential_thrusters(f32::MAX, -f32::MAX);
+        for v in [p_m, s_m, sg_m, yw_m] {
+            assert!(v.is_finite() && (-1.0..=1.0).contains(&v));
+        }
+
+        // Diagonal 45 deg (`FRAC_PI_4`) and 135 deg (`3*FRAC_PI_4`) headings with BOTH matching
+        // (`sp == est == f32::MAX`, which overflowed `f32` to `Inf - Inf = NaN` pre-fix) and
+        // opposing (`sp == f32::MAX, est == -f32::MAX`) finite extremes across all 3 domains:
+        for yaw in [FRAC_PI_4, 3.0 * FRAC_PI_4, -FRAC_PI_4] {
+            let q_diag = euler_to_quat_zyx(0.2, -0.15, yaw);
+            for (cmd, vel_est, rates_est) in [
+                (
+                    armed_auto(f32::MAX, f32::MAX, f32::MAX, f32::MAX),
+                    [f32::MAX, f32::MAX, f32::MAX],
+                    [f32::MAX, -f32::MAX, f32::MAX],
+                ),
+                (
+                    armed_auto(f32::MAX, f32::MAX, -f32::MAX, -f32::MAX),
+                    [-f32::MAX, -f32::MAX, f32::MAX],
+                    [-f32::MAX, f32::MAX, -f32::MAX],
+                ),
+                (
+                    armed_rc(f32::MAX, -f32::MAX, f32::MAX, f32::MAX),
+                    [f32::MAX, -f32::MAX, 0.0],
+                    [f32::MAX, f32::MAX, -f32::MAX],
+                ),
+            ] {
+                let fb = BodyFeedback {
+                    quat_wxyz: q_diag,
+                    body_rates_rad_s: rates_est,
+                    vel_ned_m_s: vel_est,
+                };
+                for domain in [
+                    VehicleDomain::Quadcopter,
+                    VehicleDomain::Rover,
+                    VehicleDomain::SurfaceBoat,
+                ] {
+                    let out = mix_safe_envelope(domain, &cmd, fb);
+                    assert!(out.armed);
+                    assert!(out.wrench.throttle_or_surge_norm.is_finite());
+                    assert!(out.wrench.roll_torque_norm.is_finite());
+                    assert!(out.wrench.pitch_torque_norm.is_finite());
+                    assert!(out.wrench.yaw_or_steer_norm.is_finite());
+                    for &ch in &out.actuators {
+                        assert!(ch.is_finite() && (-1.0..=1.0).contains(&ch));
+                    }
+                }
+            }
+        }
+
+        // Exact matching `f32::MAX` diagonal velocity on `SurfaceBoat` with zero yaw rate (`yaw = 45 deg`):
+        // `(vx_sp - vx_est) == 0` and `(vy_sp - vy_est) == 0` -> `v_lat_err == 0`!
+        let fb_match = BodyFeedback {
+            quat_wxyz: euler_to_quat_zyx(0.0, 0.0, FRAC_PI_4),
+            body_rates_rad_s: [0.0; 3],
+            vel_ned_m_s: [f32::MAX, f32::MAX, 0.0],
+        };
+        let boat_match = mix_safe_envelope(
+            VehicleDomain::SurfaceBoat,
+            &armed_auto(f32::MAX, f32::MAX, 0.0, 0.0),
+            fb_match,
+        );
+        assert!(boat_match.armed);
+        assert_eq!(boat_match.wrench.yaw_or_steer_norm, 0.0);
+        assert_eq!(boat_match.wrench.throttle_or_surge_norm, -1.0);
     }
 }

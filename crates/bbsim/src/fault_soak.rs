@@ -1292,6 +1292,7 @@ mod tests {
         let mut static_node = VirtualReflexNode::new(VehicleDomain::Rover);
         assert_eq!(static_node.domain(), VehicleDomain::Rover);
         assert!(static_node.physics().is_none());
+        assert!(static_node.physics_mut().is_none());
         let _ = static_node.step_1khz(1_000, true);
         let mut static_tx = Vec::new();
         static_node.drain_companion_tx(&mut static_tx);
@@ -1310,13 +1311,11 @@ mod tests {
         assert_eq!(static_telem.body_rates_rad_s, [0.0; 3]);
         assert_eq!(static_telem.accel_body_m_s2, [0.0, 0.0, -9.806_65]);
 
-        let cfg = SitlConfig {
-            current_ned_m_s: [0.0, 0.8],
-            ..SitlConfig::default()
-        };
-        let mut node = VirtualReflexNode::with_physics(VehicleDomain::SurfaceBoat, cfg);
+        let mut node =
+            VirtualReflexNode::with_physics(VehicleDomain::SurfaceBoat, SitlConfig::default());
         assert_eq!(node.domain(), VehicleDomain::SurfaceBoat);
         assert!(node.physics().is_some());
+        node.physics_mut().unwrap().set_current_ned_m_s([0.0, 0.8]);
 
         let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
@@ -1383,12 +1382,13 @@ mod tests {
         let wgs_active = node.physics().unwrap().wgs84_pose();
         assert!(wgs_active.hdg_cdeg > 0 && wgs_active.hdg_cdeg < 36_000);
 
-        // 2. Halt companion traffic (`> 200 ms` blackout) while keeping RC alive (`override == false`):
-        //    Node enters `McuFailsafe` (`HoldPosition`) and actively brakes yaw rate toward zero!
-        node.physics_mut().unwrap().set_current_ned_m_s([0.0, 0.0]);
+        // 2. Halt companion traffic (`> 200 ms` blackout) while keeping RC alive (`override == false`)
+        //    and keeping the `[0.0, 0.8] m/s` Eastward current active:
+        //    Node enters `McuFailsafe` (`HoldPosition`), weathervanes upstream into the current,
+        //    commands active opposing thrust, and holds ground drift well below passive `0.8 m/s`!
         tx_bytes.clear();
         let mut last_fs_telem = None;
-        for step in 2_011..=4_500_u64 {
+        for step in 2_011..=7_500_u64 {
             let now_us = step * 1_000;
             if step.is_multiple_of(20) {
                 node.feed_crsf_bytes(
@@ -1396,7 +1396,7 @@ mod tests {
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
                 );
             }
-            let _ = node.step_1khz(now_us, step == 4_500);
+            let _ = node.step_1khz(now_us, step == 7_500);
         }
         node.drain_companion_tx(&mut tx_bytes);
         for &b in &tx_bytes {
@@ -1408,11 +1408,58 @@ mod tests {
                 last_fs_telem = Some(t);
             }
         }
-        let fs_t = last_fs_telem.expect("expected McuTelemetry after blackout braking");
+        let fs_t = last_fs_telem.expect("expected McuTelemetry after blackout station-keep");
         assert_eq!(fs_t.active_authority, ControlAuthority::McuFailsafe);
         assert_eq!(fs_t.failsafe_count, 1);
-        assert!(fs_t.body_rates_rad_s[2].abs() < 0.02);
-        let speed_after_brake = node.physics().unwrap().state().vel_ned_m_s;
-        assert!(speed_after_brake[0].abs() < 0.05 && speed_after_brake[1].abs() < 0.05);
+        assert!(
+            fs_t.body_rates_rad_s[2].abs() < 0.02,
+            "expected settled upstream station-keep yaw rate < 0.02, got {}",
+            fs_t.body_rates_rad_s[2]
+        );
+        let fs_state = node.physics().unwrap().state();
+        assert!(
+            fs_state.actuators[0].abs() > 0.05 || fs_state.actuators[1].abs() > 0.05,
+            "McuFailsafe in cross-current must command active opposing thrust: {:?}",
+            fs_state.actuators
+        );
+        let drift_speed = fs_state.vel_ned_m_s[0].hypot(fs_state.vel_ned_m_s[1]);
+        assert!(
+            drift_speed < 0.30,
+            "McuFailsafe must hold ground drift speed ({drift_speed} m/s) well below 0.80 m/s current"
+        );
+
+        // 3. Adjacent raw CRSF pitch ticks (`990..=994`) around center (`992`) with throttle stick held
+        //    at midpoint (`992 -> +0.5`) under `DirectCrsfOverride` on `Rover` and `SurfaceBoat`:
+        //    surge/throttle must vary smoothly and monotonically (~`0.00122`/tick) with zero jump!
+        for domain in [VehicleDomain::Rover, VehicleDomain::SurfaceBoat] {
+            let mut prev_surge: Option<f32> = None;
+            for pitch_tick in [990_u16, 991, 992, 993, 994] {
+                let mut rc_node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+                arm_node_cleanly(&mut rc_node);
+                rc_node.feed_crsf_bytes(
+                    20_000,
+                    build_crsf_rc_bytes(992, pitch_tick, 992, 992, true, true, &mut crsf_buf),
+                );
+                let (_, safe_env) = rc_node.step_1khz(20_000, false);
+                assert_eq!(safe_env.authority, ControlAuthority::DirectCrsfOverride);
+                let st = rc_node.physics().unwrap().state();
+                let surge = match domain {
+                    VehicleDomain::Rover => st.actuators[1],
+                    VehicleDomain::SurfaceBoat => 0.5 * (st.actuators[0] + st.actuators[1]),
+                    VehicleDomain::Quadcopter => unreachable!(),
+                };
+                if pitch_tick == 992 {
+                    assert_eq!(surge, 0.0);
+                }
+                if let Some(prev) = prev_surge {
+                    let delta = surge - prev;
+                    assert!(
+                        delta > 0.000_5 && delta < 0.002_5,
+                        "{domain:?} 1-tick CRSF pitch step must be smooth (~0.00122), got {prev} -> {surge} (delta {delta})"
+                    );
+                }
+                prev_surge = Some(surge);
+            }
+        }
     }
 }

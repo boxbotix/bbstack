@@ -24,10 +24,11 @@ pub use imu::{
 };
 
 pub use mixer::{
-    BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback, DomainMixOutput, DomainWrench,
-    QUAD_HOVER_THROTTLE_NORM, QUAD_MAX_TILT_RAD, QUAD_MAX_YAW_RATE_RAD_S, ROVER_MAX_SPEED_M_S,
-    ROVER_MAX_YAW_RATE_RAD_S, allocate_differential_thrusters, allocate_quad_x,
-    domain_actuator_config, mix_safe_envelope, normalize_quat, quat_to_euler_rad,
+    BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback, DomainMixOutput,
+    DomainWrench, QUAD_HOVER_THROTTLE_NORM, QUAD_MAX_TILT_RAD, QUAD_MAX_YAW_RATE_RAD_S,
+    ROVER_COURSE_KP, ROVER_MAX_SPEED_M_S, ROVER_MAX_YAW_RATE_RAD_S,
+    allocate_differential_thrusters, allocate_quad_x, domain_actuator_config, mix_safe_envelope,
+    normalize_quat, quat_to_euler_rad,
 };
 
 pub use mux::{
