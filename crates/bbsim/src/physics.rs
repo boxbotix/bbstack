@@ -786,37 +786,26 @@ fn clean_f32(v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bbcore::{FailsafeAction, SafeAutonomousDemand, SanitizedRcSticks, VelocitySetpoint};
     use bbwire::ControlAuthority;
     use core::f32::consts::{FRAC_PI_2, PI};
 
     fn armed_vel(vx_m_s: f32, vy_m_s: f32, vz_m_s: f32, yaw_rate_rad_s: f32) -> SafeEnvelope {
-        SafeEnvelope {
-            authority: ControlAuthority::CompanionAutonomous,
-            armed: true,
-            rc_roll_norm: 0.0,
-            rc_pitch_norm: 0.0,
-            rc_yaw_norm: 0.0,
-            rc_throttle_norm: 0.0,
+        SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(VelocitySetpoint {
             vx_m_s,
             vy_m_s,
             vz_m_s,
             yaw_rate_rad_s,
-        }
+        }))
     }
 
     fn armed_rc(roll: f32, pitch: f32, yaw: f32, throttle: f32) -> SafeEnvelope {
-        SafeEnvelope {
-            authority: ControlAuthority::DirectCrsfOverride,
-            armed: true,
-            rc_roll_norm: roll,
-            rc_pitch_norm: pitch,
-            rc_yaw_norm: yaw,
-            rc_throttle_norm: throttle,
-            vx_m_s: 0.0,
-            vy_m_s: 0.0,
-            vz_m_s: 0.0,
-            yaw_rate_rad_s: 0.0,
-        }
+        SafeEnvelope::direct_crsf(SanitizedRcSticks {
+            roll_norm: roll,
+            pitch_norm: pitch,
+            yaw_norm: yaw,
+            throttle_norm: throttle,
+        })
     }
 
     // spec: sitl-physics / Deterministic fixed-timestep 6-DOF multi-domain SITL dynamics and USV crab-angle drift
@@ -828,8 +817,7 @@ mod tests {
             VehicleDomain::SurfaceBoat,
         ] {
             let mut sim = SitlVehicle::new(domain, SitlConfig::default());
-            let mut disarmed_cmd = armed_rc(1.0, -1.0, 1.0, 1.0);
-            disarmed_cmd.armed = false;
+            let disarmed_cmd = SafeEnvelope::disarmed(ControlAuthority::DirectCrsfOverride);
 
             for _ in 0..2_000 {
                 let mix = sim.step(1_000, &disarmed_cmd);
@@ -897,7 +885,7 @@ mod tests {
         );
 
         // 4. Disarm in midair -> falls under gravity and clamps cleanly onto ground `z == 0.0` (never `z > 0.0` underground):
-        let disarmed = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, false);
+        let disarmed = SafeEnvelope::disarmed(ControlAuthority::McuFailsafe);
         for _ in 0..5_000 {
             let _ = sim.step(1_000, &disarmed);
             assert!(
@@ -1062,7 +1050,7 @@ mod tests {
 
         // 3. Disarmed drifting boat in `[0.0, 1.5] m/s` Eastward current accelerates smoothly to current speed:
         let mut boat_drift = SitlVehicle::new(VehicleDomain::SurfaceBoat, cfg);
-        let disarmed = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, false);
+        let disarmed = SafeEnvelope::disarmed(ControlAuthority::McuFailsafe);
         for _ in 0..5_000 {
             let _ = boat_drift.step(1_000, &disarmed);
         }
@@ -1078,7 +1066,7 @@ mod tests {
         };
         let mut boat_fs = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
         let mut boat_passive = SitlVehicle::new(VehicleDomain::SurfaceBoat, beam_cfg);
-        let armed_fs = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true);
+        let armed_fs = SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition);
         for _ in 0..1_000 {
             let _ = boat_fs.step(1_000, &armed_fs);
             let _ = boat_passive.step(1_000, &disarmed);
@@ -1235,17 +1223,46 @@ mod tests {
                     2 => ControlAuthority::CompanionAutonomous,
                     _ => ControlAuthority::McuFailsafe,
                 };
-                let env = SafeEnvelope {
-                    authority: auth,
-                    armed: (r & 1) == 1,
-                    rc_roll_norm: pick(3),
-                    rc_pitch_norm: pick(7),
-                    rc_yaw_norm: pick(11),
-                    rc_throttle_norm: pick(15),
-                    vx_m_s: pick(19),
-                    vy_m_s: pick(23),
-                    vz_m_s: pick(27),
-                    yaw_rate_rad_s: pick(31),
+                let env = if (r & 1) == 0 {
+                    SafeEnvelope::disarmed(auth)
+                } else {
+                    match auth {
+                        ControlAuthority::DirectCrsfOverride => {
+                            SafeEnvelope::direct_crsf(SanitizedRcSticks {
+                                roll_norm: pick(3),
+                                pitch_norm: pick(7),
+                                yaw_norm: pick(11),
+                                throttle_norm: pick(15),
+                            })
+                        }
+                        ControlAuthority::CompanionTeleop => {
+                            SafeEnvelope::companion_teleop(VelocitySetpoint {
+                                vx_m_s: pick(19),
+                                vy_m_s: pick(23),
+                                vz_m_s: pick(27),
+                                yaw_rate_rad_s: pick(31),
+                            })
+                        }
+                        ControlAuthority::CompanionAutonomous => {
+                            if ((r >> 44) & 1) == 0 {
+                                SafeEnvelope::companion_autonomous(
+                                    SafeAutonomousDemand::HoldPosition,
+                                )
+                            } else {
+                                SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(
+                                    VelocitySetpoint {
+                                        vx_m_s: pick(19),
+                                        vy_m_s: pick(23),
+                                        vz_m_s: pick(27),
+                                        yaw_rate_rad_s: pick(31),
+                                    },
+                                ))
+                            }
+                        }
+                        ControlAuthority::McuFailsafe => {
+                            SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition)
+                        }
+                    }
                 };
 
                 sim.set_current_ned_m_s([pick(5), pick(9)]);
@@ -1469,7 +1486,7 @@ mod tests {
         assert_vec3_close(quad.state().accel_body_m_s2, spec_body_q, 1.0e-4);
 
         // --- 2. Quadcopter 3D airborne step (disarmed rate decay) ---
-        let disarmed_env = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, false);
+        let disarmed_env = SafeEnvelope::disarmed(ControlAuthority::McuFailsafe);
         let _ = quad_disarmed.step(dt_us, &disarmed_env);
         let decay = 1.0 - 6.0 * dt;
         let w1_dis = [
@@ -1766,7 +1783,7 @@ mod tests {
         for _ in 0..2_000 {
             let _ = rover.step(100_000, &sprint);
         }
-        let hold = SafeEnvelope::zeroed(ControlAuthority::McuFailsafe, true);
+        let hold = SafeEnvelope::mcu_failsafe(FailsafeAction::HoldPosition);
         for _ in 0..50 {
             let _ = rover.step(100_000, &hold);
         }

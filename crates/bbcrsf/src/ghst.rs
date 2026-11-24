@@ -1593,7 +1593,7 @@ mod tests {
             !out_boot.armed && !mux.seen_clean_disarm(),
             "pre-health failsafe Ch5=low followed by live Ch5=high must NOT arm CommandMux"
         );
-        assert_eq!(out_boot.authority, ControlAuthority::DirectCrsfOverride);
+        assert_eq!(out_boot.authority(), ControlAuthority::DirectCrsfOverride);
 
         // Post-health 0x11 and 0x12 populate Ch 9–16, and RcPrimaryOnly updates sticks while ready
         let ch9_snap = tracker.push_packet(24_000, &pkt_ch9_12).unwrap();
@@ -1783,7 +1783,7 @@ mod tests {
             !out_rollback.armed && !mux.seen_clean_disarm(),
             "backward-clock reset must immediately disarm CommandMux"
         );
-        assert_eq!(out_rollback.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(out_rollback.authority(), ControlAuthority::McuFailsafe);
         assert!(!unstepped_rollback_mux.is_armed());
 
         // Second rollback while already disconnected returns `None`
@@ -2057,7 +2057,7 @@ mod tests {
         assert_eq!(tracker.last_ch5_to_8_us(), None);
         let expired_out = stepped_mux.step(170_001);
         assert!(!expired_out.armed);
-        assert_eq!(expired_out.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(expired_out.authority(), ControlAuthority::McuFailsafe);
 
         let mut t = 174_000u64;
         while t <= 2_170_000 {
@@ -2131,7 +2131,7 @@ mod tests {
         assert_eq!(tracker.last_ch5_to_8_us(), None);
         let expired_b = stepped_mux.step(2_336_001);
         assert!(!expired_b.armed);
-        assert_eq!(expired_b.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(expired_b.authority(), ControlAuthority::McuFailsafe);
 
         let mut tb = 2_340_000u64;
         while tb <= 4_340_000 {

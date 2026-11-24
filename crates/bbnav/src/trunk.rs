@@ -1134,7 +1134,7 @@ pub async fn drive_trunk_until_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bbcore::CommandMux;
+    use bbcore::{CommandMux, MuxCommand, VelocitySetpoint};
     use bbwire::{ControlAuthority, McuTrunkEndpoint, PongFrame, VehicleDomain, decode_frame};
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -1644,7 +1644,7 @@ mod tests {
 
                             let telem = sample_mcu_telemetry(
                                 now_mcu_us,
-                                mux_out.authority,
+                                mux_out.authority(),
                                 mux.transitions().to_mcu_failsafe,
                                 ep.crc_error_count(),
                             );
@@ -2001,9 +2001,20 @@ mod tests {
         {
             let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
             let out_280 = mux_shared.lock().unwrap().step(now_mcu_us);
-            assert_eq!(out_280.authority, ControlAuthority::CompanionTeleop);
-            assert!(!out_280.teleop_deadman_active);
-            assert_eq!(out_280.mode, teleop_one);
+            assert_eq!(out_280.authority(), ControlAuthority::CompanionTeleop);
+            assert!(!out_280.teleop_deadman_active());
+            assert_eq!(
+                out_280.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint {
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    deadman_active: false,
+                }
+            );
         }
 
         // Step to 340 ms (> 300_000 us) WITHOUT supplying new teleop input while Ping/Pong & 50 Hz
@@ -2016,15 +2027,13 @@ mod tests {
         {
             let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
             let out_340 = mux_shared.lock().unwrap().step(now_mcu_us);
-            assert_eq!(out_340.authority, ControlAuthority::CompanionTeleop);
-            assert!(out_340.teleop_deadman_active);
+            assert_eq!(out_340.authority(), ControlAuthority::CompanionTeleop);
+            assert!(out_340.teleop_deadman_active());
             assert_eq!(
-                out_340.mode,
-                CompanionMode::TeleopVelocity {
-                    vx_m_s: 0.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
+                out_340.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint::ZERO,
+                    deadman_active: true,
                 }
             );
         }
@@ -2042,9 +2051,20 @@ mod tests {
         {
             let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
             let out_365 = mux_shared.lock().unwrap().step(now_mcu_us);
-            assert_eq!(out_365.authority, ControlAuthority::CompanionTeleop);
-            assert!(!out_365.teleop_deadman_active);
-            assert_eq!(out_365.mode, teleop_two);
+            assert_eq!(out_365.authority(), ControlAuthority::CompanionTeleop);
+            assert!(!out_365.teleop_deadman_active());
+            assert_eq!(
+                out_365.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint {
+                        vx_m_s: 1.5,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    deadman_active: false,
+                }
+            );
         }
 
         let _ = mcu_stop_tx.send(true);
@@ -2291,7 +2311,7 @@ mod tests {
                         let mux_out = mux.step(now_mcu_us);
                         let telem = sample_mcu_telemetry(
                             now_mcu_us,
-                            mux_out.authority,
+                            mux_out.authority(),
                             mux.transitions().to_mcu_failsafe,
                             ep.crc_error_count(),
                         );
@@ -2612,7 +2632,7 @@ mod tests {
                     _ = telem_ticker.tick() => {
                         let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
                         let mux_out = mux_for_peer.lock().unwrap().step(now_mcu_us);
-                        let telem = sample_mcu_telemetry(now_mcu_us, mux_out.authority, 0, 0);
+                        let telem = sample_mcu_telemetry(now_mcu_us, mux_out.authority(), 0, 0);
                         let wire_len = ep.encode_telemetry(telem, &mut wire_buf).unwrap().len();
                         let _ = mcu_tx.write_all(&wire_buf[..wire_len]).await;
                     }
@@ -2667,8 +2687,19 @@ mod tests {
         {
             let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
             let out_280 = mux_shared.lock().unwrap().step(now_mcu_us);
-            assert!(!out_280.teleop_deadman_active);
-            assert_eq!(out_280.mode, relay_teleop);
+            assert!(!out_280.teleop_deadman_active());
+            assert_eq!(
+                out_280.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint {
+                        vx_m_s: 1.4,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    deadman_active: false,
+                }
+            );
         }
 
         // At `t = 355 ms` (`age = 340 ms > 300 ms` from `relay_src_us = 15_000`): deadman MUST fire!
@@ -2677,14 +2708,12 @@ mod tests {
         {
             let now_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
             let out_340 = mux_shared.lock().unwrap().step(now_mcu_us);
-            assert!(out_340.teleop_deadman_active);
+            assert!(out_340.teleop_deadman_active());
             assert_eq!(
-                out_340.mode,
-                CompanionMode::TeleopVelocity {
-                    vx_m_s: 0.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
+                out_340.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint::ZERO,
+                    deadman_active: true,
                 }
             );
         }
