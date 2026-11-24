@@ -1,6 +1,6 @@
 # Third-Party Notices (`bbstack`)
 
-Portions of `bbcore` and `bbcrsf` incorporate mathematical derivations or clean-room Rust ports from permissively licensed upstream projects:
+Portions of `bbcore`, `bbcrsf`, and `bbnav` incorporate mathematical derivations, protocol schemas, or clean-room Rust ports from permissively licensed upstream projects:
 
 1. PX4-Autopilot / Estimation and Control Library (ECL) — BSD 3-Clause License
    Copyright (c) 2012-2026 PX4 Development Team. All rights reserved.
@@ -56,3 +56,26 @@ Portions of `bbcore` and `bbcrsf` incorporate mathematical derivations or clean-
 
 3. BossHobby QUICKSILVER — MIT License
    Copyright (c) BossHobby Contributors.
+
+4. MAVLink Message Definitions (`mavlink/mavlink`) — MIT License
+   Copyright (c) 2009-2026 Lorenz Meier and MAVLink Contributors.
+   - Clean-room MAVLink v2 (`0xFD`) 9-message edge codec (`crates/bbnav/src/mavlink.rs`):
+     `mavlink/mavlink` `message_definitions/v1.0/minimal.xml`,
+     `message_definitions/v1.0/standard.xml`,
+     `message_definitions/v1.0/common.xml`
+     @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of the generated software (the "Generated Software"), to deal in the
+   Generated Software without restriction, including without limitation the
+   rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+   sell copies of the Generated Software, and to permit persons to whom the
+   Generated Software is furnished to do so, subject to the above copyright
+   notice and this permission notice being included in all copies or substantial
+   portions of the Generated Software.
+   THE GENERATED SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+   EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE GENERATED SOFTWARE OR THE USE
+   OR OTHER DEALINGS IN THE GENERATED SOFTWARE.

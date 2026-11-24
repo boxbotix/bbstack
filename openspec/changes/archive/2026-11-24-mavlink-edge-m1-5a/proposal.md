@@ -3,7 +3,7 @@
 Track: `design` (introduces canonical `openspec/specs/mavlink-edge/spec.md` capability and defines the exported `bbnav` <-> `boxbotix/bbops` `0xB1` MAVLink v2 wire contract)
 Addresses: #23 (Parent epic: #21 — Milestone `M1.5a`; cross-repo contract with `boxbotix/bbops#4`–`bbops#11`)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-23) sha256:0005eb60521b
 
 ## Why
 

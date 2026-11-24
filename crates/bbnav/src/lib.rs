@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+pub mod mavlink;
 pub mod soak;
 pub mod trunk;
 
+pub use mavlink::{
+    BBSTACK_CUSTOM_MODE_MAGIC, CompanionModeKind, CustomMode, CustomModeError, EdgeStateInput,
+    GlobalPositionSample, HealthFlags, InboundOutcome, LinkTier, LocalPositionSample,
+    MAV_AUTOPILOT_GENERIC, MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MODE,
+    MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1, MAV_FRAME_BODY_NED,
+    MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_MODE_FLAG_SAFETY_ARMED,
+    MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_UNSUPPORTED, MAV_TYPE_GCS,
+    MAV_TYPE_GROUND_ROVER, MAV_TYPE_QUADROTOR, MAV_TYPE_SURFACE_BOAT, MAVLINK_V2_MAGIC,
+    MavlinkEdgeAdapter, MavlinkError, MavlinkFrame, MavlinkMessage, MavlinkStreamParser,
+    POSITION_TARGET_VELOCITY_YAW_RATE_MASK, SitlFaultDirective, decode_custom_mode, decode_frame,
+    decode_vehicle_heartbeat, encode_custom_mode, encode_frame, encode_vehicle_heartbeat,
+};
 pub use soak::{
     SimulatedMcuEndpoint, SoakConfig, SoakRxChunk, SoakSummary, SoakTransport, parse_soak_args,
     run_soak,
