@@ -10,7 +10,9 @@
 
 use std::fmt;
 
-use bbcore::{BodyFeedback, TELEOP_DEADMAN_US, mode_is_finite, quat_to_euler_rad};
+use bbcore::{
+    BodyFeedback, COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US, mode_is_finite, quat_to_euler_rad,
+};
 use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, McuTelemetry, VehicleDomain};
 
 /// MAVLink v2 packet start byte (`STX`).
@@ -343,11 +345,30 @@ const fn authority_from_byte(raw: u8) -> Option<ControlAuthority> {
     }
 }
 
+const fn link_tier_to_nibble(tier: LinkTier) -> u8 {
+    match tier {
+        LinkTier::SitlLocal => 0,
+        LinkTier::DirectBench => 1,
+        LinkTier::MeshHighRate => 2,
+        LinkTier::MeshSupervisory => 3,
+    }
+}
+
+const fn companion_mode_to_nibble(mode: CompanionModeKind) -> u8 {
+    match mode {
+        CompanionModeKind::Disarmed => 0,
+        CompanionModeKind::TeleopVelocity => 1,
+        CompanionModeKind::AutonomousVelocity => 2,
+        CompanionModeKind::HoldPosition => 3,
+    }
+}
+
 /// Packs [`CustomMode`] into its canonical 32-bit `0xB1` `HEARTBEAT.custom_mode` word.
 #[must_use]
 pub fn encode_custom_mode(cm: CustomMode) -> u32 {
-    let tier_and_flags = ((cm.link_tier as u8) << 4) + cm.health_flags.to_nibble();
-    let domain_and_mode = (domain_to_nibble(cm.domain) << 4) + (cm.companion_mode as u8);
+    let tier_and_flags = (link_tier_to_nibble(cm.link_tier) << 4) + cm.health_flags.to_nibble();
+    let domain_and_mode =
+        (domain_to_nibble(cm.domain) << 4) + companion_mode_to_nibble(cm.companion_mode);
     u32::from_be_bytes([
         BBSTACK_CUSTOM_MODE_MAGIC,
         tier_and_flags,
@@ -926,6 +947,33 @@ pub fn encode_frame(frame: &MavlinkFrame) -> Result<Vec<u8>, MavlinkError> {
     Ok(out)
 }
 
+fn validate_v2_header(hdr: &[u8]) -> Result<(u8, usize, u32), MavlinkError> {
+    let payload_len = hdr[1] as usize;
+    let system_id = hdr[5];
+    let component_id = hdr[6];
+    if system_id == 0 || component_id == 0 {
+        return Err(MavlinkError::InvalidEndpointIds {
+            system_id,
+            component_id,
+        });
+    }
+    let msg_id = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], 0]);
+    let Some((crc_extra, max_payload_len)) = message_spec(msg_id) else {
+        return Err(MavlinkError::UnsupportedMessageId(msg_id));
+    };
+    if payload_len == 0 {
+        return Err(MavlinkError::EmptyPayload { message_id: msg_id });
+    }
+    if payload_len > max_payload_len {
+        return Err(MavlinkError::PayloadTooLong {
+            message_id: msg_id,
+            len: payload_len,
+            max: max_payload_len,
+        });
+    }
+    Ok((crc_extra, payload_len, msg_id))
+}
+
 /// Decodes a single exact-length MAVLink v2 (`0xFD`) packet from `bytes`.
 pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
     if bytes.is_empty() {
@@ -940,12 +988,12 @@ pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
             expected: MAVLINK_V2_MIN_FRAME_LEN,
         });
     }
-    let payload_len = bytes[1] as usize;
+    let raw_payload_len = bytes[1] as usize;
     let incompat_flags = bytes[2];
     if incompat_flags != 0 {
         return Err(MavlinkError::UnsupportedIncompatFlags(incompat_flags));
     }
-    let expected_frame_len = MAVLINK_V2_HEADER_LEN + payload_len + 2;
+    let expected_frame_len = MAVLINK_V2_HEADER_LEN + raw_payload_len + 2;
     if bytes.len() < expected_frame_len {
         return Err(MavlinkError::TruncatedFrame {
             len: bytes.len(),
@@ -958,14 +1006,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
         });
     }
 
-    let sequence = bytes[4];
-    let system_id = bytes[5];
-    let component_id = bytes[6];
-    let msg_id = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], 0]);
-
-    let Some((crc_extra, max_payload_len)) = message_spec(msg_id) else {
-        return Err(MavlinkError::UnsupportedMessageId(msg_id));
-    };
+    let (crc_extra, payload_len, msg_id) = validate_v2_header(&bytes[..MAVLINK_V2_HEADER_LEN])?;
     let wire_crc = u16::from_le_bytes([
         bytes[MAVLINK_V2_HEADER_LEN + payload_len],
         bytes[MAVLINK_V2_HEADER_LEN + payload_len + 1],
@@ -978,31 +1019,15 @@ pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
             got: wire_crc,
         });
     }
-    if system_id == 0 || component_id == 0 {
-        return Err(MavlinkError::InvalidEndpointIds {
-            system_id,
-            component_id,
-        });
-    }
-    if payload_len == 0 {
-        return Err(MavlinkError::EmptyPayload { message_id: msg_id });
-    }
-    if payload_len > max_payload_len {
-        return Err(MavlinkError::PayloadTooLong {
-            message_id: msg_id,
-            len: payload_len,
-            max: max_payload_len,
-        });
-    }
 
     let mut padded = [0u8; 64];
     padded[..payload_len]
         .copy_from_slice(&bytes[MAVLINK_V2_HEADER_LEN..MAVLINK_V2_HEADER_LEN + payload_len]);
     let message = decode_padded_payload(msg_id, &padded)?;
     Ok(MavlinkFrame {
-        sequence,
-        system_id,
-        component_id,
+        sequence: bytes[4],
+        system_id: bytes[5],
+        component_id: bytes[6],
         message,
     })
 }
@@ -1183,22 +1208,31 @@ impl MavlinkStreamParser {
                 };
                 if incompat_flags != 0 {
                     Some(MavlinkError::UnsupportedIncompatFlags(incompat_flags))
+                } else if self.buf.len() < MAVLINK_V2_HEADER_LEN {
+                    break;
                 } else {
-                    let frame_len = MAVLINK_V2_HEADER_LEN + (self.buf[1] as usize) + 2;
-                    if self.buf.len() < frame_len {
-                        break;
-                    }
-                    match decode_frame(&self.buf[..frame_len]) {
-                        Ok(frame) => {
-                            self.buf.drain(..frame_len);
-                            outcomes.push(Ok(frame));
-                            continue;
-                        }
-                        Err(err @ MavlinkError::BadChecksum { .. }) => err.into(),
-                        Err(err) => {
-                            self.buf.drain(..frame_len);
-                            outcomes.push(Err(err));
-                            continue;
+                    match validate_v2_header(&self.buf[..MAVLINK_V2_HEADER_LEN]) {
+                        Err(hdr_err) => Some(hdr_err),
+                        Ok((_, payload_len, _)) => {
+                            let frame_len = MAVLINK_V2_HEADER_LEN + payload_len + 2;
+                            if self.buf.len() < frame_len {
+                                break;
+                            }
+                            match decode_frame(&self.buf[..frame_len]) {
+                                Ok(frame) => {
+                                    self.buf.drain(..frame_len);
+                                    outcomes.push(Ok(frame));
+                                    continue;
+                                }
+                                Err(err @ MavlinkError::BadChecksum { .. }) => Some(err),
+                                Err(err) => {
+                                    // CRC-16 + CRC_EXTRA passed, establishing the exact frame_len
+                                    // boundary (e.g. StatusTextInvalidUtf8 containing 0xFD bytes).
+                                    self.buf.drain(..frame_len);
+                                    outcomes.push(Err(err));
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -1245,6 +1279,9 @@ pub struct EdgeStateInput {
     pub clock_sync_locked: bool,
     pub crsf_link_healthy: bool,
     pub companion_trunk_healthy: bool,
+    /// True while the vehicle is airborne; blocks remote hard disarm (`CompanionMode::Disarmed`)
+    /// until `#32`/`#33`/`#34` land MCU-owned airborne detection and P4 controlled descent.
+    pub airborne: bool,
     pub last_rtt_us: Option<u64>,
     pub local_position: Option<LocalPositionSample>,
     pub global_position: Option<GlobalPositionSample>,
@@ -1292,7 +1329,8 @@ pub struct MavlinkEdgeAdapter {
     last_teleop_rx_us: Option<u64>,
     teleop_deadman_clamped: bool,
     last_gcs_heartbeat_us: Option<u64>,
-    latest_quat_wxyz: [f32; 4],
+    latest_attitude: Option<(u64, [f32; 4])>,
+    latest_airborne: Option<(u64, bool)>,
     last_emitted_hb: Option<EmittedHeartbeatState>,
     last_heartbeat_tx_us: Option<u64>,
     last_sys_status_tx_us: Option<u64>,
@@ -1327,7 +1365,8 @@ impl MavlinkEdgeAdapter {
             last_teleop_rx_us: None,
             teleop_deadman_clamped: false,
             last_gcs_heartbeat_us: None,
-            latest_quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            latest_attitude: None,
+            latest_airborne: None,
             last_emitted_hb: None,
             last_heartbeat_tx_us: None,
             last_sys_status_tx_us: None,
@@ -1411,9 +1450,15 @@ impl MavlinkEdgeAdapter {
     pub fn poll_outbound(&mut self, now_us: u64, input: &EdgeStateInput) -> Vec<MavlinkFrame> {
         self.link_tier = input.link_tier;
         self.domain = input.telemetry.domain;
-        if quat_is_usable(input.telemetry.quat_wxyz) {
-            self.latest_quat_wxyz = input.telemetry.quat_wxyz;
-        }
+        self.latest_attitude =
+            if input.companion_trunk_healthy && quat_is_usable(input.telemetry.quat_wxyz) {
+                Some((now_us, input.telemetry.quat_wxyz))
+            } else {
+                None
+            };
+        self.latest_airborne = input
+            .companion_trunk_healthy
+            .then_some((now_us, input.airborne));
         self.expire_teleop_deadman(now_us);
 
         // Hardware pilot preemption or MCU failsafe clears active teleop velocity latches.
@@ -1659,10 +1704,11 @@ impl MavlinkEdgeAdapter {
         let (vx_ned, vy_ned) = match sp.coordinate_frame {
             MAV_FRAME_LOCAL_NED => (clean_zero(sp.vx), clean_zero(sp.vy)),
             MAV_FRAME_BODY_NED => {
-                if !quat_is_usable(self.latest_quat_wxyz) {
+                let (att_us, quat_wxyz) = self.latest_attitude?;
+                if !is_fresh_sample(now_us, att_us, COMPANION_TIMEOUT_US) {
                     return None;
                 }
-                let (_, _, yaw_rad) = quat_to_euler_rad(self.latest_quat_wxyz);
+                let (_, _, yaw_rad) = quat_to_euler_rad(quat_wxyz);
                 let (sin_psi, cos_psi) = f64::from(yaw_rad).sin_cos();
                 let vx_b = f64::from(sp.vx);
                 let vy_b = f64::from(sp.vy);
@@ -1697,18 +1743,16 @@ impl MavlinkEdgeAdapter {
         }
         match cmd.command {
             MAV_CMD_COMPONENT_ARM_DISARM => {
-                if cmd.param1 == 0.0 {
+                // shortcut: CompanionCommand cannot arm CommandMux until #31/#34 add one-shot bbwire ArmRequest (gated to SitlLocal unless operator override per #41), and airborne disarm awaits #32/#33/#34 MCU P4 controlled descent; reject unsupported/force transitions with MAV_RESULT_DENIED so #77 COMMAND_ACK matches actual MCU outcome
+                if cmd.param1 == 0.0
+                    && cmd.param2 == 0.0
+                    && self.latest_airborne.is_some_and(|(sample_us, airborne)| {
+                        !airborne && is_fresh_sample(now_us, sample_us, COMPANION_TIMEOUT_US)
+                    })
+                {
                     self.last_teleop_rx_us = None;
                     self.teleop_deadman_clamped = false;
                     let staged = self.stage_command(now_us, CompanionMode::Disarmed);
-                    (MAV_RESULT_ACCEPTED, Some(staged), None)
-                } else if cmd.param1 == 1.0 {
-                    let next_mode = if matches!(self.staged_mode, CompanionMode::Disarmed) {
-                        CompanionMode::HoldPosition
-                    } else {
-                        self.staged_mode
-                    };
-                    let staged = self.stage_command(now_us, next_mode);
                     (MAV_RESULT_ACCEPTED, Some(staged), None)
                 } else {
                     (MAV_RESULT_DENIED, None, None)
@@ -1768,14 +1812,16 @@ impl MavlinkEdgeAdapter {
 }
 
 /// Decodes `MAV_CMD_DO_SET_MODE (176)` `param2` under `OPEN-Q-2` Option A:
-/// 1. Bare `CompanionModeKind` index `0.0, 1.0, 2.0, 3.0`
-/// 2. `f32`-exact `0xB1` custom-mode word (`[31:24] == 0xB1` and matching `expected_domain`; every
-///    IEEE-754 `f32` in `[2^31, 2^32)` already has `ULP = 256`, so `[7:0] == 0x00` automatically).
+/// 1. Bare active `CompanionModeKind` index `1.0, 2.0, 3.0` (`Disarmed = 0` is rejected so mode
+///    selection cannot bypass the `ARM_DISARM` disarm guard)
+/// 2. `f32`-exact `0xB1` custom-mode word (`[31:24] == 0xB1`, matching `expected_domain`, and
+///    `companion_mode != CompanionModeKind::Disarmed`; every IEEE-754 `f32` in `[2^31, 2^32)`
+///    already has `ULP = 256`, so `[7:0] == 0x00` automatically).
 fn decode_set_mode_param2(
     param2: f32,
     expected_domain: VehicleDomain,
 ) -> Option<CompanionModeKind> {
-    if !(0.0..4_294_967_296.0).contains(&param2) || param2.fract() != 0.0 {
+    if !(1.0..4_294_967_296.0).contains(&param2) || param2.fract() != 0.0 {
         return None;
     }
     let word = param2 as u32;
@@ -1783,7 +1829,12 @@ fn decode_set_mode_param2(
         return CompanionModeKind::from_nibble(word as u8);
     }
     let cm = decode_custom_mode(word).ok()?;
-    (cm.domain == expected_domain).then_some(cm.companion_mode)
+    (cm.domain == expected_domain && cm.companion_mode != CompanionModeKind::Disarmed)
+        .then_some(cm.companion_mode)
+}
+
+const fn is_fresh_sample(now_us: u64, sample_us: u64, timeout_us: u64) -> bool {
+    matches!(now_us.checked_sub(sample_us), Some(age_us) if age_us <= timeout_us)
 }
 
 fn exact_u8(val: f32) -> Option<u8> {
@@ -1983,6 +2034,7 @@ mod tests {
             clock_sync_locked: true,
             crsf_link_healthy: true,
             companion_trunk_healthy: true,
+            airborne: false,
             last_rtt_us: Some(420),
             local_position: Some(LocalPositionSample {
                 pos_ned_m: [12.5, -4.25, 0.0],
@@ -3174,7 +3226,7 @@ mod tests {
                 .is_none()
         );
 
-        // ARM_DISARM (400): param1 = 0 -> Disarmed; param1 = 1 -> HoldPosition; param1 = 2 -> DENIED:
+        // ARM_DISARM (400): param1 = 0 on confirmed ground -> Disarmed; param1 = 1 -> DENIED (until #31/#34); param1 = 2 -> DENIED:
         let disarm_out = adapter.handle_inbound_frame(
             1_520_000,
             &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0, 0.0, 0.0),
@@ -3184,7 +3236,18 @@ mod tests {
             1_525_000,
             &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0, 0.0, 0.0),
         );
-        assert_eq!(arm_out.command.unwrap().mode, CompanionMode::HoldPosition);
+        assert!(arm_out.command.is_none());
+        assert_eq!(
+            arm_out.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                command: MAV_CMD_COMPONENT_ARM_DISARM,
+                result: MAV_RESULT_DENIED,
+                progress: 0,
+                result_param2: 0,
+                target_system: 255,
+                target_component: 190,
+            })
+        );
         let bad_arm = adapter.handle_inbound_frame(
             1_526_000,
             &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 2.0, 0.0, 0.0, 0.0),
@@ -3620,11 +3683,13 @@ mod tests {
         inp.link_tier = LinkTier::SitlLocal;
         let _ = adapter.poll_outbound(760_000, &inp);
         for (p1, p2) in [
-            (-1.0, 0.0),
-            (1.5, 0.0),
-            (256.0, 0.0),
-            (257.0, 0.0),
+            (-1.0, 1.0),
+            (1.5, 1.0),
+            (256.0, 1.0),
+            (257.0, 1.0),
             (1.0, -1.0),
+            (1.0, 0.0),
+            (1.0, 0xB100_1000u32 as f32),
             (1.0, 1.5),
             (1.0, 4_294_967_296.0),
         ] {
@@ -3636,14 +3701,9 @@ mod tests {
                 "expected DENIED for DO_SET_MODE({p1}, {p2})"
             );
         }
-        for (idx, expected_mode) in [
-            (0.0, CompanionMode::Disarmed),
-            (3.0, CompanionMode::HoldPosition),
-        ] {
-            let res =
-                adapter.handle_inbound_frame(762_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, idx));
-            assert_eq!(res.command.unwrap().mode, expected_mode);
-        }
+        let hold_res =
+            adapter.handle_inbound_frame(762_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 3.0));
+        assert_eq!(hold_res.command.unwrap().mode, CompanionMode::HoldPosition);
         for bad_blackout in [-1.0, 1.5, 20_000_000.0] {
             let res =
                 adapter.handle_inbound_frame(763_000, &make_cmd(MAV_CMD_USER_1, bad_blackout, 0.0));
@@ -3714,5 +3774,796 @@ mod tests {
             cursor = end;
         }
         assert_eq!(decoded_stream, expected_frames);
+    }
+
+    // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    #[test]
+    fn all_nine_messages_match_pinned_common_xml_wire_bytes_bidirectional() {
+        // Static schema-pinned MAVLink v2 wire bytes (`minimal.xml` + `common.xml` wire-reordered
+        // layout + ITU-T X.25 CRC-16/MCRF4XX + CRC_EXTRA) with distinct non-zero values in every
+        // field so any paired encoder+decoder field swap fails immediately.
+        const FIXTURE_HB: &[u8] = &[
+            0xFD, 0x09, 0x00, 0x00, 0x11, 0x2A, 0x01, 0x00, 0x00, 0x00, 0x01, 0x21, 0x2D, 0xB1,
+            0x0B, 0x00, 0x81, 0x04, 0x03, 0x21, 0x60,
+        ];
+        const FIXTURE_SYS: &[u8] = &[
+            0xFD, 0x2B, 0x00, 0x00, 0x12, 0x02, 0x01, 0x01, 0x00, 0x00, 0x04, 0x03, 0x02, 0x01,
+            0x08, 0x07, 0x06, 0x05, 0x0C, 0x0B, 0x0A, 0x09, 0xD9, 0x03, 0xA0, 0x41, 0x5C, 0xFE,
+            0x11, 0x00, 0x17, 0x00, 0x1F, 0x00, 0x6E, 0x05, 0xE4, 0x02, 0x3B, 0x00, 0x54, 0x14,
+            0x13, 0x12, 0x11, 0x18, 0x17, 0x16, 0x15, 0x1C, 0x1B, 0x1A, 0x19, 0x08, 0x0A,
+        ];
+        const FIXTURE_ATT: &[u8] = &[
+            0xFD, 0x30, 0x00, 0x00, 0x13, 0x0C, 0x01, 0x1F, 0x00, 0x00, 0x54, 0xE6, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x00, 0x80, 0x3E, 0x00, 0x00,
+            0x40, 0x3F, 0x00, 0x00, 0x00, 0x3E, 0x00, 0x00, 0xC0, 0xBE, 0x00, 0x00, 0x20, 0x3F,
+            0x00, 0x00, 0x80, 0x3D, 0x00, 0x00, 0x40, 0xBE, 0x00, 0x00, 0xA0, 0x3E, 0x00, 0x00,
+            0x60, 0x3F, 0xA3, 0xDD,
+        ];
+        const FIXTURE_LPOS: &[u8] = &[
+            0xFD, 0x1C, 0x00, 0x00, 0x14, 0x0C, 0x01, 0x20, 0x00, 0x00, 0x48, 0xE8, 0x01, 0x00,
+            0x00, 0x00, 0x74, 0x41, 0x00, 0x00, 0x08, 0xC1, 0x00, 0x00, 0x30, 0xC0, 0x00, 0x00,
+            0xC0, 0x3F, 0x00, 0x00, 0x20, 0xBF, 0x00, 0x00, 0xC0, 0x3E, 0xBA, 0xE5,
+        ];
+        const FIXTURE_GPOS: &[u8] = &[
+            0xFD, 0x1C, 0x00, 0x00, 0x15, 0x0C, 0x01, 0x21, 0x00, 0x00, 0x10, 0xE9, 0x01, 0x00,
+            0x80, 0x68, 0x0A, 0x12, 0x28, 0x96, 0xBD, 0xC5, 0xE4, 0x4B, 0x02, 0x00, 0x34, 0x30,
+            0x00, 0x00, 0x96, 0x00, 0xE7, 0xFF, 0x2A, 0x00, 0x28, 0x23, 0x14, 0x10,
+        ];
+        const FIXTURE_CMDL: &[u8] = &[
+            0xFD, 0x21, 0x00, 0x00, 0x16, 0xFF, 0xBE, 0x4C, 0x00, 0x00, 0x00, 0x00, 0xAF, 0x43,
+            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x40, 0x3F, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x00,
+            0x10, 0x40, 0x00, 0x00, 0x60, 0xC0, 0x00, 0x00, 0x84, 0x40, 0x22, 0x79, 0x07, 0x02,
+            0x03, 0xFE, 0x06,
+        ];
+        const FIXTURE_ACK: &[u8] = &[
+            0xFD, 0x0A, 0x00, 0x00, 0x17, 0x07, 0x02, 0x4D, 0x00, 0x00, 0x90, 0x01, 0x02, 0x4B,
+            0x00, 0xFC, 0xFF, 0xFF, 0xFF, 0xBE, 0x33, 0x57,
+        ];
+        const FIXTURE_SPT: &[u8] = &[
+            0xFD, 0x35, 0x00, 0x00, 0x18, 0xFF, 0xBE, 0x54, 0x00, 0x00, 0xB8, 0x82, 0x01, 0x00,
+            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x60, 0x40, 0x00, 0x00,
+            0x10, 0x40, 0x00, 0x00, 0x40, 0xBF, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3E,
+            0x00, 0x00, 0x80, 0xBE, 0x00, 0x00, 0xC0, 0x3E, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00,
+            0x20, 0xBF, 0xC7, 0x07, 0x07, 0x02, 0x08, 0x2E, 0x5B,
+        ];
+        const FIXTURE_STAT: &[u8] = &[
+            0xFD, 0x36, 0x00, 0x00, 0x19, 0x07, 0x02, 0xFD, 0x00, 0x00, 0x05, 0x62, 0x62, 0x6E,
+            0x61, 0x76, 0x3A, 0x20, 0x6D, 0x6F, 0x64, 0x65, 0x20, 0x2D, 0x3E, 0x20, 0x48, 0x6F,
+            0x6C, 0x64, 0x50, 0x6F, 0x73, 0x69, 0x74, 0x69, 0x6F, 0x6E, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x09, 0xB2, 0x22,
+        ];
+
+        let cases: [(&[u8], MavlinkFrame); 9] = [
+            (
+                FIXTURE_HB,
+                MavlinkFrame {
+                    sequence: 17,
+                    system_id: 42,
+                    component_id: 1,
+                    message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                        custom_mode: 0xB12D_2101,
+                        mav_type: MAV_TYPE_SURFACE_BOAT,
+                        autopilot: MAV_AUTOPILOT_GENERIC,
+                        base_mode: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | MAV_MODE_FLAG_SAFETY_ARMED,
+                        system_status: MAV_STATE_ACTIVE,
+                        mavlink_version: MAVLINK_VERSION_V2,
+                    }),
+                },
+            ),
+            (
+                FIXTURE_SYS,
+                MavlinkFrame {
+                    sequence: 18,
+                    system_id: 2,
+                    component_id: 1,
+                    message: MavlinkMessage::SysStatus(SysStatusMsg {
+                        sensors_present: 0x0102_0304,
+                        sensors_enabled: 0x0506_0708,
+                        sensors_health: 0x090A_0B0C,
+                        load: 985,
+                        voltage_battery: 16_800,
+                        current_battery: -420,
+                        drop_rate_comm: 17,
+                        errors_comm: 23,
+                        errors_count1: 31,
+                        errors_count2: 1_390,
+                        errors_count3: 740,
+                        errors_count4: 59,
+                        battery_remaining: 84,
+                        sensors_present_extended: 0x1112_1314,
+                        sensors_enabled_extended: 0x1516_1718,
+                        sensors_health_extended: 0x191A_1B1C,
+                    }),
+                },
+            ),
+            (
+                FIXTURE_ATT,
+                MavlinkFrame {
+                    sequence: 19,
+                    system_id: 12,
+                    component_id: 1,
+                    message: MavlinkMessage::AttitudeQuaternion(AttitudeQuaternionMsg {
+                        time_boot_ms: 124_500,
+                        q1: 0.5,
+                        q2: -0.5,
+                        q3: 0.25,
+                        q4: 0.75,
+                        rollspeed: 0.125,
+                        pitchspeed: -0.375,
+                        yawspeed: 0.625,
+                        repr_offset_q: [0.0625, -0.1875, 0.3125, 0.875],
+                    }),
+                },
+            ),
+            (
+                FIXTURE_LPOS,
+                MavlinkFrame {
+                    sequence: 20,
+                    system_id: 12,
+                    component_id: 1,
+                    message: MavlinkMessage::LocalPositionNed(LocalPositionNedMsg {
+                        time_boot_ms: 125_000,
+                        x: 15.25,
+                        y: -8.5,
+                        z: -2.75,
+                        vx: 1.5,
+                        vy: -0.625,
+                        vz: 0.375,
+                    }),
+                },
+            ),
+            (
+                FIXTURE_GPOS,
+                MavlinkFrame {
+                    sequence: 21,
+                    system_id: 12,
+                    component_id: 1,
+                    message: MavlinkMessage::GlobalPositionInt(GlobalPositionIntMsg {
+                        time_boot_ms: 125_200,
+                        lat: 302_672_000,
+                        lon: -977_431_000,
+                        alt: 150_500,
+                        relative_alt: 12_340,
+                        vx: 150,
+                        vy: -25,
+                        vz: 42,
+                        hdg: 9_000,
+                    }),
+                },
+            ),
+            (
+                FIXTURE_CMDL,
+                MavlinkFrame {
+                    sequence: 22,
+                    system_id: 255,
+                    component_id: 190,
+                    message: MavlinkMessage::CommandLong(CommandLongMsg {
+                        param1: 350.0,
+                        param2: 1.0,
+                        param3: 0.75,
+                        param4: -0.5,
+                        param5: 2.25,
+                        param6: -3.5,
+                        param7: 4.125,
+                        command: MAV_CMD_USER_1,
+                        target_system: 7,
+                        target_component: 2,
+                        confirmation: 3,
+                    }),
+                },
+            ),
+            (
+                FIXTURE_ACK,
+                MavlinkFrame {
+                    sequence: 23,
+                    system_id: 7,
+                    component_id: 2,
+                    message: MavlinkMessage::CommandAck(CommandAckMsg {
+                        command: MAV_CMD_COMPONENT_ARM_DISARM,
+                        result: MAV_RESULT_DENIED,
+                        progress: 75,
+                        result_param2: -1_024,
+                        target_system: 255,
+                        target_component: 190,
+                    }),
+                },
+            ),
+            (
+                FIXTURE_SPT,
+                MavlinkFrame {
+                    sequence: 24,
+                    system_id: 255,
+                    component_id: 190,
+                    message: MavlinkMessage::SetPositionTargetLocalNed(
+                        SetPositionTargetLocalNedMsg {
+                            time_boot_ms: 99_000,
+                            x: 1.0,
+                            y: -2.0,
+                            z: 3.5,
+                            vx: 2.25,
+                            vy: -0.75,
+                            vz: 0.5,
+                            afx: 0.125,
+                            afy: -0.25,
+                            afz: 0.375,
+                            yaw: 1.5,
+                            yaw_rate: -0.625,
+                            type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                            target_system: 7,
+                            target_component: 2,
+                            coordinate_frame: MAV_FRAME_BODY_NED,
+                        },
+                    ),
+                },
+            ),
+            (
+                FIXTURE_STAT,
+                MavlinkFrame {
+                    sequence: 25,
+                    system_id: 7,
+                    component_id: 2,
+                    message: MavlinkMessage::StatusText(StatusTextMsg {
+                        severity: MAV_SEVERITY_NOTICE,
+                        text: "bbnav: mode -> HoldPosition".to_string(),
+                        id: 513,
+                        chunk_seq: 9,
+                    }),
+                },
+            ),
+        ];
+
+        for (pinned_bytes, expected_frame) in &cases {
+            let msg_id = expected_frame.message.message_id();
+            let encoded = encode_frame(expected_frame)
+                .unwrap_or_else(|e| panic!("encode msg #{msg_id} failed: {e}"));
+            assert_eq!(
+                encoded.as_slice(),
+                *pinned_bytes,
+                "encode_frame wire mismatch against pinned fixture for msg #{msg_id}"
+            );
+            let decoded = decode_frame(pinned_bytes)
+                .unwrap_or_else(|e| panic!("decode msg #{msg_id} failed: {e}"));
+            assert_eq!(
+                &decoded, expected_frame,
+                "decode_frame struct mismatch against pinned fixture for msg #{msg_id}"
+            );
+        }
+    }
+
+    // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    #[test]
+    fn stream_parser_recovers_heartbeat_across_chunks_without_trusting_unverified_lengths() {
+        let hb_frame = MavlinkFrame {
+            sequence: 9,
+            system_id: 42,
+            component_id: MAV_COMP_ID_AUTOPILOT1,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0xB10D_2302,
+                mav_type: MAV_TYPE_SURFACE_BOAT,
+                autopilot: MAV_AUTOPILOT_GENERIC,
+                base_mode: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                system_status: MAV_STATE_STANDBY,
+                mavlink_version: MAVLINK_VERSION_V2,
+            }),
+        };
+        let hb_wire = encode_frame(&hb_frame).expect("encode heartbeat");
+
+        // Damaged 10-byte v2 headers claiming large/invalid lengths immediately preceding a valid
+        // 21-byte #0 HEARTBEAT (total stream length 31 bytes << 212 bytes claimed by len=200!):
+        let damaged_headers: [([u8; MAVLINK_V2_HEADER_LEN], MavlinkError); 5] = [
+            (
+                [0xFD, 200, 0, 0, 1, 255, 190, 70, 0, 0],
+                MavlinkError::UnsupportedMessageId(70),
+            ),
+            (
+                [0xFD, 200, 0, 0, 1, 42, 1, 0, 0, 0],
+                MavlinkError::PayloadTooLong {
+                    message_id: 0,
+                    len: 200,
+                    max: 9,
+                },
+            ),
+            (
+                [0xFD, 0, 0, 0, 1, 42, 1, 0, 0, 0],
+                MavlinkError::EmptyPayload { message_id: 0 },
+            ),
+            (
+                [0xFD, 9, 0, 0, 1, 0, 1, 0, 0, 0],
+                MavlinkError::InvalidEndpointIds {
+                    system_id: 0,
+                    component_id: 1,
+                },
+            ),
+            (
+                [0xFD, 9, 0, 0, 1, 1, 0, 0, 0, 0],
+                MavlinkError::InvalidEndpointIds {
+                    system_id: 1,
+                    component_id: 0,
+                },
+            ),
+        ];
+
+        for (bad_hdr, want_err) in &damaged_headers {
+            let mut boundary_parser = MavlinkStreamParser::new();
+            assert!(boundary_parser.push_bytes(&bad_hdr[..9]).is_empty());
+            assert_eq!(
+                boundary_parser.push_bytes(&bad_hdr[9..]),
+                vec![Err(want_err.clone())]
+            );
+
+            let mut stream = Vec::with_capacity(MAVLINK_V2_HEADER_LEN + hb_wire.len());
+            stream.extend_from_slice(bad_hdr);
+            stream.extend_from_slice(&hb_wire);
+            for chunk_size in [1usize, 2, 3, 7, 10, 13, 64] {
+                let mut parser = MavlinkStreamParser::new();
+                let mut outcomes = Vec::new();
+                for chunk in stream.chunks(chunk_size) {
+                    outcomes.extend(parser.push_bytes(chunk));
+                }
+                assert!(
+                    outcomes.contains(&Err(want_err.clone())),
+                    "missing {want_err:?} for chunk_size={chunk_size}: {outcomes:?}"
+                );
+                let ok_frames: Vec<_> = outcomes.into_iter().filter_map(Result::ok).collect();
+                assert_eq!(
+                    ok_frames,
+                    vec![hb_frame.clone()],
+                    "failed to recover following heartbeat for {want_err:?} at chunk_size={chunk_size}"
+                );
+            }
+        }
+
+        // Also test an in-contract header (#31 ATTITUDE_QUATERNION, len = 32 -> frame_len = 44)
+        // whose unverified body was truncated at byte 12 and followed by two 21-byte heartbeats
+        // (12 + 21 + 21 = 54 >= 44 bytes):
+        let mut corrupt_in_contract = vec![0xFD, 32, 0, 0, 3, 12, 1, 31, 0, 0, 0xAA, 0xBB];
+        corrupt_in_contract.extend_from_slice(&hb_wire);
+        corrupt_in_contract.extend_from_slice(&hb_wire);
+        for chunk_size in [1usize, 3, 9, 64] {
+            let mut parser = MavlinkStreamParser::new();
+            let mut outcomes = Vec::new();
+            for chunk in corrupt_in_contract.chunks(chunk_size) {
+                outcomes.extend(parser.push_bytes(chunk));
+            }
+            assert!(
+                outcomes
+                    .iter()
+                    .any(|o| matches!(o, Err(MavlinkError::BadChecksum { message_id: 31, .. })))
+            );
+            let ok_frames: Vec<_> = outcomes.into_iter().filter_map(Result::ok).collect();
+            assert_eq!(ok_frames, vec![hb_frame.clone(), hb_frame.clone()]);
+        }
+
+        // Conversely, when X.25 CRC-16 + CRC_EXTRA=83 HAS verified the exact frame boundary on a
+        // #253 STATUSTEXT packet containing an inner 0xFD byte and invalid UTF-8, the parser skips
+        // the verified frame cleanly without false-syncing on the inner 0xFD byte:
+        let crc_verified_bad_utf8 =
+            build_raw_v2_packet(4, 1, 1, MSG_ID_STATUSTEXT, &[4, 0xFD, 0xFF, 0x01], 83);
+        let mut verified_stream = crc_verified_bad_utf8;
+        verified_stream.extend_from_slice(&hb_wire);
+        for chunk_size in [1usize, 5, 64] {
+            let mut parser = MavlinkStreamParser::new();
+            let mut outcomes = Vec::new();
+            for chunk in verified_stream.chunks(chunk_size) {
+                outcomes.extend(parser.push_bytes(chunk));
+            }
+            assert_eq!(
+                outcomes,
+                vec![
+                    Err(MavlinkError::StatusTextInvalidUtf8),
+                    Ok(hb_frame.clone()),
+                ]
+            );
+        }
+    }
+
+    // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
+    #[test]
+    fn body_ned_velocity_requires_fresh_valid_attitude_while_local_ned_is_independent() {
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::SurfaceBoat,
+            LinkTier::SitlLocal,
+        )
+        .expect("adapter");
+
+        let make_sp = |frame: u8, vx: f32, vy: f32| MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                time_boot_ms: 100,
+                target_system: 1,
+                target_component: 1,
+                coordinate_frame: frame,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx,
+                vy,
+                vz: -0.2,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.15,
+            }),
+        };
+
+        // 1. Startup (before any attitude sample): BODY_NED is rejected; LOCAL_NED is accepted!
+        assert!(
+            adapter
+                .handle_inbound_frame(10_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none(),
+            "BODY_NED must be rejected before first valid attitude sample"
+        );
+        let local_startup = adapter
+            .handle_inbound_frame(11_000, &make_sp(MAV_FRAME_LOCAL_NED, 1.5, -0.5))
+            .command
+            .expect("LOCAL_NED must succeed without attitude");
+        assert_eq!(
+            local_startup.mode,
+            CompanionMode::TeleopVelocity {
+                vx_m_s: 1.5,
+                vy_m_s: -0.5,
+                vz_m_s: -0.2,
+                yaw_rate_rad_s: 0.15,
+            }
+        );
+
+        // 2. Valid nonzero yaw (+90 deg East, q = [cos(pi/4), 0, 0, sin(pi/4)]): BODY_NED rotates:
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let mut state = sample_edge_input(LinkTier::SitlLocal);
+        state.telemetry.quat_wxyz = [s, 0.0, 0.0, s];
+        let _ = adapter.poll_outbound(100_000, &state);
+
+        let east_cmd = adapter
+            .handle_inbound_frame(150_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+            .command
+            .expect("BODY_NED accepted with fresh +90 deg attitude");
+        match east_cmd.mode {
+            CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
+                assert!((vx_m_s - (-0.5)).abs() <= 1e-5, "vx_m_s={vx_m_s}");
+                assert!((vy_m_s - 2.0).abs() <= 1e-5, "vy_m_s={vy_m_s}");
+            }
+            other => panic!("expected TeleopVelocity, got {other:?}"),
+        }
+
+        // 3. Invalidation via non-unit/zero quaternion: must NOT retain previous +90 deg heading!
+        state.telemetry.quat_wxyz = [0.0, 0.0, 0.0, 0.0];
+        let _ = adapter.poll_outbound(160_000, &state);
+        assert!(
+            adapter
+                .handle_inbound_frame(165_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none(),
+            "BODY_NED must be rejected after invalid quaternion sample"
+        );
+        assert!(
+            adapter
+                .handle_inbound_frame(166_000, &make_sp(MAV_FRAME_LOCAL_NED, 1.0, 0.25))
+                .command
+                .is_some(),
+            "LOCAL_NED must remain independent when quaternion is invalid"
+        );
+
+        // 4. Recovery with nonzero yaw (-90 deg West, q = [cos(pi/4), 0, 0, -sin(pi/4)]), then
+        // invalidation via companion_trunk_healthy = false:
+        state.telemetry.quat_wxyz = [s, 0.0, 0.0, -s];
+        let _ = adapter.poll_outbound(200_000, &state);
+        let west_cmd = adapter
+            .handle_inbound_frame(210_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+            .command
+            .expect("BODY_NED recovers with -90 deg West attitude");
+        match west_cmd.mode {
+            CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
+                assert!((vx_m_s - 0.5).abs() <= 1e-5, "vx_m_s={vx_m_s}");
+                assert!((vy_m_s - (-2.0)).abs() <= 1e-5, "vy_m_s={vy_m_s}");
+            }
+            other => panic!("expected TeleopVelocity, got {other:?}"),
+        }
+
+        state.companion_trunk_healthy = false;
+        let _ = adapter.poll_outbound(220_000, &state);
+        assert!(
+            adapter
+                .handle_inbound_frame(225_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none(),
+            "BODY_NED must be rejected when companion trunk is unhealthy"
+        );
+
+        // 5. Recovery at +120 deg yaw (2*pi/3), exact 200_000 us COMPANION_TIMEOUT_US boundary,
+        // backwards timestamp rejection, +200_001 us expiry, and post-expiry recovery:
+        let yaw_120 = 2.0 * std::f64::consts::FRAC_PI_3;
+        let half_120 = 0.5 * yaw_120;
+        state.companion_trunk_healthy = true;
+        state.telemetry.quat_wxyz = [half_120.cos() as f32, 0.0, 0.0, half_120.sin() as f32];
+        let _ = adapter.poll_outbound(500_000, &state);
+
+        // Backwards timestamp (now_us < att_us) is rejected:
+        assert!(
+            adapter
+                .handle_inbound_frame(499_999, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none()
+        );
+
+        // Exact +200_000 us boundary (500_000 + COMPANION_TIMEOUT_US = 700_000) is accepted:
+        let exact_boundary_cmd = adapter
+            .handle_inbound_frame(
+                500_000 + COMPANION_TIMEOUT_US,
+                &make_sp(MAV_FRAME_BODY_NED, 2.0, 1.0),
+            )
+            .command
+            .expect("BODY_NED accepted at exact COMPANION_TIMEOUT_US boundary");
+        let want_vx = (2.0 * yaw_120.cos() - 1.0 * yaw_120.sin()) as f32;
+        let want_vy = (2.0 * yaw_120.sin() + 1.0 * yaw_120.cos()) as f32;
+        match exact_boundary_cmd.mode {
+            CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
+                assert!((vx_m_s - want_vx).abs() <= 1e-5);
+                assert!((vy_m_s - want_vy).abs() <= 1e-5);
+            }
+            other => panic!("expected TeleopVelocity, got {other:?}"),
+        }
+
+        // +1 us past COMPANION_TIMEOUT_US (700_001) expires BODY_NED while LOCAL_NED still works:
+        assert!(
+            adapter
+                .handle_inbound_frame(
+                    500_000 + COMPANION_TIMEOUT_US + 1,
+                    &make_sp(MAV_FRAME_BODY_NED, 2.0, 1.0),
+                )
+                .command
+                .is_none(),
+            "BODY_NED must expire 1 us after COMPANION_TIMEOUT_US"
+        );
+        assert!(
+            adapter
+                .handle_inbound_frame(
+                    500_000 + COMPANION_TIMEOUT_US + 1,
+                    &make_sp(MAV_FRAME_LOCAL_NED, 0.8, -0.4),
+                )
+                .command
+                .is_some(),
+            "LOCAL_NED must remain independent after attitude expiry"
+        );
+
+        // Subsequent fresh attitude sample restores BODY_NED immediately:
+        let _ = adapter.poll_outbound(800_000, &state);
+        assert!(
+            adapter
+                .handle_inbound_frame(810_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 1.0))
+                .command
+                .is_some()
+        );
+    }
+
+    // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
+    #[test]
+    fn arm_disarm_and_set_mode_match_command_mux_oracle_across_ground_and_airborne() {
+        use bbcore::{CommandMux, CrsfInput};
+
+        let mut mux = CommandMux::for_domain(VehicleDomain::Quadcopter);
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+        )
+        .expect("adapter");
+
+        let make_cmd = |command: u16, p1: f32, p2: f32| MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                param1: p1,
+                param2: p2,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+                command,
+                target_system: 1,
+                target_component: 1,
+                confirmation: 0,
+            }),
+        };
+        let ack_result = |out: &InboundOutcome| match &out.outbound_frames[0].message {
+            MavlinkMessage::CommandAck(ack) => ack.result,
+            other => panic!("expected CommandAck, got {other:?}"),
+        };
+
+        // 0. Before any telemetry arrives, even ground disarm is DENIED because ground state is unknown:
+        let pre_telem_disarm =
+            adapter.handle_inbound_frame(5_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0));
+        assert_eq!(ack_result(&pre_telem_disarm), MAV_RESULT_DENIED);
+        assert!(pre_telem_disarm.command.is_none());
+
+        // 1. Denied arming while CommandMux is disarmed across all LinkTiers (ACK == DENIED, mux stays disarmed):
+        let mut state = sample_edge_input(LinkTier::SitlLocal);
+        state.telemetry.domain = VehicleDomain::Quadcopter;
+        state.telemetry.armed = false;
+        state.airborne = false;
+
+        let feed_crsf = |mux: &mut CommandMux, now_us: u64, arm: bool, ovr: bool| {
+            mux.update_crsf(CrsfInput {
+                last_frame_us: now_us,
+                link_quality: 100,
+                arm_switch_active: arm,
+                override_switch_active: ovr,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+        };
+
+        feed_crsf(&mut mux, 10_000, false, false);
+        assert!(!mux.step(10_000).armed);
+
+        for tier in [
+            LinkTier::SitlLocal,
+            LinkTier::DirectBench,
+            LinkTier::MeshHighRate,
+            LinkTier::MeshSupervisory,
+        ] {
+            state.link_tier = tier;
+            let _ = adapter.poll_outbound(20_000, &state);
+            let arm_attempt = adapter
+                .handle_inbound_frame(25_000, &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0));
+            assert_eq!(ack_result(&arm_attempt), MAV_RESULT_DENIED);
+            assert!(arm_attempt.command.is_none());
+            feed_crsf(&mut mux, 25_000, false, false);
+            mux.note_companion_heartbeat(25_000);
+            assert!(!mux.step(25_000).armed, "CommandMux must remain disarmed");
+        }
+
+        // 2. Hardware pilot arms CommandMux via clean CRSF arm cycle and hands authority to companion HoldPosition:
+        state.link_tier = LinkTier::SitlLocal;
+        feed_crsf(&mut mux, 100_000, false, false);
+        let _ = mux.step(100_000);
+        feed_crsf(&mut mux, 110_000, true, false);
+        let hold_init = adapter
+            .handle_inbound_frame(110_000, &make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0))
+            .command
+            .expect("HoldPosition");
+        mux.update_companion_command(110_000, hold_init);
+        let armed_out = mux.step(110_000);
+        assert!(armed_out.armed);
+        assert_eq!(armed_out.authority, ControlAuthority::CompanionAutonomous);
+
+        // 3. Airborne disarm & mode-bypass attempts MUST be DENIED and keep CommandMux armed:
+        state.telemetry.armed = true;
+        state.airborne = true;
+        let _ = adapter.poll_outbound(120_000, &state);
+
+        for attempt in [
+            make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+            make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 21_196.0), // MAVLink force-disarm magic rejected
+            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0.0),               // bare Disarmed bypass rejected
+            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0000u32 as f32), // 0xB1 Disarmed bypass rejected
+        ] {
+            let res = adapter.handle_inbound_frame(130_000, &attempt);
+            assert_eq!(ack_result(&res), MAV_RESULT_DENIED);
+            assert!(res.command.is_none());
+        }
+        // Stream current_companion_mode into CommandMux while airborne -> CommandMux stays ARMED!
+        feed_crsf(&mut mux, 130_000, true, false);
+        mux.update_companion_command(
+            130_000,
+            CompanionCommand {
+                seq: 99,
+                timestamp_us: 130_000,
+                mode: adapter.current_companion_mode(130_000),
+            },
+        );
+        let still_flying = mux.step(130_000);
+        assert!(
+            still_flying.armed,
+            "airborne CommandMux must stay armed when disarm/mode-bypass requests are denied"
+        );
+        assert_eq!(still_flying.mode, CompanionMode::HoldPosition);
+
+        // 4. Unhealthy trunk, backwards timestamp, and expired (> 200_000 us) ground state ALSO deny disarm:
+        state.airborne = false;
+        state.companion_trunk_healthy = false;
+        let _ = adapter.poll_outbound(200_000, &state);
+        assert_eq!(
+            ack_result(
+                &adapter.handle_inbound_frame(
+                    205_000,
+                    &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+                )
+            ),
+            MAV_RESULT_DENIED
+        );
+
+        state.companion_trunk_healthy = true;
+        let _ = adapter.poll_outbound(300_000, &state);
+        // Backwards timestamp (< 300_000):
+        assert_eq!(
+            ack_result(
+                &adapter.handle_inbound_frame(
+                    299_999,
+                    &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+                )
+            ),
+            MAV_RESULT_DENIED
+        );
+        // Expired (+200_001 us):
+        assert_eq!(
+            ack_result(&adapter.handle_inbound_frame(
+                300_000 + COMPANION_TIMEOUT_US + 1,
+                &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+            )),
+            MAV_RESULT_DENIED
+        );
+
+        // 5. Confirmed ground contact (`!airborne` within `<= COMPANION_TIMEOUT_US`) with active/clamped
+        // teleop latch: force-disarm param2 != 0 is still DENIED, while clean ARM_DISARM(0.0, 0.0)
+        // at exact +200_000 us boundary returns ACCEPTED, clears teleop deadman state, and disarms CommandMux!
+        assert!(
+            adapter
+                .handle_inbound_frame(510_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
+                .command
+                .is_some()
+        );
+        let _ = adapter.current_companion_mode(820_000);
+        assert!(adapter.teleop_deadman_clamped());
+
+        let _ = adapter.poll_outbound(900_000, &state);
+        for bad_force in [21_196.0f32, -1.0] {
+            let denied_force = adapter.handle_inbound_frame(
+                910_000,
+                &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, bad_force),
+            );
+            assert_eq!(ack_result(&denied_force), MAV_RESULT_DENIED);
+            assert!(denied_force.command.is_none());
+        }
+        for bad_p1 in [-1.0f32, 1.0, 2.0] {
+            let denied_p1 = adapter.handle_inbound_frame(
+                910_000,
+                &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, bad_p1, 0.0),
+            );
+            assert_eq!(ack_result(&denied_p1), MAV_RESULT_DENIED);
+            assert!(denied_p1.command.is_none());
+        }
+
+        let disarm_tick = 900_000 + COMPANION_TIMEOUT_US; // exact +200_000 us boundary
+        let ground_disarm = adapter.handle_inbound_frame(
+            disarm_tick,
+            &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+        );
+        assert_eq!(ack_result(&ground_disarm), MAV_RESULT_ACCEPTED);
+        assert!(!adapter.teleop_deadman_clamped());
+        let disarm_cmd = ground_disarm.command.expect("ground disarm command");
+        assert_eq!(disarm_cmd.mode, CompanionMode::Disarmed);
+
+        // Even > 300 ms later, last_teleop_rx_us was cleared so deadman does not re-latch:
+        assert_eq!(
+            adapter.current_companion_mode(disarm_tick + TELEOP_DEADMAN_US + 10_000),
+            CompanionMode::Disarmed
+        );
+        assert!(!adapter.teleop_deadman_clamped());
+
+        // Keep CRSF fresh across the timeline and apply disarm_cmd to CommandMux -> disarms cleanly!
+        for t in (200_000..=disarm_tick).step_by(100_000) {
+            feed_crsf(&mut mux, t, true, false);
+        }
+        feed_crsf(&mut mux, disarm_tick, true, false);
+        mux.update_companion_command(disarm_tick, disarm_cmd);
+        let disarmed_out = mux.step(disarm_tick);
+        assert!(
+            !disarmed_out.armed,
+            "confirmed ground ARM_DISARM(0.0) must disarm CommandMux"
+        );
+        assert!(!mux.is_armed());
     }
 }
