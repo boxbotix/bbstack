@@ -340,10 +340,13 @@ pub fn mix_safe_envelope(
                 }
                 SafeDemand::CompanionTeleop(vel)
                 | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => {
-                    if domain == VehicleDomain::Quadcopter
-                        && !safe.has_launched()
-                        && !vel.is_quad_launch_demand()
-                    {
+                    let has_launch_demand = match domain {
+                        VehicleDomain::Quadcopter => vel.is_quad_launch_demand(),
+                        VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
+                            vel.is_surface_launch_demand()
+                        }
+                    };
+                    if !safe.has_launched() && !has_launch_demand {
                         DomainMixOutput::armed_idle()
                     } else {
                         mix_velocity(domain, vel, feedback)
@@ -1022,7 +1025,7 @@ mod tests {
     #[test]
     fn domain_p4_failsafe_actions_and_prelaunch_ground_idle_avoid_unbounded_hover_or_ekf_velocity()
     {
-        use crate::mux::{AutonomousAction, MuxCommand, MuxOutput};
+        use crate::mux::{AutonomousAction, CommandMux, MuxCommand, MuxOutput};
         use core::f32::consts::PI;
 
         // 1. FailsafeAction::Disarm disarms all domains, while SafeAutonomousDemand::GroundIdle
@@ -1095,6 +1098,177 @@ mod tests {
         );
         assert!(climb_out.armed);
         assert!(climb_out.wrench.throttle_or_surge_norm > QUAD_HOVER_THROTTLE_NORM);
+
+        // Pre-launch Rover & SurfaceBoat neutral/sub-threshold P2 Teleop and P3 Autonomous velocity
+        // commands (armed via public `CommandMux` with RC override off) MUST emit `armed_idle()`
+        // (`[0.0; 9]` actuators) even when valid `BodyFeedback` reports non-zero motion (`1 m/s`
+        // forward + `0.2 rad/s` yaw rate), while retaining active velocity damping after `has_launched`!
+        let moving_surface_fb = BodyFeedback {
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            body_rates_rad_s: [0.0, 0.0, 0.2],
+            vel_ned_m_s: [1.0, 0.3, 0.0],
+        };
+        for domain in [VehicleDomain::Rover, VehicleDomain::SurfaceBoat] {
+            for is_teleop in [true, false] {
+                for (vx_s, vy_s, yr_s) in [(0.0_f32, 0.0_f32, 0.0_f32), (0.03, 0.04, 0.05)] {
+                    let mut m = CommandMux::for_domain(domain);
+                    let mode = if is_teleop {
+                        bbwire::CompanionMode::TeleopVelocity {
+                            vx_m_s: vx_s,
+                            vy_m_s: vy_s,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: yr_s,
+                        }
+                    } else {
+                        bbwire::CompanionMode::AutonomousVelocity {
+                            vx_m_s: vx_s,
+                            vy_m_s: vy_s,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: yr_s,
+                        }
+                    };
+                    m.update_companion_command(
+                        0,
+                        bbwire::CompanionCommand {
+                            seq: 1,
+                            timestamp_us: 0,
+                            mode,
+                        },
+                    );
+                    m.update_crsf(crate::mux::CrsfInput {
+                        last_frame_us: 0,
+                        link_quality: 99,
+                        arm_switch_active: false,
+                        override_switch_active: false,
+                        roll_norm: 0.0,
+                        pitch_norm: 0.0,
+                        yaw_norm: 0.0,
+                        throttle_norm: 0.0,
+                    });
+                    let _ = m.step(0);
+                    m.update_crsf(crate::mux::CrsfInput {
+                        last_frame_us: 1_000,
+                        link_quality: 99,
+                        arm_switch_active: true,
+                        override_switch_active: false,
+                        roll_norm: 0.0,
+                        pitch_norm: 0.0,
+                        yaw_norm: 0.0,
+                        throttle_norm: 0.0,
+                    });
+                    let out_pre = m.step(1_000);
+                    assert!(out_pre.armed && !out_pre.has_launched);
+                    assert_eq!(
+                        mix_safe_envelope(domain, &out_pre.safe_envelope(), moving_surface_fb),
+                        DomainMixOutput::armed_idle()
+                    );
+                }
+
+                // Launch via 500 ms of qualifying velocity (`vx = 0.06 m/s`), then return to all-zero
+                // setpoint -> post-launch P2 Teleop and P3 Autonomous retain active braking damping!
+                let mut m_post = CommandMux::for_domain(domain);
+                m_post.update_companion_command(
+                    0,
+                    bbwire::CompanionCommand {
+                        seq: 1,
+                        timestamp_us: 0,
+                        mode: bbwire::CompanionMode::HoldPosition,
+                    },
+                );
+                m_post.update_crsf(crate::mux::CrsfInput {
+                    last_frame_us: 0,
+                    link_quality: 99,
+                    arm_switch_active: false,
+                    override_switch_active: false,
+                    roll_norm: 0.0,
+                    pitch_norm: 0.0,
+                    yaw_norm: 0.0,
+                    throttle_norm: 0.0,
+                });
+                let _ = m_post.step(0);
+                m_post.update_crsf(crate::mux::CrsfInput {
+                    last_frame_us: 0,
+                    link_quality: 99,
+                    arm_switch_active: true,
+                    override_switch_active: false,
+                    roll_norm: 0.0,
+                    pitch_norm: 0.0,
+                    yaw_norm: 0.0,
+                    throttle_norm: 0.0,
+                });
+                assert!(m_post.step(0).armed);
+                for t in [1_000_u64, 150_000, 300_000, 450_000, 501_000] {
+                    m_post.update_crsf(crate::mux::CrsfInput {
+                        last_frame_us: t,
+                        link_quality: 99,
+                        arm_switch_active: true,
+                        override_switch_active: false,
+                        roll_norm: 0.0,
+                        pitch_norm: 0.0,
+                        yaw_norm: 0.0,
+                        throttle_norm: 0.0,
+                    });
+                    m_post.update_companion_command(
+                        t,
+                        bbwire::CompanionCommand {
+                            seq: 2,
+                            timestamp_us: t,
+                            mode: bbwire::CompanionMode::AutonomousVelocity {
+                                vx_m_s: 0.06,
+                                vy_m_s: 0.0,
+                                vz_m_s: 0.0,
+                                yaw_rate_rad_s: 0.0,
+                            },
+                        },
+                    );
+                    let _ = m_post.step(t);
+                }
+                assert!(m_post.has_launched());
+                let zero_mode = if is_teleop {
+                    bbwire::CompanionMode::TeleopVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    }
+                } else {
+                    bbwire::CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    }
+                };
+                m_post.update_crsf(crate::mux::CrsfInput {
+                    last_frame_us: 510_000,
+                    link_quality: 99,
+                    arm_switch_active: true,
+                    override_switch_active: false,
+                    roll_norm: 0.0,
+                    pitch_norm: 0.0,
+                    yaw_norm: 0.0,
+                    throttle_norm: 0.0,
+                });
+                m_post.update_companion_command(
+                    510_000,
+                    bbwire::CompanionCommand {
+                        seq: 3,
+                        timestamp_us: 510_000,
+                        mode: zero_mode,
+                    },
+                );
+                let out_post = m_post.step(510_000);
+                assert!(out_post.armed && out_post.has_launched);
+                let post_mix =
+                    mix_safe_envelope(domain, &out_post.safe_envelope(), moving_surface_fb);
+                assert!(post_mix.armed);
+                assert!(
+                    post_mix.wrench.throttle_or_surge_norm < -0.4,
+                    "domain={domain:?} is_teleop={is_teleop} failed to brake after launch: {:?}",
+                    post_mix.wrench
+                );
+            }
+        }
 
         // 3. Quadcopter FailsafeAction::LevelDescent:
         //    - Sub-hover 0.35 throttle when level (strictly < 0.50 hover),

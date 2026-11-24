@@ -432,6 +432,22 @@ impl DomainManualControl {
         )
         .is_propulsion_idle()
     }
+
+    /// Returns `true` iff the clamped effective manual demand allocated by [`crate::mixer`] for
+    /// `domain` commands active launch propulsion (`Quadcopter`: `throttle_norm > 0.25`;
+    /// `Rover`: `|drive_norm| > 0.05`; `SurfaceBoat`: `|surge_norm| > 0.05` or
+    /// `|yaw_norm| > 0.05` after combining `(roll_norm + yaw_norm)`).
+    #[inline]
+    pub fn has_launch_demand(self) -> bool {
+        match self {
+            Self::Quadcopter(manual) => manual.throttle_norm > QUAD_LAUNCH_THROTTLE_MIN_NORM,
+            Self::Rover(manual) => manual.drive_norm.abs() > IDLE_THROTTLE_MAX_NORM,
+            Self::SurfaceBoat(manual) => {
+                manual.surge_norm.abs() > IDLE_THROTTLE_MAX_NORM
+                    || manual.yaw_norm.abs() > IDLE_THROTTLE_MAX_NORM
+            }
+        }
+    }
 }
 
 /// MCU-internal `P4` ([`ControlAuthority::McuFailsafe`]) action owned by `bbcore` so new failsafe
@@ -505,7 +521,7 @@ pub enum AutonomousAction {
 /// Armed `P3` ([`ControlAuthority::CompanionAutonomous`]) demand carried inside [`SafeEnvelope`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SafeAutonomousDemand {
-    /// Armed on-ground idle (`!has_launched`): suppresses collective quad hover thrust until climb/motion.
+    /// Armed on-ground idle (`!has_launched`): suppresses propulsion across all domains until launch demand.
     GroundIdle,
     HoldPosition,
     Velocity(VelocitySetpoint),
@@ -1105,12 +1121,15 @@ impl CommandMux {
     }
 
     fn rc_has_launch_demand(domain: VehicleDomain, rc: &CrsfInput) -> bool {
-        match domain {
-            VehicleDomain::Quadcopter => rc.throttle_norm > QUAD_LAUNCH_THROTTLE_MIN_NORM,
-            VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
-                !DomainManualControl::is_raw_propulsion_idle(domain, rc)
-            }
-        }
+        RawDomainManualAxes::select(
+            domain,
+            rc.roll_norm,
+            rc.pitch_norm,
+            rc.yaw_norm,
+            rc.throttle_norm,
+        )
+        .into_clamped()
+        .has_launch_demand()
     }
 
     fn velocity_has_launch_demand(domain: VehicleDomain, velocity: &VelocitySetpoint) -> bool {
@@ -1626,6 +1645,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mixer::{BodyFeedback, mix_safe_envelope};
 
     fn rc_frame(
         last_frame_us: u64,
@@ -5014,6 +5034,252 @@ mod tests {
             throttle_norm: 0.0,
         });
         assert!(rov_rc.step(1_200_000).has_launched);
+        // Also verify negative reverse drive (`pitch_norm = -0.06`) launches Rover while `-0.05` stays idle:
+        let mut rov_rev = CommandMux::for_domain(VehicleDomain::Rover);
+        rov_rev.update_crsf(CrsfInput {
+            last_frame_us: 0,
+            link_quality: 99,
+            arm_switch_active: false,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        rov_rev.update_crsf(CrsfInput {
+            last_frame_us: 0,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        assert!(rov_rev.step(0).armed);
+        for t_us in [100_000_u64, 250_000, 400_000, 550_000] {
+            rov_rev.update_crsf(CrsfInput {
+                last_frame_us: t_us,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.8,
+                pitch_norm: -0.05,
+                yaw_norm: 0.8,
+                throttle_norm: 0.0,
+            });
+            assert!(!rov_rev.step(t_us).has_launched);
+        }
+        for t_us in [600_000_u64, 750_000, 900_000, 1_050_000, 1_099_999] {
+            rov_rev.update_crsf(CrsfInput {
+                last_frame_us: t_us,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: -0.06,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+            assert!(!rov_rev.step(t_us).has_launched);
+        }
+        rov_rev.update_crsf(CrsfInput {
+            last_frame_us: 1_100_000,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: -0.06,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        assert!(rov_rev.step(1_100_000).has_launched);
+
+        // SurfaceBoat manual RC launch-dwell vs conservative pre-arm check:
+        // (i) Conservative raw pre-arm check STILL blocks arming on opposing `+0.5` roll + `-0.5` yaw!
+        let mut boat_prearm_cancel = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
+        boat_prearm_cancel.update_crsf(CrsfInput {
+            last_frame_us: 0,
+            link_quality: 99,
+            arm_switch_active: false,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        let _ = boat_prearm_cancel.step(0);
+        boat_prearm_cancel.update_crsf(CrsfInput {
+            last_frame_us: 1_000,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: true,
+            roll_norm: 0.5,
+            pitch_norm: 0.0,
+            yaw_norm: -0.5,
+            throttle_norm: 0.0,
+        });
+        assert!(!boat_prearm_cancel.step(1_000).armed);
+
+        // (ii) After a clean idle arm, opposing `+0.5` roll + `-0.5` yaw (and sub-threshold `+0.53` roll + `-0.48` yaw -> `yaw_norm == +0.05` + `pitch_norm == -0.05`)
+        //      command zero / `<= 0.05` effective thruster output across 502 ticks (`1..=502 ms`), NEVER latch `has_launched`,
+        //      and centered sticks afterwards auto-disarm cleanly at `10_000_001 us` (`10.000001 s`, disarmed at `10.1 s`)!
+        let mut boat_cancel = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
+        boat_cancel.update_crsf(CrsfInput {
+            last_frame_us: 0,
+            link_quality: 99,
+            arm_switch_active: false,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        let _ = boat_cancel.step(0);
+        boat_cancel.update_crsf(CrsfInput {
+            last_frame_us: 0,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        assert!(boat_cancel.step(0).armed);
+        for tick in 1..=502_u64 {
+            let t = tick * 1_000;
+            boat_cancel.update_crsf(CrsfInput {
+                last_frame_us: t,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.5,
+                pitch_norm: 0.0,
+                yaw_norm: -0.5,
+                throttle_norm: 0.0,
+            });
+            let out = boat_cancel.step(t);
+            assert!(out.armed && !out.has_launched);
+            let mix = mix_safe_envelope(
+                VehicleDomain::SurfaceBoat,
+                &out.safe_envelope(),
+                BodyFeedback::level_at_rest(),
+            );
+            assert_eq!(mix.actuators[0].abs().max(mix.actuators[1].abs()), 0.0);
+        }
+        // Also check exact `0.05` IEEE-754 boundary on effective surge (`-0.05`) and effective yaw (`-0.05`):
+        for t in [600_000_u64, 750_000, 900_000, 1_050_000, 1_200_000] {
+            boat_cancel.update_crsf(CrsfInput {
+                last_frame_us: t,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: -0.05,
+                yaw_norm: -0.05,
+                throttle_norm: 0.0,
+            });
+            assert!(!boat_cancel.step(t).has_launched);
+        }
+        // Center sticks up to 10_000_000 us -> still armed; at 10_000_001 us and 10_100_000 us (`10.1 s`) -> auto-disarmed!
+        let mut t_b = 1_200_000_u64;
+        while t_b < 10_000_000 {
+            t_b = (t_b + 100_000).min(10_000_000);
+            boat_cancel.update_crsf(CrsfInput {
+                last_frame_us: t_b,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+            assert!(boat_cancel.step(t_b).armed);
+        }
+        boat_cancel.update_crsf(CrsfInput {
+            last_frame_us: 10_000_001,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        assert!(!boat_cancel.step(10_000_001).armed);
+        boat_cancel.update_crsf(CrsfInput {
+            last_frame_us: 10_100_000,
+            link_quality: 99,
+            arm_switch_active: true,
+            override_switch_active: false,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        });
+        assert!(!boat_cancel.step(10_100_000).armed);
+
+        // (iii) Real boat surge demand (`pitch_norm = -0.06`, zero yaw) AND real boat differential
+        //       yaw demand (`roll_norm = 0.04, yaw_norm = 0.02` -> `yaw_norm = +0.06`, zero surge)
+        //       both command non-zero thruster output and latch `has_launched` at `500 ms`!
+        for (r_b, p_b, y_b) in [(0.0_f32, -0.06_f32, 0.0_f32), (0.04, 0.0, 0.02)] {
+            let mut boat_go = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
+            boat_go.update_crsf(CrsfInput {
+                last_frame_us: 0,
+                link_quality: 99,
+                arm_switch_active: false,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+            let _ = boat_go.step(0);
+            boat_go.update_crsf(CrsfInput {
+                last_frame_us: 0,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            });
+            assert!(boat_go.step(0).armed);
+            for t_us in [1_000_u64, 150_000, 300_000, 450_000, 500_999] {
+                boat_go.update_crsf(CrsfInput {
+                    last_frame_us: t_us,
+                    link_quality: 99,
+                    arm_switch_active: true,
+                    override_switch_active: true,
+                    roll_norm: r_b,
+                    pitch_norm: p_b,
+                    yaw_norm: y_b,
+                    throttle_norm: 0.0,
+                });
+                let out = boat_go.step(t_us);
+                assert!(!out.has_launched);
+                let mix = mix_safe_envelope(
+                    VehicleDomain::SurfaceBoat,
+                    &out.safe_envelope(),
+                    BodyFeedback::level_at_rest(),
+                );
+                assert!(mix.actuators[0].abs().max(mix.actuators[1].abs()) > 0.05);
+            }
+            boat_go.update_crsf(CrsfInput {
+                last_frame_us: 501_000,
+                link_quality: 99,
+                arm_switch_active: true,
+                override_switch_active: true,
+                roll_norm: r_b,
+                pitch_norm: p_b,
+                yaw_norm: y_b,
+                throttle_norm: 0.0,
+            });
+            assert!(boat_go.step(501_000).has_launched);
+        }
 
         // Required RC loss on the ground (`> 150_000 us` timeout OR `lq == 0` / `NaN` / `already_stale`)
         // while armed under fresh CompanionMode::HoldPosition MUST emit `McuFailsafe(FailsafeAction::Disarm)`
