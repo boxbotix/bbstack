@@ -89,6 +89,9 @@ pub const MAV_RESULT_UNSUPPORTED: u8 = 3;
 /// Maximum `STATUSTEXT.text` character capacity (`common.xml` `char[50]`).
 pub const MAX_STATUSTEXT_LEN: usize = 50;
 
+/// Maximum valid `SYS_STATUS.load` processor utilization (`common.xml` `0..=1_000 d%` = `100.0%`).
+pub const MAX_SYS_STATUS_LOAD_DPERCENT: u16 = 1_000;
+
 /// Closed 9-message `0xB1` edge contract message IDs (`minimal.xml` + `standard.xml` + `common.xml`).
 pub const MSG_ID_HEARTBEAT: u32 = 0;
 pub const MSG_ID_SYS_STATUS: u32 = 1;
@@ -672,6 +675,7 @@ pub enum MavlinkError {
         got: u16,
     },
     UnsupportedMessageId(u32),
+    SysStatusLoadOutOfRange(u16),
     StatusTextTooLong(usize),
     StatusTextEmbeddedNul,
     StatusTextInvalidUtf8,
@@ -724,6 +728,12 @@ impl fmt::Display for MavlinkError {
                 write!(
                     f,
                     "unsupported MAVLink message #{id} outside 9-message 0xB1 contract"
+                )
+            }
+            Self::SysStatusLoadOutOfRange(load) => {
+                write!(
+                    f,
+                    "SYS_STATUS.load {load} exceeds common.xml [0, {MAX_SYS_STATUS_LOAD_DPERCENT}] d% range"
                 )
             }
             Self::StatusTextTooLong(len) => {
@@ -801,6 +811,9 @@ pub fn encode_frame(frame: &MavlinkFrame) -> Result<Vec<u8>, MavlinkError> {
             (MSG_ID_HEARTBEAT, CRC_EXTRA_HEARTBEAT, 9)
         }
         MavlinkMessage::SysStatus(m) => {
+            if m.load > MAX_SYS_STATUS_LOAD_DPERCENT {
+                return Err(MavlinkError::SysStatusLoadOutOfRange(m.load));
+            }
             full_payload[0..4].copy_from_slice(&m.sensors_present.to_le_bytes());
             full_payload[4..8].copy_from_slice(&m.sensors_enabled.to_le_bytes());
             full_payload[8..12].copy_from_slice(&m.sensors_health.to_le_bytes());
@@ -1062,24 +1075,30 @@ fn decode_padded_payload(msg_id: u32, p: &[u8; 64]) -> Result<MavlinkMessage, Ma
             system_status: p[7],
             mavlink_version: p[8],
         })),
-        MSG_ID_SYS_STATUS => Ok(MavlinkMessage::SysStatus(SysStatusMsg {
-            sensors_present: read_u32(p, 0),
-            sensors_enabled: read_u32(p, 4),
-            sensors_health: read_u32(p, 8),
-            load: read_u16(p, 12),
-            voltage_battery: read_u16(p, 14),
-            current_battery: read_i16(p, 16),
-            drop_rate_comm: read_u16(p, 18),
-            errors_comm: read_u16(p, 20),
-            errors_count1: read_u16(p, 22),
-            errors_count2: read_u16(p, 24),
-            errors_count3: read_u16(p, 26),
-            errors_count4: read_u16(p, 28),
-            battery_remaining: p[30] as i8,
-            sensors_present_extended: read_u32(p, 31),
-            sensors_enabled_extended: read_u32(p, 35),
-            sensors_health_extended: read_u32(p, 39),
-        })),
+        MSG_ID_SYS_STATUS => {
+            let load = read_u16(p, 12);
+            if load > MAX_SYS_STATUS_LOAD_DPERCENT {
+                return Err(MavlinkError::SysStatusLoadOutOfRange(load));
+            }
+            Ok(MavlinkMessage::SysStatus(SysStatusMsg {
+                sensors_present: read_u32(p, 0),
+                sensors_enabled: read_u32(p, 4),
+                sensors_health: read_u32(p, 8),
+                load,
+                voltage_battery: read_u16(p, 14),
+                current_battery: read_i16(p, 16),
+                drop_rate_comm: read_u16(p, 18),
+                errors_comm: read_u16(p, 20),
+                errors_count1: read_u16(p, 22),
+                errors_count2: read_u16(p, 24),
+                errors_count3: read_u16(p, 26),
+                errors_count4: read_u16(p, 28),
+                battery_remaining: p[30] as i8,
+                sensors_present_extended: read_u32(p, 31),
+                sensors_enabled_extended: read_u32(p, 35),
+                sensors_health_extended: read_u32(p, 39),
+            }))
+        }
         MSG_ID_ATTITUDE_QUATERNION => {
             Ok(MavlinkMessage::AttitudeQuaternion(AttitudeQuaternionMsg {
                 time_boot_ms: read_u32(p, 0),
@@ -1284,6 +1303,91 @@ pub enum EdgeIngress {
     UntrustedNetworkTelemetryOnly,
 }
 
+/// Explicit attitude quaternion observation state with companion monotonic receipt timestamp.
+///
+/// Pre-EKF MCU firmware (`firmware/bbpilot/src/main.rs`) populates `McuTelemetry.quat_wxyz` with a
+/// constant `[1.0, 0.0, 0.0, 0.0]` placeholder while streaming live loop/health telemetry. Callers
+/// pass [`AttitudeObservation::Unavailable`] whenever the upstream producer has no real attitude
+/// estimate so [`MavlinkEdgeAdapter`] neither caches a fabricated North (`0 rad`) heading for
+/// `MAV_FRAME_BODY_NED` velocity rotation nor broadcasts unestimated `#31 ATTITUDE_QUATERNION`
+/// frames, while [`AttitudeObservation::Valid`] carries a genuine orientation sample (including a
+/// real North/level `[1.0, 0.0, 0.0, 0.0]` observation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AttitudeObservation {
+    Unavailable,
+    Valid {
+        observed_us: u64,
+        quat_wxyz: [f32; 4],
+    },
+}
+
+/// Validated mainloop processor utilization (`d%`, tenths of a percent in `0..=1_000`) for
+/// `#1 SYS_STATUS.load`.
+///
+/// `McuTelemetry.loop_dt_us` measures inter-tick loop period (`~1_000 us` at `1 kHz`), **not** CPU
+/// busy execution time. Because MAVLink `SYS_STATUS.load` (`common.xml`) defines no `UINT16_MAX`
+/// sentinel and restricts wire values to `[0..=1_000]` (`0.0%..=100.0%`), producers without
+/// busy-time instrumentation (`firmware/bbpilot` pre-DWT busy counter) supply
+/// [`MainloopLoad::UNAVAILABLE`] (encoded on the wire as `0`, while raw `loop_dt_us` and
+/// `max_loop_dt_us` remain surfaced in `errors_count4` and `errors_count2`), and instrumented
+/// producers construct [`MainloopLoad::from_busy_and_period_us`],
+/// [`MainloopLoad::try_from_dpercent`], or [`MainloopLoad::from_dpercent_clamped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainloopLoad(Option<u16>);
+
+impl MainloopLoad {
+    /// Explicit policy when mainloop busy utilization is unavailable: represented as `None` in Rust
+    /// and encoded on the wire as `0` (`0.0%`) within `common.xml`'s `[0..=1_000]` range.
+    pub const UNAVAILABLE: Self = Self(None);
+
+    /// Constructs a validated [`MainloopLoad`] from tenths of a percent (`0..=1_000`), returning
+    /// `None` if `dpercent > 1_000`.
+    #[must_use]
+    pub const fn try_from_dpercent(dpercent: u16) -> Option<Self> {
+        if dpercent <= MAX_SYS_STATUS_LOAD_DPERCENT {
+            Some(Self(Some(dpercent)))
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a [`MainloopLoad`] from tenths of a percent, clamping values `> 1_000` to `1_000`.
+    #[must_use]
+    pub fn from_dpercent_clamped(dpercent: u16) -> Self {
+        Self(Some(dpercent.min(MAX_SYS_STATUS_LOAD_DPERCENT)))
+    }
+
+    /// Computes nearest-rounded mainloop utilization (`d%`, clamped to `0..=1_000`) from measured
+    /// busy execution time `busy_us` and loop period `period_us`, returning [`Self::UNAVAILABLE`]
+    /// when `period_us == 0`.
+    #[must_use]
+    pub fn from_busy_and_period_us(busy_us: u32, period_us: u32) -> Self {
+        if period_us == 0 {
+            return Self::UNAVAILABLE;
+        }
+        let numer =
+            u64::from(busy_us) * u64::from(MAX_SYS_STATUS_LOAD_DPERCENT) + u64::from(period_us) / 2;
+        let dpercent = (numer / u64::from(period_us)).min(u64::from(MAX_SYS_STATUS_LOAD_DPERCENT));
+        Self(Some(dpercent as u16))
+    }
+
+    /// Returns the measured utilization in `0..=1_000 d%`, or `None` when [`Self::UNAVAILABLE`].
+    #[must_use]
+    pub const fn as_dpercent(self) -> Option<u16> {
+        self.0
+    }
+
+    /// Encodes [`MainloopLoad`] into the MAVLink `SYS_STATUS.load` wire value (`0..=1_000 d%`),
+    /// mapping [`Self::UNAVAILABLE`] to `0`.
+    #[must_use]
+    pub const fn to_wire_dpercent(self) -> u16 {
+        match self.0 {
+            Some(dpercent) => dpercent,
+            None => 0,
+        }
+    }
+}
+
 /// Explicit ground-contact observation state with companion monotonic receipt timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroundContact {
@@ -1301,6 +1405,11 @@ pub struct EdgeStateInput {
     /// the serial trunk (`trunk.rs:499`). Polling an unchanged snapshot with advancing `now_us`
     /// never refreshes `telemetry_rx_us`.
     pub telemetry_rx_us: u64,
+    /// Explicit orientation observation; `McuTelemetry.quat_wxyz` is never read directly so a
+    /// pre-EKF `[1, 0, 0, 0]` hardware placeholder cannot masquerade as a North heading.
+    pub attitude: AttitudeObservation,
+    /// Explicit mainloop CPU utilization (`d%` in `0..=1_000`, or [`MainloopLoad::UNAVAILABLE`]).
+    pub mainloop_load: MainloopLoad,
     pub ground_contact: GroundContact,
     pub clock_sync_locked: bool,
     pub crsf_link_healthy: bool,
@@ -1456,6 +1565,24 @@ impl MavlinkEdgeAdapter {
         self.teleop_deadman_clamped
     }
 
+    /// Returns the most recent trunk-validated [`AttitudeObservation`], if fresh within
+    /// `COMPANION_TIMEOUT_US` (`200_000 us`) at `now_us`, or [`AttitudeObservation::Unavailable`]
+    /// otherwise.
+    #[must_use]
+    pub const fn fresh_attitude(&self, now_us: u64) -> AttitudeObservation {
+        match self.latest_attitude {
+            Some((observed_us, quat_wxyz))
+                if is_fresh_sample(now_us, observed_us, COMPANION_TIMEOUT_US) =>
+            {
+                AttitudeObservation::Valid {
+                    observed_us,
+                    quat_wxyz,
+                }
+            }
+            _ => AttitudeObservation::Unavailable,
+        }
+    }
+
     /// Returns the most recent trunk-validated [`GroundContact`] observation, if fresh within
     /// `COMPANION_TIMEOUT_US` (`200_000 us`) at `now_us`, or [`GroundContact::Unknown`] otherwise.
     #[must_use]
@@ -1521,14 +1648,19 @@ impl MavlinkEdgeAdapter {
     pub fn poll_outbound(&mut self, now_us: u64, input: &EdgeStateInput) -> Vec<MavlinkFrame> {
         self.link_tier = input.link_tier;
         self.domain = input.telemetry.domain;
-        // Record sample receipt timestamps verbatim from `input` without stamping `now_us`, so
-        // repeated polls on an unchanged snapshot while trunk Pongs keep link health alive never
-        // make stale attitude or ground observations appear fresh again.
-        self.latest_attitude = if input.companion_trunk_healthy
-            && input.telemetry_rx_us <= now_us
-            && quat_is_usable(input.telemetry.quat_wxyz)
-        {
-            Some((input.telemetry_rx_us, input.telemetry.quat_wxyz))
+        // Record sample receipt timestamps verbatim from `input.attitude` and `input.ground_contact`
+        // without stamping `now_us` or reading `McuTelemetry.quat_wxyz` directly, so pre-EKF
+        // `[1, 0, 0, 0]` hardware placeholders and unchanged snapshots never supply a false heading.
+        self.latest_attitude = if input.companion_trunk_healthy {
+            match input.attitude {
+                AttitudeObservation::Valid {
+                    observed_us,
+                    quat_wxyz,
+                } if observed_us <= now_us && quat_is_usable(quat_wxyz) => {
+                    Some((observed_us, quat_wxyz))
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -1630,7 +1762,7 @@ impl MavlinkEdgeAdapter {
                 sensors_present: 0,
                 sensors_enabled: 0,
                 sensors_health: 0,
-                load: input.telemetry.loop_dt_us,
+                load: input.mainloop_load.to_wire_dpercent(),
                 voltage_battery: u16::MAX,
                 current_battery: -1,
                 drop_rate_comm: 0,
@@ -1638,7 +1770,7 @@ impl MavlinkEdgeAdapter {
                 errors_count1: u32_to_u16_sat(input.telemetry.failsafe_count),
                 errors_count2: input.telemetry.max_loop_dt_us,
                 errors_count3: input.last_rtt_us.map_or(0, u64_to_u16_sat),
-                errors_count4: 0,
+                errors_count4: input.telemetry.loop_dt_us,
                 battery_remaining: -1,
                 sensors_present_extended: 0,
                 sensors_enabled_extended: 0,
@@ -1647,8 +1779,18 @@ impl MavlinkEdgeAdapter {
             self.last_sys_status_tx_us = Some(now_us);
         }
 
-        if is_due(self.last_attitude_tx_us, now_us, kin_interval_us) {
-            let [q1, q2, q3, q4] = input.telemetry.quat_wxyz;
+        // Withhold #31 ATTITUDE_QUATERNION unless both an explicit AttitudeObservation::Valid and
+        // fresh finite body rates are present (matching OPEN-Q-3 Option A pose gating).
+        if let AttitudeObservation::Valid { quat_wxyz, .. } = self.fresh_attitude(now_us)
+            && is_fresh_sample(now_us, input.telemetry_rx_us, COMPANION_TIMEOUT_US)
+            && input
+                .telemetry
+                .body_rates_rad_s
+                .iter()
+                .all(|v| v.is_finite())
+            && is_due(self.last_attitude_tx_us, now_us, kin_interval_us)
+        {
+            let [q1, q2, q3, q4] = quat_wxyz;
             let [rollspeed, pitchspeed, yawspeed] = input.telemetry.body_rates_rad_s;
             out.push(
                 self.next_frame(MavlinkMessage::AttitudeQuaternion(AttitudeQuaternionMsg {
@@ -1821,10 +1963,10 @@ impl MavlinkEdgeAdapter {
         let (vx_ned, vy_ned) = match sp.coordinate_frame {
             MAV_FRAME_LOCAL_NED => (clean_zero(sp.vx), clean_zero(sp.vy)),
             MAV_FRAME_BODY_NED => {
-                let (att_rx_us, quat_wxyz) = self.latest_attitude?;
-                if !is_fresh_sample(now_us, att_rx_us, COMPANION_TIMEOUT_US) {
+                let AttitudeObservation::Valid { quat_wxyz, .. } = self.fresh_attitude(now_us)
+                else {
                     return None;
-                }
+                };
                 let (_, _, yaw_rad) = quat_to_euler_rad(quat_wxyz);
                 let (sin_psi, cos_psi) = f64::from(yaw_rad).sin_cos();
                 let vx_b = f64::from(sp.vx);
@@ -2133,10 +2275,16 @@ mod tests {
     }
 
     fn sample_edge_input(link_tier: LinkTier) -> EdgeStateInput {
+        let telemetry = sample_telemetry();
         EdgeStateInput {
             link_tier,
-            telemetry: sample_telemetry(),
+            telemetry,
             telemetry_rx_us: 0,
+            attitude: AttitudeObservation::Valid {
+                observed_us: 0,
+                quat_wxyz: telemetry.quat_wxyz,
+            },
+            mainloop_load: MainloopLoad::from_busy_and_period_us(420, 1_000),
             ground_contact: GroundContact::OnGround { observed_us: 0 },
             clock_sync_locked: true,
             crsf_link_healthy: true,
@@ -2803,6 +2951,7 @@ mod tests {
                 got: 2,
             },
             MavlinkError::UnsupportedMessageId(70),
+            MavlinkError::SysStatusLoadOutOfRange(1_001),
             MavlinkError::StatusTextTooLong(55),
             MavlinkError::StatusTextEmbeddedNul,
             MavlinkError::StatusTextInvalidUtf8,
@@ -2852,13 +3001,19 @@ mod tests {
         for step in 0..1_000u64 {
             let now_us = step * 10_000;
             high_input.telemetry.uptime_us = now_us;
+            high_input.telemetry_rx_us = now_us;
+            high_input.attitude = AttitudeObservation::Valid {
+                observed_us: now_us,
+                quat_wxyz: high_input.telemetry.quat_wxyz,
+            };
             for f in high.poll_outbound(now_us, &high_input) {
                 if let MavlinkMessage::SysStatus(sys) = &f.message {
-                    assert_eq!(sys.load, 995);
+                    assert_eq!(sys.load, 420);
                     assert_eq!(sys.errors_comm, u16::MAX);
                     assert_eq!(sys.errors_count1, u16::MAX);
                     assert_eq!(sys.errors_count2, 1_180);
                     assert_eq!(sys.errors_count3, u16::MAX);
+                    assert_eq!(sys.errors_count4, 995);
                 }
                 if let MavlinkMessage::GlobalPositionInt(gp) = &f.message {
                     assert_eq!(gp.vx, 180);
@@ -2893,6 +3048,11 @@ mod tests {
         for step in 0..1_000u64 {
             let now_us = step * 10_000;
             lora_input.telemetry.uptime_us = now_us;
+            lora_input.telemetry_rx_us = now_us;
+            lora_input.attitude = AttitudeObservation::Valid {
+                observed_us: now_us,
+                quat_wxyz: lora_input.telemetry.quat_wxyz,
+            };
             for f in lora.poll_outbound(now_us, &lora_input) {
                 lora_counts[f.message.message_id() as usize] += 1;
             }
@@ -2904,7 +3064,10 @@ mod tests {
         assert_eq!(lora_counts[MSG_ID_GLOBAL_POSITION_INT as usize], 10);
         assert_eq!(lora_counts[MSG_ID_STATUSTEXT as usize], 0);
 
-        // 3. OPEN-Q-3 Option A pose gating: when local_position / global_position are None (or non-finite), #32 and #33 are withheld:
+        // 3. OPEN-Q-3 Option A pose & pre-EKF attitude gating: when attitude is Unavailable (even
+        // with bbpilot's [1, 0, 0, 0] placeholder in McuTelemetry) or body rates are stale/NaN, #31
+        // is withheld; when local/global pose are None or non-finite, #32/#33 are withheld; and
+        // MainloopLoad::UNAVAILABLE reports SYS_STATUS.load == 0 while preserving loop_dt_us in errors_count4:
         let mut bench = MavlinkEdgeAdapter::new(
             3,
             MAV_COMP_ID_AUTOPILOT1,
@@ -2914,15 +3077,33 @@ mod tests {
         .expect("bench adapter");
         let mut unfixed = sample_edge_input(LinkTier::DirectBench);
         unfixed.telemetry.domain = VehicleDomain::Quadcopter;
+        unfixed.telemetry.loop_dt_us = 1_200;
+        unfixed.telemetry.quat_wxyz = [1.0, 0.0, 0.0, 0.0];
+        unfixed.attitude = AttitudeObservation::Unavailable;
+        unfixed.mainloop_load = MainloopLoad::UNAVAILABLE;
         unfixed.local_position = None;
         unfixed.global_position = None;
         let initial = bench.poll_outbound(0, &unfixed);
-        assert!(
-            initial
-                .iter()
-                .all(|f| f.message.message_id() != MSG_ID_LOCAL_POSITION_NED
-                    && f.message.message_id() != MSG_ID_GLOBAL_POSITION_INT)
-        );
+        assert!(initial.iter().all(|f| {
+            f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION
+                && f.message.message_id() != MSG_ID_LOCAL_POSITION_NED
+                && f.message.message_id() != MSG_ID_GLOBAL_POSITION_INT
+        }));
+        let bench_sys = initial
+            .iter()
+            .find_map(|f| match &f.message {
+                MavlinkMessage::SysStatus(s) => Some(*s),
+                _ => None,
+            })
+            .expect("initial SYS_STATUS");
+        assert_eq!(bench_sys.load, 0);
+        assert_eq!(bench_sys.errors_count4, 1_200);
+
+        unfixed.attitude = AttitudeObservation::Valid {
+            observed_us: 250_000,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        };
+        unfixed.telemetry_rx_us = 250_000 - COMPANION_TIMEOUT_US - 1; // stale body rates (+1 us past 200 ms)
         unfixed.local_position = Some(LocalPositionSample {
             pos_ned_m: [f32::NAN, 0.0, 0.0],
             vel_ned_m_s: [0.0; 3],
@@ -2936,11 +3117,32 @@ mod tests {
             hdg_cdeg: 36_000,
         });
         let nan_pose = bench.poll_outbound(250_000, &unfixed);
+        assert!(nan_pose.iter().all(|f| {
+            f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION
+                && f.message.message_id() != MSG_ID_LOCAL_POSITION_NED
+                && f.message.message_id() != MSG_ID_GLOBAL_POSITION_INT
+        }));
+
+        // Fresh telemetry_rx_us at exact +200_000 us boundary with NaN body_rates_rad_s still withholds #31,
+        // then finite body_rates_rad_s emits #31:
+        unfixed.attitude = AttitudeObservation::Valid {
+            observed_us: 260_000,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        };
+        unfixed.telemetry_rx_us = 260_000 - COMPANION_TIMEOUT_US;
+        unfixed.telemetry.body_rates_rad_s = [0.0, f32::NAN, 0.0];
         assert!(
-            nan_pose
+            bench
+                .poll_outbound(260_000, &unfixed)
                 .iter()
-                .all(|f| f.message.message_id() != MSG_ID_LOCAL_POSITION_NED
-                    && f.message.message_id() != MSG_ID_GLOBAL_POSITION_INT)
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
+        );
+        unfixed.telemetry.body_rates_rad_s = [0.02, -0.01, 0.15];
+        assert!(
+            bench
+                .poll_outbound(260_000, &unfixed)
+                .iter()
+                .any(|f| f.message.message_id() == MSG_ID_ATTITUDE_QUATERNION)
         );
 
         // 4. Instant mid-interval edge bursts (#0 HEARTBEAT + #253 STATUSTEXT) on authority, failsafe, arming, link_tier, and health-flag changes:
@@ -3020,6 +3222,10 @@ mod tests {
         let s = std::f32::consts::FRAC_1_SQRT_2;
         state.telemetry.quat_wxyz = [s, 0.0, 0.0, s];
         state.telemetry_rx_us = 1_000_000;
+        state.attitude = AttitudeObservation::Valid {
+            observed_us: 1_000_000,
+            quat_wxyz: [s, 0.0, 0.0, s],
+        };
         let _ = adapter.poll_outbound(1_000_000, &state);
 
         // 1. GCS HEARTBEAT (#0) records liveness, while non-GCS HEARTBEAT does not overwrite:
@@ -3725,8 +3931,13 @@ mod tests {
 
         // Asymmetric yaw = +60 deg (pi/3) BODY_NED teleop frame clears deadman and matches f64 trig:
         let half_yaw = std::f64::consts::FRAC_PI_6;
+        let q_60 = [half_yaw.cos() as f32, 0.0, 0.0, half_yaw.sin() as f32];
         inp.telemetry_rx_us = 750_000;
-        inp.telemetry.quat_wxyz = [half_yaw.cos() as f32, 0.0, 0.0, half_yaw.sin() as f32];
+        inp.telemetry.quat_wxyz = q_60;
+        inp.attitude = AttitudeObservation::Valid {
+            observed_us: 750_000,
+            quat_wxyz: q_60,
+        };
         let _ = adapter.poll_outbound(750_000, &inp);
         let make_sp = |frame: u8, vx: f32, vy: f32, vz: f32, yr: f32| MavlinkFrame {
             sequence: 2,
@@ -4321,7 +4532,11 @@ mod tests {
         };
 
         // 1. Startup (before any attitude/ground sample): BODY_NED is rejected; LOCAL_NED is accepted;
-        // fresh_ground_contact is Unknown.
+        // fresh_attitude is Unavailable and fresh_ground_contact is Unknown.
+        assert_eq!(
+            adapter.fresh_attitude(10_000),
+            AttitudeObservation::Unavailable
+        );
         assert_eq!(adapter.fresh_ground_contact(10_000), GroundContact::Unknown);
         assert!(
             adapter
@@ -4388,6 +4603,10 @@ mod tests {
         state.telemetry.uptime_us = 100;
         state.telemetry.quat_wxyz = [s, 0.0, 0.0, s]; // +90 deg East
         state.telemetry_rx_us = 100;
+        state.attitude = AttitudeObservation::Valid {
+            observed_us: 100,
+            quat_wxyz: [s, 0.0, 0.0, s],
+        };
         state.ground_contact = GroundContact::OnGround { observed_us: 100 };
 
         let telem_env = WireEnvelope::new(1, 100, WireFrame::McuTelemetry(state.telemetry));
@@ -4401,10 +4620,18 @@ mod tests {
 
         let _ = adapter.poll_outbound(100, &state);
         assert_eq!(
+            adapter.fresh_attitude(100),
+            AttitudeObservation::Valid {
+                observed_us: 100,
+                quat_wxyz: [s, 0.0, 0.0, s],
+            }
+        );
+        assert_eq!(
             adapter.fresh_ground_contact(100),
             GroundContact::OnGround { observed_us: 100 }
         );
-        // Querying backwards (< observed_us) returns Unknown and rejects BODY_NED:
+        // Querying backwards (< observed_us) returns Unavailable/Unknown and rejects BODY_NED:
+        assert_eq!(adapter.fresh_attitude(99), AttitudeObservation::Unavailable);
         assert_eq!(adapter.fresh_ground_contact(99), GroundContact::Unknown);
         assert!(
             adapter
@@ -4413,6 +4640,13 @@ mod tests {
                 .is_none()
         );
         // Exact +200_000 us boundary (200_100 us) is still fresh:
+        assert_eq!(
+            adapter.fresh_attitude(100 + COMPANION_TIMEOUT_US),
+            AttitudeObservation::Valid {
+                observed_us: 100,
+                quat_wxyz: [s, 0.0, 0.0, s],
+            }
+        );
         assert_eq!(
             adapter.fresh_ground_contact(100 + COMPANION_TIMEOUT_US),
             GroundContact::OnGround { observed_us: 100 }
@@ -4433,6 +4667,10 @@ mod tests {
         }
         // +1 us past boundary (200_101 us) expires:
         assert_eq!(
+            adapter.fresh_attitude(100 + COMPANION_TIMEOUT_US + 1),
+            AttitudeObservation::Unavailable
+        );
+        assert_eq!(
             adapter.fresh_ground_contact(100 + COMPANION_TIMEOUT_US + 1),
             GroundContact::Unknown
         );
@@ -4450,6 +4688,11 @@ mod tests {
         let _ = adapter.poll_outbound(300_101, &state);
 
         // Neither ground contact nor attitude may be refreshed by polling an unchanged snapshot!
+        assert_eq!(
+            adapter.fresh_attitude(300_102),
+            AttitudeObservation::Unavailable,
+            "unchanged AttitudeObservation snapshot must remain expired despite healthy trunk Pongs"
+        );
         assert_eq!(
             adapter.fresh_ground_contact(300_102),
             GroundContact::Unknown,
@@ -4473,10 +4716,23 @@ mod tests {
         // 3. Future receipt timestamps (`> now_us` at poll time) are discarded outright rather
         // than becoming valid once `now_us` catches up to `observed_us`:
         state.telemetry_rx_us = 300_500;
+        state.attitude = AttitudeObservation::Valid {
+            observed_us: 300_500,
+            quat_wxyz: [s, 0.0, 0.0, -s],
+        };
         state.ground_contact = GroundContact::Airborne {
             observed_us: 300_500,
         };
         let _ = adapter.poll_outbound(300_499, &state);
+        assert_eq!(
+            adapter.fresh_attitude(300_499),
+            AttitudeObservation::Unavailable
+        );
+        assert_eq!(
+            adapter.fresh_attitude(300_500),
+            AttitudeObservation::Unavailable,
+            "future-stamped AttitudeObservation at poll_outbound must be discarded, not cached"
+        );
         assert_eq!(
             adapter.fresh_ground_contact(300_499),
             GroundContact::Unknown
@@ -4491,12 +4747,11 @@ mod tests {
                 .handle_inbound_frame(300_500, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
                 .command
                 .is_none(),
-            "future-stamped telemetry_rx_us at poll_outbound must be discarded, not cached"
+            "future-stamped AttitudeObservation at poll_outbound must be discarded, not cached"
         );
 
         // 4. Genuine new sample at 300_500 us (`Airborne` + `-90 deg` West) restores both immediately,
         // and Airborne also honors exact +200_000 us / +200_001 us and backwards-timestamp boundaries:
-        state.telemetry.quat_wxyz = [s, 0.0, 0.0, -s];
         let _ = adapter.poll_outbound(300_500, &state);
         assert_eq!(
             adapter.fresh_ground_contact(300_499),
@@ -4532,11 +4787,18 @@ mod tests {
 
         // 5. Invalid quaternion & unhealthy trunk each clear cached state cleanly:
         state.telemetry_rx_us = 310_000;
-        state.telemetry.quat_wxyz = [0.0, 0.0, 0.0, 0.0];
+        state.attitude = AttitudeObservation::Valid {
+            observed_us: 310_000,
+            quat_wxyz: [0.0, 0.0, 0.0, 0.0],
+        };
         state.ground_contact = GroundContact::OnGround {
             observed_us: 310_000,
         };
         let _ = adapter.poll_outbound(310_000, &state);
+        assert_eq!(
+            adapter.fresh_attitude(310_010),
+            AttitudeObservation::Unavailable
+        );
         assert!(
             adapter
                 .handle_inbound_frame(310_010, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
@@ -4553,10 +4815,19 @@ mod tests {
 
         let yaw_120 = 2.0 * std::f64::consts::FRAC_PI_3;
         let half_120 = 0.5 * yaw_120;
+        let q_120 = [half_120.cos() as f32, 0.0, 0.0, half_120.sin() as f32];
         state.telemetry_rx_us = 320_000;
-        state.telemetry.quat_wxyz = [half_120.cos() as f32, 0.0, 0.0, half_120.sin() as f32];
+        state.telemetry.quat_wxyz = q_120;
+        state.attitude = AttitudeObservation::Valid {
+            observed_us: 320_000,
+            quat_wxyz: q_120,
+        };
         state.companion_trunk_healthy = false;
         let _ = adapter.poll_outbound(320_000, &state);
+        assert_eq!(
+            adapter.fresh_attitude(320_000),
+            AttitudeObservation::Unavailable
+        );
         assert_eq!(
             adapter.fresh_ground_contact(320_000),
             GroundContact::Unknown
@@ -4567,6 +4838,123 @@ mod tests {
                 .command
                 .is_none(),
             "BODY_NED must be rejected when companion trunk is unhealthy"
+        );
+
+        // 6. Codex Round 3 Finding 1 probe: pre-EKF placeholder McuTelemetry (`quat_wxyz: [1, 0, 0, 0]`
+        // on healthy DirectBench with `AttitudeObservation::Unavailable`) vs a genuine North-facing
+        // `AttitudeObservation::Valid { quat_wxyz: [1, 0, 0, 0], .. }`:
+        let mut bench_adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .expect("bench adapter");
+        let mut bench_state = sample_edge_input(LinkTier::DirectBench);
+        bench_state.telemetry.domain = VehicleDomain::Quadcopter;
+        bench_state.telemetry.uptime_us = 500_000;
+        // Exact pre-EKF placeholder emitted by `firmware/bbpilot/src/main.rs:147`:
+        bench_state.telemetry.quat_wxyz = [1.0, 0.0, 0.0, 0.0];
+        bench_state.telemetry_rx_us = 500_000;
+        bench_state.attitude = AttitudeObservation::Unavailable;
+        bench_state.companion_trunk_healthy = true;
+
+        let placeholder_out = bench_adapter.poll_outbound(500_000, &bench_state);
+        assert_eq!(
+            bench_adapter.fresh_attitude(500_000),
+            AttitudeObservation::Unavailable
+        );
+        assert!(
+            placeholder_out
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION),
+            "#31 ATTITUDE_QUATERNION must be withheld when attitude is Unavailable despite [1, 0, 0, 0] in McuTelemetry"
+        );
+        assert!(
+            bench_adapter
+                .handle_inbound_frame(500_000, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.0))
+                .command
+                .is_none(),
+            "pre-EKF placeholder [1, 0, 0, 0] with AttitudeObservation::Unavailable must never synthesize North BODY_NED velocity"
+        );
+        let bench_local = bench_adapter
+            .handle_inbound_frame(500_010, &make_sp(MAV_FRAME_LOCAL_NED, 1.25, -0.75))
+            .command
+            .expect("LOCAL_NED must remain available on DirectBench when attitude is Unavailable");
+        assert_eq!(
+            bench_local.mode,
+            CompanionMode::TeleopVelocity {
+                vx_m_s: 1.25,
+                vy_m_s: -0.75,
+                vz_m_s: -0.2,
+                yaw_rate_rad_s: 0.15,
+            }
+        );
+
+        // Now provide a genuine North-facing identity observation (`Valid` [1, 0, 0, 0]), while setting
+        // `McuTelemetry.quat_wxyz = [0, 0, 0, 0]` to verify `McuTelemetry.quat_wxyz` is never consulted:
+        bench_state.telemetry.quat_wxyz = [0.0, 0.0, 0.0, 0.0];
+        bench_state.telemetry_rx_us = 560_000;
+        bench_state.attitude = AttitudeObservation::Valid {
+            observed_us: 560_000,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        };
+        let valid_identity_out = bench_adapter.poll_outbound(560_000, &bench_state);
+        assert_eq!(
+            bench_adapter.fresh_attitude(560_000),
+            AttitudeObservation::Valid {
+                observed_us: 560_000,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            }
+        );
+        let emitted_att = valid_identity_out
+            .iter()
+            .find_map(|f| match &f.message {
+                MavlinkMessage::AttitudeQuaternion(a) => Some(*a),
+                _ => None,
+            })
+            .expect("#31 ATTITUDE_QUATERNION emitted for genuine identity observation");
+        assert_eq!(
+            [
+                emitted_att.q1,
+                emitted_att.q2,
+                emitted_att.q3,
+                emitted_att.q4
+            ],
+            [1.0, 0.0, 0.0, 0.0]
+        );
+        let north_cmd = bench_adapter
+            .handle_inbound_frame(560_010, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+            .command
+            .expect("genuine North-facing identity observation must accept BODY_NED");
+        match north_cmd.mode {
+            CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. } => {
+                assert!((vx_m_s - 2.0).abs() <= 1e-5, "vx_m_s={vx_m_s}");
+                assert!((vy_m_s - 0.5).abs() <= 1e-5, "vy_m_s={vy_m_s}");
+            }
+            other => panic!("expected TeleopVelocity, got {other:?}"),
+        }
+
+        // Reverting attitude to Unavailable immediately clears cached attitude even if McuTelemetry
+        // goes back to [1, 0, 0, 0]:
+        bench_state.telemetry.quat_wxyz = [1.0, 0.0, 0.0, 0.0];
+        bench_state.telemetry_rx_us = 620_000;
+        bench_state.attitude = AttitudeObservation::Unavailable;
+        let cleared_out = bench_adapter.poll_outbound(620_000, &bench_state);
+        assert_eq!(
+            bench_adapter.fresh_attitude(620_000),
+            AttitudeObservation::Unavailable
+        );
+        assert!(
+            cleared_out
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
+        );
+        assert!(
+            bench_adapter
+                .handle_inbound_frame(620_010, &make_sp(MAV_FRAME_BODY_NED, 2.0, 0.5))
+                .command
+                .is_none()
         );
     }
 
@@ -5091,6 +5479,254 @@ mod tests {
         assert!(
             adapter.teleop_deadman_clamped(),
             "handle_inbound_frame must still expire teleop deadman under UntrustedNetworkTelemetryOnly"
+        );
+    }
+
+    // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    // spec: mavlink-edge / LinkTier-aware outbound telemetry rate scheduler and edge-triggered state bursts
+    #[test]
+    fn sys_status_mainloop_load_tenths_percent_unavailable_policy_and_wire_bounds() {
+        // 1. MainloopLoad constructors, exact rounding boundaries, clamping, and UNAVAILABLE policy:
+        assert_eq!(MainloopLoad::UNAVAILABLE.as_dpercent(), None);
+        assert_eq!(MainloopLoad::UNAVAILABLE.to_wire_dpercent(), 0);
+
+        assert_eq!(
+            MainloopLoad::try_from_dpercent(0).and_then(MainloopLoad::as_dpercent),
+            Some(0)
+        );
+        assert_eq!(
+            MainloopLoad::try_from_dpercent(999).and_then(MainloopLoad::as_dpercent),
+            Some(999)
+        );
+        assert_eq!(
+            MainloopLoad::try_from_dpercent(MAX_SYS_STATUS_LOAD_DPERCENT)
+                .and_then(MainloopLoad::as_dpercent),
+            Some(1_000)
+        );
+        assert_eq!(MainloopLoad::try_from_dpercent(1_001), None);
+        assert_eq!(MainloopLoad::try_from_dpercent(u16::MAX), None);
+
+        assert_eq!(
+            MainloopLoad::from_dpercent_clamped(0).as_dpercent(),
+            Some(0)
+        );
+        assert_eq!(
+            MainloopLoad::from_dpercent_clamped(999).as_dpercent(),
+            Some(999)
+        );
+        assert_eq!(
+            MainloopLoad::from_dpercent_clamped(1_000).as_dpercent(),
+            Some(1_000)
+        );
+        assert_eq!(
+            MainloopLoad::from_dpercent_clamped(1_001).as_dpercent(),
+            Some(1_000)
+        );
+        assert_eq!(
+            MainloopLoad::from_dpercent_clamped(1_200).as_dpercent(),
+            Some(1_000)
+        );
+
+        // Zero period -> UNAVAILABLE; nearest-integer half-up rounding & u32::MAX safety:
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(0, 0),
+            MainloopLoad::UNAVAILABLE
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(500, 0),
+            MainloopLoad::UNAVAILABLE
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(999, 2_000_000).as_dpercent(),
+            Some(0)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(1_000, 2_000_000).as_dpercent(),
+            Some(1)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(1, 3).as_dpercent(),
+            Some(333)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(2, 3).as_dpercent(),
+            Some(667)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(999, 1_000).as_dpercent(),
+            Some(999)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(1_000, 1_000).as_dpercent(),
+            Some(1_000)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(1_001, 1_000).as_dpercent(),
+            Some(1_000)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(u32::MAX / 2, u32::MAX).as_dpercent(),
+            Some(500)
+        );
+        assert_eq!(
+            MainloopLoad::from_busy_and_period_us(u32::MAX, u32::MAX).as_dpercent(),
+            Some(1_000)
+        );
+
+        // 2. Equal loop periods (`1_000 us` and `1_200 us`) with different busy fractions vs
+        // UNAVAILABLE through MavlinkEdgeAdapter::poll_outbound:
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .expect("adapter");
+        let mut state = sample_edge_input(LinkTier::DirectBench);
+        let mut now_us = 0u64;
+        for (period_us, load, expected_wire_load) in [
+            (1_000u16, MainloopLoad::UNAVAILABLE, 0u16),
+            (1_000, MainloopLoad::from_busy_and_period_us(0, 1_000), 0),
+            (
+                1_000,
+                MainloopLoad::from_busy_and_period_us(125, 1_000),
+                125,
+            ),
+            (
+                1_000,
+                MainloopLoad::from_busy_and_period_us(750, 1_000),
+                750,
+            ),
+            (
+                1_000,
+                MainloopLoad::from_busy_and_period_us(1_000, 1_000),
+                1_000,
+            ),
+            // 1_200 us jittered loop period (`firmware/bbpilot/src/main.rs:118-123` case):
+            (1_200, MainloopLoad::UNAVAILABLE, 0),
+            (
+                1_200,
+                MainloopLoad::from_busy_and_period_us(240, 1_200),
+                200,
+            ),
+            (
+                1_200,
+                MainloopLoad::from_busy_and_period_us(900, 1_200),
+                750,
+            ),
+            (
+                1_200,
+                MainloopLoad::from_busy_and_period_us(1_350, 1_200),
+                1_000,
+            ),
+        ] {
+            state.telemetry.loop_dt_us = period_us;
+            state.telemetry.uptime_us = now_us;
+            state.telemetry_rx_us = now_us;
+            state.mainloop_load = load;
+            let frames = adapter.poll_outbound(now_us, &state);
+            let sys = frames
+                .iter()
+                .find_map(|f| match &f.message {
+                    MavlinkMessage::SysStatus(s) => Some(*s),
+                    _ => None,
+                })
+                .expect("SYS_STATUS due every 500 ms");
+            assert!(
+                sys.load <= MAX_SYS_STATUS_LOAD_DPERCENT,
+                "SYS_STATUS.load={} exceeded 1000 d%",
+                sys.load
+            );
+            assert_eq!(sys.load, expected_wire_load);
+            assert_eq!(sys.errors_count4, period_us);
+            now_us += HIGH_RATE_SYS_STATUS_INTERVAL_US;
+        }
+
+        // 3. Wire codec enforces SYS_STATUS.load in [0..=1_000] on both encode and decode:
+        let make_sys_frame = |load: u16| MavlinkFrame {
+            sequence: 7,
+            system_id: 1,
+            component_id: MAV_COMP_ID_AUTOPILOT1,
+            message: MavlinkMessage::SysStatus(SysStatusMsg {
+                sensors_present: 0,
+                sensors_enabled: 0,
+                sensors_health: 0,
+                load,
+                voltage_battery: u16::MAX,
+                current_battery: -1,
+                drop_rate_comm: 0,
+                errors_comm: 0,
+                errors_count1: 0,
+                errors_count2: 1_200,
+                errors_count3: 0,
+                errors_count4: 1_200,
+                battery_remaining: -1,
+                sensors_present_extended: 0,
+                sensors_enabled_extended: 0,
+                sensors_health_extended: 0,
+            }),
+        };
+
+        for ok_load in [0u16, 1_000] {
+            let expected = make_sys_frame(ok_load);
+            let wire = encode_frame(&expected).expect("valid SYS_STATUS.load");
+            assert_eq!(
+                decode_frame(&wire).expect("decode valid SYS_STATUS"),
+                expected
+            );
+        }
+
+        for bad_load in [1_001u16, 1_200, u16::MAX] {
+            let err = encode_frame(&make_sys_frame(bad_load)).unwrap_err();
+            assert_eq!(err, MavlinkError::SysStatusLoadOutOfRange(bad_load));
+            assert!(err.to_string().contains(&bad_load.to_string()));
+        }
+
+        // Craft valid-CRC raw v2 SYS_STATUS frames with load = 1_000 (control) and load = 1_001:
+        let mut raw_payload_1000 = [0u8; 31];
+        raw_payload_1000[12..14].copy_from_slice(&1_000u16.to_le_bytes());
+        raw_payload_1000[14..16].copy_from_slice(&u16::MAX.to_le_bytes());
+        raw_payload_1000[16..18].copy_from_slice(&(-1i16).to_le_bytes());
+        raw_payload_1000[30] = (-1i8) as u8;
+        let ok_pkt = build_raw_v2_packet(4, 1, 1, MSG_ID_SYS_STATUS, &raw_payload_1000, 124);
+        match decode_frame(&ok_pkt).expect("load=1000 valid").message {
+            MavlinkMessage::SysStatus(s) => assert_eq!(s.load, 1_000),
+            other => panic!("expected SysStatus, got {other:?}"),
+        }
+
+        let mut raw_payload_1001 = raw_payload_1000;
+        raw_payload_1001[12..14].copy_from_slice(&1_001u16.to_le_bytes());
+        let bad_pkt = build_raw_v2_packet(5, 1, 1, MSG_ID_SYS_STATUS, &raw_payload_1001, 124);
+        assert_eq!(
+            decode_frame(&bad_pkt),
+            Err(MavlinkError::SysStatusLoadOutOfRange(1_001))
+        );
+
+        // Stream parser drains verified-CRC out-of-range SYS_STATUS cleanly without desyncing:
+        let hb_frame = MavlinkFrame {
+            sequence: 6,
+            system_id: 1,
+            component_id: 1,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0xB100_0000,
+                mav_type: MAV_TYPE_QUADROTOR,
+                autopilot: MAV_AUTOPILOT_GENERIC,
+                base_mode: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                system_status: MAV_STATE_STANDBY,
+                mavlink_version: MAVLINK_VERSION_V2,
+            }),
+        };
+        let hb_wire = encode_frame(&hb_frame).expect("encode hb");
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&bad_pkt);
+        stream.extend_from_slice(&hb_wire);
+        let mut parser = MavlinkStreamParser::new();
+        assert_eq!(
+            parser.push_bytes(&stream),
+            vec![
+                Err(MavlinkError::SysStatusLoadOutOfRange(1_001)),
+                Ok(hb_frame),
+            ]
         );
     }
 }
