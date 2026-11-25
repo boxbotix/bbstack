@@ -38,14 +38,12 @@ pub struct StampedCompanionCommand {
 
 struct TrunkSharedState {
     endpoint: McuTrunkEndpoint<DEFAULT_PENDING_PONGS>,
-    latest_heartbeat_mcu_us: Option<u64>,
 }
 
 impl TrunkSharedState {
     const fn new() -> Self {
         Self {
             endpoint: McuTrunkEndpoint::new(),
-            latest_heartbeat_mcu_us: None,
         }
     }
 }
@@ -125,12 +123,6 @@ pub fn trunk_schema_mismatch_count() -> u32 {
     TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.schema_mismatch_count())
 }
 
-/// Returns the latest companion heartbeat timestamp (`rx_mcu_us`) observed on `UART7`, if any.
-#[must_use]
-pub fn latest_companion_heartbeat_mcu_us() -> Option<u64> {
-    TRUNK_ENDPOINT.lock(|cell| cell.borrow().latest_heartbeat_mcu_us)
-}
-
 /// Returns `true` when at least one `Ping` observation awaits priority `Pong` serialization.
 #[must_use]
 pub fn has_pending_pong() -> bool {
@@ -157,13 +149,6 @@ pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
     let (step, wake_tx) = TRUNK_ENDPOINT.lock(|cell| {
         let mut guard = cell.borrow_mut();
         let step = guard.endpoint.ingest_rx_bytes(rx_mcu_us, bytes);
-        if let Some(hb_us) = step.latest_heartbeat_mcu_us {
-            guard.latest_heartbeat_mcu_us = Some(
-                guard
-                    .latest_heartbeat_mcu_us
-                    .map_or(hb_us, |prev| prev.max(hb_us)),
-            );
-        }
         let wake_tx = step.pongs_queued > 0 || guard.endpoint.has_pending_hello();
         (step, wake_tx)
     });

@@ -7,7 +7,7 @@ The `bbcore` `CommandMux` SHALL convert inbound `bbwire::CompanionCommand` frame
 - **WHEN** a CRSF frame with `link_quality > 0` and `override_switch_active == true` is `<= 150_000 us` old alongside a fresh companion command, and subsequently ages to `150_001 us`
 - **THEN** `CommandMux` emits `MuxCommand::DirectCrsfOverride` (`ControlAuthority::DirectCrsfOverride`) at `150_000 us` and drops out of `DirectCrsfOverride` at `150_001 us`
 
-#### Scenario: Companion command-stream 200 ms failsafe and 300 ms teleop zero-velocity deadman
+#### Scenario: Companion heartbeat 200 ms failsafe and 300 ms teleop zero-velocity deadman
 - **WHEN** an alive companion teleop relay delivers advancing `CompanionCommand` frames within `<= 200_000 us` whose stick-source `estimated_mcu_us` ages from `300_000 us` to `300_001 us`, and subsequently `CompanionCommand` arrivals stop and age to `200_001 us` (even if transport `Ping`/`Hello` frames continue)
 - **THEN** `CommandMux` passes the commanded velocity at `300_000 us`, clamps `MuxCommand::CompanionTeleop` to zero velocity (`deadman_active == true`) at `300_001 us` while `CompanionCommand` arrivals remain `<= 200_000 us`, and transitions to `MuxCommand::McuFailsafe` with the domain failsafe action (`Disarm` when unlaunched, `LevelDescent`/`SurfaceBrake`/`ZeroThrust` when launched) once `CompanionCommand` arrival age reaches `200_001 us`
 

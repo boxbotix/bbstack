@@ -4998,9 +4998,7 @@ mod tests {
                     if let Some(res) = mcu_rx.push_byte(b) {
                         let frame = res.expect("valid companion->MCU wire frame");
                         match frame {
-                            CompanionFrame::Ping(_) | CompanionFrame::Hello(_) => {
-                                mux.note_companion_heartbeat(now_mcu_us);
-                            }
+                            CompanionFrame::Ping(_) | CompanionFrame::Hello(_) => {}
                             CompanionFrame::Command(cmd) => {
                                 mux.update_companion_command(now_mcu_us, cmd);
                             }

@@ -200,9 +200,6 @@ impl SoakTransport for SimulatedMcuEndpoint {
                     }
                     self.mux.update_companion_command(cmd_rx_us, cmd);
                 }
-                if let Some(hb_us) = step.latest_heartbeat_mcu_us {
-                    self.mux.note_companion_heartbeat(hb_us);
-                }
                 while self.trunk.has_pending_pong() {
                     let pong_tx_us = rx_mcu_us.saturating_add(30);
                     let mut buf = [0u8; MAX_WIRE_FRAME_LEN];

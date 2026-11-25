@@ -1327,9 +1327,13 @@ impl CommandMux {
         self.reconcile_launch_after_input(eval_now_us);
     }
 
-    /// Records receipt of any valid `bbwire` frame (`Ping`, `LinkStatus`, or `CompanionCommand`)
-    /// from the companion computer at MCU monotonic timestamp `rx_us`.
-    pub fn note_companion_heartbeat(&mut self, rx_us: u64) {
+    /// Test-only helper simulating an internal heartbeat timestamp `rx_us` on `CommandMux`.
+    ///
+    /// Production callers MUST refresh companion authority exclusively via
+    /// [`Self::update_companion_command`] so bare transport `Ping`/`Hello` frames never hide a
+    /// crashed companion command producer.
+    #[cfg(test)]
+    pub(crate) fn note_companion_heartbeat(&mut self, rx_us: u64) {
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
         self.expire_stale_launch_sources(eval_now_us);
         self.last_companion_heartbeat_us = Some(rx_us);
@@ -1337,9 +1341,10 @@ impl CommandMux {
     }
 
     /// Converts inbound wire `CompanionCommand` into `bbcore`'s internal command representation at
-    /// MCU monotonic timestamp `rx_us`, refreshing the companion heartbeat and clamping positive
-    /// `ClockSync` residual skew (`estimated_mcu_us > rx_us`) to `rx_us` while preserving older
-    /// relayed mesh timestamps (`estimated_mcu_us <= rx_us`).
+    /// MCU monotonic timestamp `rx_us`, refreshing the `200_000 us` (`COMPANION_TIMEOUT_US`)
+    /// companion command-stream liveness timestamp and clamping positive `ClockSync` residual skew
+    /// (`estimated_mcu_us > rx_us`) to `rx_us` while preserving older relayed stick timestamps
+    /// (`estimated_mcu_us <= rx_us`).
     pub fn update_companion_command(&mut self, rx_us: u64, cmd: CompanionCommand) {
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
         self.expire_stale_launch_sources(eval_now_us);
@@ -1645,7 +1650,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mixer::{BodyFeedback, mix_safe_envelope};
 
     fn rc_frame(
         last_frame_us: u64,

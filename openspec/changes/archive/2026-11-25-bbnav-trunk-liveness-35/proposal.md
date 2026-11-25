@@ -3,7 +3,7 @@
 Track: design
 Addresses: #35 (Parent epic: #30)
 Author: gemini (gemini-4-carbon, low)
-Approved-by:
+Approved-by: coby (2026-11-25) sha256:9e44854b0db6
 
 ## Why
 Three coupled liveness bugs currently hide a hung or absent companion command producer from the STM32 `CommandMux` `200 ms` timeout:
