@@ -520,6 +520,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
             companion_seq = companion_seq.wrapping_add(1);
             let frame = CompanionFrame::Command(CompanionCommand {
                 seq: companion_seq,
+                producer_mcu_us: now_mcu_us,
                 estimated_mcu_us: now_mcu_us,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 1.8,
@@ -600,6 +601,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                         let mut bad = [0u8; MAX_WIRE_FRAME_LEN];
                         let frame = CompanionFrame::Command(CompanionCommand {
                             seq: 999_999,
+                            producer_mcu_us: now_mcu_us,
                             estimated_mcu_us: now_mcu_us,
                             mode: CompanionMode::HoldPosition,
                         });
@@ -660,6 +662,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 stale_teleop_zeroed = false;
                 let frame = CompanionFrame::Command(CompanionCommand {
                     seq: companion_seq,
+                    producer_mcu_us: cmd_ts,
                     estimated_mcu_us: cmd_ts,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 1.4,
@@ -670,7 +673,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 });
                 let bytes = encode_companion_frame(&frame, &mut wire_buf).expect("encode teleop");
                 node.feed_companion_bytes(now_mcu_us, bytes);
-                last_valid_companion_rx_us = Some(now_mcu_us);
+                last_valid_companion_rx_us = Some(cmd_ts.min(now_mcu_us));
             } else if (3_500..4_150).contains(&phase_tick) {
                 // Stale mesh sticks: Ping heartbeats continue every 25 ticks above, while bbnav
                 // either stops forwarding TeleopVelocity or relays the frozen mesh timestamp.
@@ -678,8 +681,12 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     && let Some(frozen_ts) = stale_teleop_cmd_stamp_us
                 {
                     companion_seq = companion_seq.wrapping_add(1);
+                    let relay_ts = clock_sync
+                        .companion_to_mcu_us(now_comp_us)
+                        .unwrap_or(now_mcu_us);
                     let frame = CompanionFrame::Command(CompanionCommand {
                         seq: companion_seq,
+                        producer_mcu_us: relay_ts,
                         estimated_mcu_us: frozen_ts,
                         mode: CompanionMode::TeleopVelocity {
                             vx_m_s: 1.4,
@@ -691,7 +698,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     let bytes = encode_companion_frame(&frame, &mut wire_buf)
                         .expect("encode frozen teleop");
                     node.feed_companion_bytes(now_mcu_us, bytes);
-                    last_valid_companion_rx_us = Some(now_mcu_us);
+                    last_valid_companion_rx_us = Some(relay_ts.min(now_mcu_us));
                 }
             } else if (5_200..5_500).contains(&phase_tick) && tick.is_multiple_of(25) {
                 // Non-finite companion velocity setpoint injection -> must trip McuFailsafe
@@ -703,6 +710,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 };
                 let frame = CompanionFrame::Command(CompanionCommand {
                     seq: companion_seq,
+                    producer_mcu_us: now_mcu_us,
                     estimated_mcu_us: now_mcu_us,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: bad_val,
@@ -729,6 +737,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     .saturating_add(skew_us);
                 let frame = CompanionFrame::Command(CompanionCommand {
                     seq: companion_seq,
+                    producer_mcu_us: cmd_ts,
                     estimated_mcu_us: cmd_ts,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 2.1,
@@ -739,7 +748,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 });
                 let bytes = encode_companion_frame(&frame, &mut wire_buf).expect("encode auto cmd");
                 node.feed_companion_bytes(now_mcu_us, bytes);
-                last_valid_companion_rx_us = Some(now_mcu_us);
+                last_valid_companion_rx_us = Some(cmd_ts.min(now_mcu_us));
             }
         }
 
@@ -973,6 +982,7 @@ mod tests {
         };
         let hold_frame = CompanionFrame::Command(CompanionCommand {
             seq: 0,
+            producer_mcu_us: 1_000,
             estimated_mcu_us: 1_000,
             mode: CompanionMode::HoldPosition,
         });
@@ -1015,6 +1025,7 @@ mod tests {
         // (age == 200_000 us) and transitions at 211_000 us (actual age == 201_000 us).
         let auto_frame = CompanionFrame::Command(CompanionCommand {
             seq: 1,
+            producer_mcu_us: 10_000,
             estimated_mcu_us: 10_000,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 2.5,
@@ -1068,6 +1079,7 @@ mod tests {
             if now_us == 260_000 {
                 let hold = CompanionFrame::Command(CompanionCommand {
                     seq: 2,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: now_us,
                     mode: CompanionMode::HoldPosition,
                 });
@@ -1089,6 +1101,7 @@ mod tests {
         }
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 3,
+            producer_mcu_us: 300_000,
             estimated_mcu_us: 300_000,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 1.5,
@@ -1124,6 +1137,7 @@ mod tests {
             if step > 0 && step.is_multiple_of(40) {
                 let frozen_teleop = CompanionFrame::Command(CompanionCommand {
                     seq: 500 + step as u32,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: 300_000,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 1.5,
@@ -1175,6 +1189,7 @@ mod tests {
         // followed by a nominal 1_000 us telemetry tick at 212_250 us.
         let auto_frame = CompanionFrame::Command(CompanionCommand {
             seq: 1,
+            producer_mcu_us: 10_000,
             estimated_mcu_us: 10_000,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 2.5,
@@ -1264,6 +1279,7 @@ mod tests {
         now_us = 300_000;
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 2,
+            producer_mcu_us: 300_000,
             estimated_mcu_us: 300_000,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 1.5,
@@ -1308,6 +1324,7 @@ mod tests {
                 cmd_seq = cmd_seq.wrapping_add(1);
                 let relay_refresh = CompanionFrame::Command(CompanionCommand {
                     seq: cmd_seq,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: 300_000,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 1.5,
@@ -1345,6 +1362,7 @@ mod tests {
         cmd_seq = cmd_seq.wrapping_add(1);
         let auto2 = CompanionFrame::Command(CompanionCommand {
             seq: cmd_seq,
+            producer_mcu_us: 603_000,
             estimated_mcu_us: 603_000,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 3.0,
@@ -1388,6 +1406,7 @@ mod tests {
             // Command active forward motion at 10_000 us across all domains
             let auto_frame = CompanionFrame::Command(CompanionCommand {
                 seq: 1,
+                producer_mcu_us: 10_000,
                 estimated_mcu_us: 10_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
@@ -1525,8 +1544,8 @@ mod tests {
         assert!(report_a.failsafe_transitions >= 20);
         assert!(report_a.teleop_deadman_activations >= 10);
         assert!(report_a.override_activations >= 100);
-        assert!(report_a.crc_error_count >= 50);
-        assert!(report_a.schema_mismatch_count >= 200);
+        assert_eq!(report_a.crc_error_count, 852);
+        assert_eq!(report_a.schema_mismatch_count, 2_398);
         assert!(report_a.wrong_direction_count >= 1_000);
 
         // Second independent seed (20,000 ticks) confirms seed independence
@@ -1582,6 +1601,7 @@ mod tests {
                 );
                 let cmd = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: now_us,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 2.5,
@@ -1797,6 +1817,7 @@ mod tests {
                 );
                 let climb = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: now_us,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
@@ -1823,6 +1844,7 @@ mod tests {
             if step.is_multiple_of(20) {
                 let hold = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: now_us,
                     mode: CompanionMode::HoldPosition,
                 });
@@ -1867,6 +1889,7 @@ mod tests {
             if step.is_multiple_of(20) {
                 let climb = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: now_us,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
@@ -1898,6 +1921,7 @@ mod tests {
                 );
                 let drive = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    producer_mcu_us: now_us,
                     estimated_mcu_us: now_us,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 3.0,
@@ -1953,6 +1977,7 @@ mod tests {
             // Accept fresh advancing `CompanionCommand(seq = 1)` at `10_000 us`.
             let fresh_auto = CompanionFrame::Command(CompanionCommand {
                 seq: 1,
+                producer_mcu_us: 10_000,
                 estimated_mcu_us: 10_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
@@ -1986,6 +2011,7 @@ mod tests {
                 if step > 0 && step.is_multiple_of(20) {
                     let dup_cmd = CompanionFrame::Command(CompanionCommand {
                         seq: 1,
+                        producer_mcu_us: now_us,
                         estimated_mcu_us: now_us,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 4.0,
@@ -2001,6 +2027,7 @@ mod tests {
 
                     let stale_cmd = CompanionFrame::Command(CompanionCommand {
                         seq: 0,
+                        producer_mcu_us: now_us,
                         estimated_mcu_us: now_us,
                         mode: CompanionMode::HoldPosition,
                     });
@@ -2039,6 +2066,7 @@ mod tests {
             // A genuinely advancing `seq = 2` command at `310_000 us` recovers companion authority cleanly.
             let recovery_cmd = CompanionFrame::Command(CompanionCommand {
                 seq: 2,
+                producer_mcu_us: 310_000,
                 estimated_mcu_us: 310_000,
                 mode: CompanionMode::HoldPosition,
             });
@@ -2102,6 +2130,7 @@ mod tests {
                 // dies while `bbnav::trunk` continues sending `40 Hz` `Ping`s + `1 Hz` `Hello`s!
                 let cmd_frame = CompanionFrame::Command(CompanionCommand {
                     seq: 1,
+                    producer_mcu_us: 10_000,
                     estimated_mcu_us: 10_000,
                     mode,
                 });

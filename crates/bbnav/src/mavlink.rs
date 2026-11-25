@@ -1638,6 +1638,7 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = Some(mode);
         CompanionCommand {
             seq: self.cmd_seq,
+            producer_mcu_us: now_us,
             estimated_mcu_us: now_us,
             mode,
         }

@@ -674,6 +674,7 @@ mod tests {
 
         let cmd_a = CompanionCommand {
             seq: 11,
+            producer_mcu_us: 500_000,
             estimated_mcu_us: 500_000,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 1.5,
@@ -684,6 +685,7 @@ mod tests {
         };
         let cmd_b = CompanionCommand {
             seq: 12,
+            producer_mcu_us: 520_000,
             estimated_mcu_us: 520_000,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 0.75,
@@ -1027,6 +1029,7 @@ mod tests {
 
         let mk_cmd = |seq: u32, mode: CompanionMode| CompanionCommand {
             seq,
+            producer_mcu_us: 60_000,
             estimated_mcu_us: 60_000,
             mode,
         };
@@ -1200,6 +1203,7 @@ mod tests {
 
         let cmd_50 = CompanionCommand {
             seq: 50,
+            producer_mcu_us: 2_000,
             estimated_mcu_us: 2_000,
             mode: CompanionMode::HoldPosition,
         };
@@ -1222,6 +1226,7 @@ mod tests {
 
         let cmd_1 = CompanionCommand {
             seq: 1,
+            producer_mcu_us: 4_000,
             estimated_mcu_us: 4_000,
             mode: CompanionMode::Disarmed,
         };

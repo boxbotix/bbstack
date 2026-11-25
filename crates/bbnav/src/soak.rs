@@ -237,6 +237,7 @@ impl SoakTransport for SimulatedMcuEndpoint {
             && mcu_step_us > rx_us
             && mcu_step_us.saturating_sub(rx_us) <= self.failsafe_delay_fault_us
         {
+            cached_cmd.producer_mcu_us = mcu_step_us;
             cached_cmd.estimated_mcu_us = mcu_step_us;
             self.mux.update_companion_command(mcu_step_us, cached_cmd);
         }
@@ -411,16 +412,12 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         yaw_rate_rad_s: -0.08,
                     }
                 };
-                if tick < blackout_start_tick {
-                    let anchor_mcu_us = if is_auto {
-                        stamped_mcu_us
-                    } else {
-                        stamped_mcu_us.saturating_add(clock_sync.last_rtt_us().unwrap_or(0) / 2)
-                    };
-                    last_pre_blackout_expiry_anchor_mcu_us = Some(anchor_mcu_us);
+                if blackout_end_mcu_us.is_none() {
+                    last_pre_blackout_expiry_anchor_mcu_us = Some(stamped_mcu_us);
                 }
                 let cmd_frame = CompanionFrame::Command(CompanionCommand {
                     seq: cmd_seq,
+                    producer_mcu_us: stamped_mcu_us,
                     estimated_mcu_us: stamped_mcu_us,
                     mode,
                 });
