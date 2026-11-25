@@ -516,42 +516,54 @@ pub const fn evaluate_stack_overflow_guard(
     }
 }
 
-/// Outcome of emitting a diagnostic frame in `#[panic_handler]` over an RTT up-channel prior to
-/// `SCB::sys_reset()`.
+/// Outcome of emitting a diagnostic frame in `#[panic_handler]` over a `defmt-rtt` 1.3 up-channel
+/// prior to `SCB::sys_reset()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RttPanicWriteOutcome {
-    /// `write_all` completes in one bounded pass (`nonblocking_write`) and proceeds immediately to
-    /// `SCB::sys_reset()`, truncating when `free_bytes < message_bytes`.
-    NonBlockingBounded {
-        bytes_written: usize,
-        bytes_dropped: usize,
-    },
-    /// `write_all` enters `blocking_write` and spins waiting for a detached debug probe to advance
-    /// the RTT read cursor (wedging reset if hardware watchdog is not yet armed).
+    /// `Channel::write_all` completes in `write_passes` bounded loop iterations (`0` when
+    /// `message_bytes == 0`, `1` via `blocking_write` when `message_bytes <= available`, or
+    /// `ceil(message_bytes / buf_size)` via `nonblocking_write`, which wraps at `buf_size` at the
+    /// current write cursor without consulting the read cursor) and proceeds immediately to
+    /// `SCB::sys_reset()`.
+    BoundedProgress { write_passes: usize },
+    /// `Channel::write_all` enters `blocking_write` and spins forever once `available == 0` waiting
+    /// for a detached debug probe to advance the RTT read cursor (or `buf_size == 0` with non-empty
+    /// input).
     SpinsWaitingForHost,
 }
 
-/// Evaluates RTT up-channel panic logging progress given `defmt-rtt`'s `disable-blocking-mode`
-/// compile-time feature flag and the runtime `channel_flags` written by a debug probe.
+/// Evaluates `defmt-rtt` 1.3 `Channel::write_all` bounded progress in `#[panic_handler]` given the
+/// `disable-blocking-mode` compile-time feature flag, runtime `channel_flags`, ring `buf_size`, and
+/// `available_buffer_size` (`free_bytes <= buf_size - 1`).
 #[must_use]
 pub const fn evaluate_rtt_panic_write(
     disable_blocking_mode: bool,
     channel_flags: u32,
+    buf_size: usize,
     free_bytes: usize,
     message_bytes: usize,
 ) -> RttPanicWriteOutcome {
-    let host_requested_blocking = (channel_flags & 0b11) == RTT_MODE_BLOCK_IF_FULL;
-    if !disable_blocking_mode && host_requested_blocking && message_bytes > free_bytes {
+    if message_bytes == 0 {
+        return RttPanicWriteOutcome::BoundedProgress { write_passes: 0 };
+    }
+    if buf_size == 0 {
         return RttPanicWriteOutcome::SpinsWaitingForHost;
     }
-    let bytes_written = if message_bytes <= free_bytes {
-        message_bytes
-    } else {
-        free_bytes
-    };
-    RttPanicWriteOutcome::NonBlockingBounded {
-        bytes_written,
-        bytes_dropped: message_bytes - bytes_written,
+    let host_requested_blocking = (channel_flags & 0b11) == RTT_MODE_BLOCK_IF_FULL;
+    if !disable_blocking_mode && host_requested_blocking {
+        let max_avail = buf_size - 1;
+        let avail = if free_bytes <= max_avail {
+            free_bytes
+        } else {
+            max_avail
+        };
+        if message_bytes > avail {
+            return RttPanicWriteOutcome::SpinsWaitingForHost;
+        }
+        return RttPanicWriteOutcome::BoundedProgress { write_passes: 1 };
+    }
+    RttPanicWriteOutcome::BoundedProgress {
+        write_passes: message_bytes.div_ceil(buf_size),
     }
 }
 
@@ -1594,49 +1606,115 @@ mod tests {
     // spec: openspec/specs/firmware-bsp/spec.md#Requirement: Safe-pins-first `panic` / `HardFault` reset handlers, control-loop-only `IWDG1` supervision, and `RCC.RSR` reset-reason reporting
     #[test]
     fn panic_rtt_nonblocking_policy_never_spins_on_full_blocking_flagged_ring_before_watchdog() {
-        // Pre-watchdog panic scenario: probe previously wrote `flags = RTT_MODE_BLOCK_IF_FULL` (2)
-        // into the RTT control block, disconnected, and the up-ring now has `free_bytes = 0` or `12`
-        // for a `48`-byte panic record:
-        for (free_bytes, msg_bytes) in [(0_usize, 48_usize), (12, 48), (47, 48)] {
-            // Without `disable-blocking-mode`, `defmt-rtt` enters `blocking_write` and spins forever:
+        // Independent loop oracle matching `defmt-rtt` 1.3.1 `Channel::write_all`:
+        let sim_defmt_rtt_write_all = |disable_blocking: bool,
+                                       flags: u32,
+                                       buf_size: usize,
+                                       free_bytes: usize,
+                                       msg_bytes: usize|
+         -> RttPanicWriteOutcome {
+            let mut rem = msg_bytes;
+            let mut passes = 0_usize;
+            let host_connected = (flags & 0b11) == RTT_MODE_BLOCK_IF_FULL;
+            let use_nonblocking = disable_blocking || !host_connected;
+            let mut avail = if buf_size == 0 {
+                0
+            } else {
+                free_bytes.min(buf_size - 1)
+            };
+            while rem > 0 {
+                let consumed = if use_nonblocking {
+                    rem.min(buf_size)
+                } else if avail == 0 {
+                    0
+                } else {
+                    let n = rem.min(avail);
+                    avail -= n;
+                    n
+                };
+                if consumed == 0 {
+                    return RttPanicWriteOutcome::SpinsWaitingForHost;
+                }
+                rem -= consumed;
+                passes += 1;
+            }
+            RttPanicWriteOutcome::BoundedProgress {
+                write_passes: passes,
+            }
+        };
+
+        let buf_size = 64_usize;
+        // Pre-watchdog panic scenario: probe wrote `RTT_MODE_BLOCK_IF_FULL` (`2` or masked `0b110`),
+        // disconnected, and the up-ring has `free_bytes < msg_bytes` (`0`, `12`, `47` vs `48` B):
+        for flags in [RTT_MODE_BLOCK_IF_FULL, 0b100 | RTT_MODE_BLOCK_IF_FULL] {
+            for free_bytes in [0_usize, 12, 47] {
+                assert_eq!(
+                    evaluate_rtt_panic_write(false, flags, buf_size, free_bytes, 48),
+                    RttPanicWriteOutcome::SpinsWaitingForHost,
+                );
+                assert_eq!(
+                    evaluate_rtt_panic_write(true, flags, buf_size, free_bytes, 48),
+                    RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+                );
+                for disable in [false, true] {
+                    assert_eq!(
+                        evaluate_rtt_panic_write(disable, flags, buf_size, free_bytes, 48),
+                        sim_defmt_rtt_write_all(disable, flags, buf_size, free_bytes, 48),
+                    );
+                }
+            }
+        }
+
+        // Multi-wrap `nonblocking_write` (`BUF_SIZE` chunks without consulting read cursor):
+        for (msg_bytes, expected_passes) in [
+            (0_usize, 0_usize),
+            (1, 1),
+            (64, 1),
+            (65, 2),
+            (128, 2),
+            (129, 3),
+        ] {
+            let expected = RttPanicWriteOutcome::BoundedProgress {
+                write_passes: expected_passes,
+            };
             assert_eq!(
-                evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, free_bytes, msg_bytes),
-                RttPanicWriteOutcome::SpinsWaitingForHost,
+                evaluate_rtt_panic_write(true, RTT_MODE_BLOCK_IF_FULL, buf_size, 0, msg_bytes),
+                expected,
             );
-            // With `disable-blocking-mode = true`, `write_all` unconditionally selects
-            // `nonblocking_write`, writing `min(msg_bytes, free_bytes)` and proceeding to `sys_reset()`:
             assert_eq!(
-                evaluate_rtt_panic_write(true, RTT_MODE_BLOCK_IF_FULL, free_bytes, msg_bytes),
-                RttPanicWriteOutcome::NonBlockingBounded {
-                    bytes_written: free_bytes,
-                    bytes_dropped: msg_bytes - free_bytes,
-                },
+                sim_defmt_rtt_write_all(true, RTT_MODE_BLOCK_IF_FULL, buf_size, 0, msg_bytes),
+                expected,
             );
         }
 
-        // Sufficient free ring space (`free_bytes >= msg_bytes`) or non-blocking channel flags (`0`, `1`)
-        // complete in a single pass with zero dropped bytes:
+        // Exact `available_buffer_size` ceiling (`buf_size - 1 = 63`), empty message, zero `buf_size`,
+        // and non-blocking mode flags (`0`, `1`, `3`):
         assert_eq!(
-            evaluate_rtt_panic_write(true, RTT_MODE_BLOCK_IF_FULL, 48, 48),
-            RttPanicWriteOutcome::NonBlockingBounded {
-                bytes_written: 48,
-                bytes_dropped: 0,
-            },
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, 0, 0, 0),
+            RttPanicWriteOutcome::BoundedProgress { write_passes: 0 },
         );
         assert_eq!(
-            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, 48, 48),
-            RttPanicWriteOutcome::NonBlockingBounded {
-                bytes_written: 48,
-                bytes_dropped: 0,
-            },
+            evaluate_rtt_panic_write(true, 0, 0, 0, 1),
+            RttPanicWriteOutcome::SpinsWaitingForHost,
         );
         assert_eq!(
-            evaluate_rtt_panic_write(false, 0, 0, 48),
-            RttPanicWriteOutcome::NonBlockingBounded {
-                bytes_written: 0,
-                bytes_dropped: 48,
-            },
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, buf_size, 64, 63),
+            RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
         );
+        assert_eq!(
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, buf_size, 64, 64),
+            RttPanicWriteOutcome::SpinsWaitingForHost,
+        );
+        assert_eq!(
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, buf_size, 48, 48),
+            RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+        );
+        for nonblocking_flag in [0_u32, 1, 3] {
+            assert_eq!(
+                evaluate_rtt_panic_write(false, nonblocking_flag, buf_size, 0, 48),
+                RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+            );
+        }
     }
 
     // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
