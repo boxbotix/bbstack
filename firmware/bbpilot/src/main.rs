@@ -70,8 +70,20 @@ async fn main(spawner: Spawner) {
     let rc_mode = board.params().rc_receiver_mode;
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
 
-    let trunk_nonce = trunk::init_trunk_session_nonce(&board.boot_session_entropy());
-    let trunk_online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
+    let (trunk_online, trunk_nonce) = match board.boot_session_entropy() {
+        Ok(entropy_words) => {
+            let nonce = trunk::init_trunk_session_nonce(&entropy_words);
+            let online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
+            (online, nonce)
+        }
+        Err(rng_err) => {
+            defmt::warn!(
+                "bbpilot boot RNG fault ({}); keeping companion trunk offline and starting disarmed 1 kHz reflex loop",
+                bsp::boot_entropy_error_label(rng_err),
+            );
+            (false, 0)
+        }
+    };
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
     let domain = decode_vehicle_domain(board.params().vehicle_domain);

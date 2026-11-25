@@ -18,19 +18,26 @@ pub mod lucid_h7;
 #[cfg(feature = "bsp-lucid-h7")]
 pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, init};
 
-use core::mem::MaybeUninit;
-use embassy_stm32::{Peri, bind_interrupts, peripherals, rng};
+use bbwire::{
+    BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BootEntropyError, BootEntropyPoll,
+    BootEntropySource, collect_bounded_boot_entropy,
+};
+use embassy_stm32::{Peri, pac, peripherals};
+use embassy_time::Instant;
 
-bind_interrupts!(struct BootRngIrqs {
-    RNG => rng::InterruptHandler<peripherals::RNG>;
-});
-
-#[unsafe(link_section = ".uninit.bbpilot_boot_nonce")]
-static mut BOOT_NONCE_RAM_WORD: MaybeUninit<u32> = MaybeUninit::uninit();
+/// Human-readable label for [`BootEntropyError`] diagnostic logging.
+#[must_use]
+pub const fn boot_entropy_error_label(err: BootEntropyError) -> &'static str {
+    match err {
+        BootEntropyError::DeadlineExceeded => "deadline_exceeded",
+        BootEntropyError::HardwareFault => "hardware_fault",
+        BootEntropyError::StuckOutput => "stuck_output",
+    }
+}
 
 /// Shared `STM32H743` `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`VOS0`)
 /// clock configuration driven by an external `HSE` crystal oscillator, plus `HSI48` (`48 MHz`) for
-/// one-shot boot-entropy sampling from the hardware `RNG`.
+/// bounded one-shot boot-entropy sampling from the hardware `RNG`.
 ///
 /// With `TimerPrescaler::DefaultX2` and `APBPrescaler::DIV2`, all `APB1`/`APB2` hardware timers
 /// (`TIM2`, `TIM4`, `TIM5`, `TIM8`, `TIM15`) receive an exact `240 MHz` kernel clock.
@@ -73,30 +80,86 @@ pub fn stm32h743_480mhz_clock_config(
     config
 }
 
-/// Samples per-boot hardware entropy on `STM32H743` combining:
-/// 1. Two 32-bit words from the hardware `RNG` (`HSI48` thermal/oscillator TRNG) before dropping
-///    `Rng` to gate the peripheral clock back off,
-/// 2. An incremented `.uninit` SRAM word (advancing monotonically across warm/pin/watchdog resets
-///    and capturing physical SRAM startup bits on cold POR),
-/// 3. Folded `STM32` 96-bit factory unique device ID (`embassy_stm32::uid::uid()`).
-pub fn sample_stm32h7_boot_entropy(rng_peri: Peri<'static, peripherals::RNG>) -> [u32; 4] {
-    let mut hw_rng = rng::Rng::new(rng_peri, BootRngIrqs);
-    let mut trng_bytes = [0u8; 8];
-    hw_rng.fill_bytes(&mut trng_bytes);
-    drop(hw_rng);
+/// Non-blocking `STM32H743` `RNG` register adapter (`RM0433 §34.3.2 / §34.4`) holding exclusive
+/// peripheral ownership via `Peri<'static, peripherals::RNG>` without invoking
+/// `embassy_stm32::rng::Rng::new` (whose internal `reset() -> next_u32()` spins unboundedly).
+struct Stm32h7BootRngSource {
+    _peri: Peri<'static, peripherals::RNG>,
+}
 
-    let trng_lo = u32::from_le_bytes([trng_bytes[0], trng_bytes[1], trng_bytes[2], trng_bytes[3]]);
-    let trng_hi = u32::from_le_bytes([trng_bytes[4], trng_bytes[5], trng_bytes[6], trng_bytes[7]]);
+impl Stm32h7BootRngSource {
+    const fn new(peri: Peri<'static, peripherals::RNG>) -> Self {
+        Self { _peri: peri }
+    }
+}
 
-    // SAFETY: Called once synchronously inside `bsp::init()` before any tasks are spawned; reads
-    // and advances the dedicated 4-byte `.uninit` word via volatile word accesses.
-    let uninit_next = unsafe {
-        let slot = (&raw mut BOOT_NONCE_RAM_WORD).cast::<u32>();
-        let prev = core::ptr::read_volatile(slot);
-        let next = prev.wrapping_add(0x9E37_79B9) ^ trng_lo.rotate_left(7);
-        core::ptr::write_volatile(slot, next);
-        next
-    };
+impl BootEntropySource for Stm32h7BootRngSource {
+    fn now_us(&mut self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    fn enable(&mut self) {
+        pac::RCC.ahb2enr().modify(|w| w.set_rngen(true));
+        let _ = pac::RCC.ahb2enr().read();
+        pac::RNG.sr().write(|w| {
+            w.set_ceis(false);
+            w.set_seis(false);
+        });
+        pac::RNG.cr().write(|w| {
+            w.set_ced(false);
+            w.set_ie(false);
+            w.set_rngen(true);
+        });
+    }
+
+    fn reset(&mut self) {
+        pac::RNG.cr().write(|w| {
+            w.set_ced(false);
+            w.set_ie(false);
+            w.set_rngen(false);
+        });
+        pac::RNG.sr().write(|w| {
+            w.set_ceis(false);
+            w.set_seis(false);
+        });
+        pac::RNG.cr().write(|w| {
+            w.set_ced(false);
+            w.set_ie(false);
+            w.set_rngen(true);
+        });
+    }
+
+    fn poll_word(&mut self) -> BootEntropyPoll {
+        let sr = pac::RNG.sr().read();
+        if sr.cecs() || sr.secs() || sr.ceis() || sr.seis() {
+            return BootEntropyPoll::HardwareFault;
+        }
+        if sr.drdy() {
+            return BootEntropyPoll::Ready(pac::RNG.dr().read());
+        }
+        BootEntropyPoll::NotReady
+    }
+
+    fn disable(&mut self) {
+        pac::RNG.cr().write(|w| w.set_rngen(false));
+        pac::RCC.ahb2enr().modify(|w| w.set_rngen(false));
+    }
+}
+
+/// Samples bounded per-boot initialized hardware entropy on `STM32H743`:
+/// 1. Two conditioned 32-bit words from the hardware `RNG` (`HSI48` TRNG) bounded across enable,
+///    fault recovery, and readout by [`BOOT_ENTROPY_DEADLINE_US`] (`2 ms`) and
+///    [`BOOT_ENTROPY_MAX_POLLS`] (`4_096`), gating the peripheral clock back off on every return,
+/// 2. Folded `STM32` 96-bit factory unique device ID (`embassy_stm32::uid::uid()`).
+pub fn sample_stm32h7_boot_entropy(
+    rng_peri: Peri<'static, peripherals::RNG>,
+) -> Result<[u32; 3], BootEntropyError> {
+    let mut rng_source = Stm32h7BootRngSource::new(rng_peri);
+    let [trng_lo, trng_hi] = collect_bounded_boot_entropy(
+        &mut rng_source,
+        BOOT_ENTROPY_DEADLINE_US,
+        BOOT_ENTROPY_MAX_POLLS,
+    )?;
 
     let uid = embassy_stm32::uid::uid();
     let uid_0 = u32::from_le_bytes([uid[0], uid[1], uid[2], uid[3]]);
@@ -104,5 +167,5 @@ pub fn sample_stm32h7_boot_entropy(rng_peri: Peri<'static, peripherals::RNG>) ->
     let uid_2 = u32::from_le_bytes([uid[8], uid[9], uid[10], uid[11]]);
     let uid_folded = uid_0 ^ uid_1.rotate_left(11) ^ uid_2.rotate_left(23);
 
-    [trng_lo, trng_hi, uninit_next, uid_folded]
+    Ok([trng_lo, trng_hi, uid_folded])
 }

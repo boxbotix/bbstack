@@ -1412,7 +1412,7 @@ pub struct Board {
     uart7: Option<ArkUart7Pins>,
     usart6: Option<ArkUsart6Pins>,
     params: Bank2ParamStorage,
-    boot_entropy: [u32; 4],
+    boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
 }
 
 impl Board {
@@ -1443,20 +1443,19 @@ impl Board {
         self.params.store.generation()
     }
 
-    /// Returns per-boot hardware entropy words (`STM32H7` `RNG`, `.uninit` reset counter, 96-bit
+    /// Returns bounded per-boot initialized hardware entropy words (`STM32H7` `RNG`, 96-bit
     /// factory UID, post-bringup timer ticks, and parameter generation) for seeding
     /// [`bbwire::HelloFrame::session_nonce`].
-    #[must_use]
-    pub fn boot_session_entropy(&self) -> [u32; 6] {
+    pub fn boot_session_entropy(&self) -> Result<[u32; 5], bbwire::BootEntropyError> {
+        let [trng_lo, trng_hi, uid_folded] = self.boot_entropy?;
         let ticks = Instant::now().as_ticks();
-        [
-            self.boot_entropy[0],
-            self.boot_entropy[1],
-            self.boot_entropy[2],
-            self.boot_entropy[3],
+        Ok([
+            trng_lo,
+            trng_hi,
+            uid_folded,
             ticks as u32,
             ((ticks >> 32) as u32) ^ self.param_generation(),
-        ]
+        ])
     }
 
     #[must_use]
@@ -1648,7 +1647,7 @@ pub fn init() -> Board {
         p.PD12,
     );
 
-    // 3. Sample per-boot hardware TRNG + `.uninit` reset counter + 96-bit UID entropy while
+    // 3. Sample bounded per-boot hardware TRNG (`2 ms` deadline) + 96-bit UID entropy while
     //    actuators remain locked disarmed, then load Bank 2 CRC-32C non-volatile parameters.
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = Bank2ParamStorage::init_bank2(p.FLASH);

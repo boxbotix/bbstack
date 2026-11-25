@@ -16,9 +16,10 @@ pub use frame::{
     encode_raw_payload_with_header,
 };
 pub use trunk::{
-    DEFAULT_HELLO_INTERVAL_US, DEFAULT_PENDING_PONGS, DEFAULT_TRUNK_BAUD, MAX_TRUNK_BAUD,
-    MIN_TRUNK_BAUD, McuTrunkEndpoint, SESSION_SEQ_RESET_US, TrunkRxStep, derive_boot_session_nonce,
-    is_valid_trunk_baud,
+    BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BOOT_ENTROPY_MAX_RESETS, BootEntropyError,
+    BootEntropyPoll, BootEntropySource, DEFAULT_HELLO_INTERVAL_US, DEFAULT_PENDING_PONGS,
+    DEFAULT_TRUNK_BAUD, MAX_TRUNK_BAUD, MIN_TRUNK_BAUD, McuTrunkEndpoint, SESSION_SEQ_RESET_US,
+    TrunkRxStep, collect_bounded_boot_entropy, derive_boot_session_nonce, is_valid_trunk_baud,
 };
 
 use serde::{Deserialize, Serialize};

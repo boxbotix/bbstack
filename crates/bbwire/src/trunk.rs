@@ -37,6 +37,121 @@ pub const DEFAULT_HELLO_INTERVAL_US: u64 = 1_000_000;
 /// Companion silence threshold (`200_000 us` = `200 ms`) after which `last_cmd_seq` resets cleanly.
 pub const SESSION_SEQ_RESET_US: u64 = 200_000;
 
+/// Default startup deadline (`2_000 us` = `2 ms`) for bounded hardware boot-entropy collection.
+pub const BOOT_ENTROPY_DEADLINE_US: u64 = 2_000;
+
+/// Default hard poll-iteration ceiling (`4_096` polls) so boot-entropy collection terminates
+/// deterministically even if the monotonic clock source itself stalls.
+pub const BOOT_ENTROPY_MAX_POLLS: u32 = 4_096;
+
+/// Maximum recoverable hardware seed/clock conditioning resets (`3`) allowed within a single
+/// [`collect_bounded_boot_entropy`] acquisition before failing with [`BootEntropyError::HardwareFault`].
+pub const BOOT_ENTROPY_MAX_RESETS: u32 = 3;
+
+/// Instantaneous status snapshot returned by a non-blocking [`BootEntropySource::poll_word`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootEntropyPoll {
+    /// Source is still conditioning/generating its next 32-bit word (`DRDY == 0`, no fault).
+    NotReady,
+    /// Fresh 32-bit random word read from the hardware data register (`DRDY == 1`, no fault).
+    Ready(u32),
+    /// Seed or clock conditioning fault asserted by the hardware generator.
+    HardwareFault,
+}
+
+/// Bounded failure reason returned by [`collect_bounded_boot_entropy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootEntropyError {
+    /// Elapsed time exceeded `deadline_us` or `max_polls` was exhausted before collecting entropy.
+    DeadlineExceeded,
+    /// Persistent hardware seed/clock fault exceeded [`BOOT_ENTROPY_MAX_RESETS`].
+    HardwareFault,
+    /// Hardware generator emitted an all-zero word or two consecutive identical 32-bit words.
+    StuckOutput,
+}
+
+/// Non-blocking register-level interface for bounded boot-time hardware entropy collection.
+///
+/// Every method MUST return immediately without internal busy-wait loops so
+/// [`collect_bounded_boot_entropy`] bounds initialization, fault recovery, and readout against
+/// both `deadline_us` and `max_polls`, and gates the peripheral off on every exit path.
+pub trait BootEntropySource {
+    /// Current monotonic timestamp in microseconds.
+    fn now_us(&mut self) -> u64;
+    /// Enables the peripheral clock and random generator without polling for readiness.
+    fn enable(&mut self);
+    /// Clears latched fault flags and restarts conditioning without polling for readiness.
+    fn reset(&mut self);
+    /// Performs a single non-blocking status and data-register read.
+    fn poll_word(&mut self) -> BootEntropyPoll;
+    /// Disables the random generator and gates off its peripheral clock.
+    fn disable(&mut self);
+}
+
+/// Collects two conditioned, non-zero, continuous-test-checked 32-bit hardware random words within
+/// `deadline_us` and `max_polls`, discarding the initial post-enable/post-reset conditioning word
+/// and gating the source off via [`BootEntropySource::disable`] on every return path.
+pub fn collect_bounded_boot_entropy<S: BootEntropySource>(
+    source: &mut S,
+    deadline_us: u64,
+    max_polls: u32,
+) -> Result<[u32; 2], BootEntropyError> {
+    let start_us = source.now_us();
+    source.enable();
+
+    let mut resets: u32 = 0;
+    let mut prev_seed_word: Option<u32> = None;
+    let mut first_out: Option<u32> = None;
+    let mut result: Result<[u32; 2], BootEntropyError> = Err(BootEntropyError::DeadlineExceeded);
+
+    for _ in 0..max_polls {
+        if source.now_us().saturating_sub(start_us) > deadline_us {
+            break;
+        }
+        match source.poll_word() {
+            BootEntropyPoll::NotReady => {}
+            BootEntropyPoll::HardwareFault => {
+                if resets >= BOOT_ENTROPY_MAX_RESETS {
+                    result = Err(BootEntropyError::HardwareFault);
+                    break;
+                }
+                resets += 1;
+                prev_seed_word = None;
+                first_out = None;
+                source.reset();
+            }
+            BootEntropyPoll::Ready(word) => {
+                if word == 0 {
+                    result = Err(BootEntropyError::StuckOutput);
+                    break;
+                }
+                match prev_seed_word {
+                    None => {
+                        prev_seed_word = Some(word);
+                    }
+                    Some(prev) => {
+                        if word == prev {
+                            result = Err(BootEntropyError::StuckOutput);
+                            break;
+                        }
+                        prev_seed_word = Some(word);
+                        match first_out {
+                            None => first_out = Some(word),
+                            Some(w0) => {
+                                result = Ok([w0, word]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    source.disable();
+    result
+}
+
 /// Validates that `baud` lies within `[MIN_TRUNK_BAUD, MAX_TRUNK_BAUD]` (`921_600..=3_000_000`).
 #[inline]
 #[must_use]
@@ -1089,5 +1204,219 @@ mod tests {
         );
         assert_eq!(step_after_reseed.latest_command, Some((4_000, cmd_1)));
         assert_eq!(step_after_reseed.latest_heartbeat_mcu_us, Some(4_000));
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn bounded_boot_entropy_handles_never_ready_persistent_fault_and_stuck_sources() {
+        struct ScriptedEntropySource<'a> {
+            now_us: u64,
+            step_per_poll_us: u64,
+            script: &'a [BootEntropyPoll],
+            cursor: usize,
+            is_enabled: bool,
+            fault_latched: bool,
+            enable_calls: u32,
+            reset_calls: u32,
+            poll_calls: u32,
+            disable_calls: u32,
+        }
+
+        impl<'a> ScriptedEntropySource<'a> {
+            fn new(now_us: u64, step_per_poll_us: u64, script: &'a [BootEntropyPoll]) -> Self {
+                Self {
+                    now_us,
+                    step_per_poll_us,
+                    script,
+                    cursor: 0,
+                    is_enabled: false,
+                    fault_latched: false,
+                    enable_calls: 0,
+                    reset_calls: 0,
+                    poll_calls: 0,
+                    disable_calls: 0,
+                }
+            }
+        }
+
+        impl BootEntropySource for ScriptedEntropySource<'_> {
+            fn now_us(&mut self) -> u64 {
+                self.now_us
+            }
+
+            fn enable(&mut self) {
+                self.is_enabled = true;
+                self.fault_latched = false;
+                self.enable_calls += 1;
+            }
+
+            fn reset(&mut self) {
+                assert!(self.is_enabled, "reset requires enabled peripheral");
+                self.fault_latched = false;
+                self.reset_calls += 1;
+            }
+
+            fn poll_word(&mut self) -> BootEntropyPoll {
+                self.poll_calls += 1;
+                self.now_us = self.now_us.saturating_add(self.step_per_poll_us);
+                if !self.is_enabled || self.fault_latched {
+                    return BootEntropyPoll::HardwareFault;
+                }
+                let ev = self
+                    .script
+                    .get(self.cursor)
+                    .copied()
+                    .unwrap_or(BootEntropyPoll::NotReady);
+                self.cursor += 1;
+                if matches!(ev, BootEntropyPoll::HardwareFault) {
+                    self.fault_latched = true;
+                }
+                ev
+            }
+
+            fn disable(&mut self) {
+                self.is_enabled = false;
+                self.disable_calls += 1;
+            }
+        }
+
+        // 1. Healthy conditioning: discards initial seed word (`0xAAAA_0001`), accepts exact
+        //    `elapsed == deadline_us` (`10_000 -> 12_000`), and gates the peripheral off.
+        let ok_script = [
+            BootEntropyPoll::NotReady,
+            BootEntropyPoll::Ready(0xAAAA_0001),
+            BootEntropyPoll::Ready(0xBBBB_0002),
+            BootEntropyPoll::Ready(0xCCCC_0003),
+        ];
+        let mut ok_src = ScriptedEntropySource::new(10_000, 666, &ok_script);
+        // Before poll 4: now_us = 10_000 + 3 * 666 = 11_998 <= 12_000; exact boundary check below:
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut ok_src,
+                BOOT_ENTROPY_DEADLINE_US,
+                BOOT_ENTROPY_MAX_POLLS
+            ),
+            Ok([0xBBBB_0002, 0xCCCC_0003])
+        );
+        assert_eq!(ok_src.enable_calls, 1);
+        assert_eq!(ok_src.disable_calls, 1);
+        assert!(!ok_src.is_enabled);
+        assert_eq!(ok_src.reset_calls, 0);
+
+        // Exact inclusive deadline boundary (`elapsed == 2_000 us` allowed, `2_001 us` rejected):
+        let exact_script = [
+            BootEntropyPoll::Ready(0x1111_0001),
+            BootEntropyPoll::Ready(0x2222_0002),
+            BootEntropyPoll::Ready(0x3333_0003),
+        ];
+        let mut exact_ok = ScriptedEntropySource::new(10_000, 1_000, &exact_script);
+        // Poll 1 checked at +0 us, Poll 2 at +1_000 us, Poll 3 at +2_000 us (== deadline_us) -> Ok!
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut exact_ok, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([0x2222_0002, 0x3333_0003])
+        );
+        let mut exact_late = ScriptedEntropySource::new(10_000, 1_001, &exact_script);
+        // Poll 3 checked at +2_002 us (> 2_000 us) -> Err(DeadlineExceeded) after 2 polls!
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut exact_late, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(exact_late.poll_calls, 2);
+        assert!(!exact_late.is_enabled);
+        assert_eq!(exact_late.disable_calls, 1);
+
+        // 2. Never-ready peripheral (`DRDY == 0` forever): aborts at finite `deadline_us` (`4` polls
+        //    at `500 us`/poll -> `2_000 us`, 5th check at `2_000`? Poll 1..=5 advance to `12_500 > 12_000`).
+        let mut never_ready = ScriptedEntropySource::new(10_000, 500, &[]);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut never_ready, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(never_ready.poll_calls, 5);
+        assert!(!never_ready.is_enabled);
+        assert_eq!(never_ready.disable_calls, 1);
+
+        // Never-ready peripheral when monotonic timer is ALSO stalled (`step_per_poll_us == 0`):
+        // bounded by `max_polls` (`16`) so startup still cannot hang.
+        let mut stalled_clock = ScriptedEntropySource::new(10_000, 0, &[]);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut stalled_clock, 2_000, 16),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(stalled_clock.poll_calls, 16);
+        assert!(!stalled_clock.is_enabled);
+        assert_eq!(stalled_clock.disable_calls, 1);
+
+        // 3. Transient hardware fault mid-stream clears partial pre-fault words, resets up to
+        //    `BOOT_ENTROPY_MAX_RESETS` (`3`), and discards the first post-reset conditioning word:
+        let transient_fault_script = [
+            BootEntropyPoll::Ready(0x0101_0101),
+            BootEntropyPoll::Ready(0x0202_0202),
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::Ready(0x9999_0000),
+            BootEntropyPoll::Ready(0xDEAD_1234),
+            BootEntropyPoll::Ready(0xBEEF_5678),
+        ];
+        let mut recovered = ScriptedEntropySource::new(5_000, 50, &transient_fault_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut recovered, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([0xDEAD_1234, 0xBEEF_5678])
+        );
+        assert_eq!(recovered.reset_calls, BOOT_ENTROPY_MAX_RESETS);
+        assert!(!recovered.is_enabled);
+        assert_eq!(recovered.disable_calls, 1);
+
+        // 4. Persistent hardware fault (`SEIS`/`CEIS` never clears): aborts after `BOOT_ENTROPY_MAX_RESETS`
+        //    (`3` resets, failing on 4th fault) well inside the startup deadline, and disables RNG.
+        let persistent_faults = [
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::Ready(0x1111_2222),
+        ];
+        let mut faulted = ScriptedEntropySource::new(5_000, 50, &persistent_faults);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut faulted, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::HardwareFault)
+        );
+        assert_eq!(faulted.reset_calls, BOOT_ENTROPY_MAX_RESETS);
+        assert_eq!(faulted.poll_calls, BOOT_ENTROPY_MAX_RESETS + 1);
+        assert!(!faulted.is_enabled);
+        assert_eq!(faulted.disable_calls, 1);
+
+        // 5. Stuck-at-zero and consecutive-duplicate continuous RNG test failures:
+        for bad_script in [
+            &[
+                BootEntropyPoll::Ready(0),
+                BootEntropyPoll::Ready(1),
+                BootEntropyPoll::Ready(2),
+            ][..],
+            &[
+                BootEntropyPoll::Ready(7),
+                BootEntropyPoll::Ready(0),
+                BootEntropyPoll::Ready(2),
+            ][..],
+            &[
+                BootEntropyPoll::Ready(0xCAFE_0001),
+                BootEntropyPoll::Ready(0xCAFE_0001),
+                BootEntropyPoll::Ready(0xCAFE_0002),
+            ][..],
+            &[
+                BootEntropyPoll::Ready(0xCAFE_0001),
+                BootEntropyPoll::Ready(0xCAFE_0002),
+                BootEntropyPoll::Ready(0xCAFE_0002),
+            ][..],
+        ] {
+            let mut stuck = ScriptedEntropySource::new(1_000, 10, bad_script);
+            assert_eq!(
+                collect_bounded_boot_entropy(&mut stuck, 2_000, BOOT_ENTROPY_MAX_POLLS),
+                Err(BootEntropyError::StuckOutput)
+            );
+            assert!(!stuck.is_enabled);
+            assert_eq!(stuck.disable_calls, 1);
+        }
     }
 }

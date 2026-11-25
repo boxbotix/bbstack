@@ -31,7 +31,7 @@ pub struct Board {
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     params: ParamBlock,
     armed: bool,
-    boot_entropy: [u32; 4],
+    boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
 }
 
 impl Board {
@@ -55,17 +55,16 @@ impl Board {
         1
     }
 
-    #[must_use]
-    pub fn boot_session_entropy(&self) -> [u32; 6] {
+    pub fn boot_session_entropy(&self) -> Result<[u32; 5], bbwire::BootEntropyError> {
+        let [trng_lo, trng_hi, uid_folded] = self.boot_entropy?;
         let ticks = Instant::now().as_ticks();
-        [
-            self.boot_entropy[0],
-            self.boot_entropy[1],
-            self.boot_entropy[2],
-            self.boot_entropy[3],
+        Ok([
+            trng_lo,
+            trng_hi,
+            uid_folded,
             ticks as u32,
             ((ticks >> 32) as u32) ^ self.param_generation(),
-        ]
+        ])
     }
 
     #[must_use]

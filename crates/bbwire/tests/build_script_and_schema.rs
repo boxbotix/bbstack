@@ -47,15 +47,39 @@ fn run_git(cwd: &Path, args: &[&str]) {
     );
 }
 
-fn run_probe_cargo(manifest_dir: &Path, target_dir: &Path) -> (u32, u64) {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = Command::new(cargo)
-        .args(["run", "--quiet", "--offline"])
-        .current_dir(manifest_dir)
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env_remove("BBWIRE_BUILD_ID_SOURCE")
+fn git_head_sha(cwd: &Path) -> String {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(cwd)
         .output()
-        .expect("spawn cargo run");
+        .expect("spawn git rev-parse HEAD");
+    assert!(
+        out.status.success(),
+        "git rev-parse HEAD failed in {}",
+        cwd.display()
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn run_probe_cargo(
+    manifest_dir: &Path,
+    target_dir: &Path,
+    build_id_override: Option<&str>,
+) -> (u32, u64) {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let mut cmd = Command::new(cargo);
+    cmd.args(["run", "--quiet", "--offline"])
+        .current_dir(manifest_dir)
+        .env("CARGO_TARGET_DIR", target_dir);
+    match build_id_override {
+        Some(val) => {
+            cmd.env("BBWIRE_BUILD_ID_SOURCE", val);
+        }
+        None => {
+            cmd.env_remove("BBWIRE_BUILD_ID_SOURCE");
+        }
+    }
+    let out = cmd.output().expect("spawn cargo run");
     assert!(
         out.status.success(),
         "cargo run failed in {}: stdout={} stderr={}",
@@ -218,34 +242,64 @@ fn incremental_cargo_build_in_worktree_updates_wire_build_id_on_external_git_com
     );
     assert!(rerun_paths_1.iter().any(|p| p.ends_with("HEAD")));
 
-    let rev_1 = build_support::resolve_git_revision(&wt_crate);
-    let schema_le = bbwire::WIRE_SCHEMA_HASH.to_le_bytes();
-    let expected_build_1 = build_support::fnv1a_64(&[
-        b"bbwire",
-        b":",
-        b"0.1.0",
-        b":",
-        rev_1.as_bytes(),
-        b":",
-        &schema_le,
-    ]);
+    let head_sha_1 = git_head_sha(&wt_crate);
+    assert_eq!(
+        build_support::resolve_git_revision_with_override(&wt_crate, None),
+        head_sha_1
+    );
+    assert_eq!(
+        build_support::resolve_git_revision_with_override(&wt_crate, Some("   ")),
+        head_sha_1
+    );
+    assert_eq!(
+        build_support::resolve_git_revision_with_override(&wt_crate, Some("custom-override-1")),
+        "custom-override-1"
+    );
+    let _ = build_support::resolve_git_revision(&wt_crate);
 
-    let (schema_1, build_1) = run_probe_cargo(&wt_crate, &target_incremental);
+    let schema_le = bbwire::WIRE_SCHEMA_HASH.to_le_bytes();
+    let expected_build_id = |rev: &str| {
+        build_support::fnv1a_64(&[
+            b"bbwire",
+            b":",
+            b"0.1.0",
+            b":",
+            rev.as_bytes(),
+            b":",
+            &schema_le,
+        ])
+    };
+
+    let (schema_1, build_1) = run_probe_cargo(&wt_crate, &target_incremental, None);
     assert_eq!(schema_1, bbwire::WIRE_SCHEMA_HASH);
-    assert_eq!(build_1, expected_build_1);
+    assert_eq!(build_1, expected_build_id(&head_sha_1));
+
+    // Also verify `BBWIRE_BUILD_ID_SOURCE` override in incremental mode and clean restoration when unset:
+    let (schema_ovr, build_ovr) = run_probe_cargo(
+        &wt_crate,
+        &target_incremental,
+        Some("reproducible-ci-stamp"),
+    );
+    assert_eq!(schema_ovr, bbwire::WIRE_SCHEMA_HASH);
+    assert_eq!(build_ovr, expected_build_id("reproducible-ci-stamp"));
+    assert_ne!(build_ovr, build_1);
+
+    let (_, build_1_restored) = run_probe_cargo(&wt_crate, &target_incremental, None);
+    assert_eq!(build_1_restored, build_1);
 
     // 1. Advance HEAD in the linked worktree with a commit strictly OUTSIDE `crates/bbwire`:
     fs::write(worktree_repo.join("OUTSIDE.txt"), "rev-2\n").expect("update OUTSIDE.txt");
     run_git(&worktree_repo, &["add", "OUTSIDE.txt"]);
     run_git(&worktree_repo, &["commit", "-m", "commit outside bbwire"]);
 
-    let rev_2 = build_support::resolve_git_revision(&wt_crate);
-    assert_ne!(rev_2, rev_1);
+    let head_sha_2 = git_head_sha(&wt_crate);
+    assert_ne!(head_sha_2, head_sha_1);
 
-    let (schema_2_inc, build_2_inc) = run_probe_cargo(&wt_crate, &target_incremental);
-    let (schema_2_clean, build_2_clean) = run_probe_cargo(&wt_crate, &target_clean_a);
+    let (schema_2_inc, build_2_inc) = run_probe_cargo(&wt_crate, &target_incremental, None);
+    let (schema_2_clean, build_2_clean) = run_probe_cargo(&wt_crate, &target_clean_a, None);
     assert_eq!(schema_2_inc, schema_1);
     assert_eq!(schema_2_clean, schema_1);
+    assert_eq!(build_2_inc, expected_build_id(&head_sha_2));
     assert_ne!(
         build_2_inc, build_1,
         "incremental cargo build must update WIRE_BUILD_ID after external commit"
@@ -269,16 +323,18 @@ fn incremental_cargo_build_in_worktree_updates_wire_build_id_on_external_git_com
             .any(|p| p.ends_with("packed-refs")),
         "packed-refs must be watched when present: {rerun_paths_packed:?}"
     );
-    let (_, primed_build_2) = run_probe_cargo(&wt_crate, &target_incremental);
+    let (_, primed_build_2) = run_probe_cargo(&wt_crate, &target_incremental, None);
     assert_eq!(primed_build_2, build_2_clean);
 
     fs::write(worktree_repo.join("OUTSIDE.txt"), "rev-3\n").expect("update OUTSIDE.txt rev-3");
     run_git(&worktree_repo, &["add", "OUTSIDE.txt"]);
     run_git(&worktree_repo, &["commit", "-m", "commit after pack-refs"]);
 
-    let (schema_3_inc, build_3_inc) = run_probe_cargo(&wt_crate, &target_incremental);
-    let (_, build_3_clean) = run_probe_cargo(&wt_crate, &target_clean_b);
+    let head_sha_3 = git_head_sha(&wt_crate);
+    let (schema_3_inc, build_3_inc) = run_probe_cargo(&wt_crate, &target_incremental, None);
+    let (_, build_3_clean) = run_probe_cargo(&wt_crate, &target_clean_b, None);
     assert_eq!(schema_3_inc, schema_1);
+    assert_eq!(build_3_inc, expected_build_id(&head_sha_3));
     assert_ne!(build_3_inc, build_2_inc);
     assert_eq!(
         build_3_inc, build_3_clean,

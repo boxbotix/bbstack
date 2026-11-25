@@ -3221,19 +3221,79 @@ mod tests {
     // spec: openspec/specs/wire-link/spec.md#Requirement: Pure `#![no_std]` MCU wire trunk endpoint state machine
     #[test]
     fn cold_mcu_reinit_with_boot_entropy_invalidates_locked_companion_clock_sync() {
-        use bbwire::{DEFAULT_PENDING_PONGS, McuTrunkEndpoint, derive_boot_session_nonce};
+        use bbwire::{
+            BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BootEntropyError, BootEntropyPoll,
+            BootEntropySource, DEFAULT_PENDING_PONGS, McuTrunkEndpoint,
+            collect_bounded_boot_entropy, derive_boot_session_nonce,
+        };
+
+        struct SimBootRng<'a> {
+            now_us: u64,
+            step_us: u64,
+            polls: &'a [BootEntropyPoll],
+            idx: usize,
+            disabled: bool,
+        }
+
+        impl BootEntropySource for SimBootRng<'_> {
+            fn now_us(&mut self) -> u64 {
+                self.now_us
+            }
+
+            fn enable(&mut self) {
+                self.disabled = false;
+            }
+
+            fn reset(&mut self) {}
+
+            fn poll_word(&mut self) -> BootEntropyPoll {
+                self.now_us = self.now_us.saturating_add(self.step_us);
+                let out = self
+                    .polls
+                    .get(self.idx)
+                    .copied()
+                    .unwrap_or(BootEntropyPoll::NotReady);
+                self.idx += 1;
+                out
+            }
+
+            fn disable(&mut self) {
+                self.disabled = true;
+            }
+        }
 
         let mut core = CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
         let mut comp_tx = [0u8; MAX_WIRE_FRAME_LEN];
         let mut mcu_tx = [0u8; MAX_WIRE_FRAME_LEN];
 
-        // Cold MCU boot #1 at young uptime (`8_000 us`):
+        // Cold MCU boot #1 at young uptime (`8_000 us`) using initialized TRNG + UID + tick words:
+        let boot1_polls = [
+            BootEntropyPoll::Ready(0x1111_2222),
+            BootEntropyPoll::Ready(0xA1B2_C3D4),
+            BootEntropyPoll::Ready(0x5566_7788),
+        ];
+        let mut rng_boot1 = SimBootRng {
+            now_us: 100,
+            step_us: 5,
+            polls: &boot1_polls,
+            idx: 0,
+            disabled: false,
+        };
+        let [trng1_lo, trng1_hi] = collect_bounded_boot_entropy(
+            &mut rng_boot1,
+            BOOT_ENTROPY_DEADLINE_US,
+            BOOT_ENTROPY_MAX_POLLS,
+        )
+        .unwrap();
+        assert!(rng_boot1.disabled);
+
         let mut mcu_boot1 = McuTrunkEndpoint::<DEFAULT_PENDING_PONGS>::new();
         mcu_boot1.reseed_session_nonce(derive_boot_session_nonce(&[
-            0xA1B2_C3D4,
-            0x0000_0001,
+            trng1_lo,
+            trng1_hi,
             0x3800_1900,
             8_000,
+            1,
         ]));
 
         let comp_hello1 = core.encode_hello(10_000, &mut comp_tx).unwrap();
@@ -3264,15 +3324,37 @@ mod tests {
         let rx_cmd1 = mcu_boot1.ingest_rx_bytes(8_530, cmd1);
         assert_eq!(rx_cmd1.latest_command.map(|(_, c)| c.seq), Some(1));
 
-        // Simulate a cold MCU reset (`McuTrunkEndpoint::new()` + fresh boot entropy, NOT `.reset()`),
-        // coming online at `uptime_us = 9_000 us` (`> 8_140 us`, so no uptime regression occurs) and
-        // `12_000 us` companion time (`1_840 us` after lock, well inside `200_000 us` stale timeout).
+        // Simulate a cold MCU reset (`McuTrunkEndpoint::new()` + fresh initialized TRNG words, NOT
+        // `.reset()`), coming online at `uptime_us = 9_000 us` (`> 8_140 us`, so no uptime
+        // regression occurs) and `12_000 us` companion time (`1_840 us` after lock, well inside
+        // `200_000 us` stale timeout).
+        let boot2_polls = [
+            BootEntropyPoll::Ready(0x9999_AAAA),
+            BootEntropyPoll::Ready(0xF0E1_D2C3),
+            BootEntropyPoll::Ready(0x7B8C_9DAE),
+        ];
+        let mut rng_boot2 = SimBootRng {
+            now_us: 100,
+            step_us: 5,
+            polls: &boot2_polls,
+            idx: 0,
+            disabled: false,
+        };
+        let [trng2_lo, trng2_hi] = collect_bounded_boot_entropy(
+            &mut rng_boot2,
+            BOOT_ENTROPY_DEADLINE_US,
+            BOOT_ENTROPY_MAX_POLLS,
+        )
+        .unwrap();
+        assert!(rng_boot2.disabled);
+
         let mut mcu_boot2 = McuTrunkEndpoint::<DEFAULT_PENDING_PONGS>::new();
         mcu_boot2.reseed_session_nonce(derive_boot_session_nonce(&[
-            0xF0E1_D2C3,
-            0x0000_0002,
+            trng2_lo,
+            trng2_hi,
             0x3800_1900,
             9_000,
+            1,
         ]));
         assert_ne!(mcu_boot1.session_nonce(), mcu_boot2.session_nonce());
 
@@ -3320,5 +3402,56 @@ mod tests {
         let rx_cmd2 = mcu_boot2.ingest_rx_bytes(9_420, cmd2);
         assert_eq!(rx_cmd2.latest_command.map(|(_, c)| c.seq), Some(2));
         assert_eq!(rx_cmd2.latest_heartbeat_mcu_us, Some(9_420));
+
+        // Simulate cold MCU boot #3 where hardware RNG either never sets DRDY or asserts a
+        // persistent fault: acquisition terminates within `BOOT_ENTROPY_DEADLINE_US` (`2_000 us`),
+        // `bbpilot` keeps `UART7` companion trunk offline (advertising zero `HelloFrame` / `Pong`),
+        // and `CompanionTrunkCore` transitions cleanly to `Stale` (`!clock_locked`) past `200_000 us`.
+        let mut rng_never_ready = SimBootRng {
+            now_us: 500,
+            step_us: 250,
+            polls: &[],
+            idx: 0,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut rng_never_ready,
+                BOOT_ENTROPY_DEADLINE_US,
+                BOOT_ENTROPY_MAX_POLLS,
+            ),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert!(rng_never_ready.disabled);
+        assert!(rng_never_ready.now_us <= 500 + BOOT_ENTROPY_DEADLINE_US + 250);
+
+        let fault_polls = [BootEntropyPoll::HardwareFault; 5];
+        let mut rng_fault = SimBootRng {
+            now_us: 500,
+            step_us: 10,
+            polls: &fault_polls,
+            idx: 0,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut rng_fault,
+                BOOT_ENTROPY_DEADLINE_US,
+                BOOT_ENTROPY_MAX_POLLS,
+            ),
+            Err(BootEntropyError::HardwareFault)
+        );
+        assert!(rng_fault.disabled);
+
+        // With MCU trunk held offline on boot #3, companion receives no further MCU frames and
+        // drops out of `Healthy` -> `Stale` once `COMPANION_TIMEOUT_US` (`200_000 us`) elapses.
+        let s_stale = core.snapshot(12_260 + 200_001);
+        assert_eq!(s_stale.state, LinkHealthState::Stale);
+        assert!(
+            core.encode_command(12_260 + 200_001, CompanionMode::HoldPosition, &mut comp_tx)
+                .unwrap()
+                .is_none(),
+            "stale trunk with MCU UART7 offline must gate CompanionCommand transmission"
+        );
     }
 }

@@ -373,11 +373,14 @@ pub fn git_rerun_paths(manifest_dir: &Path) -> Vec<PathBuf> {
 }
 
 #[must_use]
-pub fn resolve_git_revision(manifest_dir: &Path) -> String {
-    if let Ok(override_src) = env::var("BBWIRE_BUILD_ID_SOURCE")
+pub fn resolve_git_revision_with_override(
+    manifest_dir: &Path,
+    build_id_source_override: Option<&str>,
+) -> String {
+    if let Some(override_src) = build_id_source_override
         && !override_src.trim().is_empty()
     {
-        return override_src;
+        return override_src.to_string();
     }
 
     match Command::new("git")
@@ -395,4 +398,10 @@ pub fn resolve_git_revision(manifest_dir: &Path) -> String {
         }
         _ => "nogit".to_string(),
     }
+}
+
+#[must_use]
+pub fn resolve_git_revision(manifest_dir: &Path) -> String {
+    let override_env = env::var("BBWIRE_BUILD_ID_SOURCE").ok();
+    resolve_git_revision_with_override(manifest_dir, override_env.as_deref())
 }
