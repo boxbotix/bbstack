@@ -589,6 +589,7 @@ pub struct ParamStore {
     last_valid_slot: usize,
     next_slot_index: usize,
     alt_slot0_fp: SlotFingerprint,
+    sector_corrupt_slots: [u32; 2],
     generation: u32,
     cached: Option<ParamBlock>,
     mounted: bool,
@@ -629,6 +630,7 @@ impl ParamStore {
             last_valid_slot: 0,
             next_slot_index: 0,
             alt_slot0_fp: SlotFingerprint::Unmounted,
+            sector_corrupt_slots: [0; 2],
             generation: 0,
             cached: None,
             mounted: false,
@@ -656,11 +658,22 @@ impl ParamStore {
         self.mounted
     }
 
+    #[must_use]
+    pub const fn needs_rescan(&self) -> bool {
+        self.needs_rescan
+    }
+
+    #[must_use]
+    pub const fn corrupt_slots_skipped(&self) -> u32 {
+        self.sector_corrupt_slots[0].saturating_add(self.sector_corrupt_slots[1])
+    }
+
     const fn mark_unmounted(&mut self) {
         self.active_sector = 0;
         self.last_valid_slot = 0;
         self.next_slot_index = 0;
         self.alt_slot0_fp = SlotFingerprint::Unmounted;
+        self.sector_corrupt_slots = [0; 2];
         self.generation = 0;
         self.cached = None;
         self.mounted = false;
@@ -864,6 +877,7 @@ impl ParamStore {
             self.last_valid_slot = valid_slot;
             self.next_slot_index = next_erased.unwrap_or_else(|| self.slots_per_sector());
             self.alt_slot0_fp = alt_fp;
+            self.sector_corrupt_slots = [scan_a.corrupt_slots, scan_b.corrupt_slots];
             self.generation = rec_gen;
             self.cached = Some(params);
             self.needs_rescan = false;
@@ -917,6 +931,7 @@ impl ParamStore {
             self.last_valid_slot = valid_slot;
             self.next_slot_index = next_erased.unwrap_or_else(|| self.slots_per_sector());
             self.alt_slot0_fp = alt_fp;
+            self.sector_corrupt_slots = [scan_a.corrupt_slots, scan_b.corrupt_slots];
             self.generation = rec_gen;
             self.cached = Some(params);
             self.mounted = true;
@@ -936,6 +951,7 @@ impl ParamStore {
             self.last_valid_slot = 0;
             self.next_slot_index = 1;
             self.alt_slot0_fp = alt_fp;
+            self.sector_corrupt_slots = [0; 2];
             self.generation = 1;
             self.cached = Some(*defaults);
             self.mounted = true;
@@ -1003,6 +1019,7 @@ impl ParamStore {
         self.last_valid_slot = 0;
         self.next_slot_index = 1;
         self.alt_slot0_fp = alt_fp;
+        self.sector_corrupt_slots = [0; 2];
         self.generation = 1;
         self.cached = Some(*defaults);
         self.mounted = true;
@@ -1119,6 +1136,7 @@ impl ParamStore {
         self.last_valid_slot = 0;
         self.next_slot_index = 1;
         self.alt_slot0_fp = alt_fp;
+        self.sector_corrupt_slots[usize::from(target_sector)] = 0;
         self.generation = next_gen;
         self.cached = Some(*params);
         self.needs_rescan = false;
@@ -1194,7 +1212,7 @@ pub enum BootParamStatus {
 /// [`crate::actuator::ActuatorConfig::all_zero_safe`] (`0 us` zero pulses across all 9 channels)
 /// rather than falling back to `Quadcopter` `400 Hz / 900 us` pulses on a surface vehicle whose
 /// `vehicle_domain` could not be recovered.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BootParamState {
     pub active_params: ParamBlock,
     pub actuator_config: crate::actuator::ActuatorConfig,
@@ -1241,11 +1259,12 @@ impl BootParamState {
 
     /// Saves `params` when changed (recovering `CorruptUnrecovered` storage via power-loss-safe
     /// [`ParamStore::format_with_defaults_ecc`], or rescanning after a transient `FlashReadFailed`)
-    /// and updates `self.actuator_config` to match the persisted domain.
+    /// and reconciles `self` with the confirmed [`ParamStore`] snapshot even when a retry after a
+    /// post-write readback fault performed zero physical writes.
     ///
-    /// Returns `Ok(true)` whenever any step persisted a new record to Flash (including initial
-    /// blank-Flash formatting during `FlashReadFailed` recovery), or `Ok(false)` when already
-    /// persisted identically.
+    /// Returns `Ok(true)` iff this call physically persisted a new record to Flash (including
+    /// initial blank-Flash formatting during `FlashReadFailed` recovery), or `Ok(false)` when no
+    /// new Flash write occurred during this call (preserving boot metadata on genuine no-ops).
     pub fn save_if_changed_ecc<F: SlotReadFlash>(
         &mut self,
         store: &mut ParamStore,
@@ -1287,16 +1306,23 @@ impl BootParamState {
             return Ok(true);
         }
 
+        let rescanned = store.needs_rescan();
         let changed = store.save_if_changed_ecc(flash, params)?;
-        if changed {
-            let domain = decode_vehicle_domain(params.vehicle_domain);
-            self.active_params = *params;
-            self.actuator_config = crate::mixer::domain_actuator_config(domain);
-            self.status = BootParamStatus::Loaded {
-                generation: store.generation(),
-                formatted_fresh: false,
-                corrupt_slots_skipped: 0,
-            };
+        if let Some(&confirmed) = store.cached() {
+            let synced_with_store = matches!(
+                self.status,
+                BootParamStatus::Loaded { generation, .. } if generation == store.generation()
+            ) && self.active_params.payload_eq(&confirmed);
+            if rescanned || !synced_with_store {
+                let domain = decode_vehicle_domain(confirmed.vehicle_domain);
+                self.active_params = confirmed;
+                self.actuator_config = crate::mixer::domain_actuator_config(domain);
+                self.status = BootParamStatus::Loaded {
+                    generation: store.generation(),
+                    formatted_fresh: false,
+                    corrupt_slots_skipped: store.corrupt_slots_skipped(),
+                };
+            }
         }
         Ok(changed)
     }
@@ -2899,9 +2925,250 @@ mod tests {
             BootParamStatus::Loaded {
                 generation: 2,
                 formatted_fresh: false,
+                corrupt_slots_skipped: 1,
+            }
+        );
+        let mut verify_rec_diff_store = ParamStore::new(0, 256, 256).unwrap();
+        let verify_rec_diff_boot = BootParamState::load_ecc(
+            &mut verify_rec_diff_store,
+            &mut valid_rover_flash.clone(),
+            &quad_defaults,
+        );
+        assert_eq!(rec_diff_boot, verify_rec_diff_boot);
+    }
+
+    // spec: param-store / Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn readback_fault_retry_reconciles_live_domain_snapshot_with_zero_extra_writes() {
+        use crate::mixer::domain_actuator_config;
+        use bbwire::VehicleDomain;
+
+        let quad_defaults = ParamBlock::default();
+        let rover_params = ParamBlock {
+            vehicle_domain: 1,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+        let quad_cfg = domain_actuator_config(VehicleDomain::Quadcopter);
+        let expected_rover_cfg = domain_actuator_config(VehicleDomain::Rover);
+
+        // 1. Both one-shot verification readback faults (`DeviceBusFault` and `ReadbackVerifyFailed`)
+        //    after programming complete `rover_params` at generation 2:
+        //    - Retry returns `Ok(false)` with ZERO extra physical writes.
+        //    - Reconciled `BootParamState` equals a fresh `BootParamState::load_ecc` mount of the
+        //      exact NOR bytes (`generation = 2`, `50 Hz`, `[1_500, 1_500, 0, ...]`).
+        //    - Requests the Rover timer configuration (`Some(expected_rover_cfg)`) EXACTLY ONCE.
+        for use_bus_fault in [true, false] {
+            let mut flash = StrictH7SimFlash::new(512);
+            let mut store = ParamStore::new(0, 256, 256).unwrap();
+            let mut boot = BootParamState::load_ecc(&mut store, &mut flash, &quad_defaults);
+            let mut cur_cfg = quad_cfg;
+            let mut reconfig_requests = 0_u32;
+            assert_eq!(boot.actuator_config, quad_cfg);
+            assert_eq!(flash.write_calls, 1);
+
+            if use_bus_fault {
+                flash.fail_readback_err_once = true;
+                assert_eq!(
+                    boot.save_if_changed_ecc(&mut store, &mut flash, &rover_params),
+                    Err(ParamStoreError::Flash(SimFlashErr::DeviceBusFault))
+                );
+            } else {
+                flash.corrupt_readback_once = true;
+                assert_eq!(
+                    boot.save_if_changed_ecc(&mut store, &mut flash, &rover_params),
+                    Err(ParamStoreError::ReadbackVerifyFailed)
+                );
+            }
+            assert!(store.needs_rescan());
+            let writes_after_first_attempt = flash.write_calls;
+            assert_eq!(writes_after_first_attempt, 2);
+
+            // Identical retry performs zero extra writes (`Ok(false)`) and reconciles `boot`:
+            assert_eq!(
+                boot.save_if_changed_ecc(&mut store, &mut flash, &rover_params),
+                Ok(false)
+            );
+            assert!(!store.needs_rescan());
+            assert_eq!(flash.write_calls, writes_after_first_attempt);
+            assert_eq!(boot.actuator_config.pwm_hz(), 50);
+            assert_eq!(
+                boot.actuator_config.map_pulses_us(false, &[0.0; 9]),
+                [1_500, 1_500, 0, 0, 0, 0, 0, 0, 0]
+            );
+
+            let mut fresh_flash = flash.clone();
+            let mut fresh_store = ParamStore::new(0, 256, 256).unwrap();
+            let fresh_boot =
+                BootParamState::load_ecc(&mut fresh_store, &mut fresh_flash, &quad_defaults);
+            assert_eq!(boot, fresh_boot);
+
+            if let Some(next_cfg) = boot.disarmed_reconfigure_target(&cur_cfg, false, true) {
+                assert_eq!(next_cfg, expected_rover_cfg);
+                cur_cfg = next_cfg;
+                reconfig_requests += 1;
+            }
+            assert_eq!(reconfig_requests, 1);
+
+            // Next identical save is a genuine no-op (`Ok(false)`, zero writes, `None` reconfigure):
+            assert_eq!(
+                boot.save_if_changed_ecc(&mut store, &mut flash, &rover_params),
+                Ok(false)
+            );
+            assert_eq!(flash.write_calls, writes_after_first_attempt);
+            assert_eq!(
+                boot.disarmed_reconfigure_target(&cur_cfg, false, true),
+                None
+            );
+            assert_eq!(boot, fresh_boot);
+        }
+
+        // 2. Pre-write power cut (`fail_at_flash_op = Some(1)`, 0 bytes written to slot 1) right
+        //    after blank-Flash mount (`formatted_fresh: true`), followed by `save_if_changed_ecc(&quad_defaults)`:
+        //    `rescanned == true` reconciles `formatted_fresh: false` so `boot == fresh_boot`!
+        let mut prewrite_flash = StrictH7SimFlash::new(512);
+        let mut prewrite_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut prewrite_boot =
+            BootParamState::load_ecc(&mut prewrite_store, &mut prewrite_flash, &quad_defaults);
+        assert_eq!(
+            prewrite_boot.status,
+            BootParamStatus::Loaded {
+                generation: 1,
+                formatted_fresh: true,
                 corrupt_slots_skipped: 0,
             }
         );
+        prewrite_flash.flash_ops_attempted = 0;
+        prewrite_flash.fail_at_flash_op = Some(1);
+        assert_eq!(
+            prewrite_boot.save_if_changed_ecc(
+                &mut prewrite_store,
+                &mut prewrite_flash,
+                &rover_params
+            ),
+            Err(ParamStoreError::Flash(SimFlashErr::SimulatedPowerCut))
+        );
+        assert!(prewrite_store.needs_rescan());
+        assert_eq!(
+            prewrite_boot.save_if_changed_ecc(
+                &mut prewrite_store,
+                &mut prewrite_flash,
+                &quad_defaults
+            ),
+            Ok(false)
+        );
+        let mut fresh_pw_store = ParamStore::new(0, 256, 256).unwrap();
+        let fresh_pw_boot = BootParamState::load_ecc(
+            &mut fresh_pw_store,
+            &mut prewrite_flash.clone(),
+            &quad_defaults,
+        );
+        assert_eq!(prewrite_boot, fresh_pw_boot);
+
+        // 3. `corrupt_slots_skipped` parity across Sector A + Sector B and full-sector compaction:
+        //    - Seed Sector A slot 0 (`gen 1`), tear Sector A slot 1 (`1` corrupt in A), corrupt
+        //      Sector B slot 1 (`2` corrupt total), preserve across genuine no-ops and appends, and
+        //      verify compacting into Sector B clears Sector B's corrupt slot (`2 -> 1`) matching a
+        //      fresh mount at every step!
+        let mut ab_flash = StrictH7SimFlash::new(512);
+        let mut ab_store = ParamStore::new(0, 256, 256).unwrap();
+        ab_store
+            .load_or_init_ecc(&mut ab_flash, &quad_defaults)
+            .unwrap();
+        ab_flash.bytes[64..128].fill(0xA5); // 1 corrupt slot in Sector A (slot 1)
+        ab_flash.bytes[320..384].fill(0x5A); // 2 corrupt slots in Sector B (slots 1 & 2)
+        ab_flash.bytes[384..448].fill(0x5A);
+
+        let mut boot_ab_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut boot_ab =
+            BootParamState::load_ecc(&mut boot_ab_store, &mut ab_flash, &quad_defaults);
+        assert_eq!(boot_ab_store.corrupt_slots_skipped(), 3);
+        assert_eq!(
+            boot_ab.status,
+            BootParamStatus::Loaded {
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 3,
+            }
+        );
+        // Genuine no-op preserves `corrupt_slots_skipped == 3`:
+        assert_eq!(
+            boot_ab.save_if_changed_ecc(&mut boot_ab_store, &mut ab_flash, &quad_defaults),
+            Ok(false)
+        );
+        assert_eq!(
+            boot_ab.status,
+            BootParamStatus::Loaded {
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 3,
+            }
+        );
+
+        // Append into Sector A slots 2 and 3 (`corrupt_slots_skipped` stays 3), then compact into
+        // Sector B (`erase_sector(1)` clears Sector B's 2 corrupt slots -> `corrupt_slots_skipped == 1`):
+        let mut step_params = rover_params;
+        for pwm in [50_u16, 60, 70] {
+            step_params.actuator_pwm_hz = pwm;
+            assert!(
+                boot_ab
+                    .save_if_changed_ecc(&mut boot_ab_store, &mut ab_flash, &step_params)
+                    .unwrap()
+            );
+            let mut check_store = ParamStore::new(0, 256, 256).unwrap();
+            let check_boot =
+                BootParamState::load_ecc(&mut check_store, &mut ab_flash.clone(), &quad_defaults);
+            assert_eq!(boot_ab, check_boot);
+        }
+        assert_eq!(boot_ab_store.corrupt_slots_skipped(), 1);
+
+        // 4. Reconciles when caller advanced `store` directly (either higher `generation` with same
+        //    payload, or mismatched `active_params` at same `generation`):
+        let mut direct_flash = StrictH7SimFlash::new(512);
+        let mut direct_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut direct_boot =
+            BootParamState::load_ecc(&mut direct_store, &mut direct_flash, &quad_defaults);
+        assert_eq!(
+            direct_store.save_ecc(&mut direct_flash, &quad_defaults),
+            Ok(2)
+        );
+        assert_eq!(
+            direct_boot.save_if_changed_ecc(&mut direct_store, &mut direct_flash, &quad_defaults),
+            Ok(false)
+        );
+        assert_eq!(
+            direct_boot.status,
+            BootParamStatus::Loaded {
+                generation: 2,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 0,
+            }
+        );
+
+        direct_boot.active_params = rover_params;
+        direct_boot.actuator_config = expected_rover_cfg;
+        assert_eq!(
+            direct_boot.save_if_changed_ecc(&mut direct_store, &mut direct_flash, &quad_defaults),
+            Ok(false)
+        );
+        assert_eq!(direct_boot.active_params, quad_defaults);
+        assert_eq!(direct_boot.actuator_config, quad_cfg);
+
+        // 5. `u32::MAX - 1` generation boundary rejects writing reserved `0xFFFF_FFFF` (`u32::MAX`)
+        //    sentinel with zero Flash writes:
+        let mut ovf_flash = StrictH7SimFlash::new(512);
+        let max_valid_rec = encode_record(u32::MAX - 1, &quad_defaults);
+        ovf_flash.write(0, &max_valid_rec).unwrap();
+        let mut ovf_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut ovf_boot = BootParamState::load_ecc(&mut ovf_store, &mut ovf_flash, &quad_defaults);
+        assert_eq!(ovf_store.generation(), u32::MAX - 1);
+        let writes_before_ovf = ovf_flash.write_calls;
+        assert_eq!(
+            ovf_boot.save_if_changed_ecc(&mut ovf_store, &mut ovf_flash, &rover_params),
+            Err(ParamStoreError::GenerationOverflow)
+        );
+        assert_eq!(ovf_flash.write_calls, writes_before_ovf);
     }
 
     impl BootParamState {
