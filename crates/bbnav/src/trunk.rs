@@ -9,21 +9,38 @@
 //! (e.g. `/dev/ttyTHS0` on `ARK Just A Jetson`) and `--baud` (`921_600..=3_000_000`).
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bbcore::{COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US, mode_is_finite};
 use bbwire::{
-    ClockSync, CompanionCommand, CompanionMode, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
-    DEFAULT_TRUNK_BAUD, EncodeError, FrameDecoder, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN,
-    MIN_TRUNK_BAUD, McuTelemetry, PingFrame, WireEnvelope, WireFrame, encode_frame,
-    is_valid_trunk_baud,
+    ClockSync, CompanionCommand, CompanionFrame, CompanionMode, DEFAULT_HELLO_INTERVAL_US,
+    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_TRUNK_BAUD, DecodeError, EncodeError,
+    HelloFrame, MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame,
+    McuFrameDecoder, McuTelemetry, PingFrame, encode_companion_frame, is_valid_trunk_baud,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_serial::{DataBits, FlowControl, Parity, SerialPortBuilder, SerialStream, StopBits};
+
+static SESSION_NONCE_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+fn next_companion_session_nonce() -> u32 {
+    let seq = SESSION_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u32, |d| d.subsec_nanos());
+    let mixed = nanos
+        .wrapping_mul(0x9E37_79B9)
+        .rotate_left(13)
+        .wrapping_add(pid.rotate_left(7))
+        .wrapping_add(seq.wrapping_mul(0x85EB_CA6B));
+    if mixed == 0 { 1 } else { mixed }
+}
 
 /// Default Linux companion UART device path on `ARK Just A Pi` (Raspberry Pi CM5 `UART3`).
 pub const DEFAULT_SERIAL_PORT: &str = "/dev/ttyAMA3";
@@ -195,13 +212,19 @@ pub struct TrunkHealthSnapshot {
     pub rx_frames_ok: u64,
     pub rx_telemetry_frames: u64,
     pub rx_pong_frames: u64,
+    pub rx_hello_frames: u64,
     pub rx_decode_errors: u64,
+    pub rx_schema_mismatches: u64,
+    pub rx_wrong_direction: u64,
     pub unmatched_pongs: u64,
     pub tx_pings_sent: u64,
+    pub tx_hellos_sent: u64,
     pub tx_commands_sent: u64,
     pub tx_write_timeouts: u64,
     pub last_rx_age_us: Option<u64>,
+    pub peer_build_id: Option<u64>,
     pub mcu_crc_error_count: u32,
+    pub mcu_schema_mismatch_count: u32,
     pub mcu_failsafe_count: u32,
     pub mcu_max_loop_dt_us: u16,
 }
@@ -221,18 +244,20 @@ struct StagedCommand {
 /// Deterministic companion-side wire protocol & `ClockSync` state machine.
 #[derive(Debug)]
 pub struct CompanionTrunkCore {
-    decoder: FrameDecoder<MAX_WIRE_FRAME_LEN>,
+    decoder: McuFrameDecoder<MAX_COBS_BODY_LEN>,
     clock_sync: ClockSync,
     stale_timeout_us: u64,
     max_rtt_us: u64,
     max_slew_us: u64,
+    session_nonce: u32,
+    last_hello_tx_companion_us: Option<u64>,
+    peer_hello: Option<HelloFrame>,
     prior_valid_clock_samples: u32,
     prior_rejected_clock_samples: u32,
     inflight_pings: [Option<InflightPing>; MAX_INFLIGHT_PINGS],
     inflight_next_idx: usize,
     next_ping_seq: u32,
     next_cmd_seq: u32,
-    next_tx_seq: u32,
     last_rx_companion_us: Option<u64>,
     stale_invalidated: bool,
     last_mcu_telem_uptime_us: Option<u64>,
@@ -242,9 +267,13 @@ pub struct CompanionTrunkCore {
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
     rx_pong_frames: u64,
+    rx_hello_frames: u64,
     rx_decode_errors: u64,
+    rx_schema_mismatches: u64,
+    rx_wrong_direction: u64,
     unmatched_pongs: u64,
     tx_pings_sent: u64,
+    tx_hellos_sent: u64,
     tx_commands_sent: u64,
     tx_write_timeouts: u64,
 }
@@ -252,19 +281,31 @@ pub struct CompanionTrunkCore {
 impl CompanionTrunkCore {
     #[must_use]
     pub const fn new(stale_timeout_us: u64, max_rtt_us: u64, max_slew_us: u64) -> Self {
+        Self::with_session_nonce(stale_timeout_us, max_rtt_us, max_slew_us, 1)
+    }
+
+    #[must_use]
+    pub const fn with_session_nonce(
+        stale_timeout_us: u64,
+        max_rtt_us: u64,
+        max_slew_us: u64,
+        session_nonce: u32,
+    ) -> Self {
         Self {
-            decoder: FrameDecoder::new(),
+            decoder: McuFrameDecoder::new(),
             clock_sync: ClockSync::new(max_rtt_us, max_slew_us),
             stale_timeout_us,
             max_rtt_us,
             max_slew_us,
+            session_nonce: if session_nonce == 0 { 1 } else { session_nonce },
+            last_hello_tx_companion_us: None,
+            peer_hello: None,
             prior_valid_clock_samples: 0,
             prior_rejected_clock_samples: 0,
             inflight_pings: [None; MAX_INFLIGHT_PINGS],
             inflight_next_idx: 0,
             next_ping_seq: 1,
             next_cmd_seq: 0,
-            next_tx_seq: 0,
             last_rx_companion_us: None,
             stale_invalidated: false,
             last_mcu_telem_uptime_us: None,
@@ -274,11 +315,38 @@ impl CompanionTrunkCore {
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
             rx_pong_frames: 0,
+            rx_hello_frames: 0,
             rx_decode_errors: 0,
+            rx_schema_mismatches: 0,
+            rx_wrong_direction: 0,
             unmatched_pongs: 0,
             tx_pings_sent: 0,
+            tx_hellos_sent: 0,
             tx_commands_sent: 0,
             tx_write_timeouts: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn session_nonce(&self) -> u32 {
+        self.session_nonce
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn peer_hello(&self) -> Option<HelloFrame> {
+        self.peer_hello
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_hello_due(&self, now_companion_us: u64) -> bool {
+        match self.last_hello_tx_companion_us {
+            None => true,
+            Some(last_tx_us) => {
+                now_companion_us.saturating_sub(last_tx_us) >= DEFAULT_HELLO_INTERVAL_US
+            }
         }
     }
 
@@ -308,6 +376,26 @@ impl CompanionTrunkCore {
         }
     }
 
+    /// Encodes a COBS-framed [`CompanionFrame::Hello`] advertising this companion's protocol
+    /// version, schema hash, build ID, and session nonce.
+    ///
+    /// Call [`Self::note_hello_sent`] once the wire write completes.
+    pub fn encode_hello<'a>(
+        &mut self,
+        now_companion_us: u64,
+        out: &'a mut [u8],
+    ) -> Result<&'a [u8], EncodeError> {
+        self.expire_if_stale(now_companion_us);
+        let frame = CompanionFrame::Hello(HelloFrame::current(self.session_nonce));
+        encode_companion_frame(&frame, out)
+    }
+
+    /// Records completion of an outbound `Hello` wire write at `sent_companion_us`.
+    pub fn note_hello_sent(&mut self, sent_companion_us: u64) {
+        self.last_hello_tx_companion_us = Some(sent_companion_us);
+        self.tx_hellos_sent = self.tx_hellos_sent.saturating_add(1);
+    }
+
     /// Encodes a COBS-framed `Ping` stamped at `now_companion_us` (`t1`) and stages `(ping_seq, t1)`
     /// in the bounded in-flight correlation ring.
     ///
@@ -320,18 +408,12 @@ impl CompanionTrunkCore {
     ) -> Result<&'a [u8], EncodeError> {
         self.expire_if_stale(now_companion_us);
         let ping_seq = self.next_ping_seq;
-        let env_seq = self.next_tx_seq.wrapping_add(1);
-        let env = WireEnvelope::new(
-            env_seq,
-            now_companion_us,
-            WireFrame::Ping(PingFrame {
-                ping_seq,
-                t1_companion_tx_us: now_companion_us,
-            }),
-        );
-        let wire = encode_frame(&env, out)?;
+        let frame = CompanionFrame::Ping(PingFrame {
+            ping_seq,
+            t1_companion_tx_us: now_companion_us,
+        });
+        let wire = encode_companion_frame(&frame, out)?;
         self.next_ping_seq = self.next_ping_seq.wrapping_add(1);
-        self.next_tx_seq = env_seq;
         self.inflight_pings[self.inflight_next_idx] = Some(InflightPing {
             ping_seq,
             t1_companion_tx_us: now_companion_us,
@@ -391,7 +473,7 @@ impl CompanionTrunkCore {
             return Ok(None);
         };
 
-        let (cmd_timestamp_us, effective_mode) = match mode {
+        let (estimated_mcu_us, effective_mode) = match mode {
             CompanionMode::TeleopVelocity { .. } => {
                 let age_us = now_companion_us - source_companion_us;
                 if let Some(src_mcu_us) = now_mcu_us.checked_sub(age_us) {
@@ -416,16 +498,13 @@ impl CompanionTrunkCore {
         };
 
         let cmd_seq = self.next_cmd_seq.wrapping_add(1);
-        let env_seq = self.next_tx_seq.wrapping_add(1);
         let cmd = CompanionCommand {
             seq: cmd_seq,
-            timestamp_us: cmd_timestamp_us,
+            estimated_mcu_us,
             mode: effective_mode,
         };
-        let env = WireEnvelope::new(env_seq, now_mcu_us, WireFrame::CompanionCommand(cmd));
-        let wire = encode_frame(&env, out)?;
+        let wire = encode_companion_frame(&CompanionFrame::Command(cmd), out)?;
         self.next_cmd_seq = cmd_seq;
-        self.next_tx_seq = env_seq;
         Ok(Some(wire))
     }
 
@@ -436,6 +515,10 @@ impl CompanionTrunkCore {
 
     /// Ingests an arbitrary COBS byte slice stamped with companion monotonic receive timestamp
     /// `rx_companion_us` (`t4`), returning the freshest `McuTelemetry` decoded in this slice.
+    ///
+    /// Echoed companion-originated frames (`CompanionFrame`) and pre-deserialize version/schema
+    /// mismatches are counted in `rx_schema_mismatches` / `rx_wrong_direction` and **never**
+    /// refresh `last_rx_companion_us`.
     pub fn ingest_rx_bytes(&mut self, rx_companion_us: u64, bytes: &[u8]) -> Option<McuTelemetry> {
         let mut chunk_telemetry = None;
 
@@ -445,14 +528,14 @@ impl CompanionTrunkCore {
             };
 
             match outcome {
-                Ok(env) => {
+                Ok(frame) => {
                     self.expire_if_stale(rx_companion_us);
                     self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                     self.last_rx_companion_us = Some(rx_companion_us);
                     self.stale_invalidated = false;
 
-                    match env.frame {
-                        WireFrame::Pong(pong) => {
+                    match frame {
+                        McuFrame::Pong(pong) => {
                             self.rx_pong_frames = self.rx_pong_frames.saturating_add(1);
                             if self
                                 .take_matching_inflight_ping(pong.ping_seq, pong.t1_companion_tx_us)
@@ -483,7 +566,7 @@ impl CompanionTrunkCore {
                                 self.unmatched_pongs = self.unmatched_pongs.saturating_add(1);
                             }
                         }
-                        WireFrame::McuTelemetry(telem) => {
+                        McuFrame::Telemetry(telem) => {
                             self.rx_telemetry_frames = self.rx_telemetry_frames.saturating_add(1);
                             let regressed = self
                                 .last_mcu_telem_uptime_us
@@ -499,13 +582,27 @@ impl CompanionTrunkCore {
                             self.latest_telemetry = Some(telem);
                             chunk_telemetry = Some(telem);
                         }
-                        WireFrame::CompanionCommand(_)
-                        | WireFrame::Ping(_)
-                        | WireFrame::LinkStatus(_) => {}
+                        McuFrame::Hello(hello) => {
+                            self.rx_hello_frames = self.rx_hello_frames.saturating_add(1);
+                            if self
+                                .peer_hello
+                                .is_some_and(|prev| prev.session_nonce != hello.session_nonce)
+                            {
+                                self.invalidate_clock_session();
+                            }
+                            self.peer_hello = Some(hello);
+                        }
                     }
                 }
-                Err(_) => {
-                    self.rx_decode_errors = self.rx_decode_errors.saturating_add(1);
+                Err(err) => {
+                    if err.is_protocol_mismatch() {
+                        self.rx_schema_mismatches = self.rx_schema_mismatches.saturating_add(1);
+                        if matches!(err, DecodeError::WrongDirection { .. }) {
+                            self.rx_wrong_direction = self.rx_wrong_direction.saturating_add(1);
+                        }
+                    } else {
+                        self.rx_decode_errors = self.rx_decode_errors.saturating_add(1);
+                    }
                 }
             }
         }
@@ -574,11 +671,20 @@ impl CompanionTrunkCore {
             }
         };
 
-        let (mcu_crc_error_count, mcu_failsafe_count, mcu_max_loop_dt_us) =
-            match self.latest_telemetry {
-                Some(t) => (t.crc_error_count, t.failsafe_count, t.max_loop_dt_us),
-                None => (0, 0, 0),
-            };
+        let (
+            mcu_crc_error_count,
+            mcu_schema_mismatch_count,
+            mcu_failsafe_count,
+            mcu_max_loop_dt_us,
+        ) = match self.latest_telemetry {
+            Some(t) => (
+                t.crc_error_count,
+                t.schema_mismatch_count,
+                t.failsafe_count,
+                t.max_loop_dt_us,
+            ),
+            None => (0, 0, 0, 0),
+        };
 
         TrunkHealthSnapshot {
             state,
@@ -595,16 +701,26 @@ impl CompanionTrunkCore {
             rx_frames_ok: self.rx_frames_ok,
             rx_telemetry_frames: self.rx_telemetry_frames,
             rx_pong_frames: self.rx_pong_frames,
+            rx_hello_frames: self.rx_hello_frames,
             rx_decode_errors: self.rx_decode_errors,
-            unmatched_pongs: self.unmatched_pongs,
+            rx_schema_mismatches: self.rx_schema_mismatches,
+            rx_wrong_direction: self.rx_wrong_direction,
+            unmatched_pongs: self.rx_unmatched_pongs(),
             tx_pings_sent: self.tx_pings_sent,
+            tx_hellos_sent: self.tx_hellos_sent,
             tx_commands_sent: self.tx_commands_sent,
             tx_write_timeouts: self.tx_write_timeouts,
             last_rx_age_us,
+            peer_build_id: self.peer_hello.map(|h| h.build_id),
             mcu_crc_error_count,
+            mcu_schema_mismatch_count,
             mcu_failsafe_count,
             mcu_max_loop_dt_us,
         }
+    }
+
+    const fn rx_unmatched_pongs(&self) -> u64 {
+        self.unmatched_pongs
     }
 }
 
@@ -768,10 +884,11 @@ where
     cfg.validate().map_err(TrunkError::InvalidConfig)?;
 
     let boot = Instant::now();
-    let core = Arc::new(Mutex::new(CompanionTrunkCore::new(
+    let core = Arc::new(Mutex::new(CompanionTrunkCore::with_session_nonce(
         cfg.stale_timeout_us,
         cfg.max_rtt_us,
         cfg.max_slew_us,
+        next_companion_session_nonce(),
     )));
     let initial_health = core
         .lock()
@@ -848,12 +965,15 @@ where
     let write_timeout = Duration::from_micros(cfg.write_timeout_us);
     let ping_period = Duration::from_micros(cfg.ping_interval_us);
     let cmd_period = Duration::from_micros(cfg.command_interval_us);
+    let hello_period = Duration::from_micros(DEFAULT_HELLO_INTERVAL_US);
 
     let writer_task = tokio::spawn(async move {
         let mut ping_ticker = tokio::time::interval(ping_period);
         ping_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut cmd_ticker = tokio::time::interval(cmd_period);
         cmd_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut hello_ticker = tokio::time::interval_at(boot + hello_period, hello_period);
+        hello_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let mut need_resync_delimiter = false;
@@ -863,6 +983,7 @@ where
                 break;
             }
             let mut send_ping = false;
+            let mut send_hello = false;
             let mut send_cmd = false;
 
             tokio::select! {
@@ -874,6 +995,9 @@ where
                 }
                 _ = ping_ticker.tick() => {
                     send_ping = true;
+                }
+                _ = hello_ticker.tick() => {
+                    send_hello = true;
                 }
                 _ = cmd_ticker.tick() => {
                     send_cmd = true;
@@ -902,10 +1026,13 @@ where
                     .await;
                     match outcome {
                         WriteOutcome::Delivered => {
-                            writer_core
+                            let mut guard = writer_core
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .note_ping_sent();
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.note_ping_sent();
+                            if guard.is_hello_due(now_us) {
+                                send_hello = true;
+                            }
                         }
                         WriteOutcome::TimedOut => {
                             let mut guard = writer_core
@@ -934,6 +1061,60 @@ where
                                 .abort_last_ping();
                             break;
                         }
+                    }
+                }
+            }
+
+            if send_hello {
+                let now_us = elapsed_us(boot);
+                let encoded_len = {
+                    let mut guard = writer_core
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.is_hello_due(now_us) {
+                        guard
+                            .encode_hello(now_us, &mut wire_buf)
+                            .ok()
+                            .map(<[u8]>::len)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(len) = encoded_len {
+                    let outcome = write_frame_bounded(
+                        &mut writer,
+                        &wire_buf[..len],
+                        write_timeout,
+                        &mut writer_shutdown,
+                        &mut need_resync_delimiter,
+                    )
+                    .await;
+                    match outcome {
+                        WriteOutcome::Delivered => {
+                            writer_core
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .note_hello_sent(now_us);
+                        }
+                        WriteOutcome::TimedOut => {
+                            writer_core
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .note_tx_write_timeout();
+                        }
+                        WriteOutcome::FatalIo => {
+                            let now_err_us = elapsed_us(boot);
+                            {
+                                let mut guard = writer_core
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.note_stream_closed();
+                                let _ = health_tx.send(guard.snapshot(now_err_us));
+                            }
+                            let _ = writer_stop_tx.send(true);
+                            break;
+                        }
+                        WriteOutcome::Shutdown => break,
                     }
                 }
             }
@@ -1135,7 +1316,11 @@ pub async fn drive_trunk_until_exit(
 mod tests {
     use super::*;
     use bbcore::{CommandMux, MuxCommand, VelocitySetpoint};
-    use bbwire::{ControlAuthority, McuTrunkEndpoint, PongFrame, VehicleDomain, decode_frame};
+    use bbwire::{
+        ControlAuthority, HelloFrame, McuTrunkEndpoint, PongFrame, VehicleDomain, WIRE_BUILD_ID,
+        WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection, decode_companion_frame,
+        encode_mcu_frame, encode_raw_payload_with_header,
+    };
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
@@ -1158,6 +1343,7 @@ mod tests {
             max_loop_dt_us: 1_042,
             failsafe_count,
             crc_error_count,
+            schema_mismatch_count: 0,
         }
     }
 
@@ -1283,11 +1469,7 @@ mod tests {
         // Receiving telemetry before first Pong transitions Connecting -> Syncing (NOT Healthy!).
         let telem0 = sample_mcu_telemetry(500_000, ControlAuthority::McuFailsafe, 2, 3);
         let mut tbuf = [0u8; MAX_WIRE_FRAME_LEN];
-        let twire = encode_frame(
-            &WireEnvelope::new(1, 500_000, WireFrame::McuTelemetry(telem0)),
-            &mut tbuf,
-        )
-        .unwrap();
+        let twire = encode_mcu_frame(&McuFrame::Telemetry(telem0), &mut tbuf).unwrap();
         assert_eq!(core.ingest_rx_bytes(10_000, twire), Some(telem0));
         let s_sync = core.snapshot(10_000);
         assert_eq!(s_sync.state, LinkHealthState::Syncing);
@@ -1302,10 +1484,10 @@ mod tests {
         assert_eq!(core.snapshot(20_000).tx_pings_sent, 0);
         core.note_ping_sent();
         assert_eq!(core.snapshot(20_000).tx_pings_sent, 1);
-        let penv = decode_frame(pwire).unwrap();
+        let pframe = decode_companion_frame(pwire).unwrap();
         assert_eq!(
-            penv.frame,
-            WireFrame::Ping(PingFrame {
+            pframe,
+            CompanionFrame::Ping(PingFrame {
                 ping_seq: 1,
                 t1_companion_tx_us: 20_000,
             })
@@ -1313,17 +1495,13 @@ mod tests {
 
         // 1. Unknown ping_seq (99) is rejected as unmatched and does NOT lock ClockSync.
         let mut pong_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let bad_seq_wire = encode_frame(
-            &WireEnvelope::new(
-                2,
-                520_100,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 99,
-                    t1_companion_tx_us: 20_000,
-                    t2_mcu_rx_us: 520_090,
-                    t3_mcu_tx_us: 520_100,
-                }),
-            ),
+        let bad_seq_wire = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 99,
+                t1_companion_tx_us: 20_000,
+                t2_mcu_rx_us: 520_090,
+                t3_mcu_tx_us: 520_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1333,17 +1511,13 @@ mod tests {
 
         // 2. Matching ping_seq (1) with forged/mismatched t1 (20_001 != 20_000) is ALSO rejected
         //    and MUST NOT consume the genuine in-flight Ping #1 slot!
-        let bad_t1_wire = encode_frame(
-            &WireEnvelope::new(
-                3,
-                520_100,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 1,
-                    t1_companion_tx_us: 20_001,
-                    t2_mcu_rx_us: 520_090,
-                    t3_mcu_tx_us: 520_100,
-                }),
-            ),
+        let bad_t1_wire = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 1,
+                t1_companion_tx_us: 20_001,
+                t2_mcu_rx_us: 520_090,
+                t3_mcu_tx_us: 520_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1355,17 +1529,13 @@ mod tests {
         //    t1 = 20_000, t2 = 520_090, t3 = 520_100, t4 = 20_190 ->
         //    rtt = (20_190 - 20_000) - 10 = 180 us
         //    offset = ((520_090 - 20_000) + (520_100 - 20_190)) / 2 = 500_000 us
-        let good_pong_wire = encode_frame(
-            &WireEnvelope::new(
-                4,
-                520_100,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 1,
-                    t1_companion_tx_us: 20_000,
-                    t2_mcu_rx_us: 520_090,
-                    t3_mcu_tx_us: 520_100,
-                }),
-            ),
+        let good_pong_wire = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 1,
+                t1_companion_tx_us: 20_000,
+                t2_mcu_rx_us: 520_090,
+                t3_mcu_tx_us: 520_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1381,17 +1551,13 @@ mod tests {
         assert_eq!(s_locked.unmatched_pongs, 2);
 
         // 4. Replaying the exact same Pong #1 a second time is rejected because its slot was consumed!
-        let replay_pong_wire = encode_frame(
-            &WireEnvelope::new(
-                5,
-                999_999,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 1,
-                    t1_companion_tx_us: 20_000,
-                    t2_mcu_rx_us: 920_090,
-                    t3_mcu_tx_us: 920_100,
-                }),
-            ),
+        let replay_pong_wire = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 1,
+                t1_companion_tx_us: 20_000,
+                t2_mcu_rx_us: 920_090,
+                t3_mcu_tx_us: 920_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1429,14 +1595,12 @@ mod tests {
             .unwrap();
         assert_eq!(core.snapshot(30_000).tx_commands_sent, 0);
         core.note_command_sent();
-        let cenv = decode_frame(cwire).unwrap();
-        assert_eq!(cenv.seq, 2);
-        assert_eq!(cenv.timestamp_us, 530_000);
+        let cframe = decode_companion_frame(cwire).unwrap();
         assert_eq!(
-            cenv.frame,
-            WireFrame::CompanionCommand(CompanionCommand {
+            cframe,
+            CompanionFrame::Command(CompanionCommand {
                 seq: 1,
-                timestamp_us: 530_000,
+                estimated_mcu_us: 530_000,
                 mode: valid_mode,
             })
         );
@@ -1471,17 +1635,13 @@ mod tests {
         //    Pings are sent without Pong evicts the oldest while preserving the newest 16.
         let _ = core.encode_ping(299_000, &mut out).unwrap(); // ping_seq = 2
         core.abort_last_ping();
-        let aborted_pong = encode_frame(
-            &WireEnvelope::new(
-                6,
-                799_100,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 2,
-                    t1_companion_tx_us: 299_000,
-                    t2_mcu_rx_us: 799_090,
-                    t3_mcu_tx_us: 799_100,
-                }),
-            ),
+        let aborted_pong = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 2,
+                t1_companion_tx_us: 299_000,
+                t2_mcu_rx_us: 799_090,
+                t3_mcu_tx_us: 799_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1498,17 +1658,13 @@ mod tests {
             1 + (MAX_INFLIGHT_PINGS as u64 + 1)
         );
         // Ping #3 (sent at 300_000) was evicted by Ping #19:
-        let evicted_pong = encode_frame(
-            &WireEnvelope::new(
-                7,
-                800_100,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 3,
-                    t1_companion_tx_us: 300_000,
-                    t2_mcu_rx_us: 800_090,
-                    t3_mcu_tx_us: 800_100,
-                }),
-            ),
+        let evicted_pong = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 3,
+                t1_companion_tx_us: 300_000,
+                t2_mcu_rx_us: 800_090,
+                t3_mcu_tx_us: 800_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1516,17 +1672,13 @@ mod tests {
         assert_eq!(core.snapshot(300_200).unmatched_pongs, 5);
 
         // Ping #4 (sent at 301_000) is still in the ring, re-locks ClockSync, and preserves cumulative valid_clock_samples!
-        let surviving_pong = encode_frame(
-            &WireEnvelope::new(
-                8,
-                801_100,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 4,
-                    t1_companion_tx_us: 301_000,
-                    t2_mcu_rx_us: 801_090,
-                    t3_mcu_tx_us: 801_100,
-                }),
-            ),
+        let surviving_pong = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 4,
+                t1_companion_tx_us: 301_000,
+                t2_mcu_rx_us: 801_090,
+                t3_mcu_tx_us: 801_100,
+            }),
             &mut pong_buf,
         )
         .unwrap();
@@ -1642,6 +1794,11 @@ mod tests {
                                 mcu_tx.write_all(&[0x04, 0xDE, 0xAD, 0xBE, 0x00]).await.unwrap();
                             }
 
+                            if ep.is_hello_due(now_mcu_us) {
+                                let hlen = ep.encode_hello(now_mcu_us, &mut wire_buf).unwrap().len();
+                                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+                            }
+
                             let telem = sample_mcu_telemetry(
                                 now_mcu_us,
                                 mux_out.authority(),
@@ -1687,9 +1844,15 @@ mod tests {
             "expected >= 17 gated 50 Hz CompanionCommands in 380 ms, got {}",
             active_health.tx_commands_sent
         );
+        assert!(active_health.rx_hello_frames >= 1);
+        assert!(active_health.tx_hellos_sent >= 1);
+        assert_eq!(active_health.peer_build_id, Some(WIRE_BUILD_ID));
+        assert_eq!(active_health.rx_schema_mismatches, 0);
+        assert_eq!(active_health.rx_wrong_direction, 0);
         assert_eq!(active_health.rx_decode_errors, 3);
         assert_eq!(active_health.unmatched_pongs, 0);
         assert_eq!(active_health.mcu_crc_error_count, 0);
+        assert_eq!(active_health.mcu_schema_mismatch_count, 0);
 
         let latest_telem = handle
             .latest_telemetry()
@@ -1815,7 +1978,7 @@ mod tests {
         assert_eq!(handle.latest_health().tx_pings_sent, 0);
 
         // Unblock CTS before Ping #2 at t = 25 ms: writer MUST prepend `0x00` ahead of Ping #2 so
-        // the 3-byte aborted prefix of Ping #1 terminates cleanly and Ping #2 decodes intact!
+        // the 3-byte aborted prefix of Ping #1 terminates cleanly and Ping #2 + startup Hello #1 decode intact!
         stalled.store(false, std::sync::atomic::Ordering::Release);
         tokio::time::sleep(Duration::from_millis(25)).await;
         tokio::task::yield_now().await;
@@ -1825,14 +1988,16 @@ mod tests {
             .expect("shutdown must terminate PendingReader and writer promptly");
         assert_eq!(final_snap.tx_write_timeouts, 1);
         assert_eq!(final_snap.tx_pings_sent, 1);
+        assert_eq!(final_snap.tx_hellos_sent, 1);
 
         let wire_bytes = captured.lock().unwrap().clone();
         let mut mcu_ep = McuTrunkEndpoint::<4>::new();
         let step = mcu_ep.ingest_rx_bytes(100_000, &wire_bytes);
         // Aborted 3-byte prefix of Ping #1 terminated by `0x00` -> 1 decode error;
-        // Ping #2 immediately following decoded 100% intact -> 1 valid frame & 1 Pong queued!
+        // Ping #2 + startup Hello #1 immediately following decoded 100% intact -> 2 valid frames, 1 Hello, & 1 Pong queued!
         assert_eq!(step.decode_errors, 1);
-        assert_eq!(step.valid_frames, 1);
+        assert_eq!(step.valid_frames, 2);
+        assert_eq!(step.hellos_received, 1);
         assert_eq!(step.pongs_queued, 1);
     }
 
@@ -1848,17 +2013,13 @@ mod tests {
 
             // Lock with offset = -1 us (t1=100, t2=99, t3=109, t4=110 -> rtt=0, offset=-1).
             let _ = core.encode_ping(100, &mut buf).unwrap();
-            let pong = encode_frame(
-                &WireEnvelope::new(
-                    1,
-                    109,
-                    WireFrame::Pong(PongFrame {
-                        ping_seq: 1,
-                        t1_companion_tx_us: 100,
-                        t2_mcu_rx_us: 99,
-                        t3_mcu_tx_us: 109,
-                    }),
-                ),
+            let pong = encode_mcu_frame(
+                &McuFrame::Pong(PongFrame {
+                    ping_seq: 1,
+                    t1_companion_tx_us: 100,
+                    t2_mcu_rx_us: 99,
+                    t3_mcu_tx_us: 109,
+                }),
                 &mut pong_buf,
             )
             .unwrap();
@@ -1879,17 +2040,13 @@ mod tests {
             };
 
             // Refresh RX at 150_001 us (within 200_000 us of 110 and within 200_000 us of 300_002).
-            let telem_wire = encode_frame(
-                &WireEnvelope::new(
-                    2,
+            let telem_wire = encode_mcu_frame(
+                &McuFrame::Telemetry(sample_mcu_telemetry(
                     150_000,
-                    WireFrame::McuTelemetry(sample_mcu_telemetry(
-                        150_000,
-                        ControlAuthority::CompanionTeleop,
-                        0,
-                        0,
-                    )),
-                ),
+                    ControlAuthority::CompanionTeleop,
+                    0,
+                    0,
+                )),
                 &mut pong_buf,
             )
             .unwrap();
@@ -1902,10 +2059,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                decode_frame(w_at).unwrap().frame,
-                WireFrame::CompanionCommand(CompanionCommand {
+                decode_companion_frame(w_at).unwrap(),
+                CompanionFrame::Command(CompanionCommand {
                     seq: 1,
-                    timestamp_us: 0,
+                    estimated_mcu_us: 0,
                     mode: teleop,
                 })
             );
@@ -1917,10 +2074,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                decode_frame(w_clamp).unwrap().frame,
-                WireFrame::CompanionCommand(CompanionCommand {
+                decode_companion_frame(w_clamp).unwrap(),
+                CompanionFrame::Command(CompanionCommand {
                     seq: 2,
-                    timestamp_us: 0,
+                    estimated_mcu_us: 0,
                     mode: zero_teleop,
                 })
             );
@@ -1932,10 +2089,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                decode_frame(w_past).unwrap().frame,
-                WireFrame::CompanionCommand(CompanionCommand {
+                decode_companion_frame(w_past).unwrap(),
+                CompanionFrame::Command(CompanionCommand {
                     seq: 3,
-                    timestamp_us: 0,
+                    estimated_mcu_us: 0,
                     mode: teleop,
                 })
             );
@@ -2104,42 +2261,34 @@ mod tests {
         // 1. Unit boundary & independent-clause checks on MCU_TASK_SKEW_TOLERANCE_US (20_000 us)
         // and Pong/McuTelemetry uptime regressions.
         let send_pong = |core: &mut CompanionTrunkCore,
-                         seq: u32,
+                         _seq: u32,
                          ping_seq: u32,
                          t1: u64,
                          t2: u64,
                          t3: u64,
                          t4: u64| {
             let mut rx_buf = [0u8; MAX_WIRE_FRAME_LEN];
-            let bytes = encode_frame(
-                &WireEnvelope::new(
-                    seq,
-                    t3,
-                    WireFrame::Pong(PongFrame {
-                        ping_seq,
-                        t1_companion_tx_us: t1,
-                        t2_mcu_rx_us: t2,
-                        t3_mcu_tx_us: t3,
-                    }),
-                ),
+            let bytes = encode_mcu_frame(
+                &McuFrame::Pong(PongFrame {
+                    ping_seq,
+                    t1_companion_tx_us: t1,
+                    t2_mcu_rx_us: t2,
+                    t3_mcu_tx_us: t3,
+                }),
                 &mut rx_buf,
             )
             .unwrap();
             core.ingest_rx_bytes(t4, bytes);
         };
-        let send_telem = |core: &mut CompanionTrunkCore, seq: u32, rx_us: u64, uptime_us: u64| {
+        let send_telem = |core: &mut CompanionTrunkCore, _seq: u32, rx_us: u64, uptime_us: u64| {
             let mut rx_buf = [0u8; MAX_WIRE_FRAME_LEN];
-            let bytes = encode_frame(
-                &WireEnvelope::new(
-                    seq,
+            let bytes = encode_mcu_frame(
+                &McuFrame::Telemetry(sample_mcu_telemetry(
                     uptime_us,
-                    WireFrame::McuTelemetry(sample_mcu_telemetry(
-                        uptime_us,
-                        ControlAuthority::CompanionAutonomous,
-                        0,
-                        0,
-                    )),
-                ),
+                    ControlAuthority::CompanionAutonomous,
+                    0,
+                    0,
+                )),
                 &mut rx_buf,
             )
             .unwrap();
@@ -2273,7 +2422,7 @@ mod tests {
                         let rx_mcu_us = compute_mcu_us(boot, current_offset_us);
                         let step = ep.ingest_rx_bytes(rx_mcu_us, &rx_buf[..n]);
                         if let Some((cmd_rx_us, cmd)) = step.latest_command {
-                            if rebooted && cmd.timestamp_us > cmd_rx_us.saturating_add(10_000) {
+                            if rebooted && cmd.estimated_mcu_us > cmd_rx_us.saturating_add(10_000) {
                                 bad_cmds_for_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             mux.update_companion_command(cmd_rx_us, cmd);
@@ -2399,11 +2548,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
                 let telem = sample_mcu_telemetry(5_000, ControlAuthority::McuFailsafe, 0, 0);
-                let wire = encode_frame(
-                    &WireEnvelope::new(1, 5_000, WireFrame::McuTelemetry(telem)),
-                    &mut wire_buf,
-                )
-                .unwrap();
+                let wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire_buf).unwrap();
                 mcu_side.write_all(wire).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 drop(mcu_side); // Trigger EOF at t = 20 ms after 1 valid frame!
@@ -2531,17 +2676,13 @@ mod tests {
             let mut rx_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
             let _ = core.encode_ping(10_000, &mut out).unwrap();
-            let pong = encode_frame(
-                &WireEnvelope::new(
-                    1,
-                    110_050,
-                    WireFrame::Pong(PongFrame {
-                        ping_seq: 1,
-                        t1_companion_tx_us: 10_000,
-                        t2_mcu_rx_us: 110_040,
-                        t3_mcu_tx_us: 110_060,
-                    }),
-                ),
+            let pong = encode_mcu_frame(
+                &McuFrame::Pong(PongFrame {
+                    ping_seq: 1,
+                    t1_companion_tx_us: 10_000,
+                    t2_mcu_rx_us: 110_040,
+                    t3_mcu_tx_us: 110_060,
+                }),
                 &mut rx_buf,
             )
             .unwrap();
@@ -2917,5 +3058,161 @@ mod tests {
         assert!(!outcome.snapshot.clock_locked);
         assert!(health_rx.borrow().transport_closed);
         assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
+    }
+
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(start_paused = true)]
+    async fn rx_tx_echo_schema_skew_and_session_nonce_reboot_preserve_companion_link_invariants() {
+        // 1. Pure serial RX<-TX echo loopback for 300 ms: companion's own `Ping` + `Hello` bytes
+        //    looped straight back into companion RX MUST be rejected as `WrongDirection` without
+        //    transitioning out of `Connecting`, refreshing `last_rx_age_us`, locking `ClockSync`,
+        //    emitting `CompanionCommand`s, or inflating `rx_decode_errors`.
+        {
+            let (comp_side, echo_side) = tokio::io::duplex(4096);
+            let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+            let (mut echo_rx, mut echo_tx) = tokio::io::split(echo_side);
+
+            let handle =
+                spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+            assert!(handle.set_command_mode(CompanionMode::AutonomousVelocity {
+                vx_m_s: 1.5,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }));
+
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let echo_task = tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => break,
+                        res = echo_rx.read(&mut buf) => {
+                            let Ok(n) = res else { break; };
+                            if n == 0 { break; }
+                            let _ = echo_tx.write_all(&buf[..n]).await;
+                        }
+                    }
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::task::yield_now().await;
+
+            let snap = handle.latest_health();
+            assert_eq!(snap.state, LinkHealthState::Connecting);
+            assert!(!snap.clock_locked);
+            assert_eq!(snap.tx_commands_sent, 0);
+            assert!(snap.tx_pings_sent >= 10);
+            assert!(snap.tx_hellos_sent >= 1);
+            assert!(snap.rx_wrong_direction >= snap.tx_pings_sent + snap.tx_hellos_sent);
+            assert_eq!(snap.rx_schema_mismatches, snap.rx_wrong_direction);
+            assert_eq!(snap.rx_decode_errors, 0);
+            assert_eq!(snap.rx_frames_ok, 0);
+            assert_eq!(snap.last_rx_age_us, None);
+
+            let _ = stop_tx.send(true);
+            let _ = handle.shutdown().await;
+            echo_task.await.unwrap();
+        }
+
+        // 2. Pre-deserialize version/schema mismatch accounting and fast `HelloFrame.session_nonce`
+        //    reboot invalidation on `CompanionTrunkCore`:
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // UnsupportedVersion (`WIRE_PROTOCOL_VERSION + 1`) and SchemaMismatch (`WIRE_SCHEMA_HASH ^ 1`)
+            // in `McuToCompanion` direction increment `rx_schema_mismatches` WITHOUT touching
+            // `rx_wrong_direction`, `rx_decode_errors`, or `last_rx_age_us`.
+            let ver_skew = encode_raw_payload_with_header(
+                WIRE_PROTOCOL_VERSION + 1,
+                WireDirection::McuToCompanion.as_byte(),
+                WIRE_SCHEMA_HASH,
+                &[0xAA, 0x55],
+                &mut wire_buf,
+            )
+            .unwrap();
+            assert_eq!(core.ingest_rx_bytes(5_000, ver_skew), None);
+            let s_ver = core.snapshot(5_000);
+            assert_eq!(s_ver.state, LinkHealthState::Connecting);
+            assert_eq!(s_ver.rx_schema_mismatches, 1);
+            assert_eq!(s_ver.rx_wrong_direction, 0);
+            assert_eq!(s_ver.rx_decode_errors, 0);
+            assert_eq!(s_ver.last_rx_age_us, None);
+
+            let hash_skew = encode_raw_payload_with_header(
+                WIRE_PROTOCOL_VERSION,
+                WireDirection::McuToCompanion.as_byte(),
+                WIRE_SCHEMA_HASH ^ 1,
+                &[0xAA, 0x55],
+                &mut wire_buf,
+            )
+            .unwrap();
+            assert_eq!(core.ingest_rx_bytes(6_000, hash_skew), None);
+            let s_hash = core.snapshot(6_000);
+            assert_eq!(s_hash.state, LinkHealthState::Connecting);
+            assert_eq!(s_hash.rx_schema_mismatches, 2);
+            assert_eq!(s_hash.rx_wrong_direction, 0);
+            assert_eq!(s_hash.rx_decode_errors, 0);
+            assert_eq!(s_hash.last_rx_age_us, None);
+
+            // Lock ClockSync + ingest MCU HelloFrame with `session_nonce = 0x1111_2222`.
+            let _ = core.encode_ping(10_000, &mut wire_buf).unwrap();
+            let pong = encode_mcu_frame(
+                &McuFrame::Pong(PongFrame {
+                    ping_seq: 1,
+                    t1_companion_tx_us: 10_000,
+                    t2_mcu_rx_us: 510_050,
+                    t3_mcu_tx_us: 510_060,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(10_110, pong);
+
+            let hello_boot1 = encode_mcu_frame(
+                &McuFrame::Hello(HelloFrame::current(0x1111_2222)),
+                &mut wire_buf,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(10_200, hello_boot1);
+            let s_boot1 = core.snapshot(10_200);
+            assert_eq!(s_boot1.state, LinkHealthState::Healthy);
+            assert!(s_boot1.clock_locked);
+            assert_eq!(s_boot1.rx_hello_frames, 1);
+            assert_eq!(s_boot1.peer_build_id, Some(WIRE_BUILD_ID));
+
+            // Repeating the SAME `session_nonce` (`1 Hz` periodic Hello) preserves ClockSync lock!
+            let hello_same = encode_mcu_frame(
+                &McuFrame::Hello(HelloFrame::current(0x1111_2222)),
+                &mut wire_buf,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(11_200, hello_same);
+            assert!(core.snapshot(11_200).clock_locked);
+            assert_eq!(core.snapshot(11_200).rx_hello_frames, 2);
+
+            // Changed `session_nonce` (`0x3333_4444`) immediately invalidates ClockSync lock and
+            // gates `encode_command` even before any telemetry/Pong uptime regression is seen!
+            let hello_reboot = encode_mcu_frame(
+                &McuFrame::Hello(HelloFrame::current(0x3333_4444)),
+                &mut wire_buf,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(11_500, hello_reboot);
+            let s_reboot = core.snapshot(11_500);
+            assert_eq!(s_reboot.state, LinkHealthState::Syncing);
+            assert!(!s_reboot.clock_locked);
+            assert_eq!(s_reboot.offset_us, None);
+            assert_eq!(s_reboot.rx_hello_frames, 3);
+            assert!(
+                core.encode_command(11_600, CompanionMode::HoldPosition, &mut wire_buf)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

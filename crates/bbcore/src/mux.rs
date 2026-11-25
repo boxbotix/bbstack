@@ -1338,12 +1338,12 @@ impl CommandMux {
 
     /// Converts inbound wire `CompanionCommand` into `bbcore`'s internal command representation at
     /// MCU monotonic timestamp `rx_us`, refreshing the companion heartbeat and clamping positive
-    /// `ClockSync` residual skew (`timestamp_us > rx_us`) to `rx_us` while preserving older relayed
-    /// mesh timestamps (`timestamp_us <= rx_us`).
+    /// `ClockSync` residual skew (`estimated_mcu_us > rx_us`) to `rx_us` while preserving older
+    /// relayed mesh timestamps (`estimated_mcu_us <= rx_us`).
     pub fn update_companion_command(&mut self, rx_us: u64, cmd: CompanionCommand) {
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
         self.expire_stale_launch_sources(eval_now_us);
-        let stamped_ts = cmd.timestamp_us.min(rx_us);
+        let stamped_ts = cmd.estimated_mcu_us.min(rx_us);
 
         self.last_companion_heartbeat_us = Some(rx_us);
         let intent = CompanionIntent::from_wire(cmd.mode);
@@ -1678,7 +1678,7 @@ mod tests {
         };
         let teleop_cmd = CompanionCommand {
             seq: 1,
-            timestamp_us: 1_000_000,
+            estimated_mcu_us: 1_000_000,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: expected_teleop.vx_m_s,
                 vy_m_s: expected_teleop.vy_m_s,
@@ -1736,7 +1736,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 7,
-                timestamp_us: 1_000_000,
+                estimated_mcu_us: 1_000_000,
                 mode: live_teleop,
             },
         );
@@ -1807,7 +1807,7 @@ mod tests {
             2_000_000,
             CompanionCommand {
                 seq: 8,
-                timestamp_us: 2_000_000,
+                estimated_mcu_us: 2_000_000,
                 mode: auto_mode,
             },
         );
@@ -1832,7 +1832,7 @@ mod tests {
             3_000_000,
             CompanionCommand {
                 seq: 9,
-                timestamp_us: u64::MAX,
+                estimated_mcu_us: u64::MAX,
                 mode: auto_mode,
             },
         );
@@ -1896,7 +1896,7 @@ mod tests {
             290_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 290_000,
+                estimated_mcu_us: 290_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -1930,7 +1930,7 @@ mod tests {
             0,
             CompanionCommand {
                 seq: 0,
-                timestamp_us: 0,
+                estimated_mcu_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -1945,7 +1945,7 @@ mod tests {
             2_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 2_000,
+                estimated_mcu_us: 2_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -2003,7 +2003,7 @@ mod tests {
             235_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 235_000,
+                estimated_mcu_us: 235_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -2076,10 +2076,10 @@ mod tests {
                     && match ref_cmd {
                         Some(p) => match p.mode {
                             CompanionMode::TeleopVelocity { .. } => {
-                                now_us - p.timestamp_us <= 300_000
+                                now_us - p.estimated_mcu_us <= 300_000
                             }
                             CompanionMode::AutonomousVelocity { .. } => {
-                                now_us - p.timestamp_us <= 200_000
+                                now_us - p.estimated_mcu_us <= 200_000
                             }
                             _ => false,
                         },
@@ -2182,11 +2182,11 @@ mod tests {
                                     && match ref_cmd {
                                         Some(c) => match c.mode {
                                             CompanionMode::TeleopVelocity { .. } => {
-                                                now_us - c.timestamp_us <= 300_000
+                                                now_us - c.estimated_mcu_us <= 300_000
                                             }
                                             CompanionMode::HoldPosition
                                             | CompanionMode::AutonomousVelocity { .. } => {
-                                                now_us - c.timestamp_us <= 200_000
+                                                now_us - c.estimated_mcu_us <= 200_000
                                             }
                                             CompanionMode::Disarmed => false,
                                         },
@@ -2236,7 +2236,7 @@ mod tests {
                             let cmd_ts = now_us.saturating_sub(cmd_age_back);
                             let cmd = CompanionCommand {
                                 seq: step_idx,
-                                timestamp_us: cmd_ts,
+                                estimated_mcu_us: cmd_ts,
                                 mode: CompanionMode::TeleopVelocity {
                                     vx_m_s: 1.0,
                                     vy_m_s: -0.2,
@@ -2266,7 +2266,7 @@ mod tests {
                             };
                             let cmd = CompanionCommand {
                                 seq: step_idx,
-                                timestamp_us: now_us,
+                                estimated_mcu_us: now_us,
                                 mode,
                             };
                             mux.update_companion_command(now_us, cmd);
@@ -2316,7 +2316,7 @@ mod tests {
                                 vz_m_s,
                                 yaw_rate_rad_s,
                             } => {
-                                if now_us - cmd.timestamp_us <= 300_000 {
+                                if now_us - cmd.estimated_mcu_us <= 300_000 {
                                     RefCand::Teleop(
                                         VelocitySetpoint {
                                             vx_m_s,
@@ -2336,7 +2336,7 @@ mod tests {
                                 vy_m_s,
                                 vz_m_s,
                                 yaw_rate_rad_s,
-                            } if now_us - cmd.timestamp_us <= 200_000 => {
+                            } if now_us - cmd.estimated_mcu_us <= 200_000 => {
                                 RefCand::Auto(AutonomousAction::Velocity(VelocitySetpoint {
                                     vx_m_s,
                                     vy_m_s,
@@ -2344,10 +2344,12 @@ mod tests {
                                     yaw_rate_rad_s,
                                 }))
                             }
-                            CompanionMode::HoldPosition if now_us - cmd.timestamp_us <= 200_000 => {
+                            CompanionMode::HoldPosition
+                                if now_us - cmd.estimated_mcu_us <= 200_000 =>
+                            {
                                 RefCand::Auto(AutonomousAction::HoldPosition)
                             }
-                            CompanionMode::Disarmed if now_us - cmd.timestamp_us <= 200_000 => {
+                            CompanionMode::Disarmed if now_us - cmd.estimated_mcu_us <= 200_000 => {
                                 if ref_armed && ref_has_launched {
                                     RefCand::Failsafe
                                 } else {
@@ -2566,7 +2568,7 @@ mod tests {
 
                     let bad_cmd = CompanionCommand {
                         seq: 2,
-                        timestamp_us: 100_000,
+                        estimated_mcu_us: 100_000,
                         mode: bad_mode,
                     };
 
@@ -2577,7 +2579,7 @@ mod tests {
                         95_000,
                         CompanionCommand {
                             seq: 1,
-                            timestamp_us: 95_000,
+                            estimated_mcu_us: 95_000,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 2.0,
                                 vy_m_s: -0.4,
@@ -2688,7 +2690,7 @@ mod tests {
             20_000,
             CompanionCommand {
                 seq: 10,
-                timestamp_us: 20_000,
+                estimated_mcu_us: 20_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 3.5,
                     vy_m_s: -1.2,
@@ -2834,7 +2836,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 10_000,
+                estimated_mcu_us: 10_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
                     vy_m_s: 0.0,
@@ -3640,7 +3642,7 @@ mod tests {
             540_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 540_000,
+                estimated_mcu_us: 540_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 1.5,
                     vy_m_s: 0.0,
@@ -3661,7 +3663,7 @@ mod tests {
             690_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 690_000,
+                estimated_mcu_us: 690_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3703,7 +3705,7 @@ mod tests {
             720_000,
             CompanionCommand {
                 seq: 3,
-                timestamp_us: 720_000,
+                estimated_mcu_us: 720_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3733,7 +3735,7 @@ mod tests {
             540_000,
             CompanionCommand {
                 seq: 10,
-                timestamp_us: 540_000,
+                estimated_mcu_us: 540_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -3752,7 +3754,7 @@ mod tests {
             1_540_000,
             CompanionCommand {
                 seq: 11,
-                timestamp_us: 1_540_000,
+                estimated_mcu_us: 1_540_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3793,7 +3795,7 @@ mod tests {
             2_500,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 2_500,
+                estimated_mcu_us: 2_500,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3912,7 +3914,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 1_000_000,
+                estimated_mcu_us: 1_000_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3934,7 +3936,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 1_000_000,
+                estimated_mcu_us: 1_000_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -3979,7 +3981,7 @@ mod tests {
                 1_000_000,
                 CompanionCommand {
                     seq: 3,
-                    timestamp_us: 1_000_000,
+                    estimated_mcu_us: 1_000_000,
                     mode: bad_mode,
                 },
             );
@@ -4000,7 +4002,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 4,
-                timestamp_us: 799_999,
+                estimated_mcu_us: 799_999,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4023,7 +4025,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 5,
-                timestamp_us: 800_000, // exact 200_000 us neutral cmd boundary
+                estimated_mcu_us: 800_000, // exact 200_000 us neutral cmd boundary
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4045,7 +4047,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 6,
-                timestamp_us: 1_000_000,
+                estimated_mcu_us: 1_000_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4053,7 +4055,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 7,
-                timestamp_us: 1_000_000,
+                estimated_mcu_us: 1_000_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4082,7 +4084,7 @@ mod tests {
             1_150_001,
             CompanionCommand {
                 seq: 8,
-                timestamp_us: 1_150_001,
+                estimated_mcu_us: 1_150_001,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4090,7 +4092,7 @@ mod tests {
             1_150_001,
             CompanionCommand {
                 seq: 9,
-                timestamp_us: 1_150_001,
+                estimated_mcu_us: 1_150_001,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4147,7 +4149,7 @@ mod tests {
             1_320_000,
             CompanionCommand {
                 seq: 10,
-                timestamp_us: 1_320_000,
+                estimated_mcu_us: 1_320_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4170,7 +4172,7 @@ mod tests {
             1_320_000,
             CompanionCommand {
                 seq: 11,
-                timestamp_us: 1_320_000,
+                estimated_mcu_us: 1_320_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4178,7 +4180,7 @@ mod tests {
             1_320_000,
             CompanionCommand {
                 seq: 12,
-                timestamp_us: 1_320_000,
+                estimated_mcu_us: 1_320_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4296,7 +4298,7 @@ mod tests {
                 100_000,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: cmd_ts,
+                    estimated_mcu_us: cmd_ts,
                     mode,
                 },
             );
@@ -4319,7 +4321,7 @@ mod tests {
             100_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 100_000,
+                estimated_mcu_us: 100_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -4350,7 +4352,7 @@ mod tests {
             100_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 100_000,
+                estimated_mcu_us: 100_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4367,7 +4369,7 @@ mod tests {
                 t,
                 CompanionCommand {
                     seq: 2,
-                    timestamp_us: t,
+                    estimated_mcu_us: t,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -4383,7 +4385,7 @@ mod tests {
             10_300_001,
             CompanionCommand {
                 seq: 3,
-                timestamp_us: 10_300_001,
+                estimated_mcu_us: 10_300_001,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4445,7 +4447,7 @@ mod tests {
             20_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 20_000,
+                estimated_mcu_us: 20_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4460,7 +4462,7 @@ mod tests {
             200_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 200_000,
+                estimated_mcu_us: 200_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4476,7 +4478,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 3,
-                    timestamp_us: c_t,
+                    estimated_mcu_us: c_t,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4500,7 +4502,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: c_t,
+                    estimated_mcu_us: c_t,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4516,7 +4518,7 @@ mod tests {
             750_000,
             CompanionCommand {
                 seq: 4,
-                timestamp_us: 750_000,
+                estimated_mcu_us: 750_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4535,7 +4537,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 2,
-                    timestamp_us: c_t,
+                    estimated_mcu_us: c_t,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4550,7 +4552,7 @@ mod tests {
             1_030_000,
             CompanionCommand {
                 seq: 3,
-                timestamp_us: 1_030_000,
+                estimated_mcu_us: 1_030_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4579,7 +4581,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: c_t,
+                    estimated_mcu_us: c_t,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4596,7 +4598,7 @@ mod tests {
             900_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 599_999,
+                estimated_mcu_us: 599_999,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4611,7 +4613,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 3,
-                timestamp_us: 1_000_000,
+                estimated_mcu_us: 1_000_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4626,7 +4628,7 @@ mod tests {
             1_200_001,
             CompanionCommand {
                 seq: 4,
-                timestamp_us: 1_200_001,
+                estimated_mcu_us: 1_200_001,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4644,7 +4646,7 @@ mod tests {
             1_500_002,
             CompanionCommand {
                 seq: 5,
-                timestamp_us: 1_500_002,
+                estimated_mcu_us: 1_500_002,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4658,7 +4660,7 @@ mod tests {
             1_650_002,
             CompanionCommand {
                 seq: 6,
-                timestamp_us: 1_650_002,
+                estimated_mcu_us: 1_650_002,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4676,7 +4678,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 7,
-                    timestamp_us: c_t,
+                    estimated_mcu_us: c_t,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4692,7 +4694,7 @@ mod tests {
             2_000_002,
             CompanionCommand {
                 seq: 8,
-                timestamp_us: 2_000_002,
+                estimated_mcu_us: 2_000_002,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4725,7 +4727,7 @@ mod tests {
             0,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 0,
+                estimated_mcu_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4741,7 +4743,7 @@ mod tests {
                 t_climb,
                 CompanionCommand {
                     seq: 2,
-                    timestamp_us: t_climb,
+                    estimated_mcu_us: t_climb,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4756,7 +4758,7 @@ mod tests {
             510_000,
             CompanionCommand {
                 seq: 3,
-                timestamp_us: 510_000,
+                estimated_mcu_us: 510_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4773,7 +4775,7 @@ mod tests {
                 t_dis,
                 CompanionCommand {
                     seq: 10,
-                    timestamp_us: t_dis,
+                    estimated_mcu_us: t_dis,
                     mode: CompanionMode::Disarmed,
                 },
             );
@@ -4788,7 +4790,7 @@ mod tests {
             31_000_001,
             CompanionCommand {
                 seq: 11,
-                timestamp_us: 31_000_001,
+                estimated_mcu_us: 31_000_001,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4803,7 +4805,7 @@ mod tests {
             31_010_000,
             CompanionCommand {
                 seq: 12,
-                timestamp_us: 31_010_000,
+                estimated_mcu_us: 31_010_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4851,7 +4853,7 @@ mod tests {
                 10_000,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: 10_000,
+                    estimated_mcu_us: 10_000,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.03,
                         vy_m_s: 0.04,
@@ -4867,7 +4869,7 @@ mod tests {
                     t_idle,
                     CompanionCommand {
                         seq: 2,
-                        timestamp_us: t_idle,
+                        estimated_mcu_us: t_idle,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.03,
                             vy_m_s: 0.04,
@@ -4883,7 +4885,7 @@ mod tests {
                     t_go,
                     CompanionCommand {
                         seq: 3,
-                        timestamp_us: t_go,
+                        estimated_mcu_us: t_go,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -4898,7 +4900,7 @@ mod tests {
                 1_250_000,
                 CompanionCommand {
                     seq: 4,
-                    timestamp_us: 1_250_000,
+                    estimated_mcu_us: 1_250_000,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5290,7 +5292,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 10_000,
+                estimated_mcu_us: 10_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5307,7 +5309,7 @@ mod tests {
             30_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 30_000,
+                estimated_mcu_us: 30_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5336,7 +5338,7 @@ mod tests {
             170_001,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 170_001,
+                estimated_mcu_us: 170_001,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5397,7 +5399,7 @@ mod tests {
                 10_000,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: 10_000,
+                    estimated_mcu_us: 10_000,
                     mode: CompanionMode::Disarmed,
                 },
             );
@@ -5405,7 +5407,7 @@ mod tests {
                 11_000,
                 CompanionCommand {
                     seq: 2,
-                    timestamp_us: 11_000,
+                    estimated_mcu_us: 11_000,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -5430,7 +5432,7 @@ mod tests {
             50_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 50_000,
+                estimated_mcu_us: 50_000,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -5486,7 +5488,7 @@ mod tests {
                 let t = tick * 1_000;
                 let climb = CompanionCommand {
                     seq: tick as u32,
-                    timestamp_us: t,
+                    estimated_mcu_us: t,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5514,7 +5516,7 @@ mod tests {
             }
             let loss_climb = CompanionCommand {
                 seq: 601,
-                timestamp_us: 601_000,
+                estimated_mcu_us: 601_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -5546,7 +5548,7 @@ mod tests {
                 0,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: 0,
+                    estimated_mcu_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -5558,7 +5560,7 @@ mod tests {
                 let t = tick * 1_000;
                 let climb = CompanionCommand {
                     seq: (tick + 1) as u32,
-                    timestamp_us: t,
+                    estimated_mcu_us: t,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5578,7 +5580,7 @@ mod tests {
                 let t = tick * 1_000;
                 let hold = CompanionCommand {
                     seq: (tick + 1) as u32,
-                    timestamp_us: t,
+                    estimated_mcu_us: t,
                     mode: CompanionMode::HoldPosition,
                 };
                 let out = apply_tick(
@@ -5629,7 +5631,7 @@ mod tests {
                 rc_frame(401_000, 99, true, false, 0.0),
                 Some(CompanionCommand {
                     seq: 1,
-                    timestamp_us: 401_000,
+                    estimated_mcu_us: 401_000,
                     mode: CompanionMode::HoldPosition,
                 }),
             );
@@ -5642,7 +5644,7 @@ mod tests {
                     rc_frame(t, 99, true, false, 0.0),
                     Some(CompanionCommand {
                         seq: 2,
-                        timestamp_us: t,
+                        estimated_mcu_us: t,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -5659,7 +5661,7 @@ mod tests {
                 rc_frame(902_000, 99, true, false, 0.0),
                 Some(CompanionCommand {
                     seq: 3,
-                    timestamp_us: 902_000,
+                    estimated_mcu_us: 902_000,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5686,7 +5688,7 @@ mod tests {
                 10_000,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: 10_000,
+                    estimated_mcu_us: 10_000,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -5720,7 +5722,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 10_000,
+                estimated_mcu_us: 10_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5733,7 +5735,7 @@ mod tests {
             170_001,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 170_001,
+                estimated_mcu_us: 170_001,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5783,7 +5785,7 @@ mod tests {
                     450_000,
                     CompanionCommand {
                         seq: 1,
-                        timestamp_us: 450_000,
+                        estimated_mcu_us: 450_000,
                         mode: comp_mode,
                     },
                 );
@@ -5795,7 +5797,7 @@ mod tests {
                     400_000,
                     CompanionCommand {
                         seq: 1,
-                        timestamp_us: 400_000,
+                        estimated_mcu_us: 400_000,
                         mode: comp_mode,
                     },
                 );
@@ -5806,7 +5808,7 @@ mod tests {
                 500_000,
                 CompanionCommand {
                     seq: 2,
-                    timestamp_us: 500_000,
+                    estimated_mcu_us: 500_000,
                     mode: comp_mode,
                 },
             );
@@ -5836,7 +5838,7 @@ mod tests {
                     0,
                     CompanionCommand {
                         seq: 1,
-                        timestamp_us: 0,
+                        estimated_mcu_us: 0,
                         mode: CompanionMode::TeleopVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -5854,7 +5856,7 @@ mod tests {
                         100_000,
                         CompanionCommand {
                             seq: 1,
-                            timestamp_us: 100_000,
+                            estimated_mcu_us: 100_000,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -5869,7 +5871,7 @@ mod tests {
                         199_000,
                         CompanionCommand {
                             seq: 1,
-                            timestamp_us: 199_000,
+                            estimated_mcu_us: 199_000,
                             mode: CompanionMode::TeleopVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -5891,7 +5893,7 @@ mod tests {
                         350_000,
                         CompanionCommand {
                             seq: 1,
-                            timestamp_us: 350_000,
+                            estimated_mcu_us: 350_000,
                             mode: CompanionMode::HoldPosition,
                         },
                     );
@@ -5911,7 +5913,7 @@ mod tests {
                         401_500,
                         CompanionCommand {
                             seq: 2,
-                            timestamp_us: 401_500,
+                            estimated_mcu_us: 401_500,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -5924,7 +5926,7 @@ mod tests {
                         500_000,
                         CompanionCommand {
                             seq: 3,
-                            timestamp_us: 500_000,
+                            estimated_mcu_us: 500_000,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -5966,7 +5968,7 @@ mod tests {
             402_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 402_000,
+                estimated_mcu_us: 402_000,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5975,7 +5977,7 @@ mod tests {
             450_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 450_000,
+                estimated_mcu_us: 450_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6008,7 +6010,7 @@ mod tests {
                         t,
                         CompanionCommand {
                             seq: 1,
-                            timestamp_us: t,
+                            estimated_mcu_us: t,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -6032,7 +6034,7 @@ mod tests {
                     460_000,
                     CompanionCommand {
                         seq: 2,
-                        timestamp_us: 460_000,
+                        estimated_mcu_us: 460_000,
                         mode: CompanionMode::HoldPosition,
                     },
                 );
@@ -6041,7 +6043,7 @@ mod tests {
                 460_500,
                 CompanionCommand {
                     seq: 3,
-                    timestamp_us: 460_500,
+                    estimated_mcu_us: 460_500,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6054,7 +6056,7 @@ mod tests {
                 500_000,
                 CompanionCommand {
                     seq: 4,
-                    timestamp_us: 500_000,
+                    estimated_mcu_us: 500_000,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6085,7 +6087,7 @@ mod tests {
             }
             let climb_460 = CompanionCommand {
                 seq: 1,
-                timestamp_us: 460_000,
+                estimated_mcu_us: 460_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6105,7 +6107,7 @@ mod tests {
                 500_000,
                 CompanionCommand {
                     seq: 2,
-                    timestamp_us: 500_000,
+                    estimated_mcu_us: 500_000,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6123,7 +6125,7 @@ mod tests {
                 0,
                 CompanionCommand {
                     seq: 1,
-                    timestamp_us: 0,
+                    estimated_mcu_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -6136,7 +6138,7 @@ mod tests {
                     t,
                     CompanionCommand {
                         seq: 2,
-                        timestamp_us: t,
+                        estimated_mcu_us: t,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -6151,7 +6153,7 @@ mod tests {
             post_comp_stale.update_crsf(rc_frame(350_000, 99, true, false, 0.0));
             let hold_460 = CompanionCommand {
                 seq: 3,
-                timestamp_us: 460_000,
+                estimated_mcu_us: 460_000,
                 mode: CompanionMode::HoldPosition,
             };
             if rc_first {
@@ -6184,7 +6186,7 @@ mod tests {
             400_500,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 400_500,
+                estimated_mcu_us: 400_500,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6212,7 +6214,7 @@ mod tests {
             400_800,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 400_700,
+                estimated_mcu_us: 400_700,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6227,7 +6229,7 @@ mod tests {
             500_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 500_000,
+                estimated_mcu_us: 500_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6252,7 +6254,7 @@ mod tests {
             300_000,
             CompanionCommand {
                 seq: 1,
-                timestamp_us: 300_000,
+                estimated_mcu_us: 300_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6268,7 +6270,7 @@ mod tests {
             400_000,
             CompanionCommand {
                 seq: 2,
-                timestamp_us: 400_000,
+                estimated_mcu_us: 400_000,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6286,7 +6288,7 @@ mod tests {
                 t,
                 CompanionCommand {
                     seq: 3,
-                    timestamp_us: t,
+                    estimated_mcu_us: t,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,

@@ -1161,7 +1161,7 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
         if pending_telemetry.is_none() {
             pending_telemetry = telem_rx.try_changed();
         }
-        if !crate::trunk::has_pending_pong() && pending_telemetry.is_none() {
+        if !crate::trunk::has_pending_control_frame() && pending_telemetry.is_none() {
             match select(crate::trunk::TRUNK_TX_WAKE.wait(), telem_rx.changed()).await {
                 Either::First(()) => {
                     if let Some(fresh) = telem_rx.try_changed() {

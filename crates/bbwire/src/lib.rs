@@ -10,17 +10,98 @@ pub use clock_sync::{
     ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
 };
 pub use frame::{
-    DecodeError, EncodeError, FrameDecoder, MAX_WIRE_FRAME_LEN, decode_frame, encode_frame,
+    CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, MAX_RAW_PAYLOAD_LEN,
+    MAX_UNSTUFFED_LEN, MAX_WIRE_FRAME_LEN, McuFrameDecoder, WIRE_CRC_LEN, WIRE_HEADER_LEN,
+    decode_companion_frame, decode_mcu_frame, encode_companion_frame, encode_mcu_frame,
+    encode_raw_payload_with_header,
 };
 pub use trunk::{
-    DEFAULT_PENDING_PONGS, DEFAULT_TRUNK_BAUD, MAX_TRUNK_BAUD, MIN_TRUNK_BAUD, McuTrunkEndpoint,
-    TrunkRxStep, is_valid_trunk_baud,
+    DEFAULT_HELLO_INTERVAL_US, DEFAULT_PENDING_PONGS, DEFAULT_TRUNK_BAUD, MAX_TRUNK_BAUD,
+    MIN_TRUNK_BAUD, McuTrunkEndpoint, SESSION_SEQ_RESET_US, TrunkRxStep, is_valid_trunk_baud,
 };
 
 use serde::{Deserialize, Serialize};
 
-pub const WIRE_PROTOCOL_VERSION: u8 = 1;
+const fn parse_u32_dec(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let mut acc: u32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let digit = bytes[i].wrapping_sub(b'0');
+        assert!(digit < 10, "invalid decimal digit in u32 env");
+        acc = acc
+            .checked_mul(10)
+            .expect("u32 overflow")
+            .checked_add(digit as u32)
+            .expect("u32 overflow");
+        i += 1;
+    }
+    acc
+}
 
+const fn parse_u64_dec(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut acc: u64 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let digit = bytes[i].wrapping_sub(b'0');
+        assert!(digit < 10, "invalid decimal digit in u64 env");
+        acc = acc
+            .checked_mul(10)
+            .expect("u64 overflow")
+            .checked_add(digit as u64)
+            .expect("u64 overflow");
+        i += 1;
+    }
+    acc
+}
+
+/// Wire framing protocol version carried at byte `0` of the pre-deserialize header.
+pub const WIRE_PROTOCOL_VERSION: u8 = 2;
+
+/// Deterministic 32-bit Castagnoli `CRC-32C` fingerprint of the canonical `bbwire` type definitions,
+/// generated at compile time by `crates/bbwire/build.rs` and checked before `postcard` deserialization.
+pub const WIRE_SCHEMA_HASH: u32 = parse_u32_dec(env!("BBWIRE_SCHEMA_HASH_DEC"));
+
+/// Deterministic non-zero 64-bit package + revision + schema build identifier advertised in [`HelloFrame`].
+pub const WIRE_BUILD_ID: u64 = parse_u64_dec(env!("BBWIRE_BUILD_ID_DEC"));
+
+/// Physical link direction carried at byte `1` of the pre-deserialize header so echoed frames can
+/// never be decoded or refresh peer liveness on the originating endpoint.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireDirection {
+    CompanionToMcu = 1,
+    McuToCompanion = 2,
+}
+
+impl WireDirection {
+    #[inline]
+    #[must_use]
+    pub const fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_byte(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::CompanionToMcu),
+            2 => Some(Self::McuToCompanion),
+            _ => None,
+        }
+    }
+}
+
+/// Half-ring `u32` sequence comparison (`0 < candidate.wrapping_sub(last_seen) <= 0x7FFF_FFFF`).
+#[inline]
+#[must_use]
+pub const fn seq_is_newer(candidate: u32, last_seen: u32) -> bool {
+    let delta = candidate.wrapping_sub(last_seen);
+    delta != 0 && delta <= 0x7FFF_FFFF
+}
+
+// BEGIN_WIRE_SCHEMA
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VehicleDomain {
     Quadcopter,
@@ -31,7 +112,7 @@ pub enum VehicleDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CompanionCommand {
     pub seq: u32,
-    pub timestamp_us: u64,
+    pub estimated_mcu_us: u64,
     pub mode: CompanionMode,
 }
 
@@ -74,6 +155,7 @@ pub struct McuTelemetry {
     pub max_loop_dt_us: u16,
     pub failsafe_count: u32,
     pub crc_error_count: u32,
+    pub schema_mismatch_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,37 +173,37 @@ pub struct PongFrame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkStatus {
-    pub rx_frames_ok: u32,
-    pub rx_crc_errors: u32,
-    pub rx_overflows: u32,
-    pub last_rtt_us: u32,
+pub struct HelloFrame {
+    pub wire_version: u8,
+    pub schema_hash: u32,
+    pub build_id: u64,
+    pub session_nonce: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub enum WireFrame {
-    CompanionCommand(CompanionCommand),
-    McuTelemetry(McuTelemetry),
+pub enum CompanionFrame {
+    Command(CompanionCommand),
     Ping(PingFrame),
-    Pong(PongFrame),
-    LinkStatus(LinkStatus),
+    Hello(HelloFrame),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct WireEnvelope {
-    pub version: u8,
-    pub seq: u32,
-    pub timestamp_us: u64,
-    pub frame: WireFrame,
+pub enum McuFrame {
+    Telemetry(McuTelemetry),
+    Pong(PongFrame),
+    Hello(HelloFrame),
 }
+// END_WIRE_SCHEMA
 
-impl WireEnvelope {
-    pub const fn new(seq: u32, timestamp_us: u64, frame: WireFrame) -> Self {
+impl HelloFrame {
+    #[inline]
+    #[must_use]
+    pub const fn current(session_nonce: u32) -> Self {
         Self {
-            version: WIRE_PROTOCOL_VERSION,
-            seq,
-            timestamp_us,
-            frame,
+            wire_version: WIRE_PROTOCOL_VERSION,
+            schema_hash: WIRE_SCHEMA_HASH,
+            build_id: WIRE_BUILD_ID,
+            session_nonce,
         }
     }
 }
@@ -130,124 +212,432 @@ impl WireEnvelope {
 mod tests {
     use super::*;
 
-    fn sample_envelopes() -> [WireEnvelope; 5] {
+    /// Independent bitwise Castagnoli `CRC-32C` (`0x82F6_3B78` reflected polynomial) oracle.
+    const fn oracle_crc32c_bitwise(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            crc ^= bytes[idx] as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+                bit += 1;
+            }
+            idx += 1;
+        }
+        !crc
+    }
+
+    /// Independent Cheshire & Baker (1999) COBS + `0x00` encoder oracle.
+    fn oracle_cobs_frame(unstuffed: &[u8], out: &mut [u8; MAX_WIRE_FRAME_LEN]) -> usize {
+        let mut read_idx = 0usize;
+        let mut write_idx = 1usize;
+        let mut code_idx = 0usize;
+        let mut code: u8 = 1;
+
+        while read_idx < unstuffed.len() {
+            let b = unstuffed[read_idx];
+            if b == 0 {
+                out[code_idx] = code;
+                code = 1;
+                code_idx = write_idx;
+                write_idx += 1;
+            } else {
+                out[write_idx] = b;
+                write_idx += 1;
+                code += 1;
+                if code == 0xFF && read_idx + 1 < unstuffed.len() {
+                    out[code_idx] = code;
+                    code = 1;
+                    code_idx = write_idx;
+                    write_idx += 1;
+                }
+            }
+            read_idx += 1;
+        }
+        out[code_idx] = code;
+        out[write_idx] = 0x00;
+        write_idx + 1
+    }
+
+    fn assert_matches_oracle_wire(
+        actual_wire: &[u8],
+        direction: WireDirection,
+        expected_postcard_payload: &[u8],
+    ) {
+        let mut unstuffed = [0u8; MAX_UNSTUFFED_LEN];
+        unstuffed[0] = WIRE_PROTOCOL_VERSION;
+        unstuffed[1] = direction.as_byte();
+        unstuffed[2..6].copy_from_slice(&WIRE_SCHEMA_HASH.to_le_bytes());
+        let payload_end = 6 + expected_postcard_payload.len();
+        unstuffed[6..payload_end].copy_from_slice(expected_postcard_payload);
+        let crc = oracle_crc32c_bitwise(&unstuffed[..payload_end]);
+        let total_unstuffed = payload_end + 4;
+        unstuffed[payload_end..total_unstuffed].copy_from_slice(&crc.to_le_bytes());
+
+        let mut expected_wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let expected_wire_len =
+            oracle_cobs_frame(&unstuffed[..total_unstuffed], &mut expected_wire);
+        assert_eq!(actual_wire, &expected_wire[..expected_wire_len]);
+    }
+
+    fn sample_companion_frames() -> [CompanionFrame; 3] {
         [
-            WireEnvelope::new(
-                1,
-                100_000,
-                WireFrame::CompanionCommand(CompanionCommand {
-                    seq: 1,
-                    timestamp_us: 100_000,
-                    mode: CompanionMode::TeleopVelocity {
-                        vx_m_s: 1.25,
-                        vy_m_s: -0.5,
-                        vz_m_s: 0.0,
-                        yaw_rate_rad_s: 0.35,
-                    },
-                }),
-            ),
-            WireEnvelope::new(
-                2,
-                104_000,
-                WireFrame::McuTelemetry(McuTelemetry {
-                    uptime_us: 104_000,
-                    domain: VehicleDomain::SurfaceBoat,
-                    active_authority: ControlAuthority::CompanionTeleop,
-                    armed: true,
-                    quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                    body_rates_rad_s: [0.01, -0.02, 0.15],
-                    accel_body_m_s2: [0.1, 0.0, -9.806_65],
-                    loop_dt_us: 1_000,
-                    max_loop_dt_us: 1_120,
-                    failsafe_count: 1,
-                    crc_error_count: 3,
-                }),
-            ),
-            WireEnvelope::new(
-                3,
-                110_000,
-                WireFrame::Ping(PingFrame {
-                    ping_seq: 7,
-                    t1_companion_tx_us: 110_000,
-                }),
-            ),
-            WireEnvelope::new(
-                4,
-                110_250,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: 7,
-                    t1_companion_tx_us: 110_000,
-                    t2_mcu_rx_us: 610_180,
-                    t3_mcu_tx_us: 610_210,
-                }),
-            ),
-            WireEnvelope::new(
-                5,
-                120_000,
-                WireFrame::LinkStatus(LinkStatus {
-                    rx_frames_ok: 1_024,
-                    rx_crc_errors: 2,
-                    rx_overflows: 0,
-                    last_rtt_us: 390,
-                }),
-            ),
+            CompanionFrame::Command(CompanionCommand {
+                seq: 1,
+                estimated_mcu_us: 100_000,
+                mode: CompanionMode::TeleopVelocity {
+                    vx_m_s: 1.25,
+                    vy_m_s: -0.5,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.35,
+                },
+            }),
+            CompanionFrame::Ping(PingFrame {
+                ping_seq: 7,
+                t1_companion_tx_us: 110_000,
+            }),
+            CompanionFrame::Hello(HelloFrame {
+                wire_version: WIRE_PROTOCOL_VERSION,
+                schema_hash: WIRE_SCHEMA_HASH,
+                build_id: WIRE_BUILD_ID,
+                session_nonce: 42,
+            }),
+        ]
+    }
+
+    fn sample_mcu_frames() -> [McuFrame; 3] {
+        [
+            McuFrame::Telemetry(McuTelemetry {
+                uptime_us: 104_000,
+                domain: VehicleDomain::SurfaceBoat,
+                active_authority: ControlAuthority::CompanionTeleop,
+                armed: true,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                body_rates_rad_s: [0.01, -0.02, 0.15],
+                accel_body_m_s2: [0.1, 0.0, -9.806_65],
+                loop_dt_us: 1_000,
+                max_loop_dt_us: 1_120,
+                failsafe_count: 1,
+                crc_error_count: 3,
+                schema_mismatch_count: 2,
+            }),
+            McuFrame::Pong(PongFrame {
+                ping_seq: 7,
+                t1_companion_tx_us: 110_000,
+                t2_mcu_rx_us: 610_180,
+                t3_mcu_tx_us: 610_210,
+            }),
+            McuFrame::Hello(HelloFrame::current(99)),
         ]
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
     #[test]
-    fn round_trip_all_wire_frame_variants_and_golden_ping_bytes() {
-        for env in sample_envelopes() {
-            let mut buf = [0xAAu8; MAX_WIRE_FRAME_LEN];
-            let wire = encode_frame(&env, &mut buf).expect("encode should succeed");
+    fn golden_bytes_for_every_enum_variant_and_pinned_schema_hash() {
+        // Recompute canonical schema hash via independent bitwise CRC-32C oracle so reordering or
+        // mutating any enum variant or struct field fails both `WIRE_SCHEMA_HASH` and per-variant bytes!
+        const CANONICAL_NORMALIZED_SCHEMA: &[u8] = concat!(
+            "bbwire-schema-v2:",
+            "pubenumVehicleDomain{Quadcopter,Rover,SurfaceBoat,}",
+            "pubstructCompanionCommand{pubseq:u32,pubestimated_mcu_us:u64,pubmode:CompanionMode,}",
+            "pubenumCompanionMode{Disarmed,",
+            "TeleopVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
+            "AutonomousVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
+            "HoldPosition,}",
+            "pubenumControlAuthority{DirectCrsfOverride,CompanionTeleop,CompanionAutonomous,McuFailsafe,}",
+            "pubstructMcuTelemetry{pubuptime_us:u64,pubdomain:VehicleDomain,",
+            "pubactive_authority:ControlAuthority,pubarmed:bool,pubquat_wxyz:[f32;4],",
+            "pubbody_rates_rad_s:[f32;3],pubaccel_body_m_s2:[f32;3],publoop_dt_us:u16,",
+            "pubmax_loop_dt_us:u16,pubfailsafe_count:u32,pubcrc_error_count:u32,pubschema_mismatch_count:u32,}",
+            "pubstructPingFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,}",
+            "pubstructPongFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,pubt2_mcu_rx_us:u64,pubt3_mcu_tx_us:u64,}",
+            "pubstructHelloFrame{pubwire_version:u8,pubschema_hash:u32,pubbuild_id:u64,pubsession_nonce:u32,}",
+            "pubenumCompanionFrame{Command(CompanionCommand),Ping(PingFrame),Hello(HelloFrame),}",
+            "pubenumMcuFrame{Telemetry(McuTelemetry),Pong(PongFrame),Hello(HelloFrame),}"
+        )
+        .as_bytes();
+        let expected_schema_hash = oracle_crc32c_bitwise(CANONICAL_NORMALIZED_SCHEMA);
+        assert_eq!(WIRE_SCHEMA_HASH, expected_schema_hash);
+        assert_ne!(WIRE_SCHEMA_HASH, 0);
+        assert_ne!(WIRE_BUILD_ID, 0);
 
-            assert_eq!(wire.last(), Some(&0x00));
-            assert!(
-                !wire[..wire.len() - 1].contains(&0x00),
-                "COBS payload must not contain interior 0x00 bytes"
-            );
+        assert_eq!(WireDirection::from_byte(0), None);
+        assert_eq!(
+            WireDirection::from_byte(1),
+            Some(WireDirection::CompanionToMcu)
+        );
+        assert_eq!(
+            WireDirection::from_byte(2),
+            Some(WireDirection::McuToCompanion)
+        );
+        assert_eq!(WireDirection::from_byte(3), None);
+        assert_eq!(WireDirection::from_byte(u8::MAX), None);
 
-            let decoded = decode_frame(wire).expect("decode should succeed");
-            assert_eq!(decoded, env);
+        // 1. CompanionFrame variants + ALL 4 CompanionMode variants (`0..=3`):
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // CompanionFrame::Command(0) + CompanionMode::Disarmed(0)
+        let cmd_disarmed = CompanionFrame::Command(CompanionCommand {
+            seq: 1,
+            estimated_mcu_us: 2,
+            mode: CompanionMode::Disarmed,
+        });
+        let w = encode_companion_frame(&cmd_disarmed, &mut buf).unwrap();
+        assert_matches_oracle_wire(w, WireDirection::CompanionToMcu, &[0x00, 0x01, 0x02, 0x00]);
+        assert_eq!(decode_companion_frame(w), Ok(cmd_disarmed));
+
+        // CompanionFrame::Command(0) + CompanionMode::TeleopVelocity(1) vs AutonomousVelocity(2)
+        // Identical f32 payloads MUST serialize to distinct discriminant bytes (0x01 vs 0x02)!
+        let f_1 = 1.0f32.to_le_bytes();
+        let f_2 = (-2.0f32).to_le_bytes();
+        let f_3 = 0.5f32.to_le_bytes();
+        let f_4 = 0.25f32.to_le_bytes();
+
+        let cmd_teleop = CompanionFrame::Command(CompanionCommand {
+            seq: 3,
+            estimated_mcu_us: 4,
+            mode: CompanionMode::TeleopVelocity {
+                vx_m_s: 1.0,
+                vy_m_s: -2.0,
+                vz_m_s: 0.5,
+                yaw_rate_rad_s: 0.25,
+            },
+        });
+        let mut expected_teleop_payload = [0u8; 20];
+        expected_teleop_payload[..4].copy_from_slice(&[0x00, 0x03, 0x04, 0x01]);
+        expected_teleop_payload[4..8].copy_from_slice(&f_1);
+        expected_teleop_payload[8..12].copy_from_slice(&f_2);
+        expected_teleop_payload[12..16].copy_from_slice(&f_3);
+        expected_teleop_payload[16..20].copy_from_slice(&f_4);
+        let mut teleop_wire_copy = [0u8; MAX_WIRE_FRAME_LEN];
+        let teleop_len = {
+            let wt = encode_companion_frame(&cmd_teleop, &mut buf).unwrap();
+            assert_matches_oracle_wire(wt, WireDirection::CompanionToMcu, &expected_teleop_payload);
+            assert_eq!(decode_companion_frame(wt), Ok(cmd_teleop));
+            teleop_wire_copy[..wt.len()].copy_from_slice(wt);
+            wt.len()
+        };
+
+        let cmd_auto = CompanionFrame::Command(CompanionCommand {
+            seq: 3,
+            estimated_mcu_us: 4,
+            mode: CompanionMode::AutonomousVelocity {
+                vx_m_s: 1.0,
+                vy_m_s: -2.0,
+                vz_m_s: 0.5,
+                yaw_rate_rad_s: 0.25,
+            },
+        });
+        let mut expected_auto_payload = expected_teleop_payload;
+        expected_auto_payload[3] = 0x02; // AutonomousVelocity discriminant = 2
+        let wa = encode_companion_frame(&cmd_auto, &mut buf).unwrap();
+        assert_matches_oracle_wire(wa, WireDirection::CompanionToMcu, &expected_auto_payload);
+        assert_ne!(wa, &teleop_wire_copy[..teleop_len]);
+        assert_eq!(decode_companion_frame(wa), Ok(cmd_auto));
+
+        // CompanionFrame::Command(0) + CompanionMode::HoldPosition(3)
+        let cmd_hold = CompanionFrame::Command(CompanionCommand {
+            seq: 5,
+            estimated_mcu_us: 6,
+            mode: CompanionMode::HoldPosition,
+        });
+        let wh = encode_companion_frame(&cmd_hold, &mut buf).unwrap();
+        assert_matches_oracle_wire(wh, WireDirection::CompanionToMcu, &[0x00, 0x05, 0x06, 0x03]);
+        assert_eq!(decode_companion_frame(wh), Ok(cmd_hold));
+
+        // CompanionFrame::Ping(1)
+        let c_ping = CompanionFrame::Ping(PingFrame {
+            ping_seq: 1,
+            t1_companion_tx_us: 2,
+        });
+        let wp = encode_companion_frame(&c_ping, &mut buf).unwrap();
+        assert_matches_oracle_wire(wp, WireDirection::CompanionToMcu, &[0x01, 0x01, 0x02]);
+        assert_eq!(decode_companion_frame(wp), Ok(c_ping));
+
+        // CompanionFrame::Hello(2)
+        let c_hello = CompanionFrame::Hello(HelloFrame {
+            wire_version: 2,
+            schema_hash: 3,
+            build_id: 4,
+            session_nonce: 5,
+        });
+        let whello = encode_companion_frame(&c_hello, &mut buf).unwrap();
+        assert_matches_oracle_wire(
+            whello,
+            WireDirection::CompanionToMcu,
+            &[0x02, 0x02, 0x03, 0x04, 0x05],
+        );
+        assert_eq!(decode_companion_frame(whello), Ok(c_hello));
+
+        // 2. McuFrame variants + ALL 3 VehicleDomain variants (`0..=2`) + ALL 4 ControlAuthority variants (`0..=3`):
+        let domain_cases = [
+            (VehicleDomain::Quadcopter, 0x00u8),
+            (VehicleDomain::Rover, 0x01u8),
+            (VehicleDomain::SurfaceBoat, 0x02u8),
+        ];
+        let auth_cases = [
+            (ControlAuthority::DirectCrsfOverride, 0x00u8),
+            (ControlAuthority::CompanionTeleop, 0x01u8),
+            (ControlAuthority::CompanionAutonomous, 0x02u8),
+            (ControlAuthority::McuFailsafe, 0x03u8),
+        ];
+        for (domain, dom_disc) in domain_cases {
+            for (authority, auth_disc) in auth_cases {
+                let telem_frame = McuFrame::Telemetry(McuTelemetry {
+                    uptime_us: 7,
+                    domain,
+                    active_authority: authority,
+                    armed: true,
+                    quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                    body_rates_rad_s: [0.0, 0.0, 0.0],
+                    accel_body_m_s2: [0.0, 0.0, 0.0],
+                    loop_dt_us: 8,
+                    max_loop_dt_us: 9,
+                    failsafe_count: 10,
+                    crc_error_count: 11,
+                    schema_mismatch_count: 12,
+                });
+                let mut expected_telem_payload = [0u8; 51];
+                expected_telem_payload[0] = 0x00; // McuFrame::Telemetry discriminant = 0
+                expected_telem_payload[1] = 0x07; // uptime_us = 7
+                expected_telem_payload[2] = dom_disc;
+                expected_telem_payload[3] = auth_disc;
+                expected_telem_payload[4] = 0x01; // armed = true
+                expected_telem_payload[5..9].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
+                expected_telem_payload[45] = 0x08; // loop_dt_us
+                expected_telem_payload[46] = 0x09; // max_loop_dt_us
+                expected_telem_payload[47] = 0x0A; // failsafe_count
+                expected_telem_payload[48] = 0x0B; // crc_error_count
+                expected_telem_payload[49] = 0x0C; // schema_mismatch_count
+
+                let wt = encode_mcu_frame(&telem_frame, &mut buf).unwrap();
+                assert_matches_oracle_wire(
+                    wt,
+                    WireDirection::McuToCompanion,
+                    &expected_telem_payload[..50],
+                );
+                assert_eq!(decode_mcu_frame(wt), Ok(telem_frame));
+            }
         }
 
-        // Independent golden-byte oracle for a deterministic Ping envelope:
-        // version = 1 (0x01), seq = 0 (varint 0x00), timestamp_us = 0 (varint 0x00),
-        // WireFrame::Ping discriminant = 2 (varint 0x02), ping_seq = 1 (varint 0x01),
-        // t1_companion_tx_us = 2 (varint 0x02) -> postcard payload [0x01, 0x00, 0x00, 0x02, 0x01, 0x02],
-        // Castagnoli CRC-32C = 0x05ec_ad1e -> fixed 4-byte LE trailer [0x1e, 0xad, 0xec, 0x05],
-        // COBS + 0x00 delimiter -> [0x02, 0x01, 0x01, 0x08, 0x02, 0x01, 0x02, 0x1e, 0xad, 0xec, 0x05, 0x00].
-        let ping_env = WireEnvelope::new(
-            0,
-            0,
-            WireFrame::Ping(PingFrame {
-                ping_seq: 1,
-                t1_companion_tx_us: 2,
-            }),
+        // McuFrame::Pong(1)
+        let m_pong = McuFrame::Pong(PongFrame {
+            ping_seq: 1,
+            t1_companion_tx_us: 2,
+            t2_mcu_rx_us: 3,
+            t3_mcu_tx_us: 4,
+        });
+        let wpong = encode_mcu_frame(&m_pong, &mut buf).unwrap();
+        assert_matches_oracle_wire(
+            wpong,
+            WireDirection::McuToCompanion,
+            &[0x01, 0x01, 0x02, 0x03, 0x04],
         );
-        let expected_unstuffed: [u8; 10] =
-            [0x01, 0x00, 0x00, 0x02, 0x01, 0x02, 0x1e, 0xad, 0xec, 0x05];
-        let expected_wire: [u8; 12] = [
-            0x02, 0x01, 0x01, 0x08, 0x02, 0x01, 0x02, 0x1e, 0xad, 0xec, 0x05, 0x00,
-        ];
+        assert_eq!(decode_mcu_frame(wpong), Ok(m_pong));
 
-        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let encoded = encode_frame(&ping_env, &mut wire_buf).expect("ping encode");
-        assert_eq!(encoded, &expected_wire);
-
-        let mut unstuffed = [0u8; 32];
-        let unstuffed_len =
-            cobs::decode(&encoded[..encoded.len() - 1], &mut unstuffed).expect("cobs decode");
-        assert_eq!(&unstuffed[..unstuffed_len], &expected_unstuffed);
-        assert_eq!(decode_frame(&expected_wire), Ok(ping_env));
+        // McuFrame::Hello(2)
+        let m_hello = McuFrame::Hello(HelloFrame {
+            wire_version: 2,
+            schema_hash: 3,
+            build_id: 4,
+            session_nonce: 6,
+        });
+        let wmhello = encode_mcu_frame(&m_hello, &mut buf).unwrap();
+        assert_matches_oracle_wire(
+            wmhello,
+            WireDirection::McuToCompanion,
+            &[0x02, 0x02, 0x03, 0x04, 0x06],
+        );
+        assert_eq!(decode_mcu_frame(wmhello), Ok(m_hello));
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
     #[test]
-    fn every_single_bit_flip_in_encoded_frame_is_rejected() {
-        let env = sample_envelopes()[1];
+    fn aligned_max_payload_244_bytes_encodes_and_passes_pre_deserialize_boundary_within_256b() {
+        // Both all-0x00 and all-0xFF 244-byte payloads (`254` unstuffed bytes) must encode within
+        // `MAX_WIRE_FRAME_LEN` (`256` bytes) and pass COBS + CRC-32C + header validation (failing
+        // only at postcard deserialization of the synthetic 244-byte payload, NEVER `FrameOverflow`!).
+        for fill in [0x00u8, 0xFFu8] {
+            let mut raw = [fill; MAX_RAW_PAYLOAD_LEN];
+            raw[0] = 0x7F; // invalid postcard enum discriminant so we prove pre-deserialize header passed!
+            let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+            let wire = encode_raw_payload_with_header(
+                WIRE_PROTOCOL_VERSION,
+                WireDirection::CompanionToMcu.as_byte(),
+                WIRE_SCHEMA_HASH,
+                &raw,
+                &mut out,
+            )
+            .expect("244-byte max payload must encode into 256-byte wire buffer");
+            assert_eq!(wire.len(), MAX_WIRE_FRAME_LEN);
+            assert_eq!(wire.last(), Some(&0x00));
+            assert!(!wire[..wire.len() - 1].contains(&0x00));
+
+            // Exact output buffer size check (`wire.len() - 1` fails, `wire.len()` succeeds):
+            let mut one_short = [0u8; MAX_WIRE_FRAME_LEN - 1];
+            assert_eq!(
+                encode_raw_payload_with_header(
+                    WIRE_PROTOCOL_VERSION,
+                    WireDirection::CompanionToMcu.as_byte(),
+                    WIRE_SCHEMA_HASH,
+                    &raw,
+                    &mut one_short,
+                ),
+                Err(EncodeError::OutputBufferTooSmall)
+            );
+
+            // Both single-frame and streaming decoder accept the full 255-byte COBS body + `0x00`:
+            assert_eq!(
+                decode_companion_frame(wire),
+                Err(DecodeError::IntegrityOrDeserializeFailure)
+            );
+            let mut stream = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::default();
+            let mut outcome = None;
+            for &b in wire {
+                if let Some(res) = stream.push_byte(b) {
+                    outcome = Some(res);
+                }
+            }
+            assert_eq!(
+                outcome,
+                Some(Err(DecodeError::IntegrityOrDeserializeFailure))
+            );
+        }
+
+        // 245-byte payload (`MAX_RAW_PAYLOAD_LEN + 1`) is rejected by encoder as `PayloadTooLarge`:
+        let too_big = [0x11u8; MAX_RAW_PAYLOAD_LEN + 1];
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN + 8];
+        assert_eq!(
+            encode_raw_payload_with_header(
+                WIRE_PROTOCOL_VERSION,
+                WireDirection::CompanionToMcu.as_byte(),
+                WIRE_SCHEMA_HASH,
+                &too_big,
+                &mut out,
+            ),
+            Err(EncodeError::PayloadTooLarge)
+        );
+
+        // Short unstuffed frame (< 10 bytes: cannot hold 6-byte header + 4-byte CRC-32C) is rejected cleanly:
+        let mut short_cobs = [0u8; 16];
+        let n = cobs::encode(&[0x02, 0x01, 0xAA, 0xBB, 0xCC], &mut short_cobs);
+        short_cobs[n] = 0x00;
+        assert_eq!(
+            decode_companion_frame(&short_cobs[..=n]),
+            Err(DecodeError::IntegrityOrDeserializeFailure)
+        );
+    }
+
+    // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
+    #[test]
+    fn every_single_bit_flip_in_encoded_frame_is_rejected_as_integrity_or_cobs_error() {
+        let frame = sample_mcu_frames()[0];
         let mut orig_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let orig_len = encode_frame(&env, &mut orig_buf).expect("encode").len();
+        let orig_len = encode_mcu_frame(&frame, &mut orig_buf)
+            .expect("encode")
+            .len();
 
         for byte_idx in 0..(orig_len - 1) {
             for bit in 0..8u8 {
@@ -255,95 +645,149 @@ mod tests {
                 mutated[..orig_len].copy_from_slice(&orig_buf[..orig_len]);
                 mutated[byte_idx] ^= 1u8 << bit;
 
-                if mutated[byte_idx] == 0x00 {
-                    // Mutating a payload byte into an early 0x00 truncates the frame
-                    assert!(decode_frame(&mutated[..=byte_idx]).is_err());
+                let err = if mutated[byte_idx] == 0x00 {
+                    decode_mcu_frame(&mutated[..=byte_idx]).expect_err("truncated frame must fail")
                 } else {
-                    assert!(
-                        decode_frame(&mutated[..orig_len]).is_err(),
-                        "bit flip at byte {byte_idx} bit {bit} must be rejected"
-                    );
-                }
+                    decode_mcu_frame(&mutated[..orig_len])
+                        .expect_err("bit-flipped frame must fail CRC-32C or COBS")
+                };
+                assert!(
+                    !err.is_protocol_mismatch(),
+                    "corrupted wire byte {byte_idx} bit {bit} yielded {err:?} instead of CRC/COBS error"
+                );
             }
         }
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
     #[test]
-    fn unsupported_protocol_version_is_rejected_even_with_valid_crc() {
-        let mut bad_version_env = sample_envelopes()[0];
-        bad_version_env.version = WIRE_PROTOCOL_VERSION + 1;
-
+    fn version_schema_and_direction_mismatches_fail_before_postcard_deserialization() {
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let wire = encode_frame(&bad_version_env, &mut buf).expect("encode");
 
+        // Use an unparseable future postcard enum discriminant `0x7F` in payload: if `postcard`
+        // ran before header checks, all three cases below would return `IntegrityOrDeserializeFailure`!
+        let future_payload = [0x7Fu8, 0xDE, 0xAD, 0xBE, 0xEF];
+
+        // 1. Unsupported protocol version -> `UnsupportedVersion` (`is_protocol_mismatch() == true`)
+        let bad_ver = encode_raw_payload_with_header(
+            WIRE_PROTOCOL_VERSION + 1,
+            WireDirection::CompanionToMcu.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &future_payload,
+            &mut buf,
+        )
+        .unwrap();
+        let ver_err = decode_companion_frame(bad_ver).unwrap_err();
         assert_eq!(
-            decode_frame(wire),
-            Err(DecodeError::UnsupportedVersion(WIRE_PROTOCOL_VERSION + 1))
+            ver_err,
+            DecodeError::UnsupportedVersion(WIRE_PROTOCOL_VERSION + 1)
         );
+        assert!(ver_err.is_protocol_mismatch());
+
+        // 2. Unbumped protocol version + altered schema hash -> `SchemaMismatch` (`is_protocol_mismatch() == true`)
+        let alt_hash = WIRE_SCHEMA_HASH ^ 0x0102_0304;
+        let bad_schema = encode_raw_payload_with_header(
+            WIRE_PROTOCOL_VERSION,
+            WireDirection::CompanionToMcu.as_byte(),
+            alt_hash,
+            &future_payload,
+            &mut buf,
+        )
+        .unwrap();
+        let schema_err = decode_companion_frame(bad_schema).unwrap_err();
+        assert_eq!(
+            schema_err,
+            DecodeError::SchemaMismatch {
+                expected: WIRE_SCHEMA_HASH,
+                got: alt_hash,
+            }
+        );
+        assert!(schema_err.is_protocol_mismatch());
+
+        // 3. Echoed opposite-direction frames -> `WrongDirection` (`is_protocol_mismatch() == true`)
+        let mcu_pong = encode_mcu_frame(&sample_mcu_frames()[1], &mut buf).unwrap();
+        let dir_err_mcu = decode_companion_frame(mcu_pong).unwrap_err();
+        assert_eq!(
+            dir_err_mcu,
+            DecodeError::WrongDirection {
+                expected: WireDirection::CompanionToMcu,
+                got: WireDirection::McuToCompanion.as_byte(),
+            }
+        );
+        assert!(dir_err_mcu.is_protocol_mismatch());
+
+        let comp_ping = encode_companion_frame(&sample_companion_frames()[1], &mut buf).unwrap();
+        let dir_err_comp = decode_mcu_frame(comp_ping).unwrap_err();
+        assert_eq!(
+            dir_err_comp,
+            DecodeError::WrongDirection {
+                expected: WireDirection::McuToCompanion,
+                got: WireDirection::CompanionToMcu.as_byte(),
+            }
+        );
+        assert!(dir_err_comp.is_protocol_mismatch());
+
+        assert!(!DecodeError::EmptyFrame.is_protocol_mismatch());
+        assert!(!DecodeError::FrameOverflow.is_protocol_mismatch());
+        assert!(!DecodeError::CobsFailure.is_protocol_mismatch());
+        assert!(!DecodeError::IntegrityOrDeserializeFailure.is_protocol_mismatch());
     }
 
-    // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Pure `#![no_std]` MCU wire trunk endpoint state machine
     #[test]
-    fn undersized_output_buffer_returns_typed_error() {
-        let env = sample_envelopes()[0];
-        let mut tiny = [0u8; 4];
-        assert_eq!(
-            encode_frame(&env, &mut tiny),
-            Err(EncodeError::OutputBufferTooSmall)
-        );
+    fn seq_is_newer_enforces_exact_half_ring_serial_arithmetic() {
+        assert!(!seq_is_newer(0, 0));
+        assert!(!seq_is_newer(42, 42));
+        assert!(seq_is_newer(43, 42));
+        assert!(seq_is_newer(42u32.wrapping_add(0x7FFF_FFFF), 42));
+        assert!(!seq_is_newer(42u32.wrapping_add(0x8000_0000), 42));
+        assert!(!seq_is_newer(41, 42));
+        assert!(seq_is_newer(0, u32::MAX));
+        assert!(seq_is_newer(5, u32::MAX - 2));
+        assert!(!seq_is_newer(u32::MAX, 0));
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: Self-healing byte-stream resynchronization
     #[test]
-    fn streaming_decoder_recovers_after_truncation_corruption_and_arbitrary_chunks() {
-        let frames = sample_envelopes();
+    fn streaming_decoders_recover_after_truncation_corruption_overflow_and_reset() {
+        let frames = sample_companion_frames();
         let mut stream = [0u8; 1024];
         let mut cursor = 0usize;
 
-        // 1. Leading empty delimiter (`0x00`)
         stream[cursor] = 0x00;
         cursor += 1;
 
-        // 2. Valid frame #0
-        let f0 = encode_frame(&frames[0], &mut stream[cursor..])
-            .expect("f0")
+        cursor += encode_companion_frame(&frames[0], &mut stream[cursor..])
+            .unwrap()
             .len();
-        cursor += f0;
 
-        // 3. Truncated mid-frame garbage followed by delimiter
         let mut scratch = [0u8; MAX_WIRE_FRAME_LEN];
-        let f1_wire = encode_frame(&frames[1], &mut scratch).expect("f1");
+        let f1_wire = encode_companion_frame(&frames[1], &mut scratch).unwrap();
         let half = f1_wire.len() / 2;
         stream[cursor..cursor + half].copy_from_slice(&f1_wire[..half]);
         cursor += half;
         stream[cursor] = 0x00;
         cursor += 1;
 
-        // 4. Valid frame #2
-        let f2 = encode_frame(&frames[2], &mut stream[cursor..])
-            .expect("f2")
+        cursor += encode_companion_frame(&frames[1], &mut stream[cursor..])
+            .unwrap()
             .len();
-        cursor += f2;
 
-        // 5. Corrupted byte inside frame #3 followed by valid frame #4
-        let f3_len = encode_frame(&frames[3], &mut stream[cursor..])
-            .expect("f3")
+        let bad_len = encode_companion_frame(&frames[2], &mut stream[cursor..])
+            .unwrap()
             .len();
         stream[cursor + 2] ^= 0x04;
         if stream[cursor + 2] == 0x00 {
             stream[cursor + 2] = 0x7F;
         }
-        cursor += f3_len;
+        cursor += bad_len;
 
-        let f4 = encode_frame(&frames[4], &mut stream[cursor..])
-            .expect("f4")
+        cursor += encode_companion_frame(&frames[2], &mut stream[cursor..])
+            .unwrap()
             .len();
-        cursor += f4;
 
-        // Feed across varying chunk sizes (1, 3, 7, 19 bytes) and assert identical history
         for chunk_size in [1usize, 3, 7, 19, cursor] {
-            let mut decoder = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+            let mut decoder = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
             let mut ok_frames = [None; 3];
             let mut ok_count = 0usize;
             let mut err_count = 0usize;
@@ -352,8 +796,8 @@ mod tests {
                 for &b in chunk {
                     if let Some(res) = decoder.push_byte(b) {
                         match res {
-                            Ok(env) => {
-                                ok_frames[ok_count] = Some(env);
+                            Ok(f) => {
+                                ok_frames[ok_count] = Some(f);
                                 ok_count += 1;
                             }
                             Err(_) => {
@@ -363,59 +807,117 @@ mod tests {
                     }
                 }
             }
-
+            assert_eq!(err_count, 3);
+            assert_eq!(ok_count, 3);
             assert_eq!(
-                err_count, 3,
-                "chunk_size={chunk_size}: expected 3 bad segments"
+                ok_frames,
+                [Some(frames[0]), Some(frames[1]), Some(frames[2])]
             );
-            assert_eq!(
-                ok_count, 3,
-                "chunk_size={chunk_size}: expected 3 recovered frames"
-            );
-            assert_eq!(ok_frames[0], Some(frames[0]));
-            assert_eq!(ok_frames[1], Some(frames[2]));
-            assert_eq!(ok_frames[2], Some(frames[4]));
         }
-    }
 
-    // spec: openspec/specs/wire-link/spec.md#Requirement: Self-healing byte-stream resynchronization
-    #[test]
-    fn streaming_decoder_recovers_cleanly_after_sticky_buffer_overflow() {
-        let mut decoder = FrameDecoder::<64>::new();
-
-        // Feed 100 non-zero bytes (> 64 capacity) before 0x00 delimiter
-        for _ in 0..100 {
-            assert_eq!(decoder.push_byte(0x55), None);
+        // Sticky overflow + manual reset() coverage on both CompanionFrameDecoder and McuFrameDecoder:
+        let mut comp_small = CompanionFrameDecoder::<64>::new();
+        for _ in 0..64 {
+            assert_eq!(comp_small.push_byte(0x55), None);
         }
-        assert_eq!(
-            decoder.push_byte(0x00),
-            Some(Err(DecodeError::FrameOverflow))
-        );
-
-        // Immediately feed a valid Ping frame (< 64 bytes) without calling reset()
-        let ping = sample_envelopes()[2];
-        let mut wire = [0u8; 64];
-        let encoded = encode_frame(&ping, &mut wire).expect("encode ping");
-        let mut recovered = None;
-        for &b in encoded {
-            if let Some(res) = decoder.push_byte(b) {
-                recovered = Some(res);
+        // 65th byte (`len == 64 >= 64`) triggers sticky overflow; `reset()` mid-overflow clears both `len` and `overflowed`:
+        assert_eq!(comp_small.push_byte(0x55), None);
+        comp_small.reset();
+        let mut ping_wire = [0u8; 64];
+        let encoded_ping = encode_companion_frame(&frames[1], &mut ping_wire).unwrap();
+        let mut after_reset = None;
+        for &b in encoded_ping {
+            if let Some(res) = comp_small.push_byte(b) {
+                after_reset = Some(res);
             }
         }
-        assert_eq!(recovered, Some(Ok(ping)));
+        assert_eq!(after_reset, Some(Ok(frames[1])));
+
+        let mut mcu_small = McuFrameDecoder::<64>::default();
+        for _ in 0..100 {
+            assert_eq!(mcu_small.push_byte(0x55), None);
+        }
+        assert_eq!(
+            mcu_small.push_byte(0x00),
+            Some(Err(DecodeError::FrameOverflow))
+        );
+        let mcu_frames = sample_mcu_frames();
+        let mut pong_wire = [0u8; 64];
+        let encoded_pong = encode_mcu_frame(&mcu_frames[1], &mut pong_wire).unwrap();
+        let mut recovered_pong = None;
+        for &b in encoded_pong {
+            if let Some(res) = mcu_small.push_byte(b) {
+                recovered_pong = Some(res);
+            }
+        }
+        assert_eq!(recovered_pong, Some(Ok(mcu_frames[1])));
+
+        // Explicit `McuFrameDecoder::reset()` clears partial non-delimiter bytes cleanly:
+        assert_eq!(mcu_small.push_byte(encoded_pong[0]), None);
+        mcu_small.reset();
+        let mut after_mcu_reset = None;
+        for &b in encoded_pong {
+            if let Some(res) = mcu_small.push_byte(b) {
+                after_mcu_reset = Some(res);
+            }
+        }
+        assert_eq!(after_mcu_reset, Some(Ok(mcu_frames[1])));
+    }
+
+    // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Self-healing byte-stream resynchronization
+    #[test]
+    fn decoder_rejects_joined_frames_oversized_single_slice_and_surplus_payload_bytes() {
+        let ping = sample_companion_frames()[1];
+        let mut f1_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let f1 = encode_companion_frame(&ping, &mut f1_buf).unwrap();
+
+        // 1. Joined frames with interior 0x00 fail with CobsFailure:
+        let mut joined = [0u8; MAX_WIRE_FRAME_LEN];
+        joined[..f1.len()].copy_from_slice(f1);
+        joined[f1.len()..2 * f1.len()].copy_from_slice(f1);
+        assert_eq!(
+            decode_companion_frame(&joined[..2 * f1.len()]),
+            Err(DecodeError::CobsFailure)
+        );
+
+        // 2. Empty and single-delimiter slices fail with EmptyFrame:
+        assert_eq!(decode_companion_frame(&[]), Err(DecodeError::EmptyFrame));
+        assert_eq!(
+            decode_companion_frame(&[0x00]),
+            Err(DecodeError::EmptyFrame)
+        );
+
+        // 3. Direct slice with 256 non-zero COBS bytes (> MAX_COBS_BODY_LEN = 255) fails with FrameOverflow:
+        let oversized = [0x33u8; MAX_COBS_BODY_LEN + 1];
+        assert_eq!(
+            decode_companion_frame(&oversized),
+            Err(DecodeError::FrameOverflow)
+        );
+
+        // 4. Valid CRC-32C + valid header + valid Ping postcard payload + 2 surplus trailing bytes -> IntegrityOrDeserializeFailure!
+        let mut surplus_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let surplus_wire = encode_raw_payload_with_header(
+            WIRE_PROTOCOL_VERSION,
+            WireDirection::CompanionToMcu.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &[0x01, 0x07, 0x09, 0xDE, 0xAD],
+            &mut surplus_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_companion_frame(surplus_wire),
+            Err(DecodeError::IntegrityOrDeserializeFailure)
+        );
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: Four-timestamp ping-pong microsecond clock synchronization
     #[test]
     fn clock_sync_converges_within_50us_at_multi_hour_timestamps_without_float_loss() {
-        // True MCU clock leads 10-hour companion uptime by +1_234_567_891 us.
-        // Note: 10 hours = 36_000_000_000 us (> 2^35), where f32 precision is ~4_096 us!
         let true_offset_us: i64 = 1_234_567_891;
         let base_companion_us: u64 = 36_000_000_000;
         let mut sync = ClockSync::new(5_000, 500);
 
-        // Deterministic bounded asymmetric link delays (forward ~180..220 us, reverse ~170..210 us)
-        // Asymmetry |(d_fwd - d_rev) / 2| <= 25 us (< 50 us requirement).
         let fwd_delays_us: [u64; 16] = [
             220, 185, 210, 195, 205, 190, 215, 180, 200, 212, 188, 204, 196, 208, 192, 200,
         ];
@@ -427,17 +929,13 @@ mod tests {
             let t1 = base_companion_us + (i as u64) * 20_000;
             let t2 =
                 ((t1 as i128) + i128::from(true_offset_us) + i128::from(fwd_delays_us[i])) as u64;
-            let t3 = t2 + 35; // 35 us MCU turnaround
+            let t3 = t2 + 35;
             let t4 =
                 ((t3 as i128) - i128::from(true_offset_us) + i128::from(rev_delays_us[i])) as u64;
 
             let sample = sync.observe(t1, t2, t3, t4).expect("valid sample");
             assert_eq!(sample.rtt_us, fwd_delays_us[i] + rev_delays_us[i]);
-            assert!(
-                (sample.offset_us - true_offset_us).abs() <= 50,
-                "sample {i}: offset error {} us exceeded 50 us",
-                (sample.offset_us - true_offset_us).abs()
-            );
+            assert!((sample.offset_us - true_offset_us).abs() <= 50);
         }
 
         assert!(sync.is_locked());
@@ -451,7 +949,6 @@ mod tests {
             sync.companion_to_mcu_us(query_companion_us),
             Some(expected_mcu_us)
         );
-        // Exact microsecond LSB preservation check (+1 us input -> +1 us output)
         assert_eq!(
             sync.companion_to_mcu_us(query_companion_us + 1),
             Some(expected_mcu_us + 1)
@@ -464,13 +961,10 @@ mod tests {
         let mut sync = ClockSync::new(5_000, 500);
         assert_eq!(sync.companion_to_mcu_us(1_000_000), None);
 
-        // Initial lock: t1=10_000, t2=50_200, t3=50_250, t4=10_450
-        // rtt = 450 - 50 = 400 us; offset = ((40_200) + (39_800)) / 2 = +40_000 us
         let first = sync.observe(10_000, 50_200, 50_250, 10_450).unwrap();
         assert_eq!(first.offset_us, 40_000);
         assert_eq!(first.rtt_us, 400);
 
-        // 1. Reject high RTT spike (rtt = 5_001 us > 5_000 us max)
         assert_eq!(
             sync.observe(20_000, 65_000, 65_010, 25_011),
             Err(ClockSyncReject::RttTooHigh {
@@ -480,7 +974,6 @@ mod tests {
         );
         assert_eq!(sync.offset_us(), Some(40_000));
 
-        // 2. Reject non-monotonic timestamps (t4 < t1, t3 < t2, turnaround > elapsed)
         assert_eq!(
             sync.observe(30_000, 70_200, 70_250, 29_999),
             Err(ClockSyncReject::NonMonotonicTimestamps)
@@ -496,75 +989,11 @@ mod tests {
         assert_eq!(sync.offset_us(), Some(40_000));
         assert_eq!(sync.rejected_samples(), 4);
 
-        // 3. Valid low-RTT sample with +2_000 us step -> clamped by +500 us max_slew_us
-        // t1=40_000, t2=82_200, t3=82_250, t4=40_450 -> raw_offset = +42_000 us, rtt = 400 us
         let slewed_up = sync.observe(40_000, 82_200, 82_250, 40_450).unwrap();
         assert_eq!(slewed_up.offset_us, 40_500);
 
-        // 4. Valid low-RTT sample with -2_000 us step -> clamped by -500 us max_slew_us
-        // t1=50_000, t2=88_700, t3=88_750, t4=50_450 -> raw_offset = +38_500 us, rtt = 400 us
         let slewed_down = sync.observe(50_000, 88_700, 88_750, 50_450).unwrap();
         assert_eq!(slewed_down.offset_us, 40_000);
-    }
-
-    // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
-    // spec: openspec/specs/wire-link/spec.md#Requirement: Self-healing byte-stream resynchronization
-    #[test]
-    fn decoder_rejects_joined_frames_and_surplus_payload_bytes_then_recovers() {
-        let ping = sample_envelopes()[2];
-        let pong = sample_envelopes()[3];
-
-        let mut f1_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let mut f2_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let f1 = encode_frame(&ping, &mut f1_buf).expect("encode ping");
-        let f2 = encode_frame(&pong, &mut f2_buf).expect("encode pong");
-
-        // 1. Two delimited frames passed into single-frame decode_frame must fail (interior 0x00).
-        let mut joined = [0u8; MAX_WIRE_FRAME_LEN];
-        joined[..f1.len()].copy_from_slice(f1);
-        joined[f1.len()..f1.len() + f2.len()].copy_from_slice(f2);
-        assert_eq!(
-            decode_frame(&joined[..f1.len() + f2.len()]),
-            Err(DecodeError::CobsFailure)
-        );
-
-        // 2. Surplus decoded bytes after a valid postcard + CRC-32C envelope must fail at both
-        //    single-frame and streaming layers, and the streaming decoder must recover on the next packet.
-        let mut unstuffed = [0u8; 64];
-        let unstuffed_len =
-            cobs::decode(&f1[..f1.len() - 1], &mut unstuffed).expect("unstuff ping");
-        unstuffed[unstuffed_len] = 0xDE;
-        unstuffed[unstuffed_len + 1] = 0xAD;
-
-        let mut extended_wire = [0u8; 64];
-        let ext_cobs_len = cobs::encode(&unstuffed[..unstuffed_len + 2], &mut extended_wire);
-        extended_wire[ext_cobs_len] = 0x00;
-        let ext_packet = &extended_wire[..ext_cobs_len + 1];
-
-        assert_eq!(
-            decode_frame(ext_packet),
-            Err(DecodeError::IntegrityOrDeserializeFailure)
-        );
-
-        let mut stream_decoder = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
-        let mut first_outcome = None;
-        for &b in ext_packet {
-            if let Some(res) = stream_decoder.push_byte(b) {
-                first_outcome = Some(res);
-            }
-        }
-        assert_eq!(
-            first_outcome,
-            Some(Err(DecodeError::IntegrityOrDeserializeFailure))
-        );
-
-        let mut second_outcome = None;
-        for &b in f2 {
-            if let Some(res) = stream_decoder.push_byte(b) {
-                second_outcome = Some(res);
-            }
-        }
-        assert_eq!(second_outcome, Some(Ok(pong)));
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: Four-timestamp ping-pong microsecond clock synchronization
@@ -573,7 +1002,6 @@ mod tests {
         let true_offset_us: i64 = 250_000;
         let t1: u64 = 1_000_000;
 
-        // +100 us directional asymmetry (d_fwd = 250 us, d_rev = 150 us -> +50 us offset error)
         let mut sync_pos = ClockSync::new(5_000, 500);
         let t2_pos = (i128::from(t1) + i128::from(true_offset_us) + 250) as u64;
         let t3_pos = t2_pos + 40;
@@ -582,7 +1010,6 @@ mod tests {
         assert_eq!(sample_pos.rtt_us, 400);
         assert_eq!(sample_pos.offset_us - true_offset_us, 50);
 
-        // -100 us directional asymmetry (d_fwd = 150 us, d_rev = 250 us -> -50 us offset error)
         let mut sync_neg = ClockSync::new(5_000, 500);
         let t2_neg = (i128::from(t1) + i128::from(true_offset_us) + 150) as u64;
         let t3_neg = t2_neg + 40;
@@ -591,8 +1018,6 @@ mod tests {
         assert_eq!(sample_neg.rtt_us, 400);
         assert_eq!(sample_neg.offset_us - true_offset_us, -50);
 
-        // Unrepresentable raw offset (t1=0, t2=u64::MAX, t3=u64::MAX, t4=0 -> rtt=0, offset > i64::MAX)
-        // must increment rejected_samples and preserve last good offset, RTT, and valid_samples.
         assert_eq!(
             sync_pos.observe(0, u64::MAX, u64::MAX, 0),
             Err(ClockSyncReject::OffsetOverflow)
@@ -605,9 +1030,7 @@ mod tests {
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: MCU health and watchdog telemetry diagnostics
     #[test]
-    fn mcu_telemetry_watchdog_diagnostics_round_trip_and_worst_case_bounds() {
-        // Worst-case varint width envelope (u64::MAX / u32::MAX / u16::MAX) must still fit well
-        // inside MAX_WIRE_FRAME_LEN (256 bytes) and preserve distinct field ordering.
+    fn mcu_telemetry_watchdog_and_schema_mismatch_diagnostics_round_trip() {
         let worst_case_telem = McuTelemetry {
             uptime_us: u64::MAX,
             domain: VehicleDomain::Quadcopter,
@@ -618,35 +1041,38 @@ mod tests {
             accel_body_m_s2: [0.25, -0.75, -9.806_65],
             loop_dt_us: 1_000,
             max_loop_dt_us: u16::MAX,
-            failsafe_count: u32::MAX - 1,
-            crc_error_count: u32::MAX,
+            failsafe_count: u32::MAX - 2,
+            crc_error_count: u32::MAX - 1,
+            schema_mismatch_count: u32::MAX,
         };
-        let env = WireEnvelope::new(
-            u32::MAX,
-            u64::MAX,
-            WireFrame::McuTelemetry(worst_case_telem),
-        );
+        let frame = McuFrame::Telemetry(worst_case_telem);
 
         let mut buf = [0xFFu8; MAX_WIRE_FRAME_LEN];
-        let wire = encode_frame(&env, &mut buf).expect("worst-case McuTelemetry must encode");
-        assert!(
-            wire.len() <= 128,
-            "worst-case McuTelemetry wire frame ({}) should remain compact inside 256B budget",
-            wire.len()
-        );
+        let wire = encode_mcu_frame(&frame, &mut buf).expect("worst-case McuTelemetry must encode");
+        assert!(wire.len() <= 128);
         assert_eq!(wire.last(), Some(&0x00));
         assert!(!wire[..wire.len() - 1].contains(&0x00));
 
-        let decoded = decode_frame(wire).expect("decode worst-case McuTelemetry");
-        assert_eq!(decoded, env);
-        match decoded.frame {
-            WireFrame::McuTelemetry(t) => {
+        let decoded = decode_mcu_frame(wire).expect("decode worst-case McuTelemetry");
+        assert_eq!(decoded, frame);
+        match decoded {
+            McuFrame::Telemetry(t) => {
                 assert_eq!(t.loop_dt_us, 1_000);
                 assert_eq!(t.max_loop_dt_us, u16::MAX);
-                assert_eq!(t.failsafe_count, u32::MAX - 1);
-                assert_eq!(t.crc_error_count, u32::MAX);
+                assert_eq!(t.failsafe_count, u32::MAX - 2);
+                assert_eq!(t.crc_error_count, u32::MAX - 1);
+                assert_eq!(t.schema_mismatch_count, u32::MAX);
             }
             other => panic!("unexpected frame variant: {other:?}"),
         }
+        assert_eq!(
+            WIRE_SCHEMA_HASH,
+            env!("BBWIRE_SCHEMA_HASH_DEC").parse::<u32>().unwrap()
+        );
+        assert_eq!(
+            WIRE_BUILD_ID,
+            env!("BBWIRE_BUILD_ID_DEC").parse::<u64>().unwrap()
+        );
+        assert_eq!(parse_u64_dec("18446744073709551615"), u64::MAX);
     }
 }

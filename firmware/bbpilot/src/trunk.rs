@@ -89,16 +89,29 @@ pub fn subscribe_telemetry_frames()
 
 /// Publishes a `250 Hz` [`McuTelemetry`] snapshot without blocking and wakes the `UART7` TX task.
 pub fn publish_mcu_telemetry(mut telemetry: McuTelemetry) {
-    let wire_crc_errors = trunk_crc_error_count();
+    let (wire_crc_errors, wire_schema_mismatches) = TRUNK_ENDPOINT.lock(|cell| {
+        let guard = cell.borrow();
+        (
+            guard.endpoint.crc_error_count(),
+            guard.endpoint.schema_mismatch_count(),
+        )
+    });
     telemetry.crc_error_count = telemetry.crc_error_count.max(wire_crc_errors);
+    telemetry.schema_mismatch_count = telemetry.schema_mismatch_count.max(wire_schema_mismatches);
     TELEMETRY_WATCH.sender().send(telemetry);
     TRUNK_TX_WAKE.signal(());
 }
 
-/// Returns cumulative wire/UART RX errors observed by [`McuTrunkEndpoint`].
+/// Returns cumulative wire/UART RX CRC/framing errors observed by [`McuTrunkEndpoint`].
 #[must_use]
 pub fn trunk_crc_error_count() -> u32 {
     TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.crc_error_count())
+}
+
+/// Returns cumulative pre-deserialize version/schema/direction mismatches observed by [`McuTrunkEndpoint`].
+#[must_use]
+pub fn trunk_schema_mismatch_count() -> u32 {
+    TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.schema_mismatch_count())
 }
 
 /// Returns the latest companion heartbeat timestamp (`rx_mcu_us`) observed on `UART7`, if any.
@@ -113,15 +126,24 @@ pub fn has_pending_pong() -> bool {
     TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.has_pending_pong())
 }
 
+/// Returns `true` when a priority `Pong` or immediate `Hello` control frame awaits TX serialization.
+#[must_use]
+pub fn has_pending_control_frame() -> bool {
+    TRUNK_ENDPOINT.lock(|cell| {
+        let ep = &cell.borrow().endpoint;
+        ep.has_pending_pong() || ep.has_pending_hello()
+    })
+}
+
 /// Records a hardware UART RX error (`Overrun`, `Framing`, `Noise`, `Parity`) in [`TRUNK_ENDPOINT`].
 pub fn record_uart_rx_error() {
     TRUNK_ENDPOINT.lock(|cell| cell.borrow_mut().endpoint.note_hardware_rx_error());
 }
 
 /// Ingests received UART bytes stamped at `rx_mcu_us`, publishing any decoded [`CompanionCommand`]
-/// to [`COMPANION_CMD_WATCH`] and waking [`TRUNK_TX_WAKE`] immediately if a `Ping` arrived.
+/// to [`COMPANION_CMD_WATCH`] and waking [`TRUNK_TX_WAKE`] immediately if a `Ping` or new `Hello` arrived.
 pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
-    let step = TRUNK_ENDPOINT.lock(|cell| {
+    let (step, wake_tx) = TRUNK_ENDPOINT.lock(|cell| {
         let mut guard = cell.borrow_mut();
         let step = guard.endpoint.ingest_rx_bytes(rx_mcu_us, bytes);
         if let Some(hb_us) = step.latest_heartbeat_mcu_us {
@@ -131,7 +153,8 @@ pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
                     .map_or(hb_us, |prev| prev.max(hb_us)),
             );
         }
-        step
+        let wake_tx = step.pongs_queued > 0 || guard.endpoint.has_pending_hello();
+        (step, wake_tx)
     });
 
     if let Some((cmd_rx_us, command)) = step.latest_command {
@@ -140,7 +163,7 @@ pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
             command,
         });
     }
-    if step.pongs_queued > 0 {
+    if wake_tx {
         TRUNK_TX_WAKE.signal(());
     }
     step

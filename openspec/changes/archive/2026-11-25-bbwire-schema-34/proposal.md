@@ -3,7 +3,7 @@
 Track: `design` (alters companion-to-MCU wire framing, direction checks, liveness heartbeats, and sequence/timestamp validation on the safety path)
 Addresses: #34 (Parent epic: #30 — Pre-bench safety, wire-contract & firmware fault-path hardening)
 Author: `gemini` (`gemini-4-carbon`, `low`)
-Approved-by:
+Approved-by: coby (2026-11-25) sha256:b0cdfa4a9255
 
 ## Why
 

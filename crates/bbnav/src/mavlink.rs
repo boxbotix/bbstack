@@ -1638,7 +1638,7 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = Some(mode);
         CompanionCommand {
             seq: self.cmd_seq,
-            timestamp_us: now_us,
+            estimated_mcu_us: now_us,
             mode,
         }
     }
@@ -2271,6 +2271,7 @@ mod tests {
             max_loop_dt_us: 1_180,
             failsafe_count: 2,
             crc_error_count: 5,
+            schema_mismatch_count: 0,
         }
     }
 
@@ -3290,7 +3291,7 @@ mod tests {
         };
         let sp_out = adapter.handle_inbound_frame(1_030_000, &body_ned_sp);
         let cmd = sp_out.command.expect("accepted BODY_NED teleop");
-        assert_eq!(cmd.timestamp_us, 1_030_000);
+        assert_eq!(cmd.estimated_mcu_us, 1_030_000);
         match cmd.mode {
             CompanionMode::TeleopVelocity {
                 vx_m_s,
@@ -4495,8 +4496,8 @@ mod tests {
     fn body_ned_velocity_and_ground_contact_require_explicit_fresh_receipt_without_poll_refresh() {
         use crate::trunk::CompanionTrunkCore;
         use bbwire::{
-            DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, FrameDecoder, MAX_WIRE_FRAME_LEN, PongFrame,
-            WireEnvelope, WireFrame, encode_frame,
+            CompanionFrame, CompanionFrameDecoder, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
+            MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, PongFrame, encode_mcu_frame,
         };
 
         let mut adapter = MavlinkEdgeAdapter::new(
@@ -4566,11 +4567,11 @@ mod tests {
             DEFAULT_MAX_RTT_US,
             DEFAULT_MAX_SLEW_US,
         );
-        let mut mcu_rx = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut mcu_rx = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
         let ping_pong = |trunk: &mut CompanionTrunkCore,
-                         mcu_rx: &mut FrameDecoder<MAX_WIRE_FRAME_LEN>,
+                         mcu_rx: &mut CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
                          wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN],
                          t_us: u64| {
             let ping_bytes = trunk.encode_ping(t_us, wire_buf).expect("encode ping");
@@ -4581,20 +4582,16 @@ mod tests {
                 }
             }
             trunk.note_ping_sent();
-            let WireFrame::Ping(p) = decoded_ping.expect("ping frame").frame else {
+            let CompanionFrame::Ping(p) = decoded_ping.expect("ping frame") else {
                 panic!("expected Ping");
             };
-            let pong_env = WireEnvelope::new(
-                p.ping_seq,
-                t_us + 10,
-                WireFrame::Pong(PongFrame {
-                    ping_seq: p.ping_seq,
-                    t1_companion_tx_us: p.t1_companion_tx_us,
-                    t2_mcu_rx_us: t_us + 5,
-                    t3_mcu_tx_us: t_us + 10,
-                }),
-            );
-            let pong_bytes = encode_frame(&pong_env, wire_buf).expect("encode pong");
+            let pong_frame = McuFrame::Pong(PongFrame {
+                ping_seq: p.ping_seq,
+                t1_companion_tx_us: p.t1_companion_tx_us,
+                t2_mcu_rx_us: t_us + 5,
+                t3_mcu_tx_us: t_us + 10,
+            });
+            let pong_bytes = encode_mcu_frame(&pong_frame, wire_buf).expect("encode pong");
             assert!(trunk.ingest_rx_bytes(t_us + 20, pong_bytes).is_none());
         };
 
@@ -4609,8 +4606,8 @@ mod tests {
         };
         state.ground_contact = GroundContact::OnGround { observed_us: 100 };
 
-        let telem_env = WireEnvelope::new(1, 100, WireFrame::McuTelemetry(state.telemetry));
-        let telem_bytes = encode_frame(&telem_env, &mut wire_buf).expect("encode telem");
+        let telem_frame = McuFrame::Telemetry(state.telemetry);
+        let telem_bytes = encode_mcu_frame(&telem_frame, &mut wire_buf).expect("encode telem");
         assert!(trunk.ingest_rx_bytes(100, telem_bytes).is_some());
         ping_pong(&mut trunk, &mut mcu_rx, &mut wire_buf, 100);
         assert_eq!(
@@ -4964,8 +4961,8 @@ mod tests {
         use crate::trunk::CompanionTrunkCore;
         use bbcore::{AutonomousAction, CommandMux, CrsfInput, FailsafeAction, MuxCommand};
         use bbwire::{
-            DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, FrameDecoder, MAX_WIRE_FRAME_LEN, PongFrame,
-            WireEnvelope, WireFrame, encode_frame,
+            CompanionFrame, CompanionFrameDecoder, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
+            MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, PongFrame, encode_mcu_frame,
         };
 
         let mut mux = CommandMux::for_domain(VehicleDomain::Quadcopter);
@@ -4974,7 +4971,7 @@ mod tests {
             DEFAULT_MAX_RTT_US,
             DEFAULT_MAX_SLEW_US,
         );
-        let mut mcu_rx = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut mcu_rx = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
         let feed_crsf = |mux: &mut CommandMux, now_us: u64, arm: bool, ovr: bool, thr: f32| {
@@ -4990,27 +4987,29 @@ mod tests {
             });
         };
 
-        let deliver_companion_bytes_to_mux = |mux: &mut CommandMux,
-                                              mcu_rx: &mut FrameDecoder<MAX_WIRE_FRAME_LEN>,
-                                              now_mcu_us: u64,
-                                              bytes: &[u8]|
-         -> Vec<WireFrame> {
-            let mut frames = Vec::new();
-            for &b in bytes {
-                if let Some(res) = mcu_rx.push_byte(b) {
-                    let env = res.expect("valid companion->MCU wire frame");
-                    match env.frame {
-                        WireFrame::Ping(_) => mux.note_companion_heartbeat(now_mcu_us),
-                        WireFrame::CompanionCommand(cmd) => {
-                            mux.update_companion_command(now_mcu_us, cmd);
+        let deliver_companion_bytes_to_mux =
+            |mux: &mut CommandMux,
+             mcu_rx: &mut CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+             now_mcu_us: u64,
+             bytes: &[u8]|
+             -> Vec<CompanionFrame> {
+                let mut frames = Vec::new();
+                for &b in bytes {
+                    if let Some(res) = mcu_rx.push_byte(b) {
+                        let frame = res.expect("valid companion->MCU wire frame");
+                        match frame {
+                            CompanionFrame::Ping(_) | CompanionFrame::Hello(_) => {
+                                mux.note_companion_heartbeat(now_mcu_us);
+                            }
+                            CompanionFrame::Command(cmd) => {
+                                mux.update_companion_command(now_mcu_us, cmd);
+                            }
                         }
-                        other => panic!("unexpected companion->MCU frame: {other:?}"),
+                        frames.push(frame);
                     }
-                    frames.push(env.frame);
                 }
-            }
-            frames
-        };
+                frames
+            };
 
         let make_cmd = |command: u16, p1: f32, p2: f32| MavlinkFrame {
             sequence: 1,
@@ -5063,20 +5062,16 @@ mod tests {
         let ping_wire = trunk.encode_ping(550_000, &mut wire_buf).expect("ping");
         let rx_frames = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 550_000, ping_wire);
         trunk.note_ping_sent();
-        let WireFrame::Ping(p) = rx_frames[0] else {
+        let CompanionFrame::Ping(p) = rx_frames[0] else {
             panic!("expected Ping");
         };
-        let pong_env = WireEnvelope::new(
-            1,
-            550_010,
-            WireFrame::Pong(PongFrame {
-                ping_seq: p.ping_seq,
-                t1_companion_tx_us: p.t1_companion_tx_us,
-                t2_mcu_rx_us: 550_005,
-                t3_mcu_tx_us: 550_010,
-            }),
-        );
-        let pong_wire = encode_frame(&pong_env, &mut wire_buf).expect("pong");
+        let pong_frame = McuFrame::Pong(PongFrame {
+            ping_seq: p.ping_seq,
+            t1_companion_tx_us: p.t1_companion_tx_us,
+            t2_mcu_rx_us: 550_005,
+            t3_mcu_tx_us: 550_010,
+        });
+        let pong_wire = encode_mcu_frame(&pong_frame, &mut wire_buf).expect("pong");
         trunk.ingest_rx_bytes(550_020, pong_wire);
 
         let mut state = sample_edge_input(LinkTier::SitlLocal);
@@ -5088,8 +5083,8 @@ mod tests {
         state.ground_contact = GroundContact::Airborne {
             observed_us: 560_000,
         };
-        let telem_env = WireEnvelope::new(2, 560_000, WireFrame::McuTelemetry(state.telemetry));
-        let telem_wire = encode_frame(&telem_env, &mut wire_buf).expect("telem");
+        let telem_frame = McuFrame::Telemetry(state.telemetry);
+        let telem_wire = encode_mcu_frame(&telem_frame, &mut wire_buf).expect("telem");
         assert!(trunk.ingest_rx_bytes(560_000, telem_wire).is_some());
         assert_eq!(
             trunk.snapshot(560_000).state,

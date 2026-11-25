@@ -151,6 +151,7 @@ async fn main(spawner: Spawner) {
                 max_loop_dt_us,
                 failsafe_count: mux.transitions().to_mcu_failsafe,
                 crc_error_count: total_crc_errors,
+                schema_mismatch_count: trunk::trunk_schema_mismatch_count(),
             });
         }
 
@@ -163,12 +164,13 @@ async fn main(spawner: Spawner) {
             let h = board.imu_health();
             let (_rc_bus, rc_locked) = rc::rc_bus_status();
             defmt::debug!(
-                "imu 1kHz ok={} inv={} err={} to={} wire_crc={} rc_ok={} rc_err={} rc_lock={} mux_armed={} gyro=[{}, {}, {}] accel=[{}, {}, {}] temp={}C",
+                "imu 1kHz ok={} inv={} err={} to={} wire_crc={} wire_schema_err={} rc_ok={} rc_err={} rc_lock={} mux_armed={} gyro=[{}, {}, {}] accel=[{}, {}, {}] temp={}C",
                 h.valid_samples,
                 h.invalid_samples,
                 h.spi_errors,
                 h.drdy_timeouts,
                 trunk::trunk_crc_error_count(),
+                trunk::trunk_schema_mismatch_count(),
                 rc::rc_uplink_frames_ok(),
                 rc::rc_rx_error_count(),
                 rc_locked,

@@ -11,9 +11,11 @@ use bbcrsf::{
     ticks_to_bipolar, ticks_to_switch_active, ticks_to_unipolar,
 };
 use bbwire::{
-    ClockSync, CompanionCommand, CompanionMode, ControlAuthority, DEFAULT_MAX_RTT_US,
-    DEFAULT_MAX_SLEW_US, DecodeError, FrameDecoder, MAX_WIRE_FRAME_LEN, McuTelemetry, PingFrame,
-    PongFrame, VehicleDomain, WireEnvelope, WireFrame, encode_frame,
+    ClockSync, CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode,
+    ControlAuthority, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DecodeError, HelloFrame,
+    MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, McuFrameDecoder, McuTelemetry, PingFrame,
+    PongFrame, VehicleDomain, WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
+    encode_companion_frame, encode_mcu_frame, encode_raw_payload_with_header,
 };
 
 /// Deterministic `SplitMix64` PRNG for reproducible multi-seed fault campaigns without extra deps.
@@ -44,21 +46,22 @@ impl SplitMix64 {
     }
 }
 
-/// Virtual 1 kHz STM32 reflex loop coupling `bbwire::FrameDecoder`, `bbcrsf::CrsfParser`,
+/// Virtual 1 kHz STM32 reflex loop coupling `bbwire::CompanionFrameDecoder`, `bbcrsf::CrsfParser`,
 /// `bbcore::CommandMux`, and optional [`SitlVehicle`] 6-DOF physics over raw byte streams.
 #[derive(Debug)]
 pub struct VirtualReflexNode {
     domain: VehicleDomain,
-    wire_rx: FrameDecoder<MAX_WIRE_FRAME_LEN>,
+    wire_rx: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
     crsf_rx: CrsfParser,
     mux: CommandMux,
     physics: Option<SitlVehicle>,
     crsf_link_quality: u8,
     last_crsf_channels: [u16; CRSF_NUM_CHANNELS],
-    tx_seq: u32,
     rx_wire_ok: u32,
     rx_wire_overflows: u32,
     crc_error_count: u32,
+    schema_mismatch_count: u32,
+    wrong_direction_count: u32,
     last_step_us: Option<u64>,
     last_loop_dt_us: u16,
     max_loop_dt_us: u16,
@@ -73,16 +76,17 @@ impl VirtualReflexNode {
     pub fn with_rc_policy(domain: VehicleDomain, rc_policy: RcPolicy) -> Self {
         Self {
             domain,
-            wire_rx: FrameDecoder::new(),
+            wire_rx: CompanionFrameDecoder::new(),
             crsf_rx: CrsfParser::new(),
             mux: CommandMux::with_rc_policy(domain, rc_policy),
             physics: None,
             crsf_link_quality: 0,
             last_crsf_channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
-            tx_seq: 0,
             rx_wire_ok: 0,
             rx_wire_overflows: 0,
             crc_error_count: 0,
+            schema_mismatch_count: 0,
+            wrong_direction_count: 0,
             last_step_us: None,
             last_loop_dt_us: 1_000,
             max_loop_dt_us: 0,
@@ -131,6 +135,14 @@ impl VirtualReflexNode {
         self.crc_error_count
     }
 
+    pub const fn schema_mismatch_count(&self) -> u32 {
+        self.schema_mismatch_count
+    }
+
+    pub const fn wrong_direction_count(&self) -> u32 {
+        self.wrong_direction_count
+    }
+
     pub const fn max_loop_dt_us(&self) -> u16 {
         self.max_loop_dt_us
     }
@@ -143,11 +155,9 @@ impl VirtualReflexNode {
         self.rx_wire_overflows
     }
 
-    fn queue_wire_frame(&mut self, now_us: u64, frame: WireFrame) {
-        self.tx_seq = self.tx_seq.wrapping_add(1);
-        let env = WireEnvelope::new(self.tx_seq, now_us, frame);
+    fn queue_wire_frame(&mut self, frame: McuFrame) {
         let mut scratch = [0u8; MAX_WIRE_FRAME_LEN];
-        if let Ok(encoded) = encode_frame(&env, &mut scratch) {
+        if let Ok(encoded) = encode_mcu_frame(&frame, &mut scratch) {
             self.tx_wire_bytes.extend_from_slice(encoded);
         }
     }
@@ -172,13 +182,13 @@ impl VirtualReflexNode {
         for &b in bytes {
             match self.wire_rx.push_byte(b) {
                 None => {}
-                Some(Ok(env)) => {
+                Some(Ok(frame)) => {
                     self.rx_wire_ok = self.rx_wire_ok.saturating_add(1);
-                    match env.frame {
-                        WireFrame::CompanionCommand(cmd) => {
+                    match frame {
+                        CompanionFrame::Command(cmd) => {
                             self.mux.update_companion_command(rx_us, cmd);
                         }
-                        WireFrame::Ping(ping) => {
+                        CompanionFrame::Ping(ping) => {
                             self.mux.note_companion_heartbeat(rx_us);
                             let pong = PongFrame {
                                 ping_seq: ping.ping_seq,
@@ -186,19 +196,25 @@ impl VirtualReflexNode {
                                 t2_mcu_rx_us: rx_us,
                                 t3_mcu_tx_us: rx_us.saturating_add(25),
                             };
-                            self.queue_wire_frame(pong.t3_mcu_tx_us, WireFrame::Pong(pong));
+                            self.queue_wire_frame(McuFrame::Pong(pong));
                         }
-                        WireFrame::LinkStatus(_)
-                        | WireFrame::McuTelemetry(_)
-                        | WireFrame::Pong(_) => {
+                        CompanionFrame::Hello(_) => {
                             self.mux.note_companion_heartbeat(rx_us);
                         }
                     }
                 }
                 Some(Err(err)) => {
-                    self.crc_error_count = self.crc_error_count.saturating_add(1);
-                    if matches!(err, DecodeError::FrameOverflow) {
-                        self.rx_wire_overflows = self.rx_wire_overflows.saturating_add(1);
+                    if err.is_protocol_mismatch() {
+                        self.schema_mismatch_count = self.schema_mismatch_count.saturating_add(1);
+                        if matches!(err, DecodeError::WrongDirection { .. }) {
+                            self.wrong_direction_count =
+                                self.wrong_direction_count.saturating_add(1);
+                        }
+                    } else {
+                        self.crc_error_count = self.crc_error_count.saturating_add(1);
+                        if matches!(err, DecodeError::FrameOverflow) {
+                            self.rx_wire_overflows = self.rx_wire_overflows.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -248,7 +264,7 @@ impl VirtualReflexNode {
     }
 
     /// Advances the 1 kHz reflex loop to MCU monotonic timestamp `now_us`, optionally queuing
-    /// a `WireFrame::McuTelemetry` packet into the outbound companion byte buffer.
+    /// an [`McuFrame::Telemetry`] packet into the outbound companion byte buffer.
     pub fn step_1khz(&mut self, now_us: u64, emit_telemetry: bool) -> (MuxOutput, SafeEnvelope) {
         let dt_u64 = self
             .last_step_us
@@ -288,14 +304,15 @@ impl VirtualReflexNode {
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
                 crc_error_count: self.crc_error_count,
+                schema_mismatch_count: self.schema_mismatch_count,
             };
-            self.queue_wire_frame(now_us, WireFrame::McuTelemetry(telem));
+            self.queue_wire_frame(McuFrame::Telemetry(telem));
         }
 
         (out, env)
     }
 
-    /// Drains encoded outbound `bbwire` bytes (`Pong`, `McuTelemetry`) queued by the MCU.
+    /// Drains encoded outbound `bbwire` bytes (`Pong`, `Telemetry`) queued by the MCU.
     pub fn drain_companion_tx(&mut self, dest: &mut Vec<u8>) {
         dest.extend_from_slice(&self.tx_wire_bytes);
         self.tx_wire_bytes.clear();
@@ -317,6 +334,8 @@ pub struct CampaignReport {
     pub teleop_deadman_activations: u32,
     pub override_activations: u32,
     pub crc_error_count: u32,
+    pub schema_mismatch_count: u32,
+    pub wrong_direction_count: u32,
     pub max_loop_dt_us: u16,
     pub observed_telemetry_frames: u32,
     pub observed_telemetry_max_loop_dt_us: u16,
@@ -342,6 +361,8 @@ impl CampaignReport {
             && self.teleop_deadman_activations > 0
             && self.override_activations > 0
             && self.crc_error_count > 0
+            && self.schema_mismatch_count > 0
+            && self.wrong_direction_count > 0
             && self.observed_telemetry_frames > 0
             && self.observed_telemetry_max_loop_dt_us == self.max_loop_dt_us
             && self.clock_sync_valid_samples > 0
@@ -376,16 +397,17 @@ fn build_crsf_rc_bytes(
 /// Injects:
 /// - Clean CRSF pre-arm + arm sequence and periodic `LinkStatistics` + `RC_CHANNELS_PACKED`
 /// - `Ping`/`Pong` `ClockSync` lock with companion clock offset + scheduling skew spikes
-/// - Simulated `kill -9` companion blackouts and mid-frame UART wire pulls
+/// - Simulated `kill -9` companion blackouts WITH `250 Hz` (`4 ms`) echoed `McuFrame` loopback
+///   and mid-frame UART wire pulls
 /// - Stale mesh `TeleopVelocity` freeze (`> 300 ms`) while companion heartbeats stay alive
 /// - Rapid hardware `DirectCrsfOverride` switch toggles during active companion velocity tracking
-/// - Corrupted `bbwire` CRC-32C / truncated COBS / `> 256`-byte overflow bursts and `bbcrsf` CRC-8
-///   / false-sync (`0xC8`) bursts
+/// - Corrupted `bbwire` CRC-32C / truncated COBS / `> 256`-byte overflow bursts, pre-deserialize
+///   version/schema-skew bursts, and `bbcrsf` CRC-8 / false-sync (`0xC8`) bursts
 /// - Corrupted non-finite (`NaN` / `±Inf`) companion velocity commands
 pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
     let mut rng = SplitMix64::new(seed);
     let mut node = VirtualReflexNode::new(VehicleDomain::Rover);
-    let mut companion_rx_decoder = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+    let mut companion_rx_decoder = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
     let mut clock_sync = ClockSync::new(DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
 
     let true_mcu_minus_companion_us: i64 = 750_000;
@@ -434,12 +456,12 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         // Partition every 10_000 ticks (10 s) into deterministic fault regimes so both 10k and
         // 100k+ runs hit every fault boundary repeatedly under varying PRNG state:
         //   0..1_500   : Pre-arm + Nominal CompanionAutonomous + ClockSync lock + CRC noise
-        //   1_500..2_200: Simulated `kill -9` companion blackout (silent for 700 ticks)
+        //   1_500..2_200: Simulated `kill -9` companion blackout WITH 250 Hz echoed MCU RX<-TX bytes
         //   2_200..3_200: Companion recovery + mid-frame UART wire pull at phase_tick == 2_600
         //   3_200..4_200: Mesh TeleopVelocity live (3_200..3_500) -> frozen timestamp deadman (3_500..4_100)
         //   4_200..5_200: Rapid CRSF hardware override toggles + false-sync/CRC8 noise
         //   5_200..6_000: Non-finite (NaN/±Inf) companion command injection + recovery
-        //   6_000..10_000: Compound stochastic mix (CRC32/CRC8 bursts, overflows, clock skew)
+        //   6_000..10_000: Compound stochastic mix (CRC32/CRC8 bursts, overflows, schema skew, clock skew)
         let phase_tick = tick % 10_000;
 
         // --- 1. CRSF 420k Receiver Stream (50 Hz nominal = every 20 ticks, plus rapid toggles) ---
@@ -519,62 +541,96 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         if phase_tick == 2_600 {
             // Simulate physical wire pull mid-COBS frame (truncated bytes without 0x00 delimiter)
             companion_seq = companion_seq.wrapping_add(1);
-            let env = WireEnvelope::new(
-                companion_seq,
-                now_comp_us,
-                WireFrame::CompanionCommand(CompanionCommand {
-                    seq: companion_seq,
-                    timestamp_us: now_mcu_us,
-                    mode: CompanionMode::AutonomousVelocity {
-                        vx_m_s: 1.8,
-                        vy_m_s: 0.0,
-                        vz_m_s: 0.0,
-                        yaw_rate_rad_s: 0.1,
-                    },
-                }),
-            );
-            let full = encode_frame(&env, &mut wire_buf).expect("encode truncated source");
+            let frame = CompanionFrame::Command(CompanionCommand {
+                seq: companion_seq,
+                estimated_mcu_us: now_mcu_us,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 1.8,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.1,
+                },
+            });
+            let full =
+                encode_companion_frame(&frame, &mut wire_buf).expect("encode truncated source");
             let cut = (full.len() / 2).max(2);
             node.feed_companion_bytes(now_mcu_us, &full[..cut]);
         }
 
+        if in_kill9_blackout && tick.is_multiple_of(4) {
+            // Model serial RX<-TX echo / floating-pin crosstalk during companion blackout:
+            // feed echoed 250 Hz `McuFrame::Telemetry` and `McuFrame::Pong` bytes into MCU RX.
+            // These MUST increment `wrong_direction_count` / `schema_mismatch_count` and NEVER
+            // refresh `note_companion_heartbeat` or delay the `200_000 us` `McuFailsafe` deadline!
+            let echoed_telem = McuFrame::Telemetry(McuTelemetry {
+                uptime_us: now_mcu_us,
+                domain: VehicleDomain::Rover,
+                active_authority: prev_authority,
+                armed: true,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                body_rates_rad_s: [0.0; 3],
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                loop_dt_us: 1_000,
+                max_loop_dt_us: 1_420,
+                failsafe_count: 0,
+                crc_error_count: node.crc_error_count(),
+                schema_mismatch_count: node.schema_mismatch_count(),
+            });
+            let bytes =
+                encode_mcu_frame(&echoed_telem, &mut wire_buf).expect("encode echoed telem");
+            node.feed_companion_bytes(now_mcu_us, bytes);
+            if tick.is_multiple_of(20) {
+                let echoed_pong = McuFrame::Pong(PongFrame {
+                    ping_seq,
+                    t1_companion_tx_us: now_comp_us,
+                    t2_mcu_rx_us: now_mcu_us,
+                    t3_mcu_tx_us: now_mcu_us,
+                });
+                let pbytes =
+                    encode_mcu_frame(&echoed_pong, &mut wire_buf).expect("encode echoed pong");
+                node.feed_companion_bytes(now_mcu_us, pbytes);
+            }
+        }
+
         if !in_kill9_blackout && !in_wire_pull {
             awaiting_blackout_failsafe = false;
+
+            // Periodic 1 Hz HelloFrame handshake
+            if tick.is_multiple_of(1_000) {
+                let hello = CompanionFrame::Hello(HelloFrame::current(0xCAFE_0001));
+                let bytes = encode_companion_frame(&hello, &mut wire_buf).expect("encode hello");
+                node.feed_companion_bytes(now_mcu_us, bytes);
+                last_valid_companion_rx_us = Some(now_mcu_us);
+            }
 
             // Periodic Ping every 25 ticks (40 Hz) for ClockSync + companion link heartbeat
             // Symmetric 90 us inbound + 90 us outbound delay -> 180 us RTT, exact +750_000 us offset.
             if tick.is_multiple_of(25) {
                 ping_seq = ping_seq.wrapping_add(1);
                 let ping_tx_comp_us = now_comp_us.saturating_sub(90);
-                let ping_env = WireEnvelope::new(
-                    companion_seq.wrapping_add(1),
-                    ping_tx_comp_us,
-                    WireFrame::Ping(PingFrame {
-                        ping_seq,
-                        t1_companion_tx_us: ping_tx_comp_us,
-                    }),
-                );
-                let bytes = encode_frame(&ping_env, &mut wire_buf).expect("encode ping");
+                let ping = CompanionFrame::Ping(PingFrame {
+                    ping_seq,
+                    t1_companion_tx_us: ping_tx_comp_us,
+                });
+                let bytes = encode_companion_frame(&ping, &mut wire_buf).expect("encode ping");
                 node.feed_companion_bytes(now_mcu_us, bytes);
                 last_valid_companion_rx_us = Some(now_mcu_us);
             }
 
             // Fault injections on the companion byte stream during compound stochastic phase
             if phase_tick >= 6_000 && tick.is_multiple_of(53) {
-                match rng.next_range(3) {
+                match rng.next_range(5) {
                     0 => {
                         // Corrupted CRC-32C frame terminated by 0x00
                         let mut bad = [0u8; MAX_WIRE_FRAME_LEN];
-                        let env = WireEnvelope::new(
-                            999_999,
-                            now_comp_us,
-                            WireFrame::CompanionCommand(CompanionCommand {
-                                seq: 999_999,
-                                timestamp_us: now_mcu_us,
-                                mode: CompanionMode::HoldPosition,
-                            }),
-                        );
-                        let len = encode_frame(&env, &mut bad).expect("encode").len();
+                        let frame = CompanionFrame::Command(CompanionCommand {
+                            seq: 999_999,
+                            estimated_mcu_us: now_mcu_us,
+                            mode: CompanionMode::HoldPosition,
+                        });
+                        let len = encode_companion_frame(&frame, &mut bad)
+                            .expect("encode")
+                            .len();
                         bad[2] ^= 0x01;
                         if bad[2] == 0x00 {
                             bad[2] = 0x7F;
@@ -587,9 +643,33 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                         burst[MAX_WIRE_FRAME_LEN + 39] = 0x00;
                         node.feed_companion_bytes(now_mcu_us, &burst);
                     }
-                    _ => {
+                    2 => {
                         // Truncated non-zero fragment terminated by 0x00
                         node.feed_companion_bytes(now_mcu_us, &[0x03, 0x11, 0x22, 0x00]);
+                    }
+                    3 => {
+                        // Pre-deserialize version skew (valid CRC-32C, UnsupportedVersion)
+                        let bad_ver = encode_raw_payload_with_header(
+                            WIRE_PROTOCOL_VERSION + 1,
+                            WireDirection::CompanionToMcu.as_byte(),
+                            WIRE_SCHEMA_HASH,
+                            &[0x01, 0x02],
+                            &mut wire_buf,
+                        )
+                        .expect("encode bad version");
+                        node.feed_companion_bytes(now_mcu_us, bad_ver);
+                    }
+                    _ => {
+                        // Pre-deserialize schema hash skew (valid CRC-32C, SchemaMismatch)
+                        let bad_hash = encode_raw_payload_with_header(
+                            WIRE_PROTOCOL_VERSION,
+                            WireDirection::CompanionToMcu.as_byte(),
+                            WIRE_SCHEMA_HASH ^ 1,
+                            &[0x01, 0x02],
+                            &mut wire_buf,
+                        )
+                        .expect("encode bad schema hash");
+                        node.feed_companion_bytes(now_mcu_us, bad_hash);
                     }
                 }
             }
@@ -603,21 +683,17 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     .unwrap_or(now_mcu_us);
                 stale_teleop_cmd_stamp_us = Some(cmd_ts.min(now_mcu_us));
                 stale_teleop_zeroed = false;
-                let env = WireEnvelope::new(
-                    companion_seq,
-                    now_comp_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: companion_seq,
-                        timestamp_us: cmd_ts,
-                        mode: CompanionMode::TeleopVelocity {
-                            vx_m_s: 1.4,
-                            vy_m_s: -0.3,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.25,
-                        },
-                    }),
-                );
-                let bytes = encode_frame(&env, &mut wire_buf).expect("encode teleop");
+                let frame = CompanionFrame::Command(CompanionCommand {
+                    seq: companion_seq,
+                    estimated_mcu_us: cmd_ts,
+                    mode: CompanionMode::TeleopVelocity {
+                        vx_m_s: 1.4,
+                        vy_m_s: -0.3,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.25,
+                    },
+                });
+                let bytes = encode_companion_frame(&frame, &mut wire_buf).expect("encode teleop");
                 node.feed_companion_bytes(now_mcu_us, bytes);
                 last_valid_companion_rx_us = Some(now_mcu_us);
             } else if (3_500..4_150).contains(&phase_tick) {
@@ -627,21 +703,18 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     && let Some(frozen_ts) = stale_teleop_cmd_stamp_us
                 {
                     companion_seq = companion_seq.wrapping_add(1);
-                    let env = WireEnvelope::new(
-                        companion_seq,
-                        now_comp_us,
-                        WireFrame::CompanionCommand(CompanionCommand {
-                            seq: companion_seq,
-                            timestamp_us: frozen_ts,
-                            mode: CompanionMode::TeleopVelocity {
-                                vx_m_s: 1.4,
-                                vy_m_s: -0.3,
-                                vz_m_s: 0.0,
-                                yaw_rate_rad_s: 0.25,
-                            },
-                        }),
-                    );
-                    let bytes = encode_frame(&env, &mut wire_buf).expect("encode frozen teleop");
+                    let frame = CompanionFrame::Command(CompanionCommand {
+                        seq: companion_seq,
+                        estimated_mcu_us: frozen_ts,
+                        mode: CompanionMode::TeleopVelocity {
+                            vx_m_s: 1.4,
+                            vy_m_s: -0.3,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.25,
+                        },
+                    });
+                    let bytes = encode_companion_frame(&frame, &mut wire_buf)
+                        .expect("encode frozen teleop");
                     node.feed_companion_bytes(now_mcu_us, bytes);
                     last_valid_companion_rx_us = Some(now_mcu_us);
                 }
@@ -653,21 +726,17 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     1 => f32::INFINITY,
                     _ => f32::NEG_INFINITY,
                 };
-                let env = WireEnvelope::new(
-                    companion_seq,
-                    now_comp_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: companion_seq,
-                        timestamp_us: now_mcu_us,
-                        mode: CompanionMode::AutonomousVelocity {
-                            vx_m_s: bad_val,
-                            vy_m_s: 0.5,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.1,
-                        },
-                    }),
-                );
-                let bytes = encode_frame(&env, &mut wire_buf).expect("encode NaN cmd");
+                let frame = CompanionFrame::Command(CompanionCommand {
+                    seq: companion_seq,
+                    estimated_mcu_us: now_mcu_us,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: bad_val,
+                        vy_m_s: 0.5,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.1,
+                    },
+                });
+                let bytes = encode_companion_frame(&frame, &mut wire_buf).expect("encode NaN cmd");
                 node.feed_companion_bytes(now_mcu_us, bytes);
                 last_valid_companion_rx_us = Some(now_mcu_us);
             } else if tick.is_multiple_of(20) {
@@ -683,21 +752,17 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     .companion_to_mcu_us(now_comp_us)
                     .unwrap_or(now_mcu_us)
                     .saturating_add(skew_us);
-                let env = WireEnvelope::new(
-                    companion_seq,
-                    now_comp_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: companion_seq,
-                        timestamp_us: cmd_ts,
-                        mode: CompanionMode::AutonomousVelocity {
-                            vx_m_s: 2.1,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: -0.15,
-                        },
-                    }),
-                );
-                let bytes = encode_frame(&env, &mut wire_buf).expect("encode auto cmd");
+                let frame = CompanionFrame::Command(CompanionCommand {
+                    seq: companion_seq,
+                    estimated_mcu_us: cmd_ts,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 2.1,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: -0.15,
+                    },
+                });
+                let bytes = encode_companion_frame(&frame, &mut wire_buf).expect("encode auto cmd");
                 node.feed_companion_bytes(now_mcu_us, bytes);
                 last_valid_companion_rx_us = Some(now_mcu_us);
             }
@@ -833,13 +898,13 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
 
         prev_authority = out.authority();
 
-        // --- 5. Companion RX Drain (`Pong` -> `ClockSync`, `McuTelemetry` -> health audit) ---
+        // --- 5. Companion RX Drain (`Pong` -> `ClockSync`, `Telemetry` -> health audit) ---
         mcu_tx_scratch.clear();
         node.drain_companion_tx(&mut mcu_tx_scratch);
         for &b in &mcu_tx_scratch {
-            if let Some(Ok(env)) = companion_rx_decoder.push_byte(b) {
-                match env.frame {
-                    WireFrame::Pong(pong) => {
+            if let Some(Ok(frame)) = companion_rx_decoder.push_byte(b) {
+                match frame {
+                    McuFrame::Pong(pong) => {
                         // Symmetric 90 us return leg (180 us nominal RTT), with occasional > 5_000 us
                         // OS scheduling spike during the compound stochastic phase.
                         let outbound_delay_us = if phase_tick >= 6_000 && rng.next_range(12) == 0 {
@@ -858,12 +923,12 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                             t4_comp_us,
                         );
                     }
-                    WireFrame::McuTelemetry(t) => {
+                    McuFrame::Telemetry(t) => {
                         observed_telemetry_frames = observed_telemetry_frames.saturating_add(1);
                         observed_telemetry_max_loop_dt_us =
                             observed_telemetry_max_loop_dt_us.max(t.max_loop_dt_us);
                     }
-                    _ => {}
+                    McuFrame::Hello(_) => {}
                 }
             }
         }
@@ -891,6 +956,8 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         teleop_deadman_activations: transitions.teleop_deadman_activations,
         override_activations: transitions.to_direct_crsf_override,
         crc_error_count: node.crc_error_count(),
+        schema_mismatch_count: node.schema_mismatch_count(),
+        wrong_direction_count: node.wrong_direction_count(),
         max_loop_dt_us: node.max_loop_dt_us(),
         observed_telemetry_frames,
         observed_telemetry_max_loop_dt_us,
@@ -929,16 +996,15 @@ mod tests {
             downlink_link_quality: 99,
             downlink_snr_db: 9,
         };
-        let hold_env = WireEnvelope::new(
-            900_000,
+        let hold_frame = CompanionFrame::Command(CompanionCommand {
+            seq: 0,
+            estimated_mcu_us: 1_000,
+            mode: CompanionMode::HoldPosition,
+        });
+        node.feed_companion_bytes(
             1_000,
-            WireFrame::CompanionCommand(CompanionCommand {
-                seq: 900_000,
-                timestamp_us: 1_000,
-                mode: CompanionMode::HoldPosition,
-            }),
+            encode_companion_frame(&hold_frame, &mut wire_buf).unwrap(),
         );
-        node.feed_companion_bytes(1_000, encode_frame(&hold_env, &mut wire_buf).unwrap());
         node.feed_crsf_bytes(
             1_000,
             encode_link_statistics(&stats, &mut crsf_buf).unwrap(),
@@ -972,21 +1038,20 @@ mod tests {
 
         // 1. Aligned 1_000 us ticks: command at 10_000 us stays active through 210_000 us
         // (age == 200_000 us) and transitions at 211_000 us (actual age == 201_000 us).
-        let auto_env = WireEnvelope::new(
-            1,
+        let auto_frame = CompanionFrame::Command(CompanionCommand {
+            seq: 1,
+            estimated_mcu_us: 10_000,
+            mode: CompanionMode::AutonomousVelocity {
+                vx_m_s: 2.5,
+                vy_m_s: -0.5,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.2,
+            },
+        });
+        node.feed_companion_bytes(
             10_000,
-            WireFrame::CompanionCommand(CompanionCommand {
-                seq: 1,
-                timestamp_us: 10_000,
-                mode: CompanionMode::AutonomousVelocity {
-                    vx_m_s: 2.5,
-                    vy_m_s: -0.5,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.2,
-                },
-            }),
+            encode_companion_frame(&auto_frame, &mut wire_buf).unwrap(),
         );
-        node.feed_companion_bytes(10_000, encode_frame(&auto_env, &mut wire_buf).unwrap());
 
         let mut first_failsafe_elapsed_us = None;
         for step in 0..=205u64 {
@@ -1026,16 +1091,15 @@ mod tests {
         // TeleopVelocity frames continue arriving.
         for now_us in (216_000u64..=299_000).step_by(1_000) {
             if now_us == 260_000 {
-                let hold = WireEnvelope::new(
-                    901,
+                let hold = CompanionFrame::Command(CompanionCommand {
+                    seq: 2,
+                    estimated_mcu_us: now_us,
+                    mode: CompanionMode::HoldPosition,
+                });
+                node.feed_companion_bytes(
                     now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: 901,
-                        timestamp_us: now_us,
-                        mode: CompanionMode::HoldPosition,
-                    }),
+                    encode_companion_frame(&hold, &mut wire_buf).unwrap(),
                 );
-                node.feed_companion_bytes(now_us, encode_frame(&hold, &mut wire_buf).unwrap());
                 node.feed_crsf_bytes(
                     now_us,
                     build_crsf_rc_bytes(992, 992, 172, 992, false, false, &mut crsf_buf),
@@ -1048,21 +1112,20 @@ mod tests {
             }
             let _ = node.step_1khz(now_us, false);
         }
-        let teleop_env = WireEnvelope::new(
-            2,
+        let teleop_frame = CompanionFrame::Command(CompanionCommand {
+            seq: 3,
+            estimated_mcu_us: 300_000,
+            mode: CompanionMode::TeleopVelocity {
+                vx_m_s: 1.5,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: -0.1,
+            },
+        });
+        node.feed_companion_bytes(
             300_000,
-            WireFrame::CompanionCommand(CompanionCommand {
-                seq: 2,
-                timestamp_us: 300_000,
-                mode: CompanionMode::TeleopVelocity {
-                    vx_m_s: 1.5,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: -0.1,
-                },
-            }),
+            encode_companion_frame(&teleop_frame, &mut wire_buf).unwrap(),
         );
-        node.feed_companion_bytes(300_000, encode_frame(&teleop_env, &mut wire_buf).unwrap());
 
         let mut first_deadman_elapsed_us = None;
         for step in 0..=450u64 {
@@ -1074,34 +1137,29 @@ mod tests {
                 );
             }
             if step > 0 && step.is_multiple_of(50) {
-                let ping = WireEnvelope::new(
-                    100 + step as u32,
-                    now_us,
-                    WireFrame::Ping(PingFrame {
-                        ping_seq: step as u32,
-                        t1_companion_tx_us: now_us,
-                    }),
-                );
-                node.feed_companion_bytes(now_us, encode_frame(&ping, &mut wire_buf).unwrap());
-            }
-            if step > 0 && step.is_multiple_of(40) {
-                let frozen_teleop = WireEnvelope::new(
-                    500 + step as u32,
-                    now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: 500 + step as u32,
-                        timestamp_us: 300_000,
-                        mode: CompanionMode::TeleopVelocity {
-                            vx_m_s: 1.5,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: -0.1,
-                        },
-                    }),
-                );
+                let ping = CompanionFrame::Ping(PingFrame {
+                    ping_seq: step as u32,
+                    t1_companion_tx_us: now_us,
+                });
                 node.feed_companion_bytes(
                     now_us,
-                    encode_frame(&frozen_teleop, &mut wire_buf).unwrap(),
+                    encode_companion_frame(&ping, &mut wire_buf).unwrap(),
+                );
+            }
+            if step > 0 && step.is_multiple_of(40) {
+                let frozen_teleop = CompanionFrame::Command(CompanionCommand {
+                    seq: 500 + step as u32,
+                    estimated_mcu_us: 300_000,
+                    mode: CompanionMode::TeleopVelocity {
+                        vx_m_s: 1.5,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: -0.1,
+                    },
+                });
+                node.feed_companion_bytes(
+                    now_us,
+                    encode_companion_frame(&frozen_teleop, &mut wire_buf).unwrap(),
                 );
             }
             let (out, safe) = node.step_1khz(now_us, false);
@@ -1134,27 +1192,26 @@ mod tests {
         let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let mut tx_bytes = Vec::new();
-        let mut rx_dec = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut rx_dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         arm_node_cleanly(&mut node);
 
         // 1. Jittered crossing over 200_000 us: step to 209_500 us (age 199_500 us <= 200_000 us),
         // then inject a 1_750 us jitter tick landing at 211_250 us (actual age 201_250 us),
         // followed by a nominal 1_000 us telemetry tick at 212_250 us.
-        let auto_env = WireEnvelope::new(
-            1,
+        let auto_frame = CompanionFrame::Command(CompanionCommand {
+            seq: 1,
+            estimated_mcu_us: 10_000,
+            mode: CompanionMode::AutonomousVelocity {
+                vx_m_s: 2.5,
+                vy_m_s: -0.5,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.2,
+            },
+        });
+        node.feed_companion_bytes(
             10_000,
-            WireFrame::CompanionCommand(CompanionCommand {
-                seq: 1,
-                timestamp_us: 10_000,
-                mode: CompanionMode::AutonomousVelocity {
-                    vx_m_s: 2.5,
-                    vy_m_s: -0.5,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.2,
-                },
-            }),
+            encode_companion_frame(&auto_frame, &mut wire_buf).unwrap(),
         );
-        node.feed_companion_bytes(10_000, encode_frame(&auto_env, &mut wire_buf).unwrap());
 
         let mut now_us = 9_000u64;
         let mut first_failsafe_elapsed_us = None;
@@ -1200,11 +1257,7 @@ mod tests {
         node.drain_companion_tx(&mut tx_bytes);
         let mut telem = None;
         for &b in &tx_bytes {
-            if let Some(Ok(WireEnvelope {
-                frame: WireFrame::McuTelemetry(t),
-                ..
-            })) = rx_dec.push_byte(b)
-            {
+            if let Some(Ok(McuFrame::Telemetry(t))) = rx_dec.push_byte(b) {
                 telem = Some(t);
             }
         }
@@ -1234,21 +1287,20 @@ mod tests {
             let _ = node.step_1khz(now_us, false);
         }
         now_us = 300_000;
-        let teleop_env = WireEnvelope::new(
-            2,
+        let teleop_frame = CompanionFrame::Command(CompanionCommand {
+            seq: 2,
+            estimated_mcu_us: 300_000,
+            mode: CompanionMode::TeleopVelocity {
+                vx_m_s: 1.5,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        });
+        node.feed_companion_bytes(
             300_000,
-            WireFrame::CompanionCommand(CompanionCommand {
-                seq: 2,
-                timestamp_us: 300_000,
-                mode: CompanionMode::TeleopVelocity {
-                    vx_m_s: 1.5,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
-                },
-            }),
+            encode_companion_frame(&teleop_frame, &mut wire_buf).unwrap(),
         );
-        node.feed_companion_bytes(300_000, encode_frame(&teleop_env, &mut wire_buf).unwrap());
         node.feed_crsf_bytes(
             300_000,
             build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
@@ -1277,15 +1329,14 @@ mod tests {
                 );
             }
             if tick.is_multiple_of(50) {
-                let ping = WireEnvelope::new(
-                    200 + tick as u32,
+                let ping = CompanionFrame::Ping(PingFrame {
+                    ping_seq: tick as u32,
+                    t1_companion_tx_us: now_us,
+                });
+                node.feed_companion_bytes(
                     now_us,
-                    WireFrame::Ping(PingFrame {
-                        ping_seq: tick as u32,
-                        t1_companion_tx_us: now_us,
-                    }),
+                    encode_companion_frame(&ping, &mut wire_buf).unwrap(),
                 );
-                node.feed_companion_bytes(now_us, encode_frame(&ping, &mut wire_buf).unwrap());
             }
             let (out, safe) = node.step_1khz(now_us, false);
             let elapsed_us = now_us - 300_000;
@@ -1308,21 +1359,20 @@ mod tests {
         assert_eq!(first_deadman_elapsed_us, Some(301_250));
 
         // 3. Hardware DirectCrsfOverride preempts fresh CompanionAutonomous on the VERY SAME tick
-        let auto2 = WireEnvelope::new(
-            3,
+        let auto2 = CompanionFrame::Command(CompanionCommand {
+            seq: 3,
+            estimated_mcu_us: 603_000,
+            mode: CompanionMode::AutonomousVelocity {
+                vx_m_s: 3.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        });
+        node.feed_companion_bytes(
             603_000,
-            WireFrame::CompanionCommand(CompanionCommand {
-                seq: 3,
-                timestamp_us: 603_000,
-                mode: CompanionMode::AutonomousVelocity {
-                    vx_m_s: 3.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
-                },
-            }),
+            encode_companion_frame(&auto2, &mut wire_buf).unwrap(),
         );
-        node.feed_companion_bytes(603_000, encode_frame(&auto2, &mut wire_buf).unwrap());
         let (out_auto, _) = node.step_1khz(603_000, false);
         assert_eq!(out_auto.authority(), ControlAuthority::CompanionAutonomous);
 
@@ -1336,6 +1386,136 @@ mod tests {
             env_ovr.demand(),
             SafeDemand::DirectCrsf(sticks) if (sticks.roll_norm - 1.0).abs() <= 1e-5
         ));
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    #[test]
+    fn echoed_mcu_frames_and_schema_skew_never_mask_200ms_blackout_failsafe_across_all_domains() {
+        for domain in [
+            VehicleDomain::Quadcopter,
+            VehicleDomain::Rover,
+            VehicleDomain::SurfaceBoat,
+        ] {
+            let mut node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+            let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            arm_node_cleanly(&mut node);
+
+            // Command active forward motion at 10_000 us across all domains
+            let auto_frame = CompanionFrame::Command(CompanionCommand {
+                seq: 1,
+                estimated_mcu_us: 10_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 2.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: if domain == VehicleDomain::Quadcopter {
+                        -1.5
+                    } else {
+                        0.0
+                    },
+                    yaw_rate_rad_s: 0.0,
+                },
+            });
+            node.feed_companion_bytes(
+                10_000,
+                encode_companion_frame(&auto_frame, &mut wire_buf).unwrap(),
+            );
+
+            // Cut legitimate CompanionFrame traffic, while flooding UART RX at 250 Hz (every 4 ms)
+            // with valid-CRC echoed McuFrame::Telemetry, McuFrame::Pong, McuFrame::Hello, plus
+            // UnsupportedVersion and SchemaMismatch frames. None may refresh companion_alive!
+            let mut first_failsafe_elapsed_us = None;
+            for step in 0..=210u64 {
+                let now_us = 10_000 + step * 1_000;
+                if step.is_multiple_of(20) {
+                    node.feed_crsf_bytes(
+                        now_us,
+                        build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                    );
+                }
+                if step > 0 && step.is_multiple_of(4) {
+                    let echoed_telem = McuFrame::Telemetry(McuTelemetry {
+                        uptime_us: now_us,
+                        active_authority: ControlAuthority::CompanionAutonomous,
+                        domain,
+                        armed: true,
+                        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                        body_rates_rad_s: [0.0; 3],
+                        accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                        loop_dt_us: 1_000,
+                        max_loop_dt_us: 1_000,
+                        failsafe_count: 0,
+                        crc_error_count: 0,
+                        schema_mismatch_count: 0,
+                    });
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_mcu_frame(&echoed_telem, &mut wire_buf).unwrap(),
+                    );
+                }
+                if step > 0 && step.is_multiple_of(20) {
+                    let echoed_pong = McuFrame::Pong(PongFrame {
+                        ping_seq: step as u32,
+                        t1_companion_tx_us: now_us,
+                        t2_mcu_rx_us: now_us,
+                        t3_mcu_tx_us: now_us,
+                    });
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_mcu_frame(&echoed_pong, &mut wire_buf).unwrap(),
+                    );
+                    let echoed_hello = McuFrame::Hello(HelloFrame::current(0xDEAD_BEEF));
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_mcu_frame(&echoed_hello, &mut wire_buf).unwrap(),
+                    );
+                }
+                if step > 0 && step.is_multiple_of(25) {
+                    let bad_ver = encode_raw_payload_with_header(
+                        WIRE_PROTOCOL_VERSION + 1,
+                        WireDirection::CompanionToMcu.as_byte(),
+                        WIRE_SCHEMA_HASH,
+                        &[0xAA],
+                        &mut wire_buf,
+                    )
+                    .unwrap();
+                    node.feed_companion_bytes(now_us, bad_ver);
+                    let bad_hash = encode_raw_payload_with_header(
+                        WIRE_PROTOCOL_VERSION,
+                        WireDirection::CompanionToMcu.as_byte(),
+                        WIRE_SCHEMA_HASH ^ 0xDEAD_BEEF,
+                        &[0xBB],
+                        &mut wire_buf,
+                    )
+                    .unwrap();
+                    node.feed_companion_bytes(now_us, bad_hash);
+                }
+
+                let (out, safe) = node.step_1khz(now_us, false);
+                let elapsed_us = now_us - 10_000;
+                if elapsed_us <= 200_000 {
+                    assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
+                } else {
+                    assert_eq!(out.authority(), ControlAuthority::McuFailsafe);
+                    assert!(safe.is_zero_motion());
+                    if first_failsafe_elapsed_us.is_none() {
+                        first_failsafe_elapsed_us = Some(elapsed_us);
+                    }
+                }
+            }
+            assert_eq!(
+                first_failsafe_elapsed_us,
+                Some(201_000),
+                "{domain:?} must engage McuFailsafe at exact 201_000 us despite 250 Hz RX/TX echo and schema skew"
+            );
+            assert_eq!(
+                node.crc_error_count(),
+                0,
+                "valid-CRC wrong-direction and schema-skew frames must not pollute crc_error_count"
+            );
+            assert!(node.wrong_direction_count() >= 70);
+            assert!(node.schema_mismatch_count() >= 16);
+        }
     }
 
     // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
@@ -1362,6 +1542,8 @@ mod tests {
         assert!(report_a.teleop_deadman_activations >= 10);
         assert!(report_a.override_activations >= 100);
         assert!(report_a.crc_error_count >= 50);
+        assert!(report_a.schema_mismatch_count >= 200);
+        assert!(report_a.wrong_direction_count >= 1_000);
 
         // Second independent seed (20,000 ticks) confirms seed independence
         let report_b = run_fault_campaign(0xCAFE_BABE_1234_5678, 20_000);
@@ -1381,14 +1563,11 @@ mod tests {
         let _ = static_node.step_1khz(1_000, true);
         let mut static_tx = Vec::new();
         static_node.drain_companion_tx(&mut static_tx);
-        let mut static_dec = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut static_dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         let static_telem = static_tx
             .iter()
             .find_map(|&b| match static_dec.push_byte(b) {
-                Some(Ok(WireEnvelope {
-                    frame: WireFrame::McuTelemetry(t),
-                    ..
-                })) => Some(t),
+                Some(Ok(McuFrame::Telemetry(t))) => Some(t),
                 _ => None,
             })
             .expect("static node must emit McuTelemetry");
@@ -1405,7 +1584,7 @@ mod tests {
         let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let mut tx_bytes = Vec::new();
-        let mut rx_dec = FrameDecoder::<MAX_WIRE_FRAME_LEN>::new();
+        let mut rx_dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         arm_node_cleanly(&mut node);
 
         // 1. Stream 2.0 s (`2_000` ticks) of active `CompanionTeleop` (`vx = 2.5 m/s`, `yaw_rate = 0.6 rad/s`):
@@ -1417,32 +1596,27 @@ mod tests {
                     now_us,
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
                 );
-                let cmd = WireEnvelope::new(
-                    step as u32,
+                let cmd = CompanionFrame::Command(CompanionCommand {
+                    seq: step as u32,
+                    estimated_mcu_us: now_us,
+                    mode: CompanionMode::TeleopVelocity {
+                        vx_m_s: 2.5,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.6,
+                    },
+                });
+                node.feed_companion_bytes(
                     now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: step as u32,
-                        timestamp_us: now_us,
-                        mode: CompanionMode::TeleopVelocity {
-                            vx_m_s: 2.5,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.6,
-                        },
-                    }),
+                    encode_companion_frame(&cmd, &mut wire_buf).unwrap(),
                 );
-                node.feed_companion_bytes(now_us, encode_frame(&cmd, &mut wire_buf).unwrap());
             }
             let _ = node.step_1khz(now_us, step.is_multiple_of(50));
         }
 
         node.drain_companion_tx(&mut tx_bytes);
         for &b in &tx_bytes {
-            if let Some(Ok(WireEnvelope {
-                frame: WireFrame::McuTelemetry(t),
-                ..
-            })) = rx_dec.push_byte(b)
-            {
+            if let Some(Ok(McuFrame::Telemetry(t))) = rx_dec.push_byte(b) {
                 last_active_telem = Some(t);
             }
         }
@@ -1500,11 +1674,7 @@ mod tests {
         }
         node.drain_companion_tx(&mut tx_bytes);
         for &b in &tx_bytes {
-            if let Some(Ok(WireEnvelope {
-                frame: WireFrame::McuTelemetry(t),
-                ..
-            })) = rx_dec.push_byte(b)
-            {
+            if let Some(Ok(McuFrame::Telemetry(t))) = rx_dec.push_byte(b) {
                 last_fs_telem = Some(t);
             }
         }
@@ -1641,21 +1811,20 @@ mod tests {
                     now_us,
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
                 );
-                let climb = WireEnvelope::new(
-                    step as u32,
+                let climb = CompanionFrame::Command(CompanionCommand {
+                    seq: step as u32,
+                    estimated_mcu_us: now_us,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -2.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                });
+                quad_req.feed_companion_bytes(
                     now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: step as u32,
-                        timestamp_us: now_us,
-                        mode: CompanionMode::AutonomousVelocity {
-                            vx_m_s: 0.0,
-                            vy_m_s: 0.0,
-                            vz_m_s: -2.0,
-                            yaw_rate_rad_s: 0.0,
-                        },
-                    }),
+                    encode_companion_frame(&climb, &mut wire_buf).unwrap(),
                 );
-                quad_req.feed_companion_bytes(now_us, encode_frame(&climb, &mut wire_buf).unwrap());
             }
             let _ = quad_req.step_1khz(now_us, false);
         }
@@ -1668,16 +1837,15 @@ mod tests {
         for step in 1_501..=7_000_u64 {
             let now_us = step * 1_000;
             if step.is_multiple_of(20) {
-                let hold = WireEnvelope::new(
-                    step as u32,
+                let hold = CompanionFrame::Command(CompanionCommand {
+                    seq: step as u32,
+                    estimated_mcu_us: now_us,
+                    mode: CompanionMode::HoldPosition,
+                });
+                quad_req.feed_companion_bytes(
                     now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: step as u32,
-                        timestamp_us: now_us,
-                        mode: CompanionMode::HoldPosition,
-                    }),
+                    encode_companion_frame(&hold, &mut wire_buf).unwrap(),
                 );
-                quad_req.feed_companion_bytes(now_us, encode_frame(&hold, &mut wire_buf).unwrap());
             }
             let (out, _) = quad_req.step_1khz(now_us, false);
             if step == 1_651 {
@@ -1713,21 +1881,20 @@ mod tests {
                 );
             }
             if step.is_multiple_of(20) {
-                let climb = WireEnvelope::new(
-                    step as u32,
+                let climb = CompanionFrame::Command(CompanionCommand {
+                    seq: step as u32,
+                    estimated_mcu_us: now_us,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -1.5,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                });
+                quad_opt.feed_companion_bytes(
                     now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: step as u32,
-                        timestamp_us: now_us,
-                        mode: CompanionMode::AutonomousVelocity {
-                            vx_m_s: 0.0,
-                            vy_m_s: 0.0,
-                            vz_m_s: -1.5,
-                            yaw_rate_rad_s: 0.0,
-                        },
-                    }),
+                    encode_companion_frame(&climb, &mut wire_buf).unwrap(),
                 );
-                quad_opt.feed_companion_bytes(now_us, encode_frame(&climb, &mut wire_buf).unwrap());
             }
             let (out, _) = quad_opt.step_1khz(now_us, false);
             assert!(out.armed);
@@ -1745,21 +1912,20 @@ mod tests {
                     now_us,
                     build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
                 );
-                let drive = WireEnvelope::new(
-                    step as u32,
+                let drive = CompanionFrame::Command(CompanionCommand {
+                    seq: step as u32,
+                    estimated_mcu_us: now_us,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 3.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                });
+                rover.feed_companion_bytes(
                     now_us,
-                    WireFrame::CompanionCommand(CompanionCommand {
-                        seq: step as u32,
-                        timestamp_us: now_us,
-                        mode: CompanionMode::AutonomousVelocity {
-                            vx_m_s: 3.0,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.0,
-                        },
-                    }),
+                    encode_companion_frame(&drive, &mut wire_buf).unwrap(),
                 );
-                rover.feed_companion_bytes(now_us, encode_frame(&drive, &mut wire_buf).unwrap());
             }
             let _ = rover.step_1khz(now_us, false);
         }
