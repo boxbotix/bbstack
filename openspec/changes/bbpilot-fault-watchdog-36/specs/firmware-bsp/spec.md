@@ -1,0 +1,39 @@
+## MODIFIED Requirements
+
+### Requirement: Single-board STM32H7 feature selection and dual-BSP verification gate
+The `firmware/bbpilot` crate SHALL default to `bsp-ark-h7` (`embassy-stm32/stm32h743ii`), provide `bsp-lucid-h7` (`embassy-stm32/stm32h743vi`) as an explicit `--no-default-features` target without legacy `STM32F427` features, reject builds with zero or multiple board features enabled, and pass `task check:firmware` (including release ELF linking) across both `bsp-ark-h7` and `bsp-lucid-h7` on `thumbv7em-none-eabihf`.
+
+#### Scenario: Default ARK FPV H7 and alternate Lucid H7 targets pass firmware check and release ELF link gates
+- **WHEN** `task check:firmware` (or `task verify`) runs on the repository
+- **THEN** `cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` and `cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --no-default-features --features bsp-lucid-h7` both exit `0` with zero compiler or linker warnings
+
+#### Scenario: Missing or simultaneous board features fail compilation
+- **WHEN** `firmware/bbpilot` is checked with `--no-default-features` alone or `--all-features`
+- **THEN** compilation fails deterministically rather than silently selecting an ambiguous MCU pinout
+
+### Requirement: Bootable Cortex-M7 480 MHz runtime and explicit `TIM15` time driver
+`firmware/bbpilot` SHALL target `cortex-m7` (`thumbv7em-none-eabihf`, enforced from both repository-root `.cargo/config.toml` and crate-local `firmware/bbpilot/.cargo/config.toml`) with `-Tlink.x` and `-Tdefmt.x` linker scripts, default `DEFMT_LOG = "info"` (`force = false`), explicit `[profile.dev]` and `[profile.release]` settings (`overflow-checks = false`, `codegen-units = 1`, `lto = "fat"` in release, `debug = 2`), Cortex-M7 `SCB::enable_icache()` (`D-Cache` kept disabled so `0x2400_0000` `AXISRAM` DMA buffers remain hardware-coherent), deterministic stack-overflow fault trapping into `HardFault`, link `embassy-executor`, `defmt`, and `defmt-rtt` with custom safe-pins-first `#[panic_handler]` and `HardFault` reset handlers (without `panic-probe`) into a complete ELF exposing vector-table entry symbols (`_start` / `Reset` / `HardFault`) with zero linker warnings, reserve `TIM15` (`time-driver-tim15`) for `embassy-time` so `TIM2`, `TIM4`, `TIM5`, and `TIM8` remain uncontested, and configure the `16 MHz` HSE oscillator into a `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`240 MHz` timer kernel clock) tree under `VoltageScale::Scale0`.
+
+#### Scenario: Full release ELF build links vector table, fault handlers, and stack-overflow guard cleanly from both root and crate directories
+- **WHEN** `cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` (and `--no-default-features --features bsp-lucid-h7`) runs from repository root or inside `firmware/bbpilot` without `DEFMT_LOG` pre-set in the caller shell
+- **THEN** `rustc` receives `-C target-cpu=cortex-m7` and `DEFMT_LOG=info`, `panic-probe` is absent from the linked dependency graph, and Cargo links a complete ELF binary containing `Reset` / `_start` and custom `HardFault` symbols with stack-overflow fault protection active and zero compiler or linker warnings
+
+### Requirement: ARK FPV `PE6` (`nARMED`) high-Z disarm interlock and 9-channel disarmed PWM boot initialization
+On `bsp-ark-h7`, `firmware/bbpilot/src/bsp/ark_h7.rs` SHALL initialize active-low RGB status LEDs (`PE3` Red, `PE4` Green, `PE5` Blue), encapsulate `PE6` (`nARMED`) privately as a high-impedance floating input (`Pull::None`, pulled high externally = SAFE/DISARMED) that only drives LOW after `TIM5`, `TIM8`, and `TIM4` have each confirmed a post-staging Update Event (`UEV`) latching newly armed `CCRx` preload values into active shadow registers (preserving collected confirmations across identical pending duty refreshes while resetting the barrier when pending duties change), initialize all 9 hardware timer PWM outputs — Ch 1–4 on `TIM5` (`PI0`=`TIM5_CH4`, `PH12`=`TIM5_CH3`, `PH11`=`TIM5_CH2`, `PH10`=`TIM5_CH1` on 8-pin JST-GH `PWM UART4` Pins 4–7), Ch 5–8 on `TIM8` (`PI5`=`TIM8_CH1`, `PI6`=`TIM8_CH2`, `PI7`=`TIM8_CH3`, `PI2`=`TIM8_CH4` on 6-pin JST-SH `PWM EXTRA` Pins 1–4), and Ch 9 on `TIM4` (`PD12`=`TIM4_CH1` on `PWM EXTRA` Pin 5) — with `ActuatorConfig::all_zero_safe()` (`0 us` compare = constant `0 V` LOW, zero pulses) before `ParamBlock` loads from `Bank2` Flash, and reconfigure timer prescalers/periods (`400 Hz` `2_500 us` for `Quadcopter`, `50 Hz` `20_000 us` for `Rover`/`SurfaceBoat`) and channel profiles from `domain_actuator_config(vehicle_domain)` after `ParamBlock` loads with disarmed compare duty transferred into active shadow registers (`UG = 1`) and stopped `CNT` parked at `ARR` (`inactive_boot_counter`) BEFORE enabling any timer channel output (`CCxE`), `MOE`, or counter (`CEN`).
+
+#### Scenario: Pre-param boot holds `0 V` across all 9 pins and post-param reconfiguration applies domain-matched PWM without pre-start pulse stretch
+- **WHEN** `bsp::init()` runs on `bsp-ark-h7` for a `Quadcopter`, `Rover`, or `SurfaceBoat` `ParamBlock`, or `apply_actuators(true, ...)` refreshes armed duties
+- **THEN** all 9 PWM pins stay at `0 V` LOW (`0 us` compare) throughout Flash `ParamBlock` load so surface servos never receive `400 Hz` or `900 us` pulses, post-param timer reconfiguration parks `CNT == ARR >= CCR` before enabling `CCxE`/`MOE`/`CEN` (`400 Hz` for `Quadcopter`, `50 Hz` for `Rover`/`SurfaceBoat`), and `PE6` (`nARMED`) stays high-Z on arm/re-arm or changed pending duty until `poll_arm_latch()` observes a post-staging `UEV` across all three timer banks
+
+## ADDED Requirements
+
+### Requirement: Safe-pins-first `panic` / `HardFault` reset handlers, control-loop-only `IWDG1` supervision, and `RCC.RSR` reset-reason reporting
+`firmware/bbpilot` SHALL provide a custom `#[panic_handler]` and Cortex-M `HardFault` exception handler that — as their very first operations with interrupts disabled and without heap allocation or blocking locks — release `PE6` (`nARMED`) to high-Z input, disable `TIM8` (`MOE=0`), `TIM5`, `TIM8`, and `TIM4` channel outputs and counters (`CCER=0`, `CEN=0`), drive all 9 `ARK FPV` actuator GPIOs (`PI0`, `PH12`, `PH11`, `PH10`, `PI5`, `PI6`, `PI7`, `PI2`, `PD12`) to push-pull output LOW (`0 V`), and trigger `SCB::sys_reset()`. `firmware/bbpilot` SHALL also read, report via `defmt`, and clear `RCC.RSR` reset-cause flags (`IWDG1RSTF`, `SFTRSTF`, `PINRSTF`, `BORRSTF`, `PORRSTF`) during boot, and configure `STM32H7` `IWDG1` (`25 ms` runtime timeout, frozen on debugger halt via `DBGMCU.APB4FZ1.DBG_IWDG1` in debug builds) fed exclusively once per completed `1 kHz` `CommandMux` + actuator-output iteration so any stalled control loop resets the MCU into its disarmed safe boot state.
+
+#### Scenario: Panic or `HardFault` cuts `PE6` and all 9 actuator pins to `0 V` LOW before issuing `SCB::sys_reset()`
+- **WHEN** `firmware/bbpilot` executes `panic!(...)` or enters the Cortex-M `HardFault` exception (including on stack overflow)
+- **THEN** the handler disables interrupts, sets `PE6` high-Z, disables `TIM5`/`TIM8`/`TIM4` outputs, drives all 9 actuator pins push-pull LOW (`0 V`) before any optional bounded `defmt` write, and executes `SCB::sys_reset()` so the MCU reboots disarmed and logs `SFTRSTF` from `RCC.RSR`
+
+#### Scenario: Hung control loop starves `IWDG1` even if background tasks or hardware timers remain active
+- **WHEN** `main`'s `1 kHz` `CommandMux` + `apply_actuators` loop stops completing iterations for longer than the `IWDG1` timeout (`~25 ms` modelled at `32 kHz` `LSI`)
+- **THEN** no other task or ISR feeds `IWDG1`, `IWDG1` resets the MCU into disarmed boot (`PE6` high-Z, all 9 actuator pins `0 V` LOW), and the subsequent boot logs `IWDG1RSTF` from `RCC.RSR`
