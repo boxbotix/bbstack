@@ -73,32 +73,42 @@ pub enum BootEntropyError {
 /// Non-blocking register-level interface for bounded boot-time hardware entropy collection.
 ///
 /// Every method MUST return immediately without internal busy-wait loops so
-/// [`collect_bounded_boot_entropy`] bounds initialization, fault recovery, and readout against
-/// both `deadline_us` and `max_polls`, and gates the peripheral off on every exit path.
+/// [`collect_bounded_boot_entropy`] bounds dedicated oscillator startup, peripheral enable, fault
+/// recovery, and readout against both `deadline_us` and `max_polls`, and gates both the peripheral
+/// and its dedicated oscillator off on every exit path.
 pub trait BootEntropySource {
     /// Current monotonic timestamp in microseconds.
     fn now_us(&mut self) -> u64;
-    /// Enables the peripheral clock and random generator without polling for readiness.
+    /// Starts the dedicated entropy oscillator (if separate from the system clock) without polling
+    /// for readiness.
+    fn start_oscillator(&mut self);
+    /// Performs a single non-blocking check of dedicated entropy oscillator readiness.
+    fn is_oscillator_ready(&mut self) -> bool;
+    /// Selects the entropy kernel clock and enables the peripheral clock and random generator
+    /// without polling for readiness (invoked once after [`Self::is_oscillator_ready`] returns `true`).
     fn enable(&mut self);
     /// Clears latched fault flags and restarts conditioning without polling for readiness.
     fn reset(&mut self);
     /// Performs a single non-blocking status and data-register read.
     fn poll_word(&mut self) -> BootEntropyPoll;
-    /// Disables the random generator and gates off its peripheral clock.
+    /// Disables the random generator, gates off its peripheral clock, and stops the dedicated
+    /// entropy oscillator.
     fn disable(&mut self);
 }
 
 /// Collects two conditioned, non-zero, continuous-test-checked 32-bit hardware random words within
-/// `deadline_us` and `max_polls`, discarding the initial post-enable/post-reset conditioning word
-/// and gating the source off via [`BootEntropySource::disable`] on every return path.
+/// `deadline_us` and `max_polls`, bounding dedicated oscillator readiness before peripheral enable,
+/// discarding the initial post-enable/post-reset conditioning word, verifying completion time on
+/// the final sample, and gating the source off via [`BootEntropySource::disable`] on every return path.
 pub fn collect_bounded_boot_entropy<S: BootEntropySource>(
     source: &mut S,
     deadline_us: u64,
     max_polls: u32,
 ) -> Result<[u32; 2], BootEntropyError> {
     let start_us = source.now_us();
-    source.enable();
+    source.start_oscillator();
 
+    let mut osc_enabled_rng = false;
     let mut resets: u32 = 0;
     let mut prev_seed_word: Option<u32> = None;
     let mut first_out: Option<u32> = None;
@@ -107,6 +117,16 @@ pub fn collect_bounded_boot_entropy<S: BootEntropySource>(
     for _ in 0..max_polls {
         if source.now_us().saturating_sub(start_us) > deadline_us {
             break;
+        }
+        if !osc_enabled_rng {
+            if !source.is_oscillator_ready() {
+                continue;
+            }
+            if source.now_us().saturating_sub(start_us) > deadline_us {
+                break;
+            }
+            source.enable();
+            osc_enabled_rng = true;
         }
         match source.poll_word() {
             BootEntropyPoll::NotReady => {}
@@ -138,7 +158,9 @@ pub fn collect_bounded_boot_entropy<S: BootEntropySource>(
                         match first_out {
                             None => first_out = Some(word),
                             Some(w0) => {
-                                result = Ok([w0, word]);
+                                if source.now_us().saturating_sub(start_us) <= deadline_us {
+                                    result = Ok([w0, word]);
+                                }
                                 break;
                             }
                         }
@@ -1212,10 +1234,14 @@ mod tests {
         struct ScriptedEntropySource<'a> {
             now_us: u64,
             step_per_poll_us: u64,
+            osc_not_ready_checks: u32,
             script: &'a [BootEntropyPoll],
             cursor: usize,
+            osc_started: bool,
             is_enabled: bool,
             fault_latched: bool,
+            osc_start_calls: u32,
+            osc_ready_checks: u32,
             enable_calls: u32,
             reset_calls: u32,
             poll_calls: u32,
@@ -1224,13 +1250,26 @@ mod tests {
 
         impl<'a> ScriptedEntropySource<'a> {
             fn new(now_us: u64, step_per_poll_us: u64, script: &'a [BootEntropyPoll]) -> Self {
+                Self::with_osc_delay(now_us, step_per_poll_us, 0, script)
+            }
+
+            fn with_osc_delay(
+                now_us: u64,
+                step_per_poll_us: u64,
+                osc_not_ready_checks: u32,
+                script: &'a [BootEntropyPoll],
+            ) -> Self {
                 Self {
                     now_us,
                     step_per_poll_us,
+                    osc_not_ready_checks,
                     script,
                     cursor: 0,
+                    osc_started: false,
                     is_enabled: false,
                     fault_latched: false,
+                    osc_start_calls: 0,
+                    osc_ready_checks: 0,
                     enable_calls: 0,
                     reset_calls: 0,
                     poll_calls: 0,
@@ -1244,7 +1283,26 @@ mod tests {
                 self.now_us
             }
 
+            fn start_oscillator(&mut self) {
+                self.osc_started = true;
+                self.osc_start_calls += 1;
+            }
+
+            fn is_oscillator_ready(&mut self) -> bool {
+                assert!(
+                    self.osc_started,
+                    "oscillator check requires start_oscillator"
+                );
+                self.osc_ready_checks += 1;
+                if self.osc_ready_checks <= self.osc_not_ready_checks {
+                    self.now_us = self.now_us.saturating_add(self.step_per_poll_us);
+                    return false;
+                }
+                true
+            }
+
             fn enable(&mut self) {
+                assert!(self.osc_started, "enable requires started oscillator");
                 self.is_enabled = true;
                 self.fault_latched = false;
                 self.enable_calls += 1;
@@ -1257,9 +1315,10 @@ mod tests {
             }
 
             fn poll_word(&mut self) -> BootEntropyPoll {
+                assert!(self.is_enabled, "poll_word requires enabled peripheral");
                 self.poll_calls += 1;
                 self.now_us = self.now_us.saturating_add(self.step_per_poll_us);
-                if !self.is_enabled || self.fault_latched {
+                if self.fault_latched {
                     return BootEntropyPoll::HardwareFault;
                 }
                 let ev = self
@@ -1276,20 +1335,21 @@ mod tests {
 
             fn disable(&mut self) {
                 self.is_enabled = false;
+                self.osc_started = false;
                 self.disable_calls += 1;
             }
         }
 
-        // 1. Healthy conditioning: discards initial seed word (`0xAAAA_0001`), accepts exact
-        //    `elapsed == deadline_us` (`10_000 -> 12_000`), and gates the peripheral off.
+        // 1. Healthy conditioning after bounded oscillator spin-up (`2` not-ready checks, then ready):
+        //    discards initial seed word (`0xAAAA_0001`), returns `[0xBBBB_0002, 0xCCCC_0003]`, and
+        //    gates both peripheral and oscillator off.
         let ok_script = [
             BootEntropyPoll::NotReady,
             BootEntropyPoll::Ready(0xAAAA_0001),
             BootEntropyPoll::Ready(0xBBBB_0002),
             BootEntropyPoll::Ready(0xCCCC_0003),
         ];
-        let mut ok_src = ScriptedEntropySource::new(10_000, 666, &ok_script);
-        // Before poll 4: now_us = 10_000 + 3 * 666 = 11_998 <= 12_000; exact boundary check below:
+        let mut ok_src = ScriptedEntropySource::with_osc_delay(10_000, 200, 2, &ok_script);
         assert_eq!(
             collect_bounded_boot_entropy(
                 &mut ok_src,
@@ -1298,25 +1358,154 @@ mod tests {
             ),
             Ok([0xBBBB_0002, 0xCCCC_0003])
         );
+        assert_eq!(ok_src.osc_start_calls, 1);
+        assert_eq!(ok_src.osc_ready_checks, 3);
         assert_eq!(ok_src.enable_calls, 1);
+        assert_eq!(ok_src.poll_calls, 4);
         assert_eq!(ok_src.disable_calls, 1);
         assert!(!ok_src.is_enabled);
+        assert!(!ok_src.osc_started);
         assert_eq!(ok_src.reset_calls, 0);
 
-        // Exact inclusive deadline boundary (`elapsed == 2_000 us` allowed, `2_001 us` rejected):
+        // 1b. Exact completion-time deadline boundary (matching reviewer's 3-poll schedule):
+        //     polls complete at `+1_000 us`, `+1_999 us`, and `+2_000 us` (`Ok`) vs `+2_001 us`
+        //     (`Err(DeadlineExceeded)`), and oscillator readiness completing at `+2_001 us` also
+        //     aborts before `enable()` is ever called!
+        struct CompletionScheduleSource<'a> {
+            now_us: u64,
+            osc_ready_at_us: Option<u64>,
+            poll_complete_us: &'a [u64],
+            words: &'a [u32],
+            idx: usize,
+            osc_started: bool,
+            enabled: bool,
+            disabled: bool,
+        }
+
+        impl BootEntropySource for CompletionScheduleSource<'_> {
+            fn now_us(&mut self) -> u64 {
+                self.now_us
+            }
+
+            fn start_oscillator(&mut self) {
+                self.osc_started = true;
+            }
+
+            fn is_oscillator_ready(&mut self) -> bool {
+                match self.osc_ready_at_us {
+                    Some(ready_us) => {
+                        self.now_us = ready_us;
+                        true
+                    }
+                    None => {
+                        self.now_us = self.now_us.saturating_add(500);
+                        false
+                    }
+                }
+            }
+
+            fn enable(&mut self) {
+                self.enabled = true;
+            }
+
+            fn reset(&mut self) {}
+
+            fn poll_word(&mut self) -> BootEntropyPoll {
+                self.now_us = self.poll_complete_us[self.idx];
+                let w = self.words[self.idx];
+                self.idx += 1;
+                BootEntropyPoll::Ready(w)
+            }
+
+            fn disable(&mut self) {
+                self.enabled = false;
+                self.osc_started = false;
+                self.disabled = true;
+            }
+        }
+
+        let mut at_deadline = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(10_000),
+            poll_complete_us: &[11_000, 11_999, 12_000],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut at_deadline, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([2, 3])
+        );
+        assert!(at_deadline.disabled);
+
+        let mut past_deadline_on_final_poll = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(10_000),
+            poll_complete_us: &[11_000, 11_999, 12_001],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut past_deadline_on_final_poll,
+                2_000,
+                BOOT_ENTROPY_MAX_POLLS
+            ),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(past_deadline_on_final_poll.idx, 3);
+        assert!(past_deadline_on_final_poll.disabled);
+        assert!(!past_deadline_on_final_poll.osc_started);
+
+        // Oscillator becomes ready at `+2_000 us` (allowed to enable) vs `+2_001 us` (rejected before `enable()`):
+        let mut osc_at_2000 = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(12_000),
+            poll_complete_us: &[12_000, 12_000, 12_000],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_at_2000, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([2, 3])
+        );
+        assert!(osc_at_2000.disabled);
+
+        let mut osc_late_2001 = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(12_001),
+            poll_complete_us: &[12_001, 12_001, 12_001],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_late_2001, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(
+            osc_late_2001.idx, 0,
+            "RNG must never be enabled after oscillator deadline expiry"
+        );
+        assert!(osc_late_2001.disabled);
+
+        // Pre-loop entry check when poll 3 would start at `+2_001 us`: stops after 2 polls.
         let exact_script = [
             BootEntropyPoll::Ready(0x1111_0001),
             BootEntropyPoll::Ready(0x2222_0002),
             BootEntropyPoll::Ready(0x3333_0003),
         ];
-        let mut exact_ok = ScriptedEntropySource::new(10_000, 1_000, &exact_script);
-        // Poll 1 checked at +0 us, Poll 2 at +1_000 us, Poll 3 at +2_000 us (== deadline_us) -> Ok!
-        assert_eq!(
-            collect_bounded_boot_entropy(&mut exact_ok, 2_000, BOOT_ENTROPY_MAX_POLLS),
-            Ok([0x2222_0002, 0x3333_0003])
-        );
         let mut exact_late = ScriptedEntropySource::new(10_000, 1_001, &exact_script);
-        // Poll 3 checked at +2_002 us (> 2_000 us) -> Err(DeadlineExceeded) after 2 polls!
         assert_eq!(
             collect_bounded_boot_entropy(&mut exact_late, 2_000, BOOT_ENTROPY_MAX_POLLS),
             Err(BootEntropyError::DeadlineExceeded)
@@ -1325,8 +1514,35 @@ mod tests {
         assert!(!exact_late.is_enabled);
         assert_eq!(exact_late.disable_calls, 1);
 
-        // 2. Never-ready peripheral (`DRDY == 0` forever): aborts at finite `deadline_us` (`4` polls
-        //    at `500 us`/poll -> `2_000 us`, 5th check at `2_000`? Poll 1..=5 advance to `12_500 > 12_000`).
+        // 2a. Never-ready dedicated oscillator (`HSI48RDY == 0` forever, upstream of RNG enable):
+        //     never calls `enable()` or `poll_word()`, aborts at `deadline_us` (and under a stalled
+        //     monotonic clock at `max_polls`), and gates the oscillator back off via `disable()`.
+        let mut osc_never_ready =
+            ScriptedEntropySource::with_osc_delay(10_000, 500, u32::MAX, &exact_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_never_ready, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(osc_never_ready.osc_ready_checks, 5);
+        assert_eq!(osc_never_ready.enable_calls, 0);
+        assert_eq!(osc_never_ready.poll_calls, 0);
+        assert!(!osc_never_ready.osc_started);
+        assert_eq!(osc_never_ready.disable_calls, 1);
+
+        let mut osc_stalled_clock =
+            ScriptedEntropySource::with_osc_delay(10_000, 0, u32::MAX, &exact_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_stalled_clock, 2_000, 16),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(osc_stalled_clock.osc_ready_checks, 16);
+        assert_eq!(osc_stalled_clock.enable_calls, 0);
+        assert_eq!(osc_stalled_clock.poll_calls, 0);
+        assert!(!osc_stalled_clock.osc_started);
+        assert_eq!(osc_stalled_clock.disable_calls, 1);
+
+        // 2b. Never-ready peripheral (`DRDY == 0` forever after oscillator ready): aborts at finite
+        //     `deadline_us` and under a stalled monotonic clock at `max_polls`.
         let mut never_ready = ScriptedEntropySource::new(10_000, 500, &[]);
         assert_eq!(
             collect_bounded_boot_entropy(&mut never_ready, 2_000, BOOT_ENTROPY_MAX_POLLS),
@@ -1336,8 +1552,6 @@ mod tests {
         assert!(!never_ready.is_enabled);
         assert_eq!(never_ready.disable_calls, 1);
 
-        // Never-ready peripheral when monotonic timer is ALSO stalled (`step_per_poll_us == 0`):
-        // bounded by `max_polls` (`16`) so startup still cannot hang.
         let mut stalled_clock = ScriptedEntropySource::new(10_000, 0, &[]);
         assert_eq!(
             collect_bounded_boot_entropy(&mut stalled_clock, 2_000, 16),

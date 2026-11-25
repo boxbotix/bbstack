@@ -36,8 +36,11 @@ pub const fn boot_entropy_error_label(err: BootEntropyError) -> &'static str {
 }
 
 /// Shared `STM32H743` `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`VOS0`)
-/// clock configuration driven by an external `HSE` crystal oscillator, plus `HSI48` (`48 MHz`) for
-/// bounded one-shot boot-entropy sampling from the hardware `RNG`.
+/// clock configuration driven by an external `HSE` crystal oscillator.
+///
+/// `HSI48` (`config.rcc.hsi48 = None`) is intentionally excluded from synchronous global `RCC`
+/// startup because `embassy_stm32::rcc::init_hsi48` busy-waits unboundedly on `HSI48RDY`; instead,
+/// [`Stm32h7BootRngSource`] brings `HSI48` up and gates it back off inside [`collect_bounded_boot_entropy`].
 ///
 /// With `TimerPrescaler::DefaultX2` and `APBPrescaler::DIV2`, all `APB1`/`APB2` hardware timers
 /// (`TIM2`, `TIM4`, `TIM5`, `TIM8`, `TIM15`) receive an exact `240 MHz` kernel clock.
@@ -53,8 +56,7 @@ pub fn stm32h743_480mhz_clock_config(
     use embassy_stm32::time::Hertz;
 
     let mut config = embassy_stm32::Config::default();
-    config.rcc.hsi48 = Some(Default::default());
-    config.rcc.mux.rngsel = embassy_stm32::rcc::mux::Rngsel::HSI48;
+    config.rcc.hsi48 = None;
     config.rcc.hse = Some(Hse {
         freq: Hertz(hse_freq_hz),
         mode: HseMode::Oscillator,
@@ -80,9 +82,10 @@ pub fn stm32h743_480mhz_clock_config(
     config
 }
 
-/// Non-blocking `STM32H743` `RNG` register adapter (`RM0433 §34.3.2 / §34.4`) holding exclusive
-/// peripheral ownership via `Peri<'static, peripherals::RNG>` without invoking
-/// `embassy_stm32::rng::Rng::new` (whose internal `reset() -> next_u32()` spins unboundedly).
+/// Non-blocking `STM32H743` `HSI48` + `RNG` register adapter (`RM0433 §8.7.2 / §8.7.32 / §34.4`)
+/// holding exclusive peripheral ownership via `Peri<'static, peripherals::RNG>` without invoking
+/// `embassy_stm32::rcc::init_hsi48` or `embassy_stm32::rng::Rng::new` (both of which busy-wait
+/// unboundedly on hardware readiness).
 struct Stm32h7BootRngSource {
     _peri: Peri<'static, peripherals::RNG>,
 }
@@ -98,7 +101,18 @@ impl BootEntropySource for Stm32h7BootRngSource {
         Instant::now().as_micros()
     }
 
+    fn start_oscillator(&mut self) {
+        pac::RCC.cr().modify(|w| w.set_hsi48on(true));
+    }
+
+    fn is_oscillator_ready(&mut self) -> bool {
+        pac::RCC.cr().read().hsi48rdy()
+    }
+
     fn enable(&mut self) {
+        pac::RCC
+            .d2ccip2r()
+            .modify(|w| w.set_rngsel(pac::rcc::vals::Rngsel::HSI48));
         pac::RCC.ahb2enr().modify(|w| w.set_rngen(true));
         let _ = pac::RCC.ahb2enr().read();
         pac::RNG.sr().write(|w| {
@@ -143,13 +157,15 @@ impl BootEntropySource for Stm32h7BootRngSource {
     fn disable(&mut self) {
         pac::RNG.cr().write(|w| w.set_rngen(false));
         pac::RCC.ahb2enr().modify(|w| w.set_rngen(false));
+        pac::RCC.cr().modify(|w| w.set_hsi48on(false));
     }
 }
 
 /// Samples bounded per-boot initialized hardware entropy on `STM32H743`:
-/// 1. Two conditioned 32-bit words from the hardware `RNG` (`HSI48` TRNG) bounded across enable,
-///    fault recovery, and readout by [`BOOT_ENTROPY_DEADLINE_US`] (`2 ms`) and
-///    [`BOOT_ENTROPY_MAX_POLLS`] (`4_096`), gating the peripheral clock back off on every return,
+/// 1. Two conditioned 32-bit words from the hardware `RNG` (`HSI48` TRNG) bounded across `HSI48`
+///    oscillator readiness, peripheral enable, fault recovery, and readout by
+///    [`BOOT_ENTROPY_DEADLINE_US`] (`2 ms`) and [`BOOT_ENTROPY_MAX_POLLS`] (`4_096`), gating both
+///    `RNG` and `HSI48` back off on every return,
 /// 2. Folded `STM32` 96-bit factory unique device ID (`embassy_stm32::uid::uid()`).
 pub fn sample_stm32h7_boot_entropy(
     rng_peri: Peri<'static, peripherals::RNG>,

@@ -3230,8 +3230,11 @@ mod tests {
         struct SimBootRng<'a> {
             now_us: u64,
             step_us: u64,
+            osc_ready: bool,
             polls: &'a [BootEntropyPoll],
             idx: usize,
+            osc_started: bool,
+            enabled: bool,
             disabled: bool,
         }
 
@@ -3240,7 +3243,21 @@ mod tests {
                 self.now_us
             }
 
+            fn start_oscillator(&mut self) {
+                self.osc_started = true;
+                self.disabled = false;
+            }
+
+            fn is_oscillator_ready(&mut self) -> bool {
+                if !self.osc_ready {
+                    self.now_us = self.now_us.saturating_add(self.step_us);
+                    return false;
+                }
+                true
+            }
+
             fn enable(&mut self) {
+                self.enabled = true;
                 self.disabled = false;
             }
 
@@ -3258,6 +3275,8 @@ mod tests {
             }
 
             fn disable(&mut self) {
+                self.enabled = false;
+                self.osc_started = false;
                 self.disabled = true;
             }
         }
@@ -3275,8 +3294,11 @@ mod tests {
         let mut rng_boot1 = SimBootRng {
             now_us: 100,
             step_us: 5,
+            osc_ready: true,
             polls: &boot1_polls,
             idx: 0,
+            osc_started: false,
+            enabled: false,
             disabled: false,
         };
         let [trng1_lo, trng1_hi] = collect_bounded_boot_entropy(
@@ -3336,8 +3358,11 @@ mod tests {
         let mut rng_boot2 = SimBootRng {
             now_us: 100,
             step_us: 5,
+            osc_ready: true,
             polls: &boot2_polls,
             idx: 0,
+            osc_started: false,
+            enabled: false,
             disabled: false,
         };
         let [trng2_lo, trng2_hi] = collect_bounded_boot_entropy(
@@ -3403,15 +3428,55 @@ mod tests {
         assert_eq!(rx_cmd2.latest_command.map(|(_, c)| c.seq), Some(2));
         assert_eq!(rx_cmd2.latest_heartbeat_mcu_us, Some(9_420));
 
-        // Simulate cold MCU boot #3 where hardware RNG either never sets DRDY or asserts a
-        // persistent fault: acquisition terminates within `BOOT_ENTROPY_DEADLINE_US` (`2_000 us`),
-        // `bbpilot` keeps `UART7` companion trunk offline (advertising zero `HelloFrame` / `Pong`),
-        // and `CompanionTrunkCore` transitions cleanly to `Stale` (`!clock_locked`) past `200_000 us`.
+        // Simulate cold MCU boot #3 where either:
+        // (a) the dedicated entropy oscillator (`HSI48`) never becomes ready upstream of RNG enable,
+        // (b) hardware RNG never sets DRDY, or
+        // (c) hardware RNG asserts a persistent fault:
+        // acquisition terminates within `BOOT_ENTROPY_DEADLINE_US` (`2_000 us`), `bbpilot` keeps
+        // `UART7` companion trunk offline (advertising zero `HelloFrame` / `Pong`), and the
+        // disarmed `1 kHz` reflex loop (`CommandMux`) steps immediately while `CompanionTrunkCore`
+        // transitions cleanly to `Stale` (`!clock_locked`) past `200_000 us`.
+        let mut osc_never_ready = SimBootRng {
+            now_us: 500,
+            step_us: 250,
+            osc_ready: false,
+            polls: &boot1_polls,
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut osc_never_ready,
+                BOOT_ENTROPY_DEADLINE_US,
+                BOOT_ENTROPY_MAX_POLLS,
+            ),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(
+            osc_never_ready.idx, 0,
+            "RNG must not be polled when HSI48 never readies"
+        );
+        assert!(!osc_never_ready.enabled);
+        assert!(!osc_never_ready.osc_started);
+        assert!(osc_never_ready.disabled);
+        assert!(osc_never_ready.now_us <= 500 + BOOT_ENTROPY_DEADLINE_US + 250);
+
+        // Verify the disarmed 1 kHz reflex loop (`CommandMux`) runs normally while trunk stays offline:
+        let mut offline_mux = bbcore::CommandMux::new();
+        let mux_out = offline_mux.step(osc_never_ready.now_us + 1_000);
+        assert!(!mux_out.safe_envelope().is_armed());
+        assert_eq!(mux_out.authority(), bbwire::ControlAuthority::McuFailsafe);
+
         let mut rng_never_ready = SimBootRng {
             now_us: 500,
             step_us: 250,
+            osc_ready: true,
             polls: &[],
             idx: 0,
+            osc_started: false,
+            enabled: false,
             disabled: false,
         };
         assert_eq!(
@@ -3429,8 +3494,11 @@ mod tests {
         let mut rng_fault = SimBootRng {
             now_us: 500,
             step_us: 10,
+            osc_ready: true,
             polls: &fault_polls,
             idx: 0,
+            osc_started: false,
+            enabled: false,
             disabled: false,
         };
         assert_eq!(
