@@ -1,0 +1,15 @@
+## 1. Design Rulings & Proposal Approval
+
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Resolve `OPEN-Q-1`, `OPEN-Q-2`, and `OPEN-Q-3` in `design.md` and record owner `Approved-by:` digest in `proposal.md` — Premise: `openspec/changes/bbnav-trunk-liveness-35/proposal.md:6` has an empty `Approved-by:` field and `openspec/changes/bbnav-trunk-liveness-35/design.md:62-65` lists unresolved `OPEN-Q-1..3` rulings on the safety path (`#35`) Check: `ateam state spec-check` passes with owner-populated `Approved-by:` digest and zero unresolved `OPEN-Q` markers
+
+## 2. MCU Command-Stream Liveness Separation (`bbwire`, `bbcore`, `bbpilot`)
+
+- [ ] 2.1 Separate transport RX liveness (`Ping`/`Hello`/`Command`) from `CommandMux` `200 ms` authority liveness per `OPEN-Q-1` — Premise: `crates/bbwire/src/trunk.rs:447,473` sets `latest_heartbeat_mcu_us` on `Ping`/`Hello` and `firmware/bbpilot/src/main.rs:121-123` passes it to `mux.note_companion_heartbeat`, keeping `CompanionTeleop` (`crates/bbcore/src/mux.rs:1423-1436`) out of `McuFailsafe` indefinitely when a teleop producer dies while `bbnav::trunk` continues pinging Check: `cargo test -p bbwire -p bbcore` and `cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` (plus `--no-default-features --features bsp-lucid-h7`) pass with deterministic tests proving `Ping`/`Hello` alone never sustain `CompanionTeleop` or `CompanionAutonomous` past `200_000 us`
+
+## 3. Companion Trunk Producer Refresh & Source-Timestamp Propagation (`bbnav`, `bbsim`)
+
+- [ ] 3.1 Default `bbnav::trunk` staged command to `None`, propagate `source_companion_us` across all `CompanionMode` variants without re-stamping `now_mcu_us`, stop emitting unrefreshed commands per `OPEN-Q-2`/`OPEN-Q-3`, and update `mavlink`/`soak`/`fault_soak` callers — Premise: `crates/bbnav/src/trunk.rs:899-902` seeds `Some(HoldPosition)` on startup and `crates/bbnav/src/trunk.rs:476-498,1123-1141` re-stamps `Disarmed`, `HoldPosition`, and `AutonomousVelocity` with `now_mcu_us` every `20 ms` Check: `cargo test -p bbnav -p bbsim` passes with deterministic tests proving (a) uncommanded `bbnav::trunk` emits zero `CompanionCommand` frames and never claims `CompanionAutonomous`, (b) a dead producer in `HoldPosition`, `AutonomousVelocity`, or `TeleopVelocity` reaches `McuFailsafe` within `200_000 us` while `40 Hz` `Ping`s continue, and (c) an alive teleop relay refreshing frozen stick `source_companion_us` engages `300_000 us` zero-velocity deadman while staying in `CompanionTeleop`
+
+## 4. Independent-Oracle Mutation Proof & Full Verification Gates
+
+- [ ] 4.1 Prove test sensitivity via `cargo mutants` on touched trunk/mux liveness logic and pass `task verify` — Premise: `.agents/protocol.md` § 3 and `.agents/rules/safety-path.md` require mutation-killed tests and green workspace/MCU verification gates before review Check: `cargo mutants --in-diff` (on touched `bbwire`/`bbcore`/`bbnav` hunks) kills mutations with zero missed mutants and `task verify` exits `0`
