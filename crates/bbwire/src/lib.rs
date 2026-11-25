@@ -7,7 +7,8 @@ pub mod frame;
 pub mod trunk;
 
 pub use clock_sync::{
-    ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
+    CLOCK_DRIFT_GUARD_US, ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US,
+    DEFAULT_MAX_SLEW_US,
 };
 pub use frame::{
     CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, MAX_RAW_PAYLOAD_LEN,
