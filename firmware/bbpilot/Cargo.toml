@@ -11,19 +11,31 @@ bbcrsf = { path = "../../crates/bbcrsf" }
 cortex-m = { version = "0.7.6", features = ["inline-asm", "critical-section-single-core"] }
 cortex-m-rt = "0.7"
 defmt = "1"
-defmt-rtt = "1"
+defmt-rtt = { version = "1", features = ["disable-blocking-mode"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-futures = "0.1"
 embassy-stm32 = { version = "0.6", default-features = false, features = ["rt", "time-driver-tim15", "exti", "defmt", "unstable-pac"] }
 embassy-sync = { version = "0.8", features = ["defmt"] }
 embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
 embedded-storage = "0.3"
-panic-probe = { version = "1", features = ["print-defmt"] }
 
 [features]
 default = ["bsp-ark-h7"]
 bsp-ark-h7   = ["embassy-stm32/stm32h743ii"]
 bsp-lucid-h7 = ["embassy-stm32/stm32h743vi"]
+
+[profile.dev]
+opt-level = 1
+debug = 2
+codegen-units = 1
+overflow-checks = false
+
+[profile.release]
+opt-level = 2
+debug = 2
+lto = "fat"
+codegen-units = 1
+overflow-checks = false
 
 # Own workspace root: without this, cargo run from a git worktree nested under
 # the repository (.worktrees/<name>/) walks up past the worktree's root manifest,

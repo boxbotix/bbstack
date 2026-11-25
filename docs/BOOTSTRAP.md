@@ -5,8 +5,12 @@
 ```bash
 rustup target add thumbv7em-none-eabihf
 cargo install probe-rs-tools --locked
-cargo install flip-link --locked
 ```
+
+> Stack-overflow protection is built directly into `firmware/bbpilot/build.rs` + `src/bsp/mod.rs` + `src/main.rs`
+> (`96 KB` bottom-of-`AXISRAM` `STACK` region below `.data`/`.bss` — `32 KB` Cortex-M7 `MPU` Region 0
+> `No Access` mapped guard + `64 KB` usable stack — and a stackless `HardFault` assembly `MSP` pivot onto
+> `BBPILOT_FAULT_STACK`) using stock `rust-lld`; no external linker wrapper binary is required.
 
 ## 2. ARK FPV (`STM32H743IIK6`) & ARK Just A Pi (`CM5`) Reference
 
@@ -38,7 +42,9 @@ cargo test --workspace
 # Check strict Cortex-M7F compatibility on shared no_std crates
 cargo check -p bbcore -p bbwire -p bbcrsf --target thumbv7em-none-eabihf
 
-# Cross-check ARK FPV H7 (default) and Lucid H7 MCU firmware targets
+# Cross-check & link ARK FPV H7 (default) and Lucid H7 MCU firmware ELFs (dev + release LTO)
 cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7
 cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --no-default-features --features bsp-lucid-h7
+cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7
+cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --no-default-features --features bsp-lucid-h7
 ```

@@ -3,3 +3,6 @@ runner = "probe-rs run"
 rustflags = [
     "-C", "target-cpu=cortex-m7",
 ]
+
+[env]
+DEFMT_LOG = { value = "info", force = false }

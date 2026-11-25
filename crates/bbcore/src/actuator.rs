@@ -21,6 +21,12 @@ pub const DEFAULT_PWM_HZ: u32 = 400;
 /// Default hardware timer PWM period in microseconds (`1_000_000 / 400 = 2_500 us`).
 pub const DEFAULT_PERIOD_US: u16 = 2_500;
 
+/// Surface servo and reversible-thruster PWM refresh rate (`50 Hz`).
+pub const SURFACE_PWM_HZ: u32 = 50;
+
+/// Surface servo and reversible-thruster PWM period in microseconds (`1_000_000 / 50 = 20_000 us`).
+pub const SURFACE_PERIOD_US: u16 = 20_000;
+
 /// Sub-idle disarmed pulse width (`us`) for unipolar PWM ESCs.
 pub const DEFAULT_DISARMED_MOTOR_US: u16 = 900;
 
@@ -189,6 +195,16 @@ pub struct ActuatorConfig {
 }
 
 impl ActuatorConfig {
+    /// Universal pre-parameter safe 9-channel bank emitting `0 us` (`0` compare ticks, constant
+    /// LOW) on every channel regardless of `armed` state until vehicle parameters load.
+    #[must_use]
+    pub const fn all_zero_safe() -> Self {
+        Self {
+            period_us: DEFAULT_PERIOD_US,
+            profiles: [ChannelProfile::ZeroOutput; ACTUATOR_CHANNELS],
+        }
+    }
+
     /// Default 9-channel `ARK FPV` `400 Hz` (`2_500 us`) bank with unipolar motor profiles
     /// (`900 us` disarmed, `1_000..=2_000 us` armed).
     #[must_use]
@@ -196,6 +212,18 @@ impl ActuatorConfig {
         Self {
             period_us: DEFAULT_PERIOD_US,
             profiles: [ChannelProfile::unipolar_motor_default(); ACTUATOR_CHANNELS],
+        }
+    }
+
+    /// Target hardware timer frequency in `Hz` derived from `self.period_us` (`1_000_000 / period_us`),
+    /// falling back to [`DEFAULT_PWM_HZ`] when `period_us == 0` and clamping to `>= 1 Hz`.
+    #[must_use]
+    pub const fn pwm_hz(&self) -> u32 {
+        if self.period_us == 0 {
+            DEFAULT_PWM_HZ
+        } else {
+            let hz = 1_000_000_u32 / (self.period_us as u32);
+            if hz == 0 { 1 } else { hz }
         }
     }
 
@@ -407,6 +435,135 @@ impl<const BANKS: usize, const CH: usize> PreloadArmSequencer<BANKS, CH> {
 impl<const BANKS: usize, const CH: usize> Default for PreloadArmSequencer<BANKS, CH> {
     fn default() -> Self {
         Self::new_disarmed()
+    }
+}
+
+/// Size of the bottom-of-SRAM Cortex-M7 `MPU` Region 0 `No Access` guard (`32 KB` = `2^(14+1)`).
+///
+/// Sized at `32 KB` (`0x8000`) in mapped physical SRAM (`HFNMIENA = 0`) so single-instruction
+/// prologue allocations (`sub sp, #imm`, observed up to `0x958 = 2_392` B in release LTO ELFs) plus
+/// the worst-case `104`-byte Cortex-M7 FPU exception frame stay strictly inside mapped SRAM before
+/// the assembly `HardFault` entry pivots `MSP` onto [`FAULT_EMERGENCY_STACK_BYTES`].
+pub const STACK_GUARD_SIZE_BYTES: u32 = 32 * 1024;
+
+/// Usable downward-growing call-stack budget above the `32 KB` `MPU` guard (`64 KB`).
+pub const STACK_USABLE_BYTES: u32 = 64 * 1024;
+
+/// Dedicated 8-byte-aligned emergency stack (`512` B in `.bss` above `_stack_start`) switched onto
+/// `MSP` at the very first instructions of `HardFault` prior to any `push`.
+pub const FAULT_EMERGENCY_STACK_BYTES: usize = 512;
+
+/// Worst-case Cortex-M7 hardware exception frame size with FPU state (`S0..S15`, `FPSCR`, aligner).
+pub const CORTEX_M7_FPU_EXCEPTION_FRAME_BYTES: u32 = 104;
+
+/// RTT control-block `flags & 0b11` mode requesting the target to spin when the up-buffer is full.
+pub const RTT_MODE_BLOCK_IF_FULL: u32 = 2;
+
+/// Classification of a downward stack allocation (`sp_before - alloc_bytes`) against a bottom-of-SRAM
+/// `MPU` Region 0 guard (`[sram_base, sram_base + guard_bytes)`) with `HFNMIENA = 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackOverflowOutcome {
+    /// Allocation remains inside `[sram_base + guard_bytes, sram_base + guard_bytes + usable_bytes]`.
+    WithinUsableStack,
+    /// Allocation crosses below `_stack_end` into mapped `MPU` Region 0 SRAM, tripping `MemManage`
+    /// -> `HardFault`, and hardware exception stacking (`hw_frame_bytes`) still lands `>= sram_base`
+    /// so `HardFault` pivots `MSP` cleanly without Cortex-M7 `Lockup`.
+    TrappedInMappedGuard {
+        fault_sp: u32,
+        post_hw_stack_sp: u32,
+    },
+    /// Allocation or hardware exception frame underflows below `sram_base` into unmapped address
+    /// space, risking `STKERR` -> Cortex-M `Lockup`.
+    UnmappedUnderflowLockup,
+}
+
+/// Evaluates whether a single-frame stack allocation of `alloc_bytes` starting from `sp_before`
+/// stays in usable stack, traps cleanly inside the mapped `MPU` Region 0 guard, or underflows
+/// unmapped memory below `sram_base`.
+#[must_use]
+pub const fn evaluate_stack_overflow_guard(
+    sram_base: u32,
+    guard_bytes: u32,
+    usable_bytes: u32,
+    sp_before: u32,
+    alloc_bytes: u32,
+    hw_frame_bytes: u32,
+) -> StackOverflowOutcome {
+    let Some(stack_end) = sram_base.checked_add(guard_bytes) else {
+        return StackOverflowOutcome::UnmappedUnderflowLockup;
+    };
+    let Some(stack_start) = stack_end.checked_add(usable_bytes) else {
+        return StackOverflowOutcome::UnmappedUnderflowLockup;
+    };
+    if sp_before < stack_end || sp_before > stack_start {
+        return StackOverflowOutcome::UnmappedUnderflowLockup;
+    }
+    let Some(fault_sp) = sp_before.checked_sub(alloc_bytes) else {
+        return StackOverflowOutcome::UnmappedUnderflowLockup;
+    };
+    if fault_sp >= stack_end {
+        return StackOverflowOutcome::WithinUsableStack;
+    }
+    let Some(post_hw_stack_sp) = fault_sp.checked_sub(hw_frame_bytes) else {
+        return StackOverflowOutcome::UnmappedUnderflowLockup;
+    };
+    if post_hw_stack_sp < sram_base {
+        return StackOverflowOutcome::UnmappedUnderflowLockup;
+    }
+    StackOverflowOutcome::TrappedInMappedGuard {
+        fault_sp,
+        post_hw_stack_sp,
+    }
+}
+
+/// Outcome of emitting a diagnostic frame in `#[panic_handler]` over a `defmt-rtt` 1.3 up-channel
+/// prior to `SCB::sys_reset()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RttPanicWriteOutcome {
+    /// `Channel::write_all` completes in `write_passes` bounded loop iterations (`0` when
+    /// `message_bytes == 0`, `1` via `blocking_write` when `message_bytes <= available`, or
+    /// `ceil(message_bytes / buf_size)` via `nonblocking_write`, which wraps at `buf_size` at the
+    /// current write cursor without consulting the read cursor) and proceeds immediately to
+    /// `SCB::sys_reset()`.
+    BoundedProgress { write_passes: usize },
+    /// `Channel::write_all` enters `blocking_write` and spins forever once `available == 0` waiting
+    /// for a detached debug probe to advance the RTT read cursor (or `buf_size == 0` with non-empty
+    /// input).
+    SpinsWaitingForHost,
+}
+
+/// Evaluates `defmt-rtt` 1.3 `Channel::write_all` bounded progress in `#[panic_handler]` given the
+/// `disable-blocking-mode` compile-time feature flag, runtime `channel_flags`, ring `buf_size`, and
+/// `available_buffer_size` (`free_bytes <= buf_size - 1`).
+#[must_use]
+pub const fn evaluate_rtt_panic_write(
+    disable_blocking_mode: bool,
+    channel_flags: u32,
+    buf_size: usize,
+    free_bytes: usize,
+    message_bytes: usize,
+) -> RttPanicWriteOutcome {
+    if message_bytes == 0 {
+        return RttPanicWriteOutcome::BoundedProgress { write_passes: 0 };
+    }
+    if buf_size == 0 {
+        return RttPanicWriteOutcome::SpinsWaitingForHost;
+    }
+    let host_requested_blocking = (channel_flags & 0b11) == RTT_MODE_BLOCK_IF_FULL;
+    if !disable_blocking_mode && host_requested_blocking {
+        let max_avail = buf_size - 1;
+        let avail = if free_bytes <= max_avail {
+            free_bytes
+        } else {
+            max_avail
+        };
+        if message_bytes > avail {
+            return RttPanicWriteOutcome::SpinsWaitingForHost;
+        }
+        return RttPanicWriteOutcome::BoundedProgress { write_passes: 1 };
+    }
+    RttPanicWriteOutcome::BoundedProgress {
+        write_passes: message_bytes.div_ceil(buf_size),
     }
 }
 
@@ -1184,5 +1341,504 @@ mod tests {
             assert_eq!(tim8.active, [24_000; 4]);
             assert_eq!(tim4.active, [24_000]);
         }
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn all_zero_safe_and_pwm_hz_pin_zero_ticks_and_boundary_rates() {
+        let safe = ActuatorConfig::all_zero_safe();
+        assert_eq!(safe.period_us, DEFAULT_PERIOD_US);
+        assert_eq!(safe.pwm_hz(), DEFAULT_PWM_HZ);
+        assert_eq!(
+            safe.profiles,
+            [ChannelProfile::ZeroOutput; ACTUATOR_CHANNELS]
+        );
+
+        let max_duties = [
+            600_000, 600_000, 600_000, 600_000, 60_000, 60_000, 60_000, 60_000, 60_000,
+        ];
+        assert_eq!(safe.disarmed_duties(&max_duties), [0; ACTUATOR_CHANNELS]);
+
+        for armed in [false, true] {
+            for cmds in [
+                [-1.0_f32; ACTUATOR_CHANNELS],
+                [0.0; ACTUATOR_CHANNELS],
+                [1.0; ACTUATOR_CHANNELS],
+                [f32::NAN; ACTUATOR_CHANNELS],
+            ] {
+                assert_eq!(safe.map_pulses_us(armed, &cmds), [0; ACTUATOR_CHANNELS]);
+                assert_eq!(
+                    safe.map_duties(armed, &cmds, &max_duties),
+                    [0; ACTUATOR_CHANNELS]
+                );
+            }
+        }
+
+        let zero_period = ActuatorConfig {
+            period_us: 0,
+            profiles: safe.profiles,
+        };
+        assert_eq!(zero_period.pwm_hz(), DEFAULT_PWM_HZ);
+
+        let surface = ActuatorConfig {
+            period_us: SURFACE_PERIOD_US,
+            profiles: safe.profiles,
+        };
+        assert_eq!(surface.pwm_hz(), SURFACE_PWM_HZ);
+
+        let sub_hz = ActuatorConfig {
+            period_us: u16::MAX,
+            profiles: safe.profiles,
+        };
+        assert_eq!(sub_hz.pwm_hz(), 1_000_000 / u32::from(u16::MAX));
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn two_phase_zero_safe_to_domain_reconfigure_holds_pins_low_until_rollover() {
+        // Phase 1 (pre-parameter load): `all_zero_safe()` starts at `ARR = 2_499` (`max_duty = 2_500`)
+        // and must emit strictly zero high ticks across multiple rollovers.
+        let safe_cfg = ActuatorConfig::all_zero_safe();
+        let phase1_arr = u32::from(safe_cfg.period_us) - 1;
+        let phase1_duties =
+            safe_cfg.disarmed_duties(&[u32::from(safe_cfg.period_us); ACTUATOR_CHANNELS]);
+
+        let mut m = Rm0433UpcountPwmModel::new_stopped(phase1_arr);
+        m.preload_ccr = [
+            phase1_duties[0],
+            phase1_duties[1],
+            phase1_duties[2],
+            phase1_duties[3],
+        ];
+        m.software_ug();
+        m.cnt = inactive_boot_counter(phase1_arr);
+        m.ccxe = [true; 4];
+        m.moe = true;
+        m.cen = true;
+
+        for _ in 0..(2 * (phase1_arr + 1)) {
+            m.tick_clock();
+            for ch in 0..4 {
+                assert!(
+                    !m.pin_high(ch),
+                    "Phase 1 pre-param pins must remain 0 V LOW"
+                );
+            }
+        }
+
+        // Phase 2 (post-parameter load for Rover/SurfaceBoat): stop bank, latch 0 CCR, disconnect
+        // CCxE, switch period to `20_000 us` (`50 Hz`), stage `1_500 us` neutral on Ch 0..=1 and
+        // `0` on Ch 2..=3, run `UG = 1`, park `CNT = inactive_boot_counter(arr)`, re-enable CCxE + CEN.
+        let surface_cfg = crate::mixer::domain_actuator_config(bbwire::VehicleDomain::Rover);
+        assert_eq!(surface_cfg.pwm_hz(), 50);
+        let phase2_max_duty = u32::from(surface_cfg.period_us);
+        let phase2_arr = phase2_max_duty - 1;
+        let phase2_duties = surface_cfg.disarmed_duties(&[phase2_max_duty; ACTUATOR_CHANNELS]);
+
+        m.cen = false;
+        m.preload_ccr = [0; 4];
+        m.software_ug();
+        m.ccxe = [false; 4];
+        m.arr = phase2_arr;
+        m.preload_ccr = [
+            phase2_duties[0],
+            phase2_duties[1],
+            phase2_duties[2],
+            phase2_duties[3],
+        ];
+        m.software_ug();
+        m.cnt = inactive_boot_counter(phase2_arr);
+
+        for ch_enable in 0..4 {
+            m.ccxe[ch_enable] = true;
+            for ch in 0..4 {
+                assert!(
+                    !m.pin_high(ch),
+                    "Phase 2 reconfigure must keep pins LOW while stopped before CEN=1"
+                );
+            }
+        }
+
+        m.cen = true;
+        let mut high_ticks = [0_u32; 4];
+        for _ in 1..=(phase2_arr + 1) {
+            m.tick_clock();
+            for (ch, count) in high_ticks.iter_mut().enumerate() {
+                if m.pin_high(ch) {
+                    *count += 1;
+                }
+            }
+        }
+        assert_eq!(high_ticks, [1_500, 1_500, 0, 0]);
+    }
+
+    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: Safe-pins-first `panic` / `HardFault` reset handlers, control-loop-only `IWDG1` supervision, and `RCC.RSR` reset-reason reporting
+    #[test]
+    fn stack_guard_32kb_traps_oversized_frames_where_1kb_underflows_unmapped_sram() {
+        let sram_base = 0x2400_0000_u32;
+        let hw_frame = CORTEX_M7_FPU_EXCEPTION_FRAME_BYTES; // 104 B worst-case FPU frame
+
+        // Independent arithmetic check: any single-instruction `sub sp` frame larger than
+        // `(1_024 - 104) = 920` B from `_stack_end` underflows `< 0x2400_0000` under a 1 KB guard,
+        // including the real `0x670` (1_648 B), `0x840` (2_112 B), and `0x958` (2_392 B) frames
+        // emitted in firmware ELFs:
+        for oversized_frame in [921_u32, 0x670, 0x840, 0x958, 16_384] {
+            assert_eq!(
+                evaluate_stack_overflow_guard(
+                    sram_base,
+                    1_024,
+                    63 * 1024,
+                    sram_base + 1_024,
+                    oversized_frame,
+                    hw_frame,
+                ),
+                StackOverflowOutcome::UnmappedUnderflowLockup,
+            );
+
+            // Under the 32 KB (`0x8000`) guard (`_stack_end = 0x2400_8000`), the exact same frames
+            // trap inside mapped SRAM `[0x2400_0000, 0x2400_8000)` AND keep `post_hw_stack_sp >= 0x2400_0000`:
+            let expected_fault_sp = (sram_base + STACK_GUARD_SIZE_BYTES) - oversized_frame;
+            let expected_post_hw_sp = expected_fault_sp - hw_frame;
+            assert!(expected_fault_sp < sram_base + STACK_GUARD_SIZE_BYTES);
+            assert!(expected_post_hw_sp >= sram_base);
+            assert_eq!(
+                evaluate_stack_overflow_guard(
+                    sram_base,
+                    STACK_GUARD_SIZE_BYTES,
+                    STACK_USABLE_BYTES,
+                    sram_base + STACK_GUARD_SIZE_BYTES,
+                    oversized_frame,
+                    hw_frame,
+                ),
+                StackOverflowOutcome::TrappedInMappedGuard {
+                    fault_sp: expected_fault_sp,
+                    post_hw_stack_sp: expected_post_hw_sp,
+                },
+            );
+        }
+
+        // Exact boundary checks on the 32 KB guard (`max_trappable = 32_768 - 104 = 32_664` B):
+        let stack_end = sram_base + STACK_GUARD_SIZE_BYTES;
+        let stack_start = stack_end + STACK_USABLE_BYTES;
+        assert_eq!(stack_end, 0x2400_8000);
+        assert_eq!(stack_start, 0x2401_8000);
+        assert_eq!(
+            evaluate_stack_overflow_guard(
+                sram_base,
+                STACK_GUARD_SIZE_BYTES,
+                STACK_USABLE_BYTES,
+                stack_start,
+                2_392,
+                hw_frame,
+            ),
+            StackOverflowOutcome::WithinUsableStack,
+        );
+        assert_eq!(
+            evaluate_stack_overflow_guard(
+                sram_base,
+                STACK_GUARD_SIZE_BYTES,
+                STACK_USABLE_BYTES,
+                stack_end + 2_392,
+                2_392,
+                hw_frame,
+            ),
+            StackOverflowOutcome::WithinUsableStack,
+        );
+        assert_eq!(
+            evaluate_stack_overflow_guard(
+                sram_base,
+                STACK_GUARD_SIZE_BYTES,
+                STACK_USABLE_BYTES,
+                stack_end,
+                1,
+                hw_frame,
+            ),
+            StackOverflowOutcome::TrappedInMappedGuard {
+                fault_sp: stack_end - 1,
+                post_hw_stack_sp: stack_end - 1 - hw_frame,
+            },
+        );
+        assert_eq!(
+            evaluate_stack_overflow_guard(
+                sram_base,
+                STACK_GUARD_SIZE_BYTES,
+                STACK_USABLE_BYTES,
+                stack_end,
+                STACK_GUARD_SIZE_BYTES - hw_frame,
+                hw_frame,
+            ),
+            StackOverflowOutcome::TrappedInMappedGuard {
+                fault_sp: sram_base + hw_frame,
+                post_hw_stack_sp: sram_base,
+            },
+        );
+        assert_eq!(
+            evaluate_stack_overflow_guard(
+                sram_base,
+                STACK_GUARD_SIZE_BYTES,
+                STACK_USABLE_BYTES,
+                stack_end,
+                STACK_GUARD_SIZE_BYTES - hw_frame + 1,
+                hw_frame,
+            ),
+            StackOverflowOutcome::UnmappedUnderflowLockup,
+        );
+        // Invalid `sp_before` outside `[stack_end, stack_start]` and `u32` wrap fail closed:
+        for bad_sp in [stack_end - 1, stack_start + 1] {
+            assert_eq!(
+                evaluate_stack_overflow_guard(
+                    sram_base,
+                    STACK_GUARD_SIZE_BYTES,
+                    STACK_USABLE_BYTES,
+                    bad_sp,
+                    16,
+                    hw_frame,
+                ),
+                StackOverflowOutcome::UnmappedUnderflowLockup,
+            );
+        }
+        assert_eq!(
+            evaluate_stack_overflow_guard(u32::MAX, 32_768, 65_536, u32::MAX, 16, hw_frame),
+            StackOverflowOutcome::UnmappedUnderflowLockup,
+        );
+    }
+
+    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: Safe-pins-first `panic` / `HardFault` reset handlers, control-loop-only `IWDG1` supervision, and `RCC.RSR` reset-reason reporting
+    #[test]
+    fn panic_rtt_nonblocking_policy_never_spins_on_full_blocking_flagged_ring_before_watchdog() {
+        // Independent loop oracle matching `defmt-rtt` 1.3.1 `Channel::write_all`:
+        let sim_defmt_rtt_write_all = |disable_blocking: bool,
+                                       flags: u32,
+                                       buf_size: usize,
+                                       free_bytes: usize,
+                                       msg_bytes: usize|
+         -> RttPanicWriteOutcome {
+            let mut rem = msg_bytes;
+            let mut passes = 0_usize;
+            let host_connected = (flags & 0b11) == RTT_MODE_BLOCK_IF_FULL;
+            let use_nonblocking = disable_blocking || !host_connected;
+            let mut avail = if buf_size == 0 {
+                0
+            } else {
+                free_bytes.min(buf_size - 1)
+            };
+            while rem > 0 {
+                let consumed = if use_nonblocking {
+                    rem.min(buf_size)
+                } else if avail == 0 {
+                    0
+                } else {
+                    let n = rem.min(avail);
+                    avail -= n;
+                    n
+                };
+                if consumed == 0 {
+                    return RttPanicWriteOutcome::SpinsWaitingForHost;
+                }
+                rem -= consumed;
+                passes += 1;
+            }
+            RttPanicWriteOutcome::BoundedProgress {
+                write_passes: passes,
+            }
+        };
+
+        let buf_size = 64_usize;
+        // Pre-watchdog panic scenario: probe wrote `RTT_MODE_BLOCK_IF_FULL` (`2` or masked `0b110`),
+        // disconnected, and the up-ring has `free_bytes < msg_bytes` (`0`, `12`, `47` vs `48` B):
+        for flags in [RTT_MODE_BLOCK_IF_FULL, 0b100 | RTT_MODE_BLOCK_IF_FULL] {
+            for free_bytes in [0_usize, 12, 47] {
+                assert_eq!(
+                    evaluate_rtt_panic_write(false, flags, buf_size, free_bytes, 48),
+                    RttPanicWriteOutcome::SpinsWaitingForHost,
+                );
+                assert_eq!(
+                    evaluate_rtt_panic_write(true, flags, buf_size, free_bytes, 48),
+                    RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+                );
+                for disable in [false, true] {
+                    assert_eq!(
+                        evaluate_rtt_panic_write(disable, flags, buf_size, free_bytes, 48),
+                        sim_defmt_rtt_write_all(disable, flags, buf_size, free_bytes, 48),
+                    );
+                }
+            }
+        }
+
+        // Multi-wrap `nonblocking_write` (`BUF_SIZE` chunks without consulting read cursor):
+        for (msg_bytes, expected_passes) in [
+            (0_usize, 0_usize),
+            (1, 1),
+            (64, 1),
+            (65, 2),
+            (128, 2),
+            (129, 3),
+        ] {
+            let expected = RttPanicWriteOutcome::BoundedProgress {
+                write_passes: expected_passes,
+            };
+            assert_eq!(
+                evaluate_rtt_panic_write(true, RTT_MODE_BLOCK_IF_FULL, buf_size, 0, msg_bytes),
+                expected,
+            );
+            assert_eq!(
+                sim_defmt_rtt_write_all(true, RTT_MODE_BLOCK_IF_FULL, buf_size, 0, msg_bytes),
+                expected,
+            );
+        }
+
+        // Exact `available_buffer_size` ceiling (`buf_size - 1 = 63`), empty message, zero `buf_size`,
+        // and non-blocking mode flags (`0`, `1`, `3`):
+        assert_eq!(
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, 0, 0, 0),
+            RttPanicWriteOutcome::BoundedProgress { write_passes: 0 },
+        );
+        assert_eq!(
+            evaluate_rtt_panic_write(true, 0, 0, 0, 1),
+            RttPanicWriteOutcome::SpinsWaitingForHost,
+        );
+        assert_eq!(
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, buf_size, 64, 63),
+            RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+        );
+        assert_eq!(
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, buf_size, 64, 64),
+            RttPanicWriteOutcome::SpinsWaitingForHost,
+        );
+        assert_eq!(
+            evaluate_rtt_panic_write(false, RTT_MODE_BLOCK_IF_FULL, buf_size, 48, 48),
+            RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+        );
+        for nonblocking_flag in [0_u32, 1, 3] {
+            assert_eq!(
+                evaluate_rtt_panic_write(false, nonblocking_flag, buf_size, 0, 48),
+                RttPanicWriteOutcome::BoundedProgress { write_passes: 1 },
+            );
+        }
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn free_running_pwm_preserves_neutral_pulse_across_core_halt_and_unchanged_saves() {
+        use crate::imu::BoardRotation;
+        use crate::mixer::domain_actuator_config;
+        use crate::param::{BootParamState, BootParamStatus, ParamBlock};
+        use bbwire::VehicleDomain;
+
+        let rover_cfg = domain_actuator_config(VehicleDomain::Rover);
+        let arr = u32::from(rover_cfg.period_us) - 1; // 19_999 (20_000 us = 50 Hz)
+        let neutral_ccr = 1_500_u32;
+
+        let make_running_surface_bank = || {
+            let mut m = Rm0433UpcountPwmModel::new_stopped(arr);
+            m.preload_ccr = [neutral_ccr, neutral_ccr, 0, 0];
+            m.software_ug();
+            m.cnt = inactive_boot_counter(arr);
+            m.ccxe = [true; 4];
+            m.moe = true;
+            m.cen = true;
+            m
+        };
+
+        // Part A (Finding 4): SWD breakpoint occurs mid-pulse at `t = 700` (`CNT = 699 < 1_500`,
+        // pin HIGH) and holds the CPU halted for `50_000 us` (`2.5` full 50 Hz frames).
+        // - If `DBGMCU` froze the timer counter (`cen_during_halt = false`), the pin stays stuck
+        //   HIGH for `700 + 50_000 + 800 = 51_500 us` (full-throttle saturation / runaway!).
+        // - Keeping PWM timers free-running (`cen_during_halt = true`, freezing only `IWDG`)
+        //   completes the exact `1_500 us` neutral pulse on schedule across every 20_000 us period!
+        let measure_max_pulse_under_halt = |freeze_timer_on_halt: bool| -> u32 {
+            let mut m = make_running_surface_bank();
+            let mut cur_high = 0_u32;
+            let mut max_high = 0_u32;
+            for wall_us in 1..=70_000_u32 {
+                let cpu_halted = (701..=50_700).contains(&wall_us);
+                if !(cpu_halted && freeze_timer_on_halt) {
+                    m.tick_clock();
+                }
+                if m.pin_high(0) {
+                    cur_high += 1;
+                    max_high = max_high.max(cur_high);
+                } else {
+                    cur_high = 0;
+                }
+            }
+            max_high
+        };
+        assert_eq!(measure_max_pulse_under_halt(true), 51_500);
+        assert_eq!(measure_max_pulse_under_halt(false), neutral_ccr);
+
+        // Part B (Finding 5): Mid-pulse parameter saves (`CNT == 700`, pin HIGH) while disarmed:
+        // - Unchanged Rover save and unrelated `imu_rotation` edit MUST yield `None` from
+        //   `disarmed_reconfigure_target`, performing `0` timer stops and preserving the exact
+        //   `1_500 us` active pulse without truncation.
+        let mut m = make_running_surface_bank();
+        let mut cur_cfg = rover_cfg;
+        let mut reconfigure_ops = 0_u32;
+        let mut pulse_widths_observed = [0_u32; 2];
+        let mut pulse_idx = 0_usize;
+        let mut cur_high = 0_u32;
+
+        let mut boot_state = BootParamState {
+            active_params: ParamBlock {
+                vehicle_domain: 1,
+                actuator_pwm_hz: 50,
+                ..ParamBlock::default()
+            },
+            actuator_config: rover_cfg,
+            status: BootParamStatus::Loaded {
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 0,
+            },
+        };
+
+        for step in 1..=(2 * (arr + 1)) {
+            m.tick_clock();
+            // Trigger identical save at `step == 700` (mid first pulse) and unrelated IMU rotation
+            // save at `step == 20_700` (mid second pulse):
+            if step == 700 {
+                if let Some(next_cfg) =
+                    boot_state.disarmed_reconfigure_target(&cur_cfg, false, true)
+                {
+                    reconfigure_ops += 1;
+                    m.cen = false;
+                    m.preload_ccr = [0; 4];
+                    m.software_ug();
+                    cur_cfg = next_cfg;
+                }
+            } else if step == 20_700 {
+                boot_state.active_params.imu_rotation = BoardRotation::Identity;
+                boot_state.actuator_config = domain_actuator_config(
+                    crate::param::decode_vehicle_domain(boot_state.active_params.vehicle_domain),
+                );
+                if let Some(next_cfg) =
+                    boot_state.disarmed_reconfigure_target(&cur_cfg, false, true)
+                {
+                    reconfigure_ops += 1;
+                    m.cen = false;
+                    m.preload_ccr = [0; 4];
+                    m.software_ug();
+                    cur_cfg = next_cfg;
+                }
+            }
+
+            if m.pin_high(0) {
+                cur_high += 1;
+            } else if cur_high > 0 {
+                pulse_widths_observed[pulse_idx] = cur_high;
+                pulse_idx += 1;
+                cur_high = 0;
+            }
+        }
+        assert_eq!(reconfigure_ops, 0);
+        assert_eq!(pulse_widths_observed, [1_500, 1_500]);
+
+        // Genuine `Rover -> Quadcopter` change triggers exactly 1 clean disarmed reconfigure:
+        boot_state.active_params.vehicle_domain = 0;
+        boot_state.actuator_config = domain_actuator_config(VehicleDomain::Quadcopter);
+        let next = boot_state
+            .disarmed_reconfigure_target(&cur_cfg, false, true)
+            .expect("domain change must reconfigure disarmed timers");
+        assert_eq!(next.pwm_hz(), 400);
     }
 }

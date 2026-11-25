@@ -10,9 +10,12 @@ pub mod mux;
 pub mod param;
 
 pub use actuator::{
-    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, ChannelProfile,
-    DEFAULT_PERIOD_US, DEFAULT_PWM_HZ, PreloadArmSequencer, StageDirective, channel_duty,
-    inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
+    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState,
+    CORTEX_M7_FPU_EXCEPTION_FRAME_BYTES, ChannelProfile, DEFAULT_PERIOD_US, DEFAULT_PWM_HZ,
+    FAULT_EMERGENCY_STACK_BYTES, PreloadArmSequencer, RTT_MODE_BLOCK_IF_FULL, RttPanicWriteOutcome,
+    STACK_GUARD_SIZE_BYTES, STACK_USABLE_BYTES, SURFACE_PERIOD_US, SURFACE_PWM_HZ,
+    StackOverflowOutcome, StageDirective, channel_duty, evaluate_rtt_panic_write,
+    evaluate_stack_overflow_guard, inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
 };
 
 pub use imu::{
@@ -43,11 +46,11 @@ pub use mux::{
 };
 
 pub use param::{
-    FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore,
-    ParamStoreError, PlainNorFlash, RcPolicy, RcReceiverMode, SlotReadFlash,
-    Stm32h7FlashwordProbeDecision, Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome,
-    classify_stm32h7_flashword_probe, evaluate_stm32h7_flashword_probe,
-    stm32h7_can_start_flashword_probe,
+    BootParamState, BootParamStatus, FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock,
+    ParamLoadOutcome, ParamRecordError, ParamStore, ParamStoreError, PlainNorFlash, RcPolicy,
+    RcReceiverMode, SlotReadFlash, Stm32h7FlashwordProbeDecision, Stm32h7FlashwordProbeSnapshot,
+    Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe, decode_vehicle_domain,
+    evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
 };
 
 #[cfg(test)]

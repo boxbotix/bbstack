@@ -11,19 +11,164 @@ compile_error!("Enable one board feature: `bsp-ark-h7` (default) or `bsp-lucid-h
 #[cfg(feature = "bsp-ark-h7")]
 pub mod ark_h7;
 #[cfg(feature = "bsp-ark-h7")]
-pub use ark_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, init};
+pub use ark_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, emergency_safe_actuators, init};
 
 #[cfg(feature = "bsp-lucid-h7")]
 pub mod lucid_h7;
 #[cfg(feature = "bsp-lucid-h7")]
-pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, init};
+pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, emergency_safe_actuators, init};
 
+pub use bbcore::decode_vehicle_domain;
 use bbwire::{
     BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BootEntropyError, BootEntropyPoll,
     BootEntropySource, collect_bounded_boot_entropy,
 };
+use embassy_stm32::wdg::IndependentWatchdog;
 use embassy_stm32::{Peri, pac, peripherals};
 use embassy_time::Instant;
+
+/// Runtime `IWDG1` timeout (`25 ms` on `~32 kHz` `LSI`: `25x` the `1 ms` reflex period and `> 12x`
+/// the `2 ms` `SPI1` `DRDY` fallback timeout).
+pub const CONTROL_LOOP_WATCHDOG_TIMEOUT_US: u32 = 25_000;
+
+/// Base address of the bottom `32 KB` (`0x2400_0000..0x2400_8000`) Cortex-M7 `MPU` Region 0 guard
+/// inside the `96 KB` downward-growing `STACK` region (`firmware/bbpilot/build.rs`).
+pub const STACK_GUARD_BASE_ADDR: u32 = 0x2400_0000;
+
+/// `MPU_RASR` `SIZE` field (`14 -> 2^(14+1) = 32_768 B = 32 KB`) matching [`bbcore::STACK_GUARD_SIZE_BYTES`].
+const STACK_GUARD_MPU_SIZE_EXP: u32 = 14;
+const _: () = assert!(bbcore::STACK_GUARD_SIZE_BYTES == (1_u32 << (STACK_GUARD_MPU_SIZE_EXP + 1)));
+
+/// `MPU_RASR` for a `32 KB` (`SIZE = 14`) `No Access` (`AP = 0b000`) + `XN = 1` guard region
+/// enabled in Thread and ISR modes.
+const STACK_GUARD_MPU_RASR: u32 = (1 << 28) | (STACK_GUARD_MPU_SIZE_EXP << 1) | 1;
+
+/// `MPU_CTRL`: `PRIVDEFENA = 1` (preserve default memory map outside Region 0 so `D1 AXISRAM` DMA
+/// stays coherent with `D-Cache` disabled), `HFNMIENA = 0` (bypass MPU in `HardFault`/`NMI` so
+/// hardware exception stacking into the `32 KB` mapped SRAM cushion never `Lockup`s prior to `MSP`
+/// pivot onto `BBPILOT_FAULT_STACK`), `ENABLE = 1`.
+const STACK_GUARD_MPU_CTRL: u32 = (1 << 2) | 1;
+
+/// Decoded `STM32H743` `RCC.RSR` reset-status flags (`RM0433 §8.7.35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
+pub struct ResetCause {
+    pub raw: u32,
+    pub iwdg1: bool,
+    pub wwdg1: bool,
+    pub software: bool,
+    pub pin: bool,
+    pub por: bool,
+    pub bor: bool,
+    pub low_power: bool,
+}
+
+impl ResetCause {
+    /// Returns `true` when the MCU rebooted due to a watchdog expiry, software fault/panic
+    /// `SCB::sys_reset()`, or illegal low-power entry rather than a normal power-on reset.
+    #[must_use]
+    pub const fn is_abnormal_fault_or_watchdog(&self) -> bool {
+        !self.por && (self.iwdg1 || self.wwdg1 || self.software || self.low_power)
+    }
+}
+
+/// Reads latched `STM32H743` `RCC.RSR` flags and clears them (`RMVF = 1 -> 0`) so the next reset
+/// reports only its own trigger.
+pub fn read_and_clear_reset_cause() -> ResetCause {
+    let rsr = pac::RCC.rsr().read();
+    let cause = ResetCause {
+        raw: rsr.0,
+        iwdg1: rsr.iwdg1rstf(),
+        wwdg1: rsr.wwdg1rstf(),
+        software: rsr.sftrstf(),
+        pin: rsr.pinrstf(),
+        por: rsr.porrstf(),
+        bor: rsr.borrstf(),
+        low_power: rsr.lpwrrstf(),
+    };
+    pac::RCC.rsr().modify(|w| w.set_rmvf(true));
+    let _ = pac::RCC.rsr().read();
+    pac::RCC.rsr().modify(|w| w.set_rmvf(false));
+    cause
+}
+
+/// Enables Cortex-M7 `I-Cache` (`D-Cache` intentionally kept **disabled** so `0x2401_8000..0x2408_0000`
+/// `D1 AXISRAM` DMA buffers remain hardware-coherent), arms `MPU` Region 0 over the bottom `32 KB`
+/// stack guard (`0x2400_0000..0x2400_8000`), and freezes **only** `IWDG1` on SWD halt in debug
+/// builds (leaving PWM timers free-running so an SWD breakpoint mid-pulse never stretches a
+/// `1_500 us` or `900 us` pulse HIGH for the duration of the halt).
+pub fn init_cortex_m7_core_and_stack_guard() {
+    if let Some(mut cp) = cortex_m::Peripherals::take() {
+        cp.SCB.enable_icache();
+        let dregions = (cp.MPU._type.read() >> 8) & 0xFF;
+        if dregions > 0 {
+            // SAFETY: Region 0 covers only the dedicated 32 KB stack-floor guard below `_stack_end`
+            // (`0x2400_8000`); `PRIVDEFENA = 1` preserves the default memory map everywhere else
+            // and `HFNMIENA = 0` keeps `HardFault` exempt from the guard.
+            unsafe {
+                cp.MPU.ctrl.write(0);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
+                cp.MPU.rnr.write(0);
+                cp.MPU.rbar.write(STACK_GUARD_BASE_ADDR);
+                cp.MPU.rasr.write(STACK_GUARD_MPU_RASR);
+                cp.MPU.ctrl.write(STACK_GUARD_MPU_CTRL);
+                cortex_m::asm::dsb();
+                cortex_m::asm::isb();
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        pac::DBGMCU.apb4fzr1().modify(|w| w.set_iwdg1(true));
+    }
+}
+
+/// `STM32H7` `IWDG1` handle held unarmed during Flash/sensor bring-up and unleashed immediately
+/// before entering the `1 kHz` control loop (`OPEN-Q-2` Option A).
+pub struct ControlLoopWatchdog {
+    state: WatchdogState,
+}
+
+enum WatchdogState {
+    Unarmed(Peri<'static, peripherals::IWDG1>),
+    Armed(IndependentWatchdog<'static, peripherals::IWDG1>),
+    Transitioning,
+}
+
+impl ControlLoopWatchdog {
+    #[must_use]
+    pub const fn new_unarmed(peri: Peri<'static, peripherals::IWDG1>) -> Self {
+        Self {
+            state: WatchdogState::Unarmed(peri),
+        }
+    }
+
+    /// Unleashes `IWDG1` with [`CONTROL_LOOP_WATCHDOG_TIMEOUT_US`] (`25 ms`).
+    pub fn unleash(&mut self) {
+        match core::mem::replace(&mut self.state, WatchdogState::Transitioning) {
+            WatchdogState::Unarmed(peri) => {
+                let mut wdg = IndependentWatchdog::new(peri, CONTROL_LOOP_WATCHDOG_TIMEOUT_US);
+                wdg.unleash();
+                wdg.pet();
+                self.state = WatchdogState::Armed(wdg);
+            }
+            WatchdogState::Armed(mut wdg) => {
+                wdg.pet();
+                self.state = WatchdogState::Armed(wdg);
+            }
+            WatchdogState::Transitioning => {}
+        }
+    }
+
+    /// Reloads `IWDG1`. Must ONLY be called once per completed `1 kHz` `CommandMux` + actuator step.
+    #[inline]
+    pub fn pet(&mut self) {
+        if let WatchdogState::Armed(wdg) = &mut self.state {
+            wdg.pet();
+        }
+    }
+}
 
 /// Human-readable label for [`BootEntropyError`] diagnostic logging.
 #[must_use]

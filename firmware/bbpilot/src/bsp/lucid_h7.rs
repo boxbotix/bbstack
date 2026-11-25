@@ -32,6 +32,8 @@ pub struct Board {
     params: ParamBlock,
     armed: bool,
     boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
+    reset_cause: super::ResetCause,
+    watchdog: super::ControlLoopWatchdog,
 }
 
 impl Board {
@@ -53,6 +55,20 @@ impl Board {
     #[must_use]
     pub const fn param_generation(&self) -> u32 {
         1
+    }
+
+    #[must_use]
+    pub const fn reset_cause(&self) -> super::ResetCause {
+        self.reset_cause
+    }
+
+    pub fn unleash_watchdog(&mut self) {
+        self.watchdog.unleash();
+    }
+
+    #[inline]
+    pub fn pet_watchdog(&mut self) {
+        self.watchdog.pet();
     }
 
     pub fn boot_session_entropy(&self) -> Result<[u32; 5], bbwire::BootEntropyError> {
@@ -92,6 +108,13 @@ impl Board {
         }
         let changed = !self.params.payload_eq(params);
         self.params = *params;
+        if !self.armed && matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
+            let domain = super::decode_vehicle_domain(self.params.vehicle_domain);
+            let desired = bbcore::domain_actuator_config(domain);
+            if self.config != desired {
+                self.config = desired;
+            }
+        }
         Ok(changed)
     }
 
@@ -154,16 +177,33 @@ impl Board {
     }
 }
 
+/// Terminal fault/panic pin-safe hook for `Lucid H7` (masks interrupts and drains writes; LQFP100
+/// actuator timer pins are not wired until Phase 3 `M3.1`).
+///
+/// # Safety
+/// Must only be called on an unrecoverable fault/panic path immediately prior to `SCB::sys_reset()`.
+#[inline(always)]
+pub unsafe fn emergency_safe_actuators() {
+    cortex_m::interrupt::disable();
+    cortex_m::asm::dsb();
+}
+
 pub fn init() -> Board {
+    super::init_cortex_m7_core_and_stack_guard();
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL120);
     let p = embassy_stm32::init(rcc);
+    let reset_cause = super::read_and_clear_reset_cause();
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
+    let params = ParamBlock::ark_fpv_default();
+    let domain = super::decode_vehicle_domain(params.vehicle_domain);
     defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
     Board {
-        config: ActuatorConfig::ark_fpv_default(),
+        config: bbcore::domain_actuator_config(domain),
         sequencer: PreloadArmSequencer::new_disarmed(),
-        params: ParamBlock::ark_fpv_default(),
+        params,
         armed: false,
         boot_entropy,
+        reset_cause,
+        watchdog: super::ControlLoopWatchdog::new_unarmed(p.IWDG1),
     }
 }

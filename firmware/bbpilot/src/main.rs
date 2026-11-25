@@ -6,13 +6,16 @@ pub mod bsp;
 pub mod rc;
 pub mod trunk;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use bbcore::imu::ImuVariant;
 use bbcore::{CommandMux, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
-use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
+use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry};
+use cortex_m::peripheral::SCB;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
-use {defmt_rtt as _, panic_probe as _};
 
 // Compile-time verification probe (`RUSTFLAGS="--cfg bbpilot_link_overflow_probe"`) proving that a
 // firmware image exceeding the 1792 KB `0x0800_0000..0x081C_0000` ceiling fails to link rather than
@@ -21,13 +24,80 @@ use {defmt_rtt as _, panic_probe as _};
 #[used]
 static FLASH_OVERFLOW_PROBE: [u8; 1792 * 1024] = [0xA5; 1792 * 1024];
 
-fn decode_vehicle_domain(raw: u8) -> VehicleDomain {
-    match raw {
-        1 => VehicleDomain::Rover,
-        2 => VehicleDomain::SurfaceBoat,
-        _ => VehicleDomain::Quadcopter,
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+const _: () = assert!(bbcore::FAULT_EMERGENCY_STACK_BYTES == 512);
+
+/// Dedicated 8-byte-aligned emergency fault stack in `RAM` (`0x2401_8000..0x2408_0000`), isolated
+/// above `_stack_start` so `HardFault` never executes a single `push` onto an exhausted `MSP`.
+#[repr(C, align(8))]
+struct FaultEmergencyStack([u8; bbcore::FAULT_EMERGENCY_STACK_BYTES]);
+
+#[unsafe(no_mangle)]
+static mut BBPILOT_FAULT_STACK: FaultEmergencyStack =
+    FaultEmergencyStack([0; bbcore::FAULT_EMERGENCY_STACK_BYTES]);
+
+/// Terminal Rust panic handler (`OPEN-Q-1` Option A):
+/// 1. Unconditionally releases `PE6` (`nARMED`) high-Z and forces all 9 actuator pins to `0 V` LOW;
+/// 2. Emits at most one re-entrancy-guarded non-blocking `defmt::error!` (`defmt-rtt/disable-blocking-mode`
+///    guarantees `nonblocking_write` even if a detached probe set `MODE_BLOCK_IF_FULL`);
+/// 3. Executes `dsb()` + `SCB::sys_reset()` into the disarmed boot sequence (never spins).
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    // SAFETY: Unrecoverable panic path; interrupts are masked inside `emergency_safe_actuators`.
+    unsafe {
+        bsp::emergency_safe_actuators();
     }
+
+    if !PANIC_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        if let Some(loc) = info.location() {
+            defmt::error!(
+                "bbpilot PANIC (actuators forced safe): {}:{}:{}",
+                loc.file(),
+                loc.line(),
+                loc.column(),
+            );
+        } else {
+            defmt::error!("bbpilot PANIC (actuators forced safe): unknown location");
+        }
+    }
+
+    cortex_m::asm::dsb();
+    SCB::sys_reset()
 }
+
+/// Rust tail of `HardFault`, entered exclusively after `HardFault` assembly has masked interrupts
+/// (`cpsid i`) and pivoted `MSP` onto [`BBPILOT_FAULT_STACK`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bbpilot_hard_fault_reset() -> ! {
+    // SAFETY: Unrecoverable CPU fault path executing on dedicated `BBPILOT_FAULT_STACK` in `RAM`.
+    unsafe {
+        bsp::emergency_safe_actuators();
+    }
+    cortex_m::asm::dsb();
+    SCB::sys_reset()
+}
+
+// Stackless Cortex-M7 `HardFault` vector entry (`OPEN-Q-1` Option A + `OPEN-Q-4` Option B):
+// - Linked directly into `__EXCEPTIONS` slot 3 (`HardFault`), bypassing `cortex-m-rt`'s
+//   `HardFaultTrampoline` / `_HardFault` Rust prologue (`push {r7, lr}`);
+// - Executes zero stack reads/writes before switching `MSP` onto `BBPILOT_FAULT_STACK + 512` in
+//   `RAM`, then branches (`b`) into `bbpilot_hard_fault_reset` to cut `PE6` + all 9 actuator pins
+//   to `0 V` LOW and trigger `SCB::sys_reset()`.
+core::arch::global_asm!(
+    ".section .HardFault.user, \"ax\"",
+    ".global HardFault",
+    ".type HardFault, %function",
+    ".thumb_func",
+    "HardFault:",
+    "cpsid i",
+    "ldr r0, =BBPILOT_FAULT_STACK + 512",
+    "msr msp, r0",
+    "dsb",
+    "isb",
+    "b bbpilot_hard_fault_reset",
+    ".size HardFault, . - HardFault",
+);
 
 fn step_mux_with_inputs(
     mux: &mut CommandMux,
@@ -60,6 +130,14 @@ async fn main(spawner: Spawner) {
     let mut board = bsp::init();
     board.enforce_disarmed();
 
+    let reset_cause = board.reset_cause();
+    if reset_cause.is_abnormal_fault_or_watchdog() {
+        defmt::warn!(
+            "bbpilot rebooted after fault/watchdog reset: {}",
+            reset_cause,
+        );
+    }
+
     let imu_variant = board.bringup_sensors().await;
     let variant_name = match imu_variant {
         Some(ImuVariant::Iim42653) => "IIM-42653",
@@ -86,11 +164,11 @@ async fn main(spawner: Spawner) {
     };
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
-    let domain = decode_vehicle_domain(board.params().vehicle_domain);
+    let domain = bsp::decode_vehicle_domain(board.params().vehicle_domain);
     let mut mux = CommandMux::with_rc_policy(domain, board.params().rc_policy);
 
     defmt::info!(
-        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_gen={}, SAFE_DISARMED)",
+        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_gen={}, reset={}, IWDG1={}us, SAFE_DISARMED)",
         bsp::BOARD_NAME,
         variant_name,
         rc_online,
@@ -99,11 +177,17 @@ async fn main(spawner: Spawner) {
         DEFAULT_TRUNK_BAUD,
         trunk_nonce,
         board.param_generation(),
+        reset_cause,
+        bsp::CONTROL_LOOP_WATCHDOG_TIMEOUT_US,
     );
 
     let mut tick_1khz: u32 = 0;
     let mut last_step_mcu_us: Option<u64> = None;
     let mut max_loop_dt_us: u16 = 0;
+
+    // Unleash `IWDG1` (`25 ms` window) right after disarmed bring-up immediately before the 1 kHz
+    // loop (`OPEN-Q-2` Option A). Background DMA/UART/RC tasks never pet `IWDG1`.
+    board.unleash_watchdog();
 
     loop {
         // Service `RC_MUX_WAKE` concurrently while awaiting `step_imu_1khz()` (or the `1 ms`
@@ -141,6 +225,7 @@ async fn main(spawner: Spawner) {
         let safe = mux_out.safe_envelope();
         // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire bbcore::mix_safe_envelope -> board.apply_actuators once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
+        board.pet_watchdog();
 
         tick_1khz = tick_1khz.wrapping_add(1);
 
