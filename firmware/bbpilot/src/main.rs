@@ -70,20 +70,34 @@ async fn main(spawner: Spawner) {
     let rc_mode = board.params().rc_receiver_mode;
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
 
-    let trunk_online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
+    let (trunk_online, trunk_nonce) = match board.boot_session_entropy() {
+        Ok(entropy_words) => {
+            let nonce = trunk::init_trunk_session_nonce(&entropy_words);
+            let online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
+            (online, nonce)
+        }
+        Err(rng_err) => {
+            defmt::warn!(
+                "bbpilot boot RNG fault ({}); keeping companion trunk offline and starting disarmed 1 kHz reflex loop",
+                bsp::boot_entropy_error_label(rng_err),
+            );
+            (false, 0)
+        }
+    };
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
     let domain = decode_vehicle_domain(board.params().vehicle_domain);
     let mut mux = CommandMux::with_rc_policy(domain, board.params().rc_policy);
 
     defmt::info!(
-        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, param_gen={}, SAFE_DISARMED)",
+        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_gen={}, SAFE_DISARMED)",
         bsp::BOARD_NAME,
         variant_name,
         rc_online,
         CRSF_BAUDRATE,
         trunk_online,
         DEFAULT_TRUNK_BAUD,
+        trunk_nonce,
         board.param_generation(),
     );
 
@@ -151,6 +165,7 @@ async fn main(spawner: Spawner) {
                 max_loop_dt_us,
                 failsafe_count: mux.transitions().to_mcu_failsafe,
                 crc_error_count: total_crc_errors,
+                schema_mismatch_count: trunk::trunk_schema_mismatch_count(),
             });
         }
 
@@ -163,12 +178,13 @@ async fn main(spawner: Spawner) {
             let h = board.imu_health();
             let (_rc_bus, rc_locked) = rc::rc_bus_status();
             defmt::debug!(
-                "imu 1kHz ok={} inv={} err={} to={} wire_crc={} rc_ok={} rc_err={} rc_lock={} mux_armed={} gyro=[{}, {}, {}] accel=[{}, {}, {}] temp={}C",
+                "imu 1kHz ok={} inv={} err={} to={} wire_crc={} wire_schema_err={} rc_ok={} rc_err={} rc_lock={} mux_armed={} gyro=[{}, {}, {}] accel=[{}, {}, {}] temp={}C",
                 h.valid_samples,
                 h.invalid_samples,
                 h.spi_errors,
                 h.drdy_timeouts,
                 trunk::trunk_crc_error_count(),
+                trunk::trunk_schema_mismatch_count(),
                 rc::rc_uplink_frames_ok(),
                 rc::rc_rx_error_count(),
                 rc_locked,

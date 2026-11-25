@@ -4,17 +4,22 @@
 //!
 //! Shared between bare-metal `firmware/bbpilot` (`ARK FPV` `UART7` `RTS`/`CTS` DMA trunk) and
 //! deterministic host `tokio::io::duplex` loopback harnesses (`crates/bbnav`) so byte-stream
-//! framing, hardware UART error poisoning, `crc_error_count` accounting, and priority `Pong`
-//! (`t2_mcu_rx_us` / `t3_mcu_tx_us`) serialization share a single mutation-verified implementation.
+//! framing, hardware UART error poisoning, `crc_error_count` vs `schema_mismatch_count`
+//! accounting, echo-loopback rejection, `Hello` handshakes, command sequence checking, and
+//! priority `Pong` (`t2_mcu_rx_us` / `t3_mcu_tx_us`) serialization share one implementation.
 
-use crate::frame::{DecodeError, EncodeError, FrameDecoder, MAX_WIRE_FRAME_LEN, encode_frame};
-use crate::{CompanionCommand, McuTelemetry, PingFrame, PongFrame, WireEnvelope, WireFrame};
+use crate::frame::{
+    CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, encode_mcu_frame,
+};
+use crate::{
+    CompanionCommand, CompanionFrame, HelloFrame, McuFrame, McuTelemetry, PingFrame, PongFrame,
+    seq_is_newer,
+};
 
 /// Default board-to-board trunk baud rate (`921,600` bps).
 ///
 /// On `STM32H743` (`120 MHz` `APB1`), `120_000_000 / 130 = 923,076.9` bps (`+0.16%` baud error),
-/// portable out-of-the-box across `ARK Just A Pi` (`/dev/ttyAMA3`), `ARK Just A Jetson`
-/// (`/dev/ttyTHS*`), and POSIX USB-UART bench adapters.
+/// portable out-of-the-box across Linux companion UARTs and POSIX USB-UART bench adapters.
 pub const DEFAULT_TRUNK_BAUD: u32 = 921_600;
 
 /// Minimum supported companion trunk baud rate (`921,600` bps).
@@ -26,6 +31,149 @@ pub const MAX_TRUNK_BAUD: u32 = 3_000_000;
 /// Default bounded capacity of in-flight `Ping` observations awaiting `Pong` TX dispatch.
 pub const DEFAULT_PENDING_PONGS: usize = 8;
 
+/// Periodic `HelloFrame` broadcast cadence (`1_000_000 us` = `1 Hz`).
+pub const DEFAULT_HELLO_INTERVAL_US: u64 = 1_000_000;
+
+/// Companion silence threshold (`200_000 us` = `200 ms`) after which `last_cmd_seq` resets cleanly.
+pub const SESSION_SEQ_RESET_US: u64 = 200_000;
+
+/// Default startup deadline (`2_000 us` = `2 ms`) for bounded hardware boot-entropy collection.
+pub const BOOT_ENTROPY_DEADLINE_US: u64 = 2_000;
+
+/// Default hard poll-iteration ceiling (`4_096` polls) so boot-entropy collection terminates
+/// deterministically even if the monotonic clock source itself stalls.
+pub const BOOT_ENTROPY_MAX_POLLS: u32 = 4_096;
+
+/// Maximum recoverable hardware seed/clock conditioning resets (`3`) allowed within a single
+/// [`collect_bounded_boot_entropy`] acquisition before failing with [`BootEntropyError::HardwareFault`].
+pub const BOOT_ENTROPY_MAX_RESETS: u32 = 3;
+
+/// Instantaneous status snapshot returned by a non-blocking [`BootEntropySource::poll_word`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootEntropyPoll {
+    /// Source is still conditioning/generating its next 32-bit word (`DRDY == 0`, no fault).
+    NotReady,
+    /// Fresh 32-bit random word read from the hardware data register (`DRDY == 1`, no fault).
+    Ready(u32),
+    /// Seed or clock conditioning fault asserted by the hardware generator.
+    HardwareFault,
+}
+
+/// Bounded failure reason returned by [`collect_bounded_boot_entropy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootEntropyError {
+    /// Elapsed time exceeded `deadline_us` or `max_polls` was exhausted before collecting entropy.
+    DeadlineExceeded,
+    /// Persistent hardware seed/clock fault exceeded [`BOOT_ENTROPY_MAX_RESETS`].
+    HardwareFault,
+    /// Hardware generator emitted an all-zero word or two consecutive identical 32-bit words.
+    StuckOutput,
+}
+
+/// Non-blocking register-level interface for bounded boot-time hardware entropy collection.
+///
+/// Every method MUST return immediately without internal busy-wait loops so
+/// [`collect_bounded_boot_entropy`] bounds dedicated oscillator startup, peripheral enable, fault
+/// recovery, and readout against both `deadline_us` and `max_polls`, and gates both the peripheral
+/// and its dedicated oscillator off on every exit path.
+pub trait BootEntropySource {
+    /// Current monotonic timestamp in microseconds.
+    fn now_us(&mut self) -> u64;
+    /// Starts the dedicated entropy oscillator (if separate from the system clock) without polling
+    /// for readiness.
+    fn start_oscillator(&mut self);
+    /// Performs a single non-blocking check of dedicated entropy oscillator readiness.
+    fn is_oscillator_ready(&mut self) -> bool;
+    /// Selects the entropy kernel clock and enables the peripheral clock and random generator
+    /// without polling for readiness (invoked once after [`Self::is_oscillator_ready`] returns `true`).
+    fn enable(&mut self);
+    /// Clears latched fault flags and restarts conditioning without polling for readiness.
+    fn reset(&mut self);
+    /// Performs a single non-blocking status and data-register read.
+    fn poll_word(&mut self) -> BootEntropyPoll;
+    /// Disables the random generator, gates off its peripheral clock, and stops the dedicated
+    /// entropy oscillator.
+    fn disable(&mut self);
+}
+
+/// Collects two conditioned, non-zero, continuous-test-checked 32-bit hardware random words within
+/// `deadline_us` and `max_polls`, bounding dedicated oscillator readiness before peripheral enable,
+/// discarding the initial post-enable/post-reset conditioning word, verifying completion time on
+/// the final sample, and gating the source off via [`BootEntropySource::disable`] on every return path.
+pub fn collect_bounded_boot_entropy<S: BootEntropySource>(
+    source: &mut S,
+    deadline_us: u64,
+    max_polls: u32,
+) -> Result<[u32; 2], BootEntropyError> {
+    let start_us = source.now_us();
+    source.start_oscillator();
+
+    let mut osc_enabled_rng = false;
+    let mut resets: u32 = 0;
+    let mut prev_seed_word: Option<u32> = None;
+    let mut first_out: Option<u32> = None;
+    let mut result: Result<[u32; 2], BootEntropyError> = Err(BootEntropyError::DeadlineExceeded);
+
+    for _ in 0..max_polls {
+        if source.now_us().saturating_sub(start_us) > deadline_us {
+            break;
+        }
+        if !osc_enabled_rng {
+            if !source.is_oscillator_ready() {
+                continue;
+            }
+            if source.now_us().saturating_sub(start_us) > deadline_us {
+                break;
+            }
+            source.enable();
+            osc_enabled_rng = true;
+        }
+        match source.poll_word() {
+            BootEntropyPoll::NotReady => {}
+            BootEntropyPoll::HardwareFault => {
+                if resets >= BOOT_ENTROPY_MAX_RESETS {
+                    result = Err(BootEntropyError::HardwareFault);
+                    break;
+                }
+                resets += 1;
+                prev_seed_word = None;
+                first_out = None;
+                source.reset();
+            }
+            BootEntropyPoll::Ready(word) => {
+                if word == 0 {
+                    result = Err(BootEntropyError::StuckOutput);
+                    break;
+                }
+                match prev_seed_word {
+                    None => {
+                        prev_seed_word = Some(word);
+                    }
+                    Some(prev) => {
+                        if word == prev {
+                            result = Err(BootEntropyError::StuckOutput);
+                            break;
+                        }
+                        prev_seed_word = Some(word);
+                        match first_out {
+                            None => first_out = Some(word),
+                            Some(w0) => {
+                                if source.now_us().saturating_sub(start_us) <= deadline_us {
+                                    result = Ok([w0, word]);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    source.disable();
+    result
+}
+
 /// Validates that `baud` lies within `[MIN_TRUNK_BAUD, MAX_TRUNK_BAUD]` (`921_600..=3_000_000`).
 #[inline]
 #[must_use]
@@ -33,20 +181,50 @@ pub const fn is_valid_trunk_baud(baud: u32) -> bool {
     baud >= MIN_TRUNK_BAUD && baud <= MAX_TRUNK_BAUD
 }
 
+#[inline]
+const fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    h
+}
+
+/// Derives a non-zero 32-bit `HelloFrame::session_nonce` by avalanche-mixing
+/// [`crate::WIRE_SCHEMA_HASH`] with caller-supplied per-boot entropy words.
+#[must_use]
+pub const fn derive_boot_session_nonce(entropy_words: &[u32]) -> u32 {
+    let mut acc = crate::WIRE_SCHEMA_HASH ^ 0x9E37_79B9;
+    let mut rest = entropy_words;
+    while let [word, tail @ ..] = rest {
+        acc = fmix32(acc ^ *word);
+        rest = tail;
+    }
+    let out = fmix32(acc ^ (entropy_words.len() as u32));
+    if out == 0 { 1 } else { out }
+}
+
 /// Summary of a single byte chunk ingested by [`McuTrunkEndpoint::ingest_rx_bytes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TrunkRxStep {
-    /// Latest valid [`CompanionCommand`] decoded during this chunk, stamped with `(rx_mcu_us, cmd)`.
+    /// Latest fresh, strictly advancing [`CompanionCommand`] accepted in this chunk, stamped with `(rx_mcu_us, cmd)`.
     pub latest_command: Option<(u64, CompanionCommand)>,
-    /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest valid companion frame (`Ping`,
-    /// `CompanionCommand`, `LinkStatus`, etc.) observed in this chunk.
+    /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest accepted liveness [`CompanionFrame`]
+    /// (`Ping`, `Hello`, or fresh advancing `CompanionCommand`) in this chunk.
     pub latest_heartbeat_mcu_us: Option<u64>,
-    /// Number of valid `WireEnvelope` frames decoded in this chunk.
+    /// Number of accepted [`CompanionFrame`] packets (`Ping`, `Hello`, or fresh `Command`) in this chunk.
     pub valid_frames: u32,
     /// Number of `Ping` frames queued for priority `Pong` reply in this chunk.
     pub pongs_queued: u32,
-    /// Number of corrupted, overflowed, empty, or poisoned frames rejected in this chunk.
+    /// Number of companion `Hello` frames decoded in this chunk.
+    pub hellos_received: u32,
+    /// Number of replayed or out-of-order `CompanionCommand` frames ignored in this chunk.
+    pub replayed_commands: u32,
+    /// Number of corrupted, overflowed, or empty frames rejected in this chunk (`crc_error_count`).
     pub decode_errors: u32,
+    /// Number of pre-deserialize version, schema, or wrong-direction frames rejected in this chunk (`schema_mismatch_count`).
+    pub schema_mismatches: u32,
 }
 
 /// Captured `Ping` observation awaiting `Pong` serialization at actual TX dispatch time (`t3`).
@@ -58,30 +236,28 @@ struct PendingPongSlot {
 }
 
 /// Zero-allocation `#![no_std]` MCU companion-trunk state machine.
-///
-/// Responsibilities:
-/// 1. Decodes arbitrary COBS byte chunks stamped with `rx_mcu_us` (`t2_mcu_rx_us`).
-/// 2. Poisons any in-progress un-delimited frame upon [`Self::note_hardware_rx_error`] (`Overrun`,
-///    `Framing`, `Noise`) until the next `0x00` delimiter so pre-error and post-error half-frames
-///    can never splice together.
-/// 3. Tracks cumulative wire/CRC/transport errors (`crc_error_count`) and valid RX frames (`rx_frames_ok`).
-/// 4. Buffers up to `MAX_PONGS` `Ping` observations (overwriting oldest if companion floods while
-///    `CTS` holds TX) and prioritizes `Pong` encoding ahead of `McuTelemetry`, stamping
-///    `t3_mcu_tx_us` at actual TX serialization time.
 #[derive(Debug)]
 pub struct McuTrunkEndpoint<const MAX_PONGS: usize = DEFAULT_PENDING_PONGS> {
-    decoder: FrameDecoder<MAX_WIRE_FRAME_LEN>,
+    decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
     poisoned_until_delimiter: bool,
     pending_pongs: [Option<PendingPongSlot>; MAX_PONGS],
     pong_head: usize,
     pong_len: usize,
-    tx_seq: u32,
+    session_nonce: u32,
+    hello_pending: bool,
+    last_hello_tx_mcu_us: Option<u64>,
+    peer_hello: Option<HelloFrame>,
+    last_companion_rx_mcu_us: Option<u64>,
+    last_cmd_seq: Option<u32>,
     rx_frames_ok: u32,
     crc_error_count: u32,
+    schema_mismatch_count: u32,
+    wrong_direction_count: u32,
     rx_overflows: u32,
+    replayed_commands: u32,
 }
 
-impl Default for McuTrunkEndpoint<DEFAULT_PENDING_PONGS> {
+impl<const MAX_PONGS: usize> Default for McuTrunkEndpoint<MAX_PONGS> {
     fn default() -> Self {
         Self::new()
     }
@@ -90,39 +266,90 @@ impl Default for McuTrunkEndpoint<DEFAULT_PENDING_PONGS> {
 impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_session_nonce(1)
+    }
+
+    #[must_use]
+    pub const fn with_session_nonce(session_nonce: u32) -> Self {
         const {
             assert!(MAX_PONGS > 0, "MAX_PONGS must be >= 1");
         }
         Self {
-            decoder: FrameDecoder::new(),
+            decoder: CompanionFrameDecoder::new(),
             poisoned_until_delimiter: false,
             pending_pongs: [None; MAX_PONGS],
             pong_head: 0,
             pong_len: 0,
-            tx_seq: 0,
+            session_nonce: if session_nonce == 0 { 1 } else { session_nonce },
+            hello_pending: true,
+            last_hello_tx_mcu_us: None,
+            peer_hello: None,
+            last_companion_rx_mcu_us: None,
+            last_cmd_seq: None,
             rx_frames_ok: 0,
             crc_error_count: 0,
+            schema_mismatch_count: 0,
+            wrong_direction_count: 0,
             rx_overflows: 0,
+            replayed_commands: 0,
         }
     }
 
-    /// Resets decoder state, pending `Pong` queue, and counters.
+    /// Resets decoder state, queues a fresh startup `HelloFrame` with an incremented non-zero
+    /// `session_nonce`, and clears pending `Pong` and counter state.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        let next_nonce = self.session_nonce.wrapping_add(1);
+        *self = Self::with_session_nonce(next_nonce);
     }
 
-    /// Cumulative valid wire frames decoded since boot/reset.
+    /// Reseeds this endpoint's boot/session nonce, clearing any prior command sequence state and
+    /// queueing an immediate [`HelloFrame`] announcement.
+    pub fn reseed_session_nonce(&mut self, session_nonce: u32) {
+        self.session_nonce = if session_nonce == 0 { 1 } else { session_nonce };
+        self.last_cmd_seq = None;
+        self.hello_pending = true;
+    }
+
+    /// Local MCU boot/session nonce advertised in outbound [`HelloFrame`] packets.
+    #[inline]
+    #[must_use]
+    pub const fn session_nonce(&self) -> u32 {
+        self.session_nonce
+    }
+
+    /// Latest [`HelloFrame`] received from the companion peer, if any.
+    #[inline]
+    #[must_use]
+    pub const fn peer_hello(&self) -> Option<HelloFrame> {
+        self.peer_hello
+    }
+
+    /// Cumulative accepted [`CompanionFrame`] packets (`Ping`, `Hello`, or fresh `Command`) since boot/reset.
     #[inline]
     #[must_use]
     pub const fn rx_frames_ok(&self) -> u32 {
         self.rx_frames_ok
     }
 
-    /// Cumulative COBS/CRC-32C/version/overflow and hardware UART RX errors since boot/reset.
+    /// Cumulative wire/COBS/`CRC-32C`/overflow and hardware RX transport errors since boot/reset.
     #[inline]
     #[must_use]
     pub const fn crc_error_count(&self) -> u32 {
         self.crc_error_count
+    }
+
+    /// Cumulative pre-deserialize version, schema, or wrong-direction rejections since boot/reset.
+    #[inline]
+    #[must_use]
+    pub const fn schema_mismatch_count(&self) -> u32 {
+        self.schema_mismatch_count
+    }
+
+    /// Cumulative wrong-direction rejections (e.g. echoed MCU-originated frames) since boot/reset.
+    #[inline]
+    #[must_use]
+    pub const fn wrong_direction_count(&self) -> u32 {
+        self.wrong_direction_count
     }
 
     /// Cumulative oversized COBS bursts (`DecodeError::FrameOverflow`) since boot/reset.
@@ -130,6 +357,13 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
     #[must_use]
     pub const fn rx_overflows(&self) -> u32 {
         self.rx_overflows
+    }
+
+    /// Cumulative replayed or out-of-order `CompanionCommand` frames ignored since boot/reset.
+    #[inline]
+    #[must_use]
+    pub const fn replayed_commands(&self) -> u32 {
+        self.replayed_commands
     }
 
     /// Number of queued `Ping` observations awaiting `Pong` TX serialization.
@@ -146,15 +380,28 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         self.pong_len > 0
     }
 
-    /// Last outbound `WireEnvelope::seq` emitted by [`Self::encode_next_pong`] or
-    /// [`Self::encode_telemetry`].
+    /// Returns `true` when an immediate startup or handshake-reply `HelloFrame` awaits TX.
     #[inline]
     #[must_use]
-    pub const fn last_tx_seq(&self) -> u32 {
-        self.tx_seq
+    pub const fn has_pending_hello(&self) -> bool {
+        self.hello_pending
     }
 
-    /// Records a hardware UART RX transport error (`Overrun`, `Framing`, `Noise`, `Parity`).
+    /// Returns `true` when either an immediate `HelloFrame` is pending or `>= 1_000_000 us`
+    /// (`1 Hz`) has elapsed since the previous `HelloFrame` transmission.
+    #[inline]
+    #[must_use]
+    pub const fn is_hello_due(&self, tx_mcu_us: u64) -> bool {
+        self.hello_pending
+            || match self.last_hello_tx_mcu_us {
+                Some(last_tx_us) => {
+                    tx_mcu_us.saturating_sub(last_tx_us) >= DEFAULT_HELLO_INTERVAL_US
+                }
+                None => false,
+            }
+    }
+
+    /// Records a hardware RX transport error (`Overrun`, `Framing`, `Noise`, `Parity`).
     ///
     /// Increments `crc_error_count` immediately, resets partial decoder bytes, and discards all
     /// subsequent non-delimiter bytes until the next `0x00` frame boundary so dropped interior
@@ -165,7 +412,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         self.crc_error_count = self.crc_error_count.saturating_add(1);
     }
 
-    /// Feeds a received UART byte slice stamped with monotonic MCU receive time `rx_mcu_us`.
+    /// Feeds a received byte slice stamped with monotonic MCU receive time `rx_mcu_us`.
     pub fn ingest_rx_bytes(&mut self, rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
         let mut step = TrunkRxStep::default();
 
@@ -182,16 +429,22 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
             };
 
             match outcome {
-                Ok(env) => {
-                    self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
-                    step.valid_frames = step.valid_frames.saturating_add(1);
-                    step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                Ok(frame) => {
+                    if self.last_companion_rx_mcu_us.is_some_and(|prev_rx| {
+                        rx_mcu_us.saturating_sub(prev_rx) > SESSION_SEQ_RESET_US
+                    }) {
+                        self.last_cmd_seq = None;
+                    }
+                    self.last_companion_rx_mcu_us = Some(rx_mcu_us);
 
-                    match env.frame {
-                        WireFrame::Ping(PingFrame {
+                    match frame {
+                        CompanionFrame::Ping(PingFrame {
                             ping_seq,
                             t1_companion_tx_us,
                         }) => {
+                            self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                            step.valid_frames = step.valid_frames.saturating_add(1);
+                            step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
                             self.push_pending_pong(PendingPongSlot {
                                 ping_seq,
                                 t1_companion_tx_us,
@@ -199,20 +452,52 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                             });
                             step.pongs_queued = step.pongs_queued.saturating_add(1);
                         }
-                        WireFrame::CompanionCommand(cmd) => {
-                            step.latest_command = Some((rx_mcu_us, cmd));
+                        CompanionFrame::Command(cmd) => {
+                            if self
+                                .last_cmd_seq
+                                .is_none_or(|last_seq| seq_is_newer(cmd.seq, last_seq))
+                            {
+                                self.last_cmd_seq = Some(cmd.seq);
+                                self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                                step.valid_frames = step.valid_frames.saturating_add(1);
+                                step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                                step.latest_command = Some((rx_mcu_us, cmd));
+                            } else {
+                                self.replayed_commands = self.replayed_commands.saturating_add(1);
+                                step.replayed_commands = step.replayed_commands.saturating_add(1);
+                            }
                         }
-                        WireFrame::LinkStatus(_)
-                        | WireFrame::McuTelemetry(_)
-                        | WireFrame::Pong(_) => {}
+                        CompanionFrame::Hello(hello) => {
+                            self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                            step.valid_frames = step.valid_frames.saturating_add(1);
+                            step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                            if self
+                                .peer_hello
+                                .is_none_or(|prev| prev.session_nonce != hello.session_nonce)
+                            {
+                                self.last_cmd_seq = None;
+                                self.hello_pending = true;
+                            }
+                            self.peer_hello = Some(hello);
+                            step.hellos_received = step.hellos_received.saturating_add(1);
+                        }
                     }
                 }
                 Err(err) => {
-                    if matches!(err, DecodeError::FrameOverflow) {
-                        self.rx_overflows = self.rx_overflows.saturating_add(1);
+                    if err.is_protocol_mismatch() {
+                        if matches!(err, DecodeError::WrongDirection { .. }) {
+                            self.wrong_direction_count =
+                                self.wrong_direction_count.saturating_add(1);
+                        }
+                        self.schema_mismatch_count = self.schema_mismatch_count.saturating_add(1);
+                        step.schema_mismatches = step.schema_mismatches.saturating_add(1);
+                    } else {
+                        if matches!(err, DecodeError::FrameOverflow) {
+                            self.rx_overflows = self.rx_overflows.saturating_add(1);
+                        }
+                        self.crc_error_count = self.crc_error_count.saturating_add(1);
+                        step.decode_errors = step.decode_errors.saturating_add(1);
                     }
-                    self.crc_error_count = self.crc_error_count.saturating_add(1);
-                    step.decode_errors = step.decode_errors.saturating_add(1);
                 }
             }
         }
@@ -254,45 +539,47 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
             return Ok(None);
         };
         let t3_mcu_tx_us = tx_mcu_us.max(slot.t2_mcu_rx_us);
-        let next_seq = self.tx_seq.wrapping_add(1);
-        let env = WireEnvelope::new(
-            next_seq,
+        let frame = McuFrame::Pong(PongFrame {
+            ping_seq: slot.ping_seq,
+            t1_companion_tx_us: slot.t1_companion_tx_us,
+            t2_mcu_rx_us: slot.t2_mcu_rx_us,
             t3_mcu_tx_us,
-            WireFrame::Pong(PongFrame {
-                ping_seq: slot.ping_seq,
-                t1_companion_tx_us: slot.t1_companion_tx_us,
-                t2_mcu_rx_us: slot.t2_mcu_rx_us,
-                t3_mcu_tx_us,
-            }),
-        );
-        let wire = encode_frame(&env, out)?;
+        });
+        let wire = encode_mcu_frame(&frame, out)?;
         let _ = self.pop_pending_pong();
-        self.tx_seq = next_seq;
         Ok(Some(wire))
     }
 
-    /// Encodes a `McuTelemetry` frame into `out`, stamping `crc_error_count` with the latest
-    /// cumulative [`Self::crc_error_count`] (or whichever of `telemetry.crc_error_count` and
-    /// `self.crc_error_count` is higher if additional external RC errors were merged).
+    /// Encodes an MCU [`HelloFrame`] advertising [`Self::session_nonce`], [`crate::WIRE_PROTOCOL_VERSION`],
+    /// [`crate::WIRE_SCHEMA_HASH`], and [`crate::WIRE_BUILD_ID`] into `out`.
+    pub fn encode_hello<'a>(
+        &mut self,
+        tx_mcu_us: u64,
+        out: &'a mut [u8],
+    ) -> Result<&'a [u8], EncodeError> {
+        let frame = McuFrame::Hello(HelloFrame::current(self.session_nonce));
+        let wire = encode_mcu_frame(&frame, out)?;
+        self.hello_pending = false;
+        self.last_hello_tx_mcu_us = Some(tx_mcu_us);
+        Ok(wire)
+    }
+
+    /// Encodes an [`McuTelemetry`] frame into `out`, merging the latest cumulative
+    /// [`Self::crc_error_count`] and [`Self::schema_mismatch_count`].
     pub fn encode_telemetry<'a>(
         &mut self,
         mut telemetry: McuTelemetry,
         out: &'a mut [u8],
     ) -> Result<&'a [u8], EncodeError> {
         telemetry.crc_error_count = telemetry.crc_error_count.max(self.crc_error_count);
-        let next_seq = self.tx_seq.wrapping_add(1);
-        let env = WireEnvelope::new(
-            next_seq,
-            telemetry.uptime_us,
-            WireFrame::McuTelemetry(telemetry),
-        );
-        let wire = encode_frame(&env, out)?;
-        self.tx_seq = next_seq;
-        Ok(wire)
+        telemetry.schema_mismatch_count = telemetry
+            .schema_mismatch_count
+            .max(self.schema_mismatch_count);
+        encode_mcu_frame(&McuFrame::Telemetry(telemetry), out)
     }
 
-    /// Encodes the next highest-priority outbound frame (`Pong` strictly ahead of `telemetry`)
-    /// into `out`.
+    /// Encodes the next highest-priority outbound frame (`Pong` > due `Hello` > `Telemetry`)
+    /// into `out`, returning `(encoded_slice, consumed_telemetry)`.
     pub fn encode_next_outbound<'a>(
         &mut self,
         tx_mcu_us: u64,
@@ -302,6 +589,10 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         if self.has_pending_pong() {
             let wire = self.encode_next_pong(tx_mcu_us, out)?;
             return Ok((wire, false));
+        }
+        if self.is_hello_due(tx_mcu_us) {
+            let wire = self.encode_hello(tx_mcu_us, out)?;
+            return Ok((Some(wire), false));
         }
         if let Some(telem) = pending_telemetry {
             let wire = self.encode_telemetry(telem, out)?;
@@ -314,10 +605,20 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::decode_frame;
-    use crate::{CompanionMode, ControlAuthority, LinkStatus, VehicleDomain};
+    use crate::frame::{
+        MAX_WIRE_FRAME_LEN, decode_mcu_frame, encode_companion_frame,
+        encode_raw_payload_with_header,
+    };
+    use crate::{
+        CompanionMode, ControlAuthority, VehicleDomain, WIRE_BUILD_ID, WIRE_PROTOCOL_VERSION,
+        WIRE_SCHEMA_HASH, WireDirection,
+    };
 
-    fn sample_telemetry(uptime_us: u64, crc_error_count: u32) -> McuTelemetry {
+    fn sample_telemetry(
+        uptime_us: u64,
+        crc_error_count: u32,
+        schema_mismatch_count: u32,
+    ) -> McuTelemetry {
         McuTelemetry {
             uptime_us,
             domain: VehicleDomain::Quadcopter,
@@ -330,6 +631,7 @@ mod tests {
             max_loop_dt_us: 1_050,
             failsafe_count: 0,
             crc_error_count,
+            schema_mismatch_count,
         }
     }
 
@@ -350,18 +652,24 @@ mod tests {
 
     // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
     #[test]
-    fn hardware_rx_error_poisons_spliced_half_frames_and_recovers_on_next_delimiter() {
-        let mut ep = McuTrunkEndpoint::<4>::new();
+    fn hardware_rx_error_poisons_spliced_half_frames_and_prioritizes_pong_hello_telemetry() {
+        let mut ep = McuTrunkEndpoint::<4>::default();
+        assert_eq!(ep.session_nonce(), 1);
+        assert_eq!(ep.peer_hello(), None);
         assert_eq!(ep.rx_frames_ok(), 0);
         assert_eq!(ep.crc_error_count(), 0);
+        assert_eq!(ep.schema_mismatch_count(), 0);
+        assert_eq!(ep.wrong_direction_count(), 0);
         assert_eq!(ep.rx_overflows(), 0);
+        assert_eq!(ep.replayed_commands(), 0);
         assert_eq!(ep.pending_pong_count(), 0);
         assert!(!ep.has_pending_pong());
-        assert_eq!(ep.last_tx_seq(), 0);
+        assert!(ep.has_pending_hello());
+        assert!(ep.is_hello_due(0));
 
         let cmd_a = CompanionCommand {
             seq: 11,
-            timestamp_us: 500_000,
+            estimated_mcu_us: 500_000,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 1.5,
                 vy_m_s: -0.25,
@@ -371,7 +679,7 @@ mod tests {
         };
         let cmd_b = CompanionCommand {
             seq: 12,
-            timestamp_us: 520_000,
+            estimated_mcu_us: 520_000,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 0.75,
                 vy_m_s: 0.0,
@@ -387,51 +695,33 @@ mod tests {
         let mut buf_a = [0u8; MAX_WIRE_FRAME_LEN];
         let mut buf_b = [0u8; MAX_WIRE_FRAME_LEN];
         let mut buf_p = [0u8; MAX_WIRE_FRAME_LEN];
-        let wire_a = encode_frame(
-            &WireEnvelope::new(1, 500_000, WireFrame::CompanionCommand(cmd_a)),
-            &mut buf_a,
-        )
-        .unwrap();
-        let wire_b = encode_frame(
-            &WireEnvelope::new(2, 520_000, WireFrame::CompanionCommand(cmd_b)),
-            &mut buf_b,
-        )
-        .unwrap();
-        let wire_p = encode_frame(
-            &WireEnvelope::new(3, 100_000, WireFrame::Ping(ping)),
-            &mut buf_p,
-        )
-        .unwrap();
+        let wire_a = encode_companion_frame(&CompanionFrame::Command(cmd_a), &mut buf_a).unwrap();
+        let wire_b = encode_companion_frame(&CompanionFrame::Command(cmd_b), &mut buf_b).unwrap();
+        let wire_p = encode_companion_frame(&CompanionFrame::Ping(ping), &mut buf_p).unwrap();
 
-        // 1. Feed first half of wire_a, then inject a simulated UART Overrun before its 0x00,
-        //    then feed the second half of wire_a (including its trailing 0x00).
-        //    Wrong behavior caught: if `note_hardware_rx_error` only reset `decoder` without
-        //    poisoning until `0x00` (or if it failed to clear `decoder`), either the trailing tail
-        //    would trigger a second spurious decode error or splice with `wire_a`'s prefix!
+        // 1. Feed first half of wire_a, then inject UART Overrun before 0x00, then feed complete wire_p.
         let split = wire_a.len() / 2;
-        let s1 = ep.ingest_rx_bytes(600_100, &wire_a[..split]);
-        assert_eq!(s1, TrunkRxStep::default());
-
+        assert_eq!(
+            ep.ingest_rx_bytes(600_100, &wire_a[..split]),
+            TrunkRxStep::default()
+        );
         ep.note_hardware_rx_error();
         assert_eq!(ep.crc_error_count(), 1);
+        assert_eq!(ep.schema_mismatch_count(), 0);
 
-        // Even feeding the COMPLETE `wire_p` bytes WITHOUT a preceding `0x00` must be discarded
-        // up through its terminating `0x00` because the stream is poisoned until the first `0x00`!
         let poisoned_tail = ep.ingest_rx_bytes(600_150, wire_p);
         assert_eq!(poisoned_tail, TrunkRxStep::default());
         assert_eq!(ep.crc_error_count(), 1);
         assert_eq!(ep.rx_frames_ok(), 0);
         assert!(!ep.has_pending_pong());
 
-        // 2. Now that `wire_p`'s `0x00` cleared the poison state, fragmented `wire_p` + corrupted
-        //    frame + `wire_b` must decode `wire_p` and `wire_b` while counting the CRC error once.
+        // 2. Fragmented wire_p + CRC-corrupted frame + wire_b after poison clears on wire_p's 0x00.
         let mut corrupted = [0u8; MAX_WIRE_FRAME_LEN];
         corrupted[..wire_a.len()].copy_from_slice(wire_a);
         corrupted[2] ^= 0x01;
         if corrupted[2] == 0x00 {
             corrupted[2] = 0x7F;
         }
-        let corrupt_slice = &corrupted[..wire_a.len()];
 
         for (idx, chunk) in wire_p.chunks(3).enumerate() {
             let rx_t = 610_000 + (idx as u64) * 10;
@@ -446,11 +736,12 @@ mod tests {
         }
         let expected_t2 = 610_000 + ((wire_p.chunks(3).len() - 1) as u64) * 10;
 
-        let bad_step = ep.ingest_rx_bytes(615_000, corrupt_slice);
+        let bad_step = ep.ingest_rx_bytes(615_000, &corrupted[..wire_a.len()]);
         assert_eq!(bad_step.decode_errors, 1);
-        assert_eq!(bad_step.valid_frames, 0);
-        assert_eq!(bad_step.latest_command, None);
+        assert_eq!(bad_step.schema_mismatches, 0);
+        assert_eq!(bad_step.latest_heartbeat_mcu_us, None);
         assert_eq!(ep.crc_error_count(), 2);
+        assert_eq!(ep.schema_mismatch_count(), 0);
 
         let good_step = ep.ingest_rx_bytes(620_000, wire_b);
         assert_eq!(good_step.valid_frames, 1);
@@ -458,19 +749,17 @@ mod tests {
         assert_eq!(good_step.latest_heartbeat_mcu_us, Some(620_000));
         assert_eq!(ep.rx_frames_ok(), 2);
 
-        // 3. `encode_next_outbound` MUST emit `Pong` BEFORE `McuTelemetry`, stamping exact `t2` & `t3`.
-        let telem = sample_telemetry(620_500, 0);
+        // 3. Outbound priority: Pong #1 -> startup Hello #2 -> McuTelemetry #3 -> None -> 1 Hz Hello #4.
+        let telem = sample_telemetry(620_500, 0, 0);
         let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+
         let (first_wire, used_telem_1) = ep
             .encode_next_outbound(620_550, Some(telem), &mut out)
             .expect("encode pong first");
         assert!(!used_telem_1);
-        let decoded_pong = decode_frame(first_wire.expect("pong bytes")).expect("decode pong");
-        assert_eq!(decoded_pong.seq, 1);
-        assert_eq!(decoded_pong.timestamp_us, 620_550);
         assert_eq!(
-            decoded_pong.frame,
-            WireFrame::Pong(PongFrame {
+            decode_mcu_frame(first_wire.expect("pong bytes")).expect("decode pong"),
+            McuFrame::Pong(PongFrame {
                 ping_seq: 42,
                 t1_companion_tx_us: 100_000,
                 t2_mcu_rx_us: expected_t2,
@@ -478,49 +767,195 @@ mod tests {
             })
         );
         assert!(!ep.has_pending_pong());
-        assert_eq!(ep.last_tx_seq(), 1);
+        assert!(ep.has_pending_hello());
 
-        // 4. Next `encode_next_outbound` emits `McuTelemetry` with merged `crc_error_count == 2`.
-        let (second_wire, used_telem_2) = ep
+        // Tiny output buffer for Hello must NOT clear `hello_pending`.
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            ep.encode_next_outbound(620_575, Some(telem), &mut tiny),
+            Err(EncodeError::OutputBufferTooSmall)
+        );
+        assert!(ep.has_pending_hello());
+
+        let (hello_wire, used_telem_hello) = ep
+            .encode_next_outbound(620_575, Some(telem), &mut out)
+            .expect("encode startup hello second");
+        assert!(!used_telem_hello);
+        assert!(!ep.has_pending_hello());
+        assert_eq!(
+            decode_mcu_frame(hello_wire.expect("hello bytes")).expect("decode hello"),
+            McuFrame::Hello(HelloFrame {
+                wire_version: WIRE_PROTOCOL_VERSION,
+                schema_hash: WIRE_SCHEMA_HASH,
+                build_id: WIRE_BUILD_ID,
+                session_nonce: 1,
+            })
+        );
+
+        let (telem_wire, used_telem_2) = ep
             .encode_next_outbound(620_600, Some(telem), &mut out)
-            .expect("encode telemetry second");
+            .expect("encode telemetry third");
         assert!(used_telem_2);
-        let decoded_telem = decode_frame(second_wire.expect("telem bytes")).expect("decode telem");
-        assert_eq!(decoded_telem.seq, 2);
-        assert_eq!(decoded_telem.timestamp_us, 620_500);
-        match decoded_telem.frame {
-            WireFrame::McuTelemetry(t) => {
+        match decode_mcu_frame(telem_wire.expect("telem bytes")).expect("decode telem") {
+            McuFrame::Telemetry(t) => {
                 assert_eq!(t.crc_error_count, 2);
+                assert_eq!(t.schema_mismatch_count, 0);
                 assert_eq!(t.uptime_us, 620_500);
             }
-            other => panic!("expected McuTelemetry, got {other:?}"),
+            other => panic!("expected Telemetry, got {other:?}"),
         }
-        assert_eq!(ep.last_tx_seq(), 2);
 
-        // 5. With neither pending Pong nor pending telemetry, `encode_next_outbound` returns `(None, false)`.
+        // Just before 1 Hz boundary (620_575 + 999_999 = 1_620_574): no Hello due!
+        assert!(!ep.is_hello_due(1_620_574));
         assert_eq!(
-            ep.encode_next_outbound(621_000, None, &mut out),
+            ep.encode_next_outbound(1_620_574, None, &mut out),
             Ok((None, false))
         );
+
+        // Exact 1 Hz boundary (620_575 + 1_000_000 = 1_620_575): periodic 1 Hz Hello emits!
+        assert!(ep.is_hello_due(1_620_575));
+        let (periodic_hello, used_telem_3) = ep
+            .encode_next_outbound(1_620_575, None, &mut out)
+            .expect("periodic 1Hz hello");
+        assert!(!used_telem_3);
+        assert!(matches!(
+            decode_mcu_frame(periodic_hello.expect("periodic hello")),
+            Ok(McuFrame::Hello(_))
+        ));
     }
 
     // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
     #[test]
-    fn pong_ring_saturation_clamps_t3_preserve_on_tiny_buffer_and_tracks_overflows() {
-        let mut ep = McuTrunkEndpoint::<2>::new();
+    fn echoed_mcu_frames_and_schema_skew_never_refresh_heartbeat_or_inflate_crc_errors() {
+        let mut ep = McuTrunkEndpoint::<2>::with_session_nonce(0);
+        assert_eq!(ep.session_nonce(), 1);
 
-        // Enqueue 3 Pings into a capacity-2 ring: seq 1 should be evicted, leaving seq 2 then seq 3.
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let hello_echo_len = ep.encode_hello(10_000, &mut out).unwrap().len();
+        let mut hello_echo = [0u8; MAX_WIRE_FRAME_LEN];
+        hello_echo[..hello_echo_len].copy_from_slice(&out[..hello_echo_len]);
+
+        let telem_echo_len = ep
+            .encode_telemetry(sample_telemetry(14_000, 0, 0), &mut out)
+            .unwrap()
+            .len();
+        let mut telem_echo = [0u8; MAX_WIRE_FRAME_LEN];
+        telem_echo[..telem_echo_len].copy_from_slice(&out[..telem_echo_len]);
+
+        // Queue and encode a real Pong so we can feed its exact wire bytes back as a UART loopback echo.
+        let mut ping_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let ping_wire = encode_companion_frame(
+            &CompanionFrame::Ping(PingFrame {
+                ping_seq: 1,
+                t1_companion_tx_us: 15_000,
+            }),
+            &mut ping_buf,
+        )
+        .unwrap();
+        let ping_step = ep.ingest_rx_bytes(15_100, ping_wire);
+        assert_eq!(ping_step.latest_heartbeat_mcu_us, Some(15_100));
+
+        let pong_echo_len = ep
+            .encode_next_pong(15_120, &mut out)
+            .unwrap()
+            .unwrap()
+            .len();
+        let mut pong_echo = [0u8; MAX_WIRE_FRAME_LEN];
+        pong_echo[..pong_echo_len].copy_from_slice(&out[..pong_echo_len]);
+
+        // Feed echoed MCU Hello, Telemetry, and Pong back into MCU RX:
+        // None of them may refresh `latest_heartbeat_mcu_us` or increment `crc_error_count`!
+        for (idx, echoed) in [
+            &hello_echo[..hello_echo_len],
+            &telem_echo[..telem_echo_len],
+            &pong_echo[..pong_echo_len],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = ep.ingest_rx_bytes(50_000 + (idx as u64) * 4_000, echoed);
+            assert_eq!(step.latest_heartbeat_mcu_us, None);
+            assert_eq!(step.valid_frames, 0);
+            assert_eq!(step.decode_errors, 0);
+            assert_eq!(step.schema_mismatches, 1);
+        }
+        assert_eq!(ep.crc_error_count(), 0);
+        assert_eq!(ep.wrong_direction_count(), 3);
+        assert_eq!(ep.schema_mismatch_count(), 3);
+
+        // Feed CRC-valid UnsupportedVersion and SchemaMismatch frames from a skewed companion build:
+        let mut ver_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let bad_ver = encode_raw_payload_with_header(
+            WIRE_PROTOCOL_VERSION + 1,
+            WireDirection::CompanionToMcu.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &[0x7F, 0xAA],
+            &mut ver_buf,
+        )
+        .unwrap();
+        let ver_step = ep.ingest_rx_bytes(70_000, bad_ver);
+        assert_eq!(ver_step.latest_heartbeat_mcu_us, None);
+        assert_eq!(ver_step.decode_errors, 0);
+        assert_eq!(ver_step.schema_mismatches, 1);
+
+        let mut schema_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let bad_schema = encode_raw_payload_with_header(
+            WIRE_PROTOCOL_VERSION,
+            WireDirection::CompanionToMcu.as_byte(),
+            WIRE_SCHEMA_HASH ^ 0xDEAD_BEEF,
+            &[0x7F, 0xBB],
+            &mut schema_buf,
+        )
+        .unwrap();
+        let schema_step = ep.ingest_rx_bytes(75_000, bad_schema);
+        assert_eq!(schema_step.latest_heartbeat_mcu_us, None);
+        assert_eq!(schema_step.decode_errors, 0);
+        assert_eq!(schema_step.schema_mismatches, 1);
+
+        assert_eq!(ep.crc_error_count(), 0);
+        assert_eq!(ep.wrong_direction_count(), 3);
+        assert_eq!(ep.schema_mismatch_count(), 5);
+
+        // Merged telemetry preserves separate `crc_error_count` vs `schema_mismatch_count` (and external max).
+        let merged_wire = ep
+            .encode_telemetry(sample_telemetry(80_000, 7, 2), &mut out)
+            .unwrap();
+        match decode_mcu_frame(merged_wire).unwrap() {
+            McuFrame::Telemetry(t) => {
+                assert_eq!(t.crc_error_count, 7);
+                assert_eq!(t.schema_mismatch_count, 5);
+            }
+            other => panic!("expected Telemetry, got {other:?}"),
+        }
+
+        let ext_schema_wire = ep
+            .encode_telemetry(sample_telemetry(84_000, 0, 9), &mut out)
+            .unwrap();
+        match decode_mcu_frame(ext_schema_wire).unwrap() {
+            McuFrame::Telemetry(t) => {
+                assert_eq!(t.crc_error_count, 0);
+                assert_eq!(t.schema_mismatch_count, 9);
+            }
+            other => panic!("expected Telemetry, got {other:?}"),
+        }
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn pong_ring_saturation_command_seq_replay_and_session_reset_boundaries() {
+        let mut ep = McuTrunkEndpoint::<2>::with_session_nonce(u32::MAX);
+        assert_eq!(ep.session_nonce(), u32::MAX);
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let _ = ep.encode_hello(1_000, &mut out).unwrap();
+
+        // 1. Enqueue 3 Pings into capacity-2 ring: seq 1 evicted, leaving seq 2 then seq 3.
         for seq in 1..=3u32 {
             let mut pbuf = [0u8; MAX_WIRE_FRAME_LEN];
-            let wire = encode_frame(
-                &WireEnvelope::new(
-                    seq,
-                    u64::from(seq) * 1_000,
-                    WireFrame::Ping(PingFrame {
-                        ping_seq: seq,
-                        t1_companion_tx_us: u64::from(seq) * 1_000,
-                    }),
-                ),
+            let wire = encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: seq,
+                    t1_companion_tx_us: u64::from(seq) * 1_000,
+                }),
                 &mut pbuf,
             )
             .unwrap();
@@ -529,88 +964,673 @@ mod tests {
         }
         assert_eq!(ep.pending_pong_count(), 2);
 
-        // Undersized output buffer must NOT drop the queued Pong or advance `tx_seq`!
         let mut tiny = [0u8; 4];
         assert_eq!(
             ep.encode_next_pong(25_000, &mut tiny),
             Err(EncodeError::OutputBufferTooSmall)
         );
         assert_eq!(ep.pending_pong_count(), 2);
-        assert_eq!(ep.last_tx_seq(), 0);
 
-        // If caller passes `tx_mcu_us < t2_mcu_rx_us`, `t3_mcu_tx_us` clamps to `t2_mcu_rx_us` (`20_000`).
-        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
         let p2_wire = ep.encode_next_pong(19_500, &mut out).unwrap().unwrap();
-        let p2 = decode_frame(p2_wire).unwrap();
         assert_eq!(
-            p2.frame,
-            WireFrame::Pong(PongFrame {
+            decode_mcu_frame(p2_wire).unwrap(),
+            McuFrame::Pong(PongFrame {
                 ping_seq: 2,
                 t1_companion_tx_us: 2_000,
                 t2_mcu_rx_us: 20_000,
                 t3_mcu_tx_us: 20_000,
             })
         );
-        assert_eq!(ep.pending_pong_count(), 1);
-
         let p3_wire = ep.encode_next_pong(30_045, &mut out).unwrap().unwrap();
-        let p3 = decode_frame(p3_wire).unwrap();
         assert_eq!(
-            p3.frame,
-            WireFrame::Pong(PongFrame {
+            decode_mcu_frame(p3_wire).unwrap(),
+            McuFrame::Pong(PongFrame {
                 ping_seq: 3,
                 t1_companion_tx_us: 3_000,
                 t2_mcu_rx_us: 30_000,
                 t3_mcu_tx_us: 30_045,
             })
         );
-        assert_eq!(ep.pending_pong_count(), 0);
         assert_eq!(ep.encode_next_pong(31_000, &mut out), Ok(None));
 
-        // Oversized burst (> 256 non-zero bytes) increments both `rx_overflows` and `crc_error_count`.
-        let burst = [0x42u8; MAX_WIRE_FRAME_LEN + 16];
+        // 2. Oversized burst (> 255 COBS body bytes) increments both `rx_overflows` and `crc_error_count`.
+        let burst = [0x42u8; MAX_WIRE_FRAME_LEN];
         assert_eq!(ep.ingest_rx_bytes(40_000, &burst), TrunkRxStep::default());
         let delim_step = ep.ingest_rx_bytes(40_010, &[0x00]);
         assert_eq!(delim_step.decode_errors, 1);
         assert_eq!(ep.rx_overflows(), 1);
         assert_eq!(ep.crc_error_count(), 1);
 
-        // External higher `crc_error_count` passed in telemetry (e.g. merged RC CRC errors) is preserved.
-        let merged_wire = ep
-            .encode_telemetry(sample_telemetry(41_000, 9), &mut out)
-            .unwrap();
-        let merged = decode_frame(merged_wire).unwrap();
-        match merged.frame {
-            WireFrame::McuTelemetry(t) => assert_eq!(t.crc_error_count, 9),
-            other => panic!("unexpected frame {other:?}"),
+        // 3. Companion Hello + strictly advancing `CompanionCommand.seq` + replay rejection + nonce/timeout reset.
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let hello_100 = HelloFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            schema_hash: WIRE_SCHEMA_HASH,
+            build_id: 0x1234_5678_9ABC_DEF0,
+            session_nonce: 100,
+        };
+        let h1_step = ep.ingest_rx_bytes(
+            50_000,
+            encode_companion_frame(&CompanionFrame::Hello(hello_100), &mut cbuf).unwrap(),
+        );
+        assert_eq!(h1_step.hellos_received, 1);
+        assert_eq!(h1_step.latest_heartbeat_mcu_us, Some(50_000));
+        assert_eq!(ep.peer_hello(), Some(hello_100));
+        assert!(ep.has_pending_hello());
+        let _ = ep.encode_hello(50_100, &mut out).unwrap();
+        assert!(!ep.has_pending_hello());
+
+        let mk_cmd = |seq: u32, mode: CompanionMode| CompanionCommand {
+            seq,
+            estimated_mcu_us: 60_000,
+            mode,
+        };
+        let s_cmd10 = ep.ingest_rx_bytes(
+            60_000,
+            encode_companion_frame(
+                &CompanionFrame::Command(mk_cmd(10, CompanionMode::HoldPosition)),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            s_cmd10.latest_command,
+            Some((60_000, mk_cmd(10, CompanionMode::HoldPosition)))
+        );
+
+        // Same-session Hello (nonce == 100) must NOT reset `last_cmd_seq` or queue a duplicate reply Hello!
+        let _ = ep.ingest_rx_bytes(
+            70_000,
+            encode_companion_frame(&CompanionFrame::Hello(hello_100), &mut cbuf).unwrap(),
+        );
+        assert!(!ep.has_pending_hello());
+
+        // Replayed seq 10 and older seq 1 across continuous <= 200_000 us intervals (`280_000 - 80_000 == 200_000`,
+        // then `320_000 - 280_000 == 40_000`, `260 ms` past the last accepted command!) are rejected and
+        // NEVER refresh `latest_heartbeat_mcu_us` or increment `valid_frames`!
+        let ok_before_replays = ep.rx_frames_ok();
+        for (rx_t, stale_seq) in [(80_000u64, 10u32), (280_000u64, 1u32), (320_000u64, 10u32)] {
+            let stale_step = ep.ingest_rx_bytes(
+                rx_t,
+                encode_companion_frame(
+                    &CompanionFrame::Command(mk_cmd(stale_seq, CompanionMode::Disarmed)),
+                    &mut cbuf,
+                )
+                .unwrap(),
+            );
+            assert_eq!(stale_step.latest_command, None);
+            assert_eq!(stale_step.valid_frames, 0);
+            assert_eq!(stale_step.replayed_commands, 1);
+            assert_eq!(stale_step.latest_heartbeat_mcu_us, None);
         }
+        assert_eq!(ep.rx_frames_ok(), ok_before_replays);
+        assert_eq!(ep.replayed_commands(), 3);
 
-        // `LinkStatus` frame refreshes companion heartbeat without queueing a Pong or command.
-        let mut ls_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let ls_wire = encode_frame(
-            &WireEnvelope::new(
-                9,
-                42_000,
-                WireFrame::LinkStatus(LinkStatus {
-                    rx_frames_ok: 10,
-                    rx_crc_errors: 0,
-                    rx_overflows: 0,
-                    last_rtt_us: 300,
-                }),
-            ),
-            &mut ls_buf,
-        )
-        .unwrap();
-        let ls_step = ep.ingest_rx_bytes(42_500, ls_wire);
-        assert_eq!(ls_step.valid_frames, 1);
-        assert_eq!(ls_step.latest_heartbeat_mcu_us, Some(42_500));
-        assert_eq!(ls_step.latest_command, None);
-        assert_eq!(ls_step.pongs_queued, 0);
+        // Fast companion restart (< 200 ms) sending a new `session_nonce == 101` resets `last_cmd_seq` so seq 1 is accepted!
+        let hello_101 = HelloFrame {
+            session_nonce: 101,
+            ..hello_100
+        };
+        let _ = ep.ingest_rx_bytes(
+            330_000,
+            encode_companion_frame(&CompanionFrame::Hello(hello_101), &mut cbuf).unwrap(),
+        );
+        assert!(ep.has_pending_hello());
+        let after_nonce_step = ep.ingest_rx_bytes(
+            331_000,
+            encode_companion_frame(
+                &CompanionFrame::Command(mk_cmd(1, CompanionMode::HoldPosition)),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            after_nonce_step.latest_command,
+            Some((331_000, mk_cmd(1, CompanionMode::HoldPosition)))
+        );
 
+        // Advance to seq 50 at 340_000, then stay silent for `200_001 us` (`540_001 - 340_000 > 200_000`):
+        // silence timeout resets `last_cmd_seq` so seq 1 is accepted even before Hello arrives!
+        let _ = ep.ingest_rx_bytes(
+            340_000,
+            encode_companion_frame(
+                &CompanionFrame::Command(mk_cmd(50, CompanionMode::HoldPosition)),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        let after_silence_step = ep.ingest_rx_bytes(
+            540_001,
+            encode_companion_frame(
+                &CompanionFrame::Command(mk_cmd(1, CompanionMode::Disarmed)),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            after_silence_step.latest_command,
+            Some((540_001, mk_cmd(1, CompanionMode::Disarmed)))
+        );
+
+        // `reset()` wraps `u32::MAX + 1 -> 0 -> 1` cleanly and resets all state.
         ep.reset();
+        assert_eq!(ep.session_nonce(), 1);
+        assert_eq!(ep.peer_hello(), None);
         assert_eq!(ep.rx_frames_ok(), 0);
         assert_eq!(ep.crc_error_count(), 0);
+        assert_eq!(ep.schema_mismatch_count(), 0);
+        assert_eq!(ep.wrong_direction_count(), 0);
         assert_eq!(ep.rx_overflows(), 0);
-        assert_eq!(ep.last_tx_seq(), 0);
+        assert_eq!(ep.replayed_commands(), 0);
+        assert!(ep.has_pending_hello());
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn boot_session_nonce_derivation_and_reseed_avalanche_and_zero_guard() {
+        const fn mod_inv_u32(c: u32) -> u32 {
+            let mut x = c;
+            x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+            x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+            x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+            x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)))
+        }
+
+        const fn inv_fmix32(mut h: u32) -> u32 {
+            h ^= h >> 16;
+            h = h.wrapping_mul(mod_inv_u32(0xC2B2_AE35));
+            h ^= h >> 13;
+            h ^= h >> 26;
+            h = h.wrapping_mul(mod_inv_u32(0x85EB_CA6B));
+            h ^= h >> 16;
+            h
+        }
+
+        fn oracle_fmix(mut x: u32) -> u32 {
+            x ^= x >> 16;
+            x = (u64::from(x) * 0x85EB_CA6B) as u32;
+            x ^= x >> 13;
+            x = (u64::from(x) * 0xC2B2_AE35) as u32;
+            x ^= x >> 16;
+            x
+        }
+
+        fn oracle_boot_nonce(words: &[u32]) -> u32 {
+            let mut acc = WIRE_SCHEMA_HASH ^ 0x9E37_79B9;
+            for &w in words {
+                acc = oracle_fmix(acc ^ w);
+            }
+            let out = oracle_fmix(acc ^ (words.len() as u32));
+            if out == 0 { 1 } else { out }
+        }
+
+        let cases: [&[u32]; 4] = [
+            &[],
+            &[0x0000_0001],
+            &[0x1234_5678, 0x9ABC_DEF0, 0xCAFE_BABE, 0xDEAD_BEEF],
+            &[0x1234_5678, 0x9ABC_DEF1, 0xCAFE_BABE, 0xDEAD_BEEF],
+        ];
+        for words in cases {
+            let actual = derive_boot_session_nonce(words);
+            assert_eq!(actual, oracle_boot_nonce(words));
+            assert_ne!(actual, 0);
+        }
+        assert_ne!(
+            derive_boot_session_nonce(cases[2]),
+            derive_boot_session_nonce(cases[3])
+        );
+
+        // Exact algebraic preimage of `out == 0` (`fmix32(acc_1 ^ 1) == 0` <=> `acc_1 == 1`)
+        // exercises the `0 -> 1` non-zero session nonce guard regardless of `WIRE_SCHEMA_HASH`!
+        let zero_preimage = (WIRE_SCHEMA_HASH ^ 0x9E37_79B9) ^ inv_fmix32(1);
+        assert_eq!(derive_boot_session_nonce(&[zero_preimage]), 1);
+
+        // Verify `reseed_session_nonce` updates `session_nonce` (clamping `0 -> 1`), queues an
+        // immediate `HelloFrame`, and clears `last_cmd_seq` so fresh boot commands starting at 1 accept.
+        let mut ep = McuTrunkEndpoint::<2>::new();
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let _ = ep.encode_hello(1_000, &mut out).unwrap();
+        assert!(!ep.has_pending_hello());
+
+        let cmd_50 = CompanionCommand {
+            seq: 50,
+            estimated_mcu_us: 2_000,
+            mode: CompanionMode::HoldPosition,
+        };
+        let _ = ep.ingest_rx_bytes(
+            2_000,
+            encode_companion_frame(&CompanionFrame::Command(cmd_50), &mut cbuf).unwrap(),
+        );
+
+        ep.reseed_session_nonce(0);
+        assert_eq!(ep.session_nonce(), 1);
+        assert!(ep.has_pending_hello());
+
+        let _ = ep.encode_hello(3_000, &mut out).unwrap();
+        assert!(!ep.has_pending_hello());
+
+        let seeded = derive_boot_session_nonce(&[0xA5A5_0001, 0x5A5A_0002]);
+        ep.reseed_session_nonce(seeded);
+        assert_eq!(ep.session_nonce(), seeded);
+        assert!(ep.has_pending_hello());
+
+        let cmd_1 = CompanionCommand {
+            seq: 1,
+            estimated_mcu_us: 4_000,
+            mode: CompanionMode::Disarmed,
+        };
+        let step_after_reseed = ep.ingest_rx_bytes(
+            4_000,
+            encode_companion_frame(&CompanionFrame::Command(cmd_1), &mut cbuf).unwrap(),
+        );
+        assert_eq!(step_after_reseed.latest_command, Some((4_000, cmd_1)));
+        assert_eq!(step_after_reseed.latest_heartbeat_mcu_us, Some(4_000));
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn bounded_boot_entropy_handles_never_ready_persistent_fault_and_stuck_sources() {
+        struct ScriptedEntropySource<'a> {
+            now_us: u64,
+            step_per_poll_us: u64,
+            osc_not_ready_checks: u32,
+            script: &'a [BootEntropyPoll],
+            cursor: usize,
+            osc_started: bool,
+            is_enabled: bool,
+            fault_latched: bool,
+            osc_start_calls: u32,
+            osc_ready_checks: u32,
+            enable_calls: u32,
+            reset_calls: u32,
+            poll_calls: u32,
+            disable_calls: u32,
+        }
+
+        impl<'a> ScriptedEntropySource<'a> {
+            fn new(now_us: u64, step_per_poll_us: u64, script: &'a [BootEntropyPoll]) -> Self {
+                Self::with_osc_delay(now_us, step_per_poll_us, 0, script)
+            }
+
+            fn with_osc_delay(
+                now_us: u64,
+                step_per_poll_us: u64,
+                osc_not_ready_checks: u32,
+                script: &'a [BootEntropyPoll],
+            ) -> Self {
+                Self {
+                    now_us,
+                    step_per_poll_us,
+                    osc_not_ready_checks,
+                    script,
+                    cursor: 0,
+                    osc_started: false,
+                    is_enabled: false,
+                    fault_latched: false,
+                    osc_start_calls: 0,
+                    osc_ready_checks: 0,
+                    enable_calls: 0,
+                    reset_calls: 0,
+                    poll_calls: 0,
+                    disable_calls: 0,
+                }
+            }
+        }
+
+        impl BootEntropySource for ScriptedEntropySource<'_> {
+            fn now_us(&mut self) -> u64 {
+                self.now_us
+            }
+
+            fn start_oscillator(&mut self) {
+                self.osc_started = true;
+                self.osc_start_calls += 1;
+            }
+
+            fn is_oscillator_ready(&mut self) -> bool {
+                assert!(
+                    self.osc_started,
+                    "oscillator check requires start_oscillator"
+                );
+                self.osc_ready_checks += 1;
+                if self.osc_ready_checks <= self.osc_not_ready_checks {
+                    self.now_us = self.now_us.saturating_add(self.step_per_poll_us);
+                    return false;
+                }
+                true
+            }
+
+            fn enable(&mut self) {
+                assert!(self.osc_started, "enable requires started oscillator");
+                self.is_enabled = true;
+                self.fault_latched = false;
+                self.enable_calls += 1;
+            }
+
+            fn reset(&mut self) {
+                assert!(self.is_enabled, "reset requires enabled peripheral");
+                self.fault_latched = false;
+                self.reset_calls += 1;
+            }
+
+            fn poll_word(&mut self) -> BootEntropyPoll {
+                assert!(self.is_enabled, "poll_word requires enabled peripheral");
+                self.poll_calls += 1;
+                self.now_us = self.now_us.saturating_add(self.step_per_poll_us);
+                if self.fault_latched {
+                    return BootEntropyPoll::HardwareFault;
+                }
+                let ev = self
+                    .script
+                    .get(self.cursor)
+                    .copied()
+                    .unwrap_or(BootEntropyPoll::NotReady);
+                self.cursor += 1;
+                if matches!(ev, BootEntropyPoll::HardwareFault) {
+                    self.fault_latched = true;
+                }
+                ev
+            }
+
+            fn disable(&mut self) {
+                self.is_enabled = false;
+                self.osc_started = false;
+                self.disable_calls += 1;
+            }
+        }
+
+        // 1. Healthy conditioning after bounded oscillator spin-up (`2` not-ready checks, then ready):
+        //    discards initial seed word (`0xAAAA_0001`), returns `[0xBBBB_0002, 0xCCCC_0003]`, and
+        //    gates both peripheral and oscillator off.
+        let ok_script = [
+            BootEntropyPoll::NotReady,
+            BootEntropyPoll::Ready(0xAAAA_0001),
+            BootEntropyPoll::Ready(0xBBBB_0002),
+            BootEntropyPoll::Ready(0xCCCC_0003),
+        ];
+        let mut ok_src = ScriptedEntropySource::with_osc_delay(10_000, 200, 2, &ok_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut ok_src,
+                BOOT_ENTROPY_DEADLINE_US,
+                BOOT_ENTROPY_MAX_POLLS
+            ),
+            Ok([0xBBBB_0002, 0xCCCC_0003])
+        );
+        assert_eq!(ok_src.osc_start_calls, 1);
+        assert_eq!(ok_src.osc_ready_checks, 3);
+        assert_eq!(ok_src.enable_calls, 1);
+        assert_eq!(ok_src.poll_calls, 4);
+        assert_eq!(ok_src.disable_calls, 1);
+        assert!(!ok_src.is_enabled);
+        assert!(!ok_src.osc_started);
+        assert_eq!(ok_src.reset_calls, 0);
+
+        // 1b. Exact completion-time deadline boundary (matching reviewer's 3-poll schedule):
+        //     polls complete at `+1_000 us`, `+1_999 us`, and `+2_000 us` (`Ok`) vs `+2_001 us`
+        //     (`Err(DeadlineExceeded)`), and oscillator readiness completing at `+2_001 us` also
+        //     aborts before `enable()` is ever called!
+        struct CompletionScheduleSource<'a> {
+            now_us: u64,
+            osc_ready_at_us: Option<u64>,
+            poll_complete_us: &'a [u64],
+            words: &'a [u32],
+            idx: usize,
+            osc_started: bool,
+            enabled: bool,
+            disabled: bool,
+        }
+
+        impl BootEntropySource for CompletionScheduleSource<'_> {
+            fn now_us(&mut self) -> u64 {
+                self.now_us
+            }
+
+            fn start_oscillator(&mut self) {
+                self.osc_started = true;
+            }
+
+            fn is_oscillator_ready(&mut self) -> bool {
+                match self.osc_ready_at_us {
+                    Some(ready_us) => {
+                        self.now_us = ready_us;
+                        true
+                    }
+                    None => {
+                        self.now_us = self.now_us.saturating_add(500);
+                        false
+                    }
+                }
+            }
+
+            fn enable(&mut self) {
+                self.enabled = true;
+            }
+
+            fn reset(&mut self) {}
+
+            fn poll_word(&mut self) -> BootEntropyPoll {
+                self.now_us = self.poll_complete_us[self.idx];
+                let w = self.words[self.idx];
+                self.idx += 1;
+                BootEntropyPoll::Ready(w)
+            }
+
+            fn disable(&mut self) {
+                self.enabled = false;
+                self.osc_started = false;
+                self.disabled = true;
+            }
+        }
+
+        let mut at_deadline = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(10_000),
+            poll_complete_us: &[11_000, 11_999, 12_000],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut at_deadline, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([2, 3])
+        );
+        assert!(at_deadline.disabled);
+
+        let mut past_deadline_on_final_poll = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(10_000),
+            poll_complete_us: &[11_000, 11_999, 12_001],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(
+                &mut past_deadline_on_final_poll,
+                2_000,
+                BOOT_ENTROPY_MAX_POLLS
+            ),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(past_deadline_on_final_poll.idx, 3);
+        assert!(past_deadline_on_final_poll.disabled);
+        assert!(!past_deadline_on_final_poll.osc_started);
+
+        // Oscillator becomes ready at `+2_000 us` (allowed to enable) vs `+2_001 us` (rejected before `enable()`):
+        let mut osc_at_2000 = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(12_000),
+            poll_complete_us: &[12_000, 12_000, 12_000],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_at_2000, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([2, 3])
+        );
+        assert!(osc_at_2000.disabled);
+
+        let mut osc_late_2001 = CompletionScheduleSource {
+            now_us: 10_000,
+            osc_ready_at_us: Some(12_001),
+            poll_complete_us: &[12_001, 12_001, 12_001],
+            words: &[1, 2, 3],
+            idx: 0,
+            osc_started: false,
+            enabled: false,
+            disabled: false,
+        };
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_late_2001, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(
+            osc_late_2001.idx, 0,
+            "RNG must never be enabled after oscillator deadline expiry"
+        );
+        assert!(osc_late_2001.disabled);
+
+        // Pre-loop entry check when poll 3 would start at `+2_001 us`: stops after 2 polls.
+        let exact_script = [
+            BootEntropyPoll::Ready(0x1111_0001),
+            BootEntropyPoll::Ready(0x2222_0002),
+            BootEntropyPoll::Ready(0x3333_0003),
+        ];
+        let mut exact_late = ScriptedEntropySource::new(10_000, 1_001, &exact_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut exact_late, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(exact_late.poll_calls, 2);
+        assert!(!exact_late.is_enabled);
+        assert_eq!(exact_late.disable_calls, 1);
+
+        // 2a. Never-ready dedicated oscillator (`HSI48RDY == 0` forever, upstream of RNG enable):
+        //     never calls `enable()` or `poll_word()`, aborts at `deadline_us` (and under a stalled
+        //     monotonic clock at `max_polls`), and gates the oscillator back off via `disable()`.
+        let mut osc_never_ready =
+            ScriptedEntropySource::with_osc_delay(10_000, 500, u32::MAX, &exact_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_never_ready, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(osc_never_ready.osc_ready_checks, 5);
+        assert_eq!(osc_never_ready.enable_calls, 0);
+        assert_eq!(osc_never_ready.poll_calls, 0);
+        assert!(!osc_never_ready.osc_started);
+        assert_eq!(osc_never_ready.disable_calls, 1);
+
+        let mut osc_stalled_clock =
+            ScriptedEntropySource::with_osc_delay(10_000, 0, u32::MAX, &exact_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut osc_stalled_clock, 2_000, 16),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(osc_stalled_clock.osc_ready_checks, 16);
+        assert_eq!(osc_stalled_clock.enable_calls, 0);
+        assert_eq!(osc_stalled_clock.poll_calls, 0);
+        assert!(!osc_stalled_clock.osc_started);
+        assert_eq!(osc_stalled_clock.disable_calls, 1);
+
+        // 2b. Never-ready peripheral (`DRDY == 0` forever after oscillator ready): aborts at finite
+        //     `deadline_us` and under a stalled monotonic clock at `max_polls`.
+        let mut never_ready = ScriptedEntropySource::new(10_000, 500, &[]);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut never_ready, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(never_ready.poll_calls, 5);
+        assert!(!never_ready.is_enabled);
+        assert_eq!(never_ready.disable_calls, 1);
+
+        let mut stalled_clock = ScriptedEntropySource::new(10_000, 0, &[]);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut stalled_clock, 2_000, 16),
+            Err(BootEntropyError::DeadlineExceeded)
+        );
+        assert_eq!(stalled_clock.poll_calls, 16);
+        assert!(!stalled_clock.is_enabled);
+        assert_eq!(stalled_clock.disable_calls, 1);
+
+        // 3. Transient hardware fault mid-stream clears partial pre-fault words, resets up to
+        //    `BOOT_ENTROPY_MAX_RESETS` (`3`), and discards the first post-reset conditioning word:
+        let transient_fault_script = [
+            BootEntropyPoll::Ready(0x0101_0101),
+            BootEntropyPoll::Ready(0x0202_0202),
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::Ready(0x9999_0000),
+            BootEntropyPoll::Ready(0xDEAD_1234),
+            BootEntropyPoll::Ready(0xBEEF_5678),
+        ];
+        let mut recovered = ScriptedEntropySource::new(5_000, 50, &transient_fault_script);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut recovered, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Ok([0xDEAD_1234, 0xBEEF_5678])
+        );
+        assert_eq!(recovered.reset_calls, BOOT_ENTROPY_MAX_RESETS);
+        assert!(!recovered.is_enabled);
+        assert_eq!(recovered.disable_calls, 1);
+
+        // 4. Persistent hardware fault (`SEIS`/`CEIS` never clears): aborts after `BOOT_ENTROPY_MAX_RESETS`
+        //    (`3` resets, failing on 4th fault) well inside the startup deadline, and disables RNG.
+        let persistent_faults = [
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::HardwareFault,
+            BootEntropyPoll::Ready(0x1111_2222),
+        ];
+        let mut faulted = ScriptedEntropySource::new(5_000, 50, &persistent_faults);
+        assert_eq!(
+            collect_bounded_boot_entropy(&mut faulted, 2_000, BOOT_ENTROPY_MAX_POLLS),
+            Err(BootEntropyError::HardwareFault)
+        );
+        assert_eq!(faulted.reset_calls, BOOT_ENTROPY_MAX_RESETS);
+        assert_eq!(faulted.poll_calls, BOOT_ENTROPY_MAX_RESETS + 1);
+        assert!(!faulted.is_enabled);
+        assert_eq!(faulted.disable_calls, 1);
+
+        // 5. Stuck-at-zero and consecutive-duplicate continuous RNG test failures:
+        for bad_script in [
+            &[
+                BootEntropyPoll::Ready(0),
+                BootEntropyPoll::Ready(1),
+                BootEntropyPoll::Ready(2),
+            ][..],
+            &[
+                BootEntropyPoll::Ready(7),
+                BootEntropyPoll::Ready(0),
+                BootEntropyPoll::Ready(2),
+            ][..],
+            &[
+                BootEntropyPoll::Ready(0xCAFE_0001),
+                BootEntropyPoll::Ready(0xCAFE_0001),
+                BootEntropyPoll::Ready(0xCAFE_0002),
+            ][..],
+            &[
+                BootEntropyPoll::Ready(0xCAFE_0001),
+                BootEntropyPoll::Ready(0xCAFE_0002),
+                BootEntropyPoll::Ready(0xCAFE_0002),
+            ][..],
+        ] {
+            let mut stuck = ScriptedEntropySource::new(1_000, 10, bad_script);
+            assert_eq!(
+                collect_bounded_boot_entropy(&mut stuck, 2_000, BOOT_ENTROPY_MAX_POLLS),
+                Err(BootEntropyError::StuckOutput)
+            );
+            assert!(!stuck.is_enabled);
+            assert_eq!(stuck.disable_calls, 1);
+        }
     }
 }

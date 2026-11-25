@@ -1131,7 +1131,7 @@ mod tests {
                         0,
                         bbwire::CompanionCommand {
                             seq: 1,
-                            timestamp_us: 0,
+                            estimated_mcu_us: 0,
                             mode,
                         },
                     );
@@ -1171,7 +1171,7 @@ mod tests {
                     0,
                     bbwire::CompanionCommand {
                         seq: 1,
-                        timestamp_us: 0,
+                        estimated_mcu_us: 0,
                         mode: bbwire::CompanionMode::HoldPosition,
                     },
                 );
@@ -1212,7 +1212,7 @@ mod tests {
                         t,
                         bbwire::CompanionCommand {
                             seq: 2,
-                            timestamp_us: t,
+                            estimated_mcu_us: t,
                             mode: bbwire::CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.06,
                                 vy_m_s: 0.0,
@@ -1253,7 +1253,7 @@ mod tests {
                     510_000,
                     bbwire::CompanionCommand {
                         seq: 3,
-                        timestamp_us: 510_000,
+                        estimated_mcu_us: 510_000,
                         mode: zero_mode,
                     },
                 );

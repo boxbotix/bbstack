@@ -1161,7 +1161,7 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
         if pending_telemetry.is_none() {
             pending_telemetry = telem_rx.try_changed();
         }
-        if !crate::trunk::has_pending_pong() && pending_telemetry.is_none() {
+        if !crate::trunk::has_pending_control_frame() && pending_telemetry.is_none() {
             match select(crate::trunk::TRUNK_TX_WAKE.wait(), telem_rx.changed()).await {
                 Either::First(()) => {
                     if let Some(fresh) = telem_rx.try_changed() {
@@ -1412,6 +1412,7 @@ pub struct Board {
     uart7: Option<ArkUart7Pins>,
     usart6: Option<ArkUsart6Pins>,
     params: Bank2ParamStorage,
+    boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
 }
 
 impl Board {
@@ -1440,6 +1441,21 @@ impl Board {
     #[must_use]
     pub const fn param_generation(&self) -> u32 {
         self.params.store.generation()
+    }
+
+    /// Returns bounded per-boot initialized hardware entropy words (`STM32H7` `RNG`, 96-bit
+    /// factory UID, post-bringup timer ticks, and parameter generation) for seeding
+    /// [`bbwire::HelloFrame::session_nonce`].
+    pub fn boot_session_entropy(&self) -> Result<[u32; 5], bbwire::BootEntropyError> {
+        let [trng_lo, trng_hi, uid_folded] = self.boot_entropy?;
+        let ticks = Instant::now().as_ticks();
+        Ok([
+            trng_lo,
+            trng_hi,
+            uid_folded,
+            ticks as u32,
+            ((ticks >> 32) as u32) ^ self.param_generation(),
+        ])
     }
 
     #[must_use]
@@ -1631,7 +1647,9 @@ pub fn init() -> Board {
         p.PD12,
     );
 
-    // 3. Load or initialize Bank 2 CRC-32C non-volatile parameters (zero Flash writes on clean boot).
+    // 3. Sample bounded per-boot hardware TRNG (`2 ms` deadline) + 96-bit UID entropy while
+    //    actuators remain locked disarmed, then load Bank 2 CRC-32C non-volatile parameters.
+    let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = Bank2ParamStorage::init_bank2(p.FLASH);
 
     // 4. Enable `PI11` (`VDD_3V3_SENSORS1_EN`) and bind `SPI1` DMA (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` DRDY).
@@ -1686,5 +1704,6 @@ pub fn init() -> Board {
         uart7,
         usart6,
         params,
+        boot_entropy,
     }
 }

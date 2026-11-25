@@ -34,7 +34,7 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
         let outcome = drive_trunk_until_exit(handle, cfg.duration_ms).await;
         let snap = outcome.snapshot;
         println!(
-            "bbnav trunk: port={} baud={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} tx_pings={} tx_cmds={} mcu_crc_err={} mcu_failsafes={}",
+            "bbnav trunk: port={} baud={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={}",
             cfg.serial_port,
             cfg.baud_rate,
             snap.state,
@@ -45,9 +45,12 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
             snap.rx_frames_ok,
             snap.rx_telemetry_frames,
             snap.rx_decode_errors,
+            snap.rx_schema_mismatches,
             snap.tx_pings_sent,
+            snap.tx_hellos_sent,
             snap.tx_commands_sent,
             snap.mcu_crc_error_count,
+            snap.mcu_schema_mismatch_count,
             snap.mcu_failsafe_count,
         );
         if outcome.healthy {
