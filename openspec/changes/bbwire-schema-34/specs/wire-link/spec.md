@@ -1,0 +1,41 @@
+## MODIFIED Requirements
+
+### Requirement: COBS-delimited CRC32 wire framing
+The wire codec SHALL prepend a raw pre-deserialize wire header (`version`, link direction, and schema identifier per `OPEN-Q-1`) ahead of the `postcard`-serialized directional frame (`CompanionFrame` vs `McuFrame` per `OPEN-Q-2`), append a 32-bit Castagnoli (`CRC-32C`) checksum covering header + payload, encode the resulting unstuffed bytes with Consistent Overhead Byte Stuffing (COBS), and terminate each frame on the wire with a single `0x00` delimiter byte using caller-provided buffers, zero heap allocation, and aligned encoder/decoder size limits such that every frame accepted by the encoder decodes within `MAX_WIRE_FRAME_LEN` (`256` bytes).
+
+#### Scenario: Round-trip encode, aligned max-size decode, and golden-byte parity across every enum variant
+- **WHEN** every variant of `VehicleDomain`, `CompanionMode`, `ControlAuthority`, and the directional wire frame enums (including `Hello`, `Ping`, `Pong`, `CompanionCommand`, and `McuTelemetry`, plus worst-case maximum-length raw payloads up to the encoder ceiling) is encoded into a caller slice and fed to the matching directional decoder
+- **THEN** every encoded slice fits within `MAX_WIRE_FRAME_LEN` (`256` bytes), contains no interior `0x00` bytes prior to the final `0x00` terminator, matches pinned golden wire bytes so reordering any enum variant fails deterministically, and decodes to an identical typed frame
+
+#### Scenario: Single-bit or multi-byte payload corruption rejected by CRC32
+- **WHEN** any encoded non-delimiter byte of a valid frame is mutated before the `0x00` terminator
+- **THEN** decoding fails with an integrity or COBS framing error (`crc_error_count`) and yields no decoded frame
+
+#### Scenario: Version mismatch, schema mismatch, and wrong-direction frames rejected before postcard deserialization
+- **WHEN** a CRC-valid frame carries `version != WIRE_PROTOCOL_VERSION`, a mismatched schema tag (including extra/shifted enum variants from another build), or the opposite link direction (such as an echoed `McuFrame` fed into the MCU RX decoder or an echoed `CompanionFrame` fed into the companion RX decoder)
+- **THEN** the decoder rejects the frame **before** `postcard` payload deserialization with a typed `UnsupportedVersion`, `SchemaMismatch`, or `WrongDirection` error rather than `IntegrityOrDeserializeFailure`
+
+### Requirement: MCU health and watchdog telemetry diagnostics
+Every outbound `McuTelemetry` payload SHALL carry `max_loop_dt_us: u16` (monotonic peak reflex-loop period since MCU boot/reset), `failsafe_count: u32` (cumulative transitions into `ControlAuthority::McuFailsafe`), `crc_error_count: u32` (cumulative wire/RC checksum, COBS, overflow, or UART hardware RX errors), and `schema_mismatch_count: u32` (cumulative pre-deserialize version/schema/direction rejections, tracked distinctly from `crc_error_count`) alongside `uptime_us`, `domain`, `active_authority`, `armed`, IMU state arrays, and instantaneous `loop_dt_us`, encoding within `MAX_WIRE_FRAME_LEN` (`256` bytes) with zero heap allocation.
+
+#### Scenario: Round-trip serialization of MCU health, CRC error, and schema mismatch counters
+- **WHEN** an `McuTelemetry` frame with non-zero `max_loop_dt_us`, `failsafe_count`, `crc_error_count`, and `schema_mismatch_count` is COBS+CRC32 encoded into a `MAX_WIRE_FRAME_LEN` slice and decoded by the companion decoder
+- **THEN** the encoded frame fits within `256` bytes, contains no interior `0x00` bytes before the trailing `0x00` delimiter, and decodes to an identical `McuTelemetry` struct preserving separate `crc_error_count` and `schema_mismatch_count` values
+
+#### Scenario: Peak loop jitter persists across downsampled telemetry intervals
+- **WHEN** the 1 kHz MCU reflex loop experiences a transient `loop_dt_us` spike on a non-telemetry tick followed by nominal `1_000 us` ticks before the next `McuTelemetry` emission
+- **THEN** the emitted `McuTelemetry` reports instantaneous `loop_dt_us == 1_000` while preserving the spike magnitude in `max_loop_dt_us`
+
+### Requirement: Pure `#![no_std]` MCU wire trunk endpoint state machine
+The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocation, validating trunk baud rates (`921_600..=3_000_000` bps), ingesting arbitrary COBS byte chunks stamped with `rx_mcu_us` (`t2_mcu_rx_us`), poisoning in-progress frames until the next `0x00` delimiter when a hardware UART RX error (`Overrun`, `Framing`, `Noise`) occurs so torn pre-error and post-error bytes never splice, counting wire/hardware corruption in `crc_error_count` separately from version/schema/direction rejections (`schema_mismatch_count`), refreshing `latest_heartbeat_mcu_us` **exclusively** on valid companion-originated frames (`CompanionFrame`) so echoed MCU-originated `Pong`/`McuTelemetry`/`Hello` frames never sustain companion liveness, exchanging `Hello` build/schema metadata (`OPEN-Q-3`), enforcing explicit command sequence/timestamp semantics (`OPEN-Q-2`), and queueing `PingFrame` observations for priority `PongFrame` encoding stamped with `t3_mcu_tx_us` at actual TX serialization time.
+
+#### Scenario: Priority `Pong` encoding, echo-loopback rejection, and mismatch accounting on MCU RX
+- **WHEN** `McuTrunkEndpoint` ingests fragmented `Ping`, `Hello`, and `CompanionCommand` frames interleaved with CRC-corrupted frames, simulated hardware UART RX overrun events, mismatched-version/schema frames, and echoed MCU-originated `Pong` / `McuTelemetry` frames
+- **THEN** hardware RX and CRC errors increment `crc_error_count`, version/schema/echoed-MCU frames increment mismatch/direction counters without incrementing `crc_error_count` and **never** refresh `latest_heartbeat_mcu_us`, valid companion frames refresh `latest_heartbeat_mcu_us` and surface `CompanionCommand`, and `encode_next_pong(t3_mcu_tx_us, ...)` emits a `Pong` preserving exact `(ping_seq, t1_companion_tx_us, t2_mcu_rx_us, t3_mcu_tx_us)` ahead of lower-priority telemetry
+
+### Requirement: Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+`crates/bbnav` SHALL provide an async companion trunk (`bbnav::trunk`) built on `tokio` and `tokio-serial` configuring `8N1` with hardware `RTS`/`CTS` flow control (`FlowControl::Hardware`), defaulting to `/dev/ttyAMA3` (`ARK Just A Pi` CM5 `UART3`) at `921_600` bps and portable via `--serial-port` (e.g. `/dev/ttyTHS*` on `ARK Just A Jetson`) and `--baud` (`921_600..=3_000_000`), alongside a generic `AsyncRead + AsyncWrite` split reader/writer engine that exchanges `Hello` build/schema identification, correlates `PongFrame` replies against in-flight `(ping_seq, t1_companion_tx_us)` records before updating `ClockSync`, rejects echoed companion-originated frames and version/schema mismatches with dedicated `TrunkHealthSnapshot` counters without refreshing `last_rx_companion_us`, gates `50 Hz` `CompanionCommand` transmission until `ClockSync::is_locked()`, decodes `250 Hz` `McuTelemetry`, and publishes `LinkHealthState` (`Connecting`, `Syncing`, `Healthy`, `Stale`) snapshots.
+
+#### Scenario: Full-duplex `tokio::io::duplex` loopback converges `ClockSync`, rejects echoed companion frames and version skew, and sustains `250 Hz` telemetry + `50 Hz` commands
+- **WHEN** `bbnav::trunk` runs over a `tokio::io::duplex` full-duplex byte stream against an async MCU trunk peer (and against a pure RX<-TX serial echo loopback or mismatched-schema peer) with fragmented byte chunks, injected CRC-corrupted wire segments, non-zero MCU-to-companion clock offset, `250 Hz` (`4 ms`) `McuTelemetry`, and `50 Hz` (`20 ms`) `CompanionCommand` streaming
+- **THEN** against a matching MCU peer `ClockSync` locks within `50 us` of the true MCU clock offset and `LinkHealthState` reaches `Healthy` before transitioning to `Stale` once MCU traffic ceases past `COMPANION_TIMEOUT_US` (`200_000 us`), while against a pure serial echo loopback or mismatched-version/schema peer `LinkHealthState` never reaches `Healthy`, `ClockSync` remains unlocked, zero `CompanionCommand` frames are streamed, and mismatch/direction counters increment separately from CRC decode errors
