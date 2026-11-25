@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bbcore::{COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US, mode_is_finite};
+use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
 use bbwire::{
     ClockSync, CompanionCommand, CompanionFrame, CompanionMode, DEFAULT_HELLO_INTERVAL_US,
     DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_TRUNK_BAUD, DecodeError, EncodeError,
@@ -490,10 +490,11 @@ impl CompanionTrunkCore {
     /// `COMPANION_TIMEOUT_US` (`200_000 us`), or `staged_at_companion_us` (or a non-teleop
     /// `source_companion_us`) precedes the current MCU boot epoch (`checked_sub` underflow).
     ///
-    /// Preserves both `staged_at_companion_us` (`producer_mcu_us`, governing the `200 ms`
-    /// producer timeout across delayed delivery and `ClockSync` re-lock) and `source_companion_us`
-    /// (`estimated_mcu_us`, governing the `300 ms` `TELEOP_DEADMAN_US` zero-velocity deadman on
-    /// [`CompanionMode::TeleopVelocity`] and `200 ms` freshness on `Disarmed` / `HoldPosition` /
+    /// Carries `producer_mcu_us` (converted `staged_at_companion_us`, governing the `200 ms`
+    /// producer timeout across delayed delivery and `ClockSync` re-lock) alongside relative
+    /// `source_age_us` (`staged_at_companion_us - source_companion_us`, governing the `300 ms`
+    /// `TELEOP_DEADMAN_US` zero-velocity deadman on [`CompanionMode::TeleopVelocity`] even across
+    /// MCU warm resets, plus `200 ms` freshness on `Disarmed` / `HoldPosition` /
     /// `AutonomousVelocity`). Call [`Self::note_command_sent`] once the wire write completes.
     pub fn encode_command_staged<'a>(
         &mut self,
@@ -522,44 +523,25 @@ impl CompanionTrunkCore {
             return Ok(None);
         };
 
-        let source_age_us = now_companion_us - source_companion_us;
-        let (estimated_mcu_us, effective_mode) = match mode {
-            CompanionMode::TeleopVelocity { .. } => {
-                if let Some(src_mcu_us) = now_mcu_us.checked_sub(source_age_us) {
-                    (src_mcu_us, mode)
-                } else if source_age_us <= TELEOP_DEADMAN_US || now_mcu_us > TELEOP_DEADMAN_US {
-                    (0, mode)
-                } else {
-                    (
-                        0,
-                        CompanionMode::TeleopVelocity {
-                            vx_m_s: 0.0,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.0,
-                        },
-                    )
-                }
-            }
+        let source_age_us = staged_at_companion_us - source_companion_us;
+        if matches!(
+            mode,
             CompanionMode::Disarmed
-            | CompanionMode::HoldPosition
-            | CompanionMode::AutonomousVelocity { .. } => {
-                if source_age_us > COMPANION_TIMEOUT_US {
-                    return Ok(None);
-                }
-                let Some(src_mcu_us) = now_mcu_us.checked_sub(source_age_us) else {
-                    return Ok(None);
-                };
-                (src_mcu_us, mode)
+                | CompanionMode::HoldPosition
+                | CompanionMode::AutonomousVelocity { .. }
+        ) {
+            let total_source_age_us = now_companion_us - source_companion_us;
+            if total_source_age_us > COMPANION_TIMEOUT_US || producer_mcu_us < source_age_us {
+                return Ok(None);
             }
-        };
+        }
 
         let cmd_seq = self.next_cmd_seq.wrapping_add(1);
         let cmd = CompanionCommand {
             seq: cmd_seq,
             producer_mcu_us,
-            estimated_mcu_us,
-            mode: effective_mode,
+            source_age_us,
+            mode,
         };
         let wire = encode_companion_frame(&CompanionFrame::Command(cmd), out)?;
         self.next_cmd_seq = cmd_seq;
@@ -872,8 +854,8 @@ impl CompanionTrunkHandle {
     /// origin timestamp `source_companion_us` (obtained from [`Self::now_companion_us`] or
     /// [`Self::companion_us_at`] when a relay received the operator packet).
     ///
-    /// Calling this method proves the local producer/relay task is alive at
-    /// [`Self::now_companion_us`] while preserving `source_companion_us` on the wire so
+    /// Calling this method records that the local producer/relay task is alive at
+    /// [`Self::now_companion_us`] while carrying relative `source_age_us` on the wire so
     /// [`bbcore::CommandMux`] enforces the `300 ms` teleop zero-velocity deadman during RF stick
     /// silence.
     ///
@@ -1716,7 +1698,7 @@ mod tests {
             CompanionFrame::Command(CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 530_000,
-                estimated_mcu_us: 530_000,
+                source_age_us: 0,
                 mode: valid_mode,
             })
         );
@@ -2153,13 +2135,6 @@ mod tests {
                 vz_m_s: 0.0,
                 yaw_rate_rad_s: 0.1,
             };
-            let zero_teleop = CompanionMode::TeleopVelocity {
-                vx_m_s: 0.0,
-                vy_m_s: 0.0,
-                vz_m_s: 0.0,
-                yaw_rate_rad_s: 0.0,
-            };
-
             // Refresh RX at 150_001 us (within 200_000 us of 110 and within 200_000 us of 300_002).
             let telem_wire = encode_mcu_frame(
                 &McuFrame::Telemetry(sample_mcu_telemetry(
@@ -2173,53 +2148,72 @@ mod tests {
             .unwrap();
             core.ingest_rx_bytes(150_001, telem_wire);
 
-            // At now=300_000, source=0 (age == 300_000 == TELEOP_DEADMAN_US, now_mcu=299_999 < age):
-            // still fresh -> preserves teleop velocity with timestamp 0!
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+
+            // At now=300_000, source=0 (`source_age_us == 300_000 == TELEOP_DEADMAN_US`, `now_mcu = 299_999`):
+            // exact 300 ms stick boundary -> active velocity (`!teleop_deadman_active()`).
             let w_at = core
                 .encode_command_with_source(300_000, 0, teleop, &mut buf)
                 .unwrap()
                 .unwrap();
+            let cmd_at = CompanionCommand {
+                seq: 1,
+                producer_mcu_us: 299_999,
+                source_age_us: 300_000,
+                mode: teleop,
+            };
             assert_eq!(
                 decode_companion_frame(w_at).unwrap(),
-                CompanionFrame::Command(CompanionCommand {
-                    seq: 1,
-                    producer_mcu_us: 299_999,
-                    estimated_mcu_us: 0,
-                    mode: teleop,
-                })
+                CompanionFrame::Command(cmd_at)
+            );
+            mux.update_companion_command(299_999, cmd_at);
+            let out_at = mux.step(299_999);
+            assert!(!out_at.teleop_deadman_active());
+            assert_eq!(out_at.authority(), ControlAuthority::CompanionTeleop);
+
+            // Wait 1 us with zero new frames (`now_mcu = 300_000`, `total_age = 1 + 300_000 = 300_001`):
+            // single retained frame clamps to zero velocity at exact `300.001 ms` stick age!
+            let out_retained_clamp = mux.step(300_000);
+            assert!(out_retained_clamp.teleop_deadman_active());
+            assert_eq!(
+                out_retained_clamp.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint::ZERO,
+                    deadman_active: true,
+                }
             );
 
-            // At now=300_001, source=0 (age == 300_001 > TELEOP_DEADMAN_US, now_mcu == 300_000 <= TELEOP_DEADMAN_US):
-            // u64 timestamp 0 cannot yet express > 300_000 age on MCU, so mode clamps to zero velocity!
-            let w_clamp = core
-                .encode_command_with_source(300_001, 0, teleop, &mut buf)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                decode_companion_frame(w_clamp).unwrap(),
-                CompanionFrame::Command(CompanionCommand {
-                    seq: 2,
-                    producer_mcu_us: 300_000,
-                    estimated_mcu_us: 0,
-                    mode: zero_teleop,
-                })
-            );
-
-            // At now=300_002, source=0 (age == 300_002 > TELEOP_DEADMAN_US, now_mcu == 300_001 > TELEOP_DEADMAN_US):
-            // timestamp 0 now exceeds TELEOP_DEADMAN_US on MCU directly!
-            let w_past = core
-                .encode_command_with_source(300_002, 0, teleop, &mut buf)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                decode_companion_frame(w_past).unwrap(),
-                CompanionFrame::Command(CompanionCommand {
-                    seq: 3,
-                    producer_mcu_us: 300_001,
-                    estimated_mcu_us: 0,
+            // At now=300_001 and 300_002, source=0 (`source_age_us == 300_001` / `300_002`):
+            // `source_age_us` carries exact stick age directly and `CommandMux` clamps to zero velocity.
+            for (seq, now_comp, expected_prod_mcu, expected_age) in [
+                (2_u32, 300_001_u64, 300_000_u64, 300_001_u64),
+                (3_u32, 300_002_u64, 300_001_u64, 300_002_u64),
+            ] {
+                let w = core
+                    .encode_command_with_source(now_comp, 0, teleop, &mut buf)
+                    .unwrap()
+                    .unwrap();
+                let expected_cmd = CompanionCommand {
+                    seq,
+                    producer_mcu_us: expected_prod_mcu,
+                    source_age_us: expected_age,
                     mode: teleop,
-                })
-            );
+                };
+                assert_eq!(
+                    decode_companion_frame(w).unwrap(),
+                    CompanionFrame::Command(expected_cmd)
+                );
+                mux.update_companion_command(expected_prod_mcu, expected_cmd);
+                let out = mux.step(expected_prod_mcu);
+                assert!(out.teleop_deadman_active());
+                assert_eq!(
+                    out.command,
+                    MuxCommand::CompanionTeleop {
+                        velocity: VelocitySetpoint::ZERO,
+                        deadman_active: true,
+                    }
+                );
+            }
         }
 
         // 2. Full-duplex paused-time probe through CompanionTrunkHandle + McuTrunkEndpoint + real CommandMux:
@@ -2554,7 +2548,7 @@ mod tests {
                         let rx_mcu_us = compute_mcu_us(boot, current_offset_us);
                         let step = ep.ingest_rx_bytes(rx_mcu_us, &rx_buf[..n]);
                         if let Some((cmd_rx_us, cmd)) = step.latest_command {
-                            if rebooted && cmd.estimated_mcu_us > cmd_rx_us.saturating_add(10_000) {
+                            if rebooted && cmd.producer_mcu_us > cmd_rx_us.saturating_add(10_000) {
                                 bad_cmds_for_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             mux.update_companion_command(cmd_rx_us, cmd);
@@ -2888,7 +2882,8 @@ mod tests {
                     .expect("exact 200_000 us producer age must still encode");
                 match decode_companion_frame(w_exact_200ms).unwrap() {
                     CompanionFrame::Command(cmd) => {
-                        assert_eq!(cmd.estimated_mcu_us, 110_000);
+                        assert_eq!(cmd.producer_mcu_us, 310_000);
+                        assert_eq!(cmd.source_age_us, 200_000);
                         assert_eq!(cmd.mode, non_teleop_mode);
                     }
                     other => panic!("expected CompanionCommand, got {other:?}"),
@@ -3993,7 +3988,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 100_000,
-                    estimated_mcu_us: 100_000,
+                    source_age_us: 0,
                     mode: CompanionMode::Disarmed,
                 },
             );
@@ -4002,7 +3997,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: 110_000,
-                    estimated_mcu_us: 110_000,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -4024,7 +4019,7 @@ mod tests {
                     CompanionCommand {
                         seq: 10 + step_idx as u32,
                         producer_mcu_us: ts,
-                        estimated_mcu_us: ts,
+                        source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 1.0,
                             vy_m_s: 0.0,
@@ -4348,7 +4343,7 @@ mod tests {
                     panic!("expected CompanionFrame::Command");
                 };
                 assert_eq!(cmd.producer_mcu_us, 0);
-                assert_eq!(cmd.estimated_mcu_us, 0);
+                assert_eq!(cmd.source_age_us, 0);
             }
 
             // Even when `staged_at == now_comp` (`encode_command_with_source`), non-teleop modes
@@ -4369,14 +4364,14 @@ mod tests {
                     .encode_command_with_source(290_000, 100_000, non_teleop, &mut buf)
                     .unwrap()
                     .expect(
-                        "source_companion_us == mcu_boot must encode with estimated_mcu_us == 0",
+                        "source_companion_us == mcu_boot must encode with producer_mcu_us == source_age_us == 190_000",
                     );
                 let CompanionFrame::Command(cmd) = decode_companion_frame(exact_src_boot).unwrap()
                 else {
                     panic!("expected CompanionFrame::Command");
                 };
                 assert_eq!(cmd.producer_mcu_us, 190_000);
-                assert_eq!(cmd.estimated_mcu_us, 0);
+                assert_eq!(cmd.source_age_us, 190_000);
 
                 // Exact `source_age == 200_000` vs `200_001` at `now_comp = 300_000` / `300_001`:
                 assert!(
@@ -4407,8 +4402,8 @@ mod tests {
         // 2. Deterministic re-lock trace through `McuTrunkEndpoint` + launched `CommandMux`:
         //    stick origin `source = 25_000 us`, relay refresh `staged_at = 180_000 us`, delayed re-lock
         //    wire TX at `now = 230_000 us` (`offset = +1_000_000 us`, so `producer_mcu_us = 1_180_000`,
-        //    `estimated_mcu_us = 1_025_000`, `rx_mcu_us = 1_230_000`):
-        //    - `1.0 m/s` holds through `1_325_000` (`300.000 ms` stick deadman from `1_025_000`)
+        //    `source_age_us = 155_000`, `rx_mcu_us = 1_230_000`):
+        //    - `1.0 m/s` holds through `1_325_000` (`300.000 ms` stick deadman: `145_000 + 155_000 == 300_000`)
         //    - `0.0 m/s` (`deadman_active == true`) holds from `1_325_001` through `1_380_000`
         //      (`200.000 ms` producer timeout from `1_180_000`)
         //    - `McuFailsafe(LevelDescent)` triggers at `1_380_001` (`200.001 ms` from `staged_at`,
@@ -4427,7 +4422,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 100_000,
-                    estimated_mcu_us: 100_000,
+                    source_age_us: 0,
                     mode: CompanionMode::Disarmed,
                 },
             );
@@ -4436,7 +4431,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: 110_000,
-                    estimated_mcu_us: 110_000,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -4457,7 +4452,7 @@ mod tests {
                     CompanionCommand {
                         seq: 10 + i as u32,
                         producer_mcu_us: ts,
-                        estimated_mcu_us: ts,
+                        source_age_us: 0,
                         mode: auto_one,
                     },
                 );
@@ -4482,7 +4477,7 @@ mod tests {
             let step = mcu_ep.ingest_rx_bytes(1_230_000, cmd_wire);
             let (rx_us, cmd) = step.latest_command.expect("command must decode on MCU");
             assert_eq!(cmd.producer_mcu_us, 1_180_000);
-            assert_eq!(cmd.estimated_mcu_us, 1_025_000);
+            assert_eq!(cmd.source_age_us, 155_000);
             mux.update_companion_command(rx_us, cmd);
 
             assert_eq!(
@@ -4516,5 +4511,335 @@ mod tests {
                 MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
             );
         }
+    }
+
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(start_paused = true)]
+    async fn pre_reboot_retained_teleop_stick_clamps_at_exact_300ms_without_follow_up_packet() {
+        let teleop_one = CompanionMode::TeleopVelocity {
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+
+        // 1. Exact microsecond boundary trace through `CompanionTrunkCore` + `McuTrunkEndpoint` + `CommandMux`:
+        //    - Stick captured at `source_comp = 10_000 us`
+        //    - MCU warm-resets at `mcu_boot_comp = 295_000 us` (`offset = -295_000 us`)
+        //    - Companion relays once at `now_comp = staged_at_comp = 305_000 us` (`mcu_uptime = 10_000 us`)
+        //      and NEVER transmits another command packet.
+        //    - `CommandMux` emits `1.0 m/s` through `mcu_uptime = 15_000 us` (`300_000 us` stick age),
+        //      clamps to `0.0 m/s` (`deadman_active == true`) at `15_001 us` (`300_001 us` stick age,
+        //      `5_001 us` relay age), stays `CompanionTeleop` through `210_000 us`, and enters
+        //      `McuFailsafe` at `210_001 us`.
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut pong_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // Lock `ClockSync` after MCU warm reset (`mcu_boot = 295_000` -> at `comp = 303_000`, `mcu = 8_000`).
+            let ping = core.encode_ping(303_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(8_000, ping);
+            let pong = mcu_ep
+                .encode_next_pong(8_000, &mut pong_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(303_000, pong);
+            assert_eq!(core.snapshot(303_000).offset_us, Some(-295_000));
+
+            for (comp_t, mcu_t, mode) in [
+                (303_500_u64, 8_500_u64, CompanionMode::Disarmed),
+                (304_000_u64, 9_000_u64, CompanionMode::HoldPosition),
+            ] {
+                let w = core
+                    .encode_command_staged(comp_t, comp_t, comp_t, mode, &mut wire_buf)
+                    .unwrap()
+                    .unwrap();
+                let (rx_us, cmd) = mcu_ep
+                    .ingest_rx_bytes(mcu_t, w)
+                    .latest_command
+                    .expect("setup command must decode");
+                mux.update_companion_command(rx_us, cmd);
+            }
+            mux.request_network_arm(
+                9_500,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 9_500,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            )
+            .expect("headless arm after warm reset must succeed");
+
+            let w_teleop = core
+                .encode_command_staged(305_000, 305_000, 10_000, teleop_one, &mut wire_buf)
+                .unwrap()
+                .unwrap();
+            let (rx_us, cmd) = mcu_ep
+                .ingest_rx_bytes(10_000, w_teleop)
+                .latest_command
+                .expect("pre-reboot stick teleop frame must decode");
+            assert_eq!(cmd.producer_mcu_us, 10_000);
+            assert_eq!(cmd.source_age_us, 295_000);
+            mux.update_companion_command(rx_us, cmd);
+
+            for t in [10_000_u64, 15_000] {
+                let out = mux.step(t);
+                assert!(!out.teleop_deadman_active());
+                assert_eq!(
+                    out.command,
+                    MuxCommand::CompanionTeleop {
+                        velocity: VelocitySetpoint {
+                            vx_m_s: 1.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                        deadman_active: false,
+                    }
+                );
+            }
+            for t in [15_001_u64, 100_000, 210_000] {
+                let out = mux.step(t);
+                assert!(out.teleop_deadman_active());
+                assert_eq!(
+                    out.command,
+                    MuxCommand::CompanionTeleop {
+                        velocity: VelocitySetpoint::ZERO,
+                        deadman_active: true,
+                    }
+                );
+            }
+            assert_eq!(
+                mux.step(210_001).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+        }
+
+        // 2. Full-duplex `spawn_companion_trunk_io` trace across an MCU warm reset where
+        //    `set_command_mode_at(45_000, teleop_one)` stages a `~260 ms`-old pre-reboot stick
+        //    sample once after re-lock and emits ZERO follow-up command frames.
+        let boot = Instant::now();
+        let stick_origin_comp_us: u64 = 45_000;
+        // MCU warm-reset occurs at `boot + 295 ms` (`offset = -295_000 us`).
+        let mcu_offset_us: i64 = -295_000;
+
+        let (comp_side, mcu_side) = tokio::io::duplex(4096);
+        let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+        let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+
+        let mux_shared = std::sync::Arc::new(std::sync::Mutex::new(CommandMux::with_rc_policy(
+            VehicleDomain::Rover,
+            RcPolicy::Optional,
+        )));
+        let mux_for_mcu = std::sync::Arc::clone(&mux_shared);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let mcu_task = tokio::spawn(async move {
+            let mut ep = McuTrunkEndpoint::<8>::new();
+            ep.reseed_session_nonce(0x7788_99AA);
+            let mut rx_buf = [0u8; 256];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut tick = tokio::time::interval(Duration::from_millis(4));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    read_res = mcu_rx.read(&mut rx_buf) => {
+                        let Ok(n) = read_res else { break; };
+                        if n == 0 { break; }
+                        if boot.elapsed() < Duration::from_millis(295) {
+                            continue;
+                        }
+                        let rx_mcu_us = compute_mcu_us(boot, mcu_offset_us);
+                        let step = ep.ingest_rx_bytes(rx_mcu_us, &rx_buf[..n]);
+                        if let Some((cmd_rx_us, cmd)) = step.latest_command {
+                            mux_for_mcu.lock().unwrap().update_companion_command(cmd_rx_us, cmd);
+                        }
+                        while ep.has_pending_pong() {
+                            let tx_mcu_us = compute_mcu_us(boot, mcu_offset_us);
+                            let len = ep.encode_next_pong(tx_mcu_us, &mut wire_buf).unwrap().unwrap().len();
+                            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if boot.elapsed() < Duration::from_millis(295) {
+                            continue;
+                        }
+                        let tx_mcu_us = compute_mcu_us(boot, mcu_offset_us);
+                        let active = mux_for_mcu.lock().unwrap().step(tx_mcu_us).authority();
+                        let telem = sample_mcu_telemetry(tx_mcu_us, active, ep.crc_error_count(), ep.schema_mismatch_count());
+                        if let (Some(slice), _) = ep.encode_next_outbound(tx_mcu_us, Some(telem), &mut wire_buf).unwrap() {
+                            let len = slice.len();
+                            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+
+        while boot.elapsed() < Duration::from_millis(300) {
+            tokio::time::advance(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..30 {
+            if handle.latest_health().clock_locked {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(handle.latest_health().clock_locked);
+
+        // Stage `stick_origin_comp_us = 45_000` once right after re-lock and never refresh again.
+        assert!(handle.set_command_mode_at(stick_origin_comp_us, teleop_one));
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.latest_health().tx_commands_sent, 1);
+
+        // At `boot + 335 ms` (`290 ms` stick age <= `300 ms`): `1.0 m/s`, `!deadman_active`.
+        while boot.elapsed() < Duration::from_millis(335) {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        {
+            let mcu_now = compute_mcu_us(boot, mcu_offset_us);
+            let out = mux_shared.lock().unwrap().step(mcu_now);
+            assert_eq!(out.authority(), ControlAuthority::CompanionTeleop);
+            assert!(!out.teleop_deadman_active());
+        }
+
+        // At `boot + 350 ms` (`305 ms` stick age > `300 ms`, `< 50 ms` relay age <= `200 ms`, STILL `tx_commands_sent == 1`):
+        // single retained frame clamps to `VelocitySetpoint::ZERO` (`deadman_active == true`)!
+        while boot.elapsed() < Duration::from_millis(350) {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.latest_health().tx_commands_sent, 1);
+        {
+            let mcu_now = compute_mcu_us(boot, mcu_offset_us);
+            let out = mux_shared.lock().unwrap().step(mcu_now);
+            assert_eq!(out.authority(), ControlAuthority::CompanionTeleop);
+            assert!(out.teleop_deadman_active());
+            assert_eq!(
+                out.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint::ZERO,
+                    deadman_active: true,
+                }
+            );
+        }
+
+        // Past `200 ms` from staging (`boot + 540 ms`): enters `McuFailsafe` while `LinkHealthState` stays `Healthy`.
+        while boot.elapsed() < Duration::from_millis(540) {
+            tokio::time::advance(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.latest_health().state, LinkHealthState::Healthy);
+        assert_eq!(handle.latest_health().tx_commands_sent, 1);
+        {
+            let mcu_now = compute_mcu_us(boot, mcu_offset_us);
+            assert_eq!(
+                mux_shared.lock().unwrap().step(mcu_now).authority(),
+                ControlAuthority::McuFailsafe
+            );
+        }
+
+        let _ = handle.shutdown().await;
+        let _ = stop_tx.send(true);
+        let _ = mcu_task.await;
+    }
+
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(start_paused = true)]
+    async fn legacy_wire_v2_peer_fails_closed_on_async_companion_trunk_while_v3_interoperates() {
+        const fn test_crc32c(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                crc ^= bytes[i] as u32;
+                let mut bit = 0;
+                while bit < 8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+                    bit += 1;
+                }
+                i += 1;
+            }
+            !crc
+        }
+
+        fn encode_legacy_v2_mcu_frame(postcard_payload: &[u8], out: &mut [u8]) -> usize {
+            let mut unstuffed = [0u8; MAX_WIRE_FRAME_LEN];
+            unstuffed[0] = 2; // Legacy Wire v2
+            unstuffed[1] = 0x5A; // WireDirection::McuToCompanion
+            unstuffed[2..6].copy_from_slice(&0xa64a_ee57_u32.to_le_bytes());
+            let payload_end = 6 + postcard_payload.len();
+            unstuffed[6..payload_end].copy_from_slice(postcard_payload);
+            let crc = test_crc32c(&unstuffed[..payload_end]);
+            let total = payload_end + 4;
+            unstuffed[payload_end..total].copy_from_slice(&crc.to_le_bytes());
+
+            let mut write_idx = 1usize;
+            let mut code_idx = 0usize;
+            let mut code = 1u8;
+            for (idx, &b) in unstuffed[..total].iter().enumerate() {
+                if b == 0 {
+                    out[code_idx] = code;
+                    code = 1;
+                    code_idx = write_idx;
+                    write_idx += 1;
+                } else {
+                    out[write_idx] = b;
+                    write_idx += 1;
+                    code += 1;
+                    if code == 0xFF && idx + 1 < total {
+                        out[code_idx] = code;
+                        code = 1;
+                        code_idx = write_idx;
+                        write_idx += 1;
+                    }
+                }
+            }
+            out[code_idx] = code;
+            out[write_idx] = 0x00;
+            write_idx + 1
+        }
+
+        let (comp_side, mut legacy_mcu_side) = tokio::io::duplex(4096);
+        let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+
+        assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+
+        let mut frame_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut drain_buf = [0u8; 256];
+        for seq in 1..=4_u8 {
+            let len = encode_legacy_v2_mcu_frame(&[0x01, seq, 0x10, 0x20, 0x30], &mut frame_buf);
+            legacy_mcu_side.write_all(&frame_buf[..len]).await.unwrap();
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+            let _ = legacy_mcu_side.read(&mut drain_buf).await;
+        }
+
+        let h = handle.latest_health();
+        assert_eq!(h.rx_schema_mismatches, 4);
+        assert_eq!(h.rx_decode_errors, 0);
+        assert!(!h.clock_locked);
+        assert_ne!(h.state, LinkHealthState::Healthy);
+        assert_eq!(h.tx_commands_sent, 0);
+
+        drop(legacy_mcu_side);
+        let _ = handle.shutdown().await;
     }
 }

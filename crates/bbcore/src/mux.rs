@@ -830,8 +830,17 @@ impl CompanionIntent {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StampedCompanionCmd {
-    timestamp_us: u64,
+    producer_ts_us: u64,
+    source_age_us: u64,
     intent: CompanionIntent,
+}
+
+impl StampedCompanionCmd {
+    #[inline]
+    const fn is_source_fresh(&self, now_us: u64, timeout_us: u64) -> bool {
+        now_us >= self.producer_ts_us
+            && (now_us - self.producer_ts_us).saturating_add(self.source_age_us) <= timeout_us
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1025,11 +1034,9 @@ impl CommandMux {
         heartbeat_fresh
             && match self.last_companion_cmd {
                 Some(cmd) => match cmd.intent {
-                    CompanionIntent::Teleop(_) => {
-                        is_fresh(now_us, cmd.timestamp_us, TELEOP_DEADMAN_US)
-                    }
+                    CompanionIntent::Teleop(_) => cmd.is_source_fresh(now_us, TELEOP_DEADMAN_US),
                     CompanionIntent::Autonomous(AutonomousAction::Velocity(_)) => {
-                        is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US)
+                        cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US)
                     }
                     _ => false,
                 },
@@ -1111,10 +1118,10 @@ impl CommandMux {
         }
         match self.last_companion_cmd {
             Some(cmd) => match cmd.intent {
-                CompanionIntent::Teleop(_) => is_fresh(now_us, cmd.timestamp_us, TELEOP_DEADMAN_US),
+                CompanionIntent::Teleop(_) => cmd.is_source_fresh(now_us, TELEOP_DEADMAN_US),
                 CompanionIntent::Autonomous(
                     AutonomousAction::HoldPosition | AutonomousAction::Velocity(_),
-                ) => is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US),
+                ) => cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US),
                 CompanionIntent::Autonomous(AutonomousAction::Disarm)
                 | CompanionIntent::InvalidNonFinite => false,
             },
@@ -1202,7 +1209,7 @@ impl CommandMux {
         }
 
         let neutral_cmd_fresh = match self.last_companion_cmd {
-            Some(cmd) if is_fresh(eval_now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) => {
+            Some(cmd) if cmd.is_source_fresh(eval_now_us, COMPANION_TIMEOUT_US) => {
                 match cmd.intent {
                     CompanionIntent::Autonomous(AutonomousAction::HoldPosition) => true,
                     CompanionIntent::Teleop(vel)
@@ -1345,19 +1352,22 @@ impl CommandMux {
 
     /// Converts inbound wire `CompanionCommand` into `bbcore`'s internal command representation at
     /// MCU monotonic timestamp `rx_us`, preserving the producer's `200_000 us`
-    /// (`COMPANION_TIMEOUT_US`) expiry timestamp (`producer_mcu_us`) across delayed delivery while
-    /// clamping positive `ClockSync` residual skew (`producer_mcu_us > rx_us` -> `rx_us`,
-    /// `estimated_mcu_us > producer_ts` -> `producer_ts`) and preserving older relayed stick
-    /// timestamps (`estimated_mcu_us <= producer_ts`).
+    /// (`COMPANION_TIMEOUT_US`) expiry timestamp (`producer_mcu_us`, clamped to `rx_us` on
+    /// positive `ClockSync` residual skew) and adding relative `source_age_us` so pre-reboot and
+    /// relayed stick samples expire at exact `300_000 us` (`TELEOP_DEADMAN_US`) stick age.
     pub fn update_companion_command(&mut self, rx_us: u64, cmd: CompanionCommand) {
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
         self.expire_stale_launch_sources(eval_now_us);
         let producer_ts = cmd.producer_mcu_us.min(rx_us);
-        let stamped_ts = cmd.estimated_mcu_us.min(producer_ts);
+        let intent = CompanionIntent::from_wire(cmd.mode);
+        let stored_cmd = StampedCompanionCmd {
+            producer_ts_us: producer_ts,
+            source_age_us: cmd.source_age_us,
+            intent,
+        };
 
         self.last_companion_rx_us = Some(rx_us);
         self.last_companion_heartbeat_us = Some(producer_ts);
-        let intent = CompanionIntent::from_wire(cmd.mode);
         if !self.armed
             && matches!(
                 intent,
@@ -1370,11 +1380,11 @@ impl CommandMux {
         let new_launch_active = is_fresh(rx_us, producer_ts, COMPANION_TIMEOUT_US)
             && match intent {
                 CompanionIntent::Teleop(vel) => {
-                    is_fresh(rx_us, stamped_ts, TELEOP_DEADMAN_US)
+                    stored_cmd.is_source_fresh(rx_us, TELEOP_DEADMAN_US)
                         && Self::velocity_has_launch_demand(self.domain, &vel)
                 }
                 CompanionIntent::Autonomous(AutonomousAction::Velocity(vel)) => {
-                    is_fresh(rx_us, stamped_ts, COMPANION_TIMEOUT_US)
+                    stored_cmd.is_source_fresh(rx_us, COMPANION_TIMEOUT_US)
                         && Self::velocity_has_launch_demand(self.domain, &vel)
                 }
                 CompanionIntent::Autonomous(
@@ -1388,10 +1398,7 @@ impl CommandMux {
             self.companion_launch_since_us = None;
         }
 
-        self.last_companion_cmd = Some(StampedCompanionCmd {
-            timestamp_us: stamped_ts,
-            intent,
-        });
+        self.last_companion_cmd = Some(stored_cmd);
         self.reconcile_launch_after_input(eval_now_us);
     }
 
@@ -1433,7 +1440,7 @@ impl CommandMux {
             match self.last_companion_cmd {
                 Some(cmd) if heartbeat_fresh => match cmd.intent {
                     CompanionIntent::Teleop(velocity) => {
-                        if is_fresh(now_us, cmd.timestamp_us, TELEOP_DEADMAN_US) {
+                        if cmd.is_source_fresh(now_us, TELEOP_DEADMAN_US) {
                             CandidateCmd::CompanionTeleop {
                                 velocity,
                                 deadman_active: false,
@@ -1447,7 +1454,7 @@ impl CommandMux {
                         }
                     }
                     CompanionIntent::Autonomous(AutonomousAction::Disarm)
-                        if is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) =>
+                        if cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US) =>
                     {
                         if self.armed && self.has_launched {
                             CandidateCmd::McuFailsafe {
@@ -1458,7 +1465,7 @@ impl CommandMux {
                         }
                     }
                     CompanionIntent::Autonomous(action)
-                        if is_fresh(now_us, cmd.timestamp_us, COMPANION_TIMEOUT_US) =>
+                        if cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US) =>
                     {
                         CandidateCmd::CompanionAutonomous(action)
                     }
@@ -1690,7 +1697,7 @@ mod tests {
         let teleop_cmd = CompanionCommand {
             seq: 1,
             producer_mcu_us: 1_000_000,
-            estimated_mcu_us: 1_000_000,
+            source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: expected_teleop.vx_m_s,
                 vy_m_s: expected_teleop.vy_m_s,
@@ -1749,7 +1756,7 @@ mod tests {
             CompanionCommand {
                 seq: 7,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: live_teleop,
             },
         );
@@ -1821,7 +1828,7 @@ mod tests {
             CompanionCommand {
                 seq: 8,
                 producer_mcu_us: 2_000_000,
-                estimated_mcu_us: 2_000_000,
+                source_age_us: 0,
                 mode: auto_mode,
             },
         );
@@ -1847,7 +1854,7 @@ mod tests {
             CompanionCommand {
                 seq: 9,
                 producer_mcu_us: u64::MAX,
-                estimated_mcu_us: u64::MAX,
+                source_age_us: 0,
                 mode: auto_mode,
             },
         );
@@ -1912,7 +1919,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 290_000,
-                estimated_mcu_us: 290_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -1947,7 +1954,7 @@ mod tests {
             CompanionCommand {
                 seq: 0,
                 producer_mcu_us: 0,
-                estimated_mcu_us: 0,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -1963,7 +1970,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 2_000,
-                estimated_mcu_us: 2_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -2022,7 +2029,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 235_000,
-                estimated_mcu_us: 235_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -2095,10 +2102,12 @@ mod tests {
                     && match ref_cmd {
                         Some(p) => match p.mode {
                             CompanionMode::TeleopVelocity { .. } => {
-                                now_us - p.estimated_mcu_us <= 300_000
+                                (now_us - p.producer_mcu_us).saturating_add(p.source_age_us)
+                                    <= 300_000
                             }
                             CompanionMode::AutonomousVelocity { .. } => {
-                                now_us - p.estimated_mcu_us <= 200_000
+                                (now_us - p.producer_mcu_us).saturating_add(p.source_age_us)
+                                    <= 200_000
                             }
                             _ => false,
                         },
@@ -2201,11 +2210,15 @@ mod tests {
                                     && match ref_cmd {
                                         Some(c) => match c.mode {
                                             CompanionMode::TeleopVelocity { .. } => {
-                                                now_us - c.estimated_mcu_us <= 300_000
+                                                (now_us - c.producer_mcu_us)
+                                                    .saturating_add(c.source_age_us)
+                                                    <= 300_000
                                             }
                                             CompanionMode::HoldPosition
                                             | CompanionMode::AutonomousVelocity { .. } => {
-                                                now_us - c.estimated_mcu_us <= 200_000
+                                                (now_us - c.producer_mcu_us)
+                                                    .saturating_add(c.source_age_us)
+                                                    <= 200_000
                                             }
                                             CompanionMode::Disarmed => false,
                                         },
@@ -2251,14 +2264,13 @@ mod tests {
                             ref_hb_us = Some(now_us);
                         }
                         1 => {
-                            let cmd_age_back = (draw >> 16) % 360_000;
-                            let prod_age_back = ((draw >> 34) % 260_000).min(cmd_age_back);
+                            let source_age = (draw >> 16) % 360_000;
+                            let prod_age_back = (draw >> 34) % 260_000;
                             let prod_ts = now_us.saturating_sub(prod_age_back);
-                            let cmd_ts = now_us.saturating_sub(cmd_age_back);
                             let cmd = CompanionCommand {
                                 seq: step_idx,
                                 producer_mcu_us: prod_ts,
-                                estimated_mcu_us: cmd_ts,
+                                source_age_us: source_age,
                                 mode: CompanionMode::TeleopVelocity {
                                     vx_m_s: 1.0,
                                     vy_m_s: -0.2,
@@ -2267,7 +2279,9 @@ mod tests {
                                 },
                             };
                             mux.update_companion_command(now_us, cmd);
-                            if now_us - prod_ts <= 200_000 && now_us - cmd_ts <= 300_000 {
+                            if now_us - prod_ts <= 200_000
+                                && (now_us - prod_ts).saturating_add(source_age) <= 300_000
+                            {
                                 ref_comp_launch_since.get_or_insert(now_us);
                             } else {
                                 ref_comp_launch_since = None;
@@ -2276,6 +2290,7 @@ mod tests {
                             ref_cmd = Some(cmd);
                         }
                         2 => {
+                            let auto_age = (draw >> 24) % 240_000;
                             let mode = match (draw >> 20) % 3 {
                                 0 => CompanionMode::AutonomousVelocity {
                                     vx_m_s: 2.0,
@@ -2289,11 +2304,13 @@ mod tests {
                             let cmd = CompanionCommand {
                                 seq: step_idx,
                                 producer_mcu_us: now_us,
-                                estimated_mcu_us: now_us,
+                                source_age_us: auto_age,
                                 mode,
                             };
                             mux.update_companion_command(now_us, cmd);
-                            if matches!(mode, CompanionMode::AutonomousVelocity { .. }) {
+                            if matches!(mode, CompanionMode::AutonomousVelocity { .. })
+                                && auto_age <= 200_000
+                            {
                                 ref_comp_launch_since.get_or_insert(now_us);
                             } else {
                                 ref_comp_launch_since = None;
@@ -2339,7 +2356,9 @@ mod tests {
                                 vz_m_s,
                                 yaw_rate_rad_s,
                             } => {
-                                if now_us - cmd.estimated_mcu_us <= 300_000 {
+                                if (now_us - cmd.producer_mcu_us).saturating_add(cmd.source_age_us)
+                                    <= 300_000
+                                {
                                     RefCand::Teleop(
                                         VelocitySetpoint {
                                             vx_m_s,
@@ -2359,7 +2378,10 @@ mod tests {
                                 vy_m_s,
                                 vz_m_s,
                                 yaw_rate_rad_s,
-                            } if now_us - cmd.estimated_mcu_us <= 200_000 => {
+                            } if (now_us - cmd.producer_mcu_us)
+                                .saturating_add(cmd.source_age_us)
+                                <= 200_000 =>
+                            {
                                 RefCand::Auto(AutonomousAction::Velocity(VelocitySetpoint {
                                     vx_m_s,
                                     vy_m_s,
@@ -2368,11 +2390,17 @@ mod tests {
                                 }))
                             }
                             CompanionMode::HoldPosition
-                                if now_us - cmd.estimated_mcu_us <= 200_000 =>
+                                if (now_us - cmd.producer_mcu_us)
+                                    .saturating_add(cmd.source_age_us)
+                                    <= 200_000 =>
                             {
                                 RefCand::Auto(AutonomousAction::HoldPosition)
                             }
-                            CompanionMode::Disarmed if now_us - cmd.estimated_mcu_us <= 200_000 => {
+                            CompanionMode::Disarmed
+                                if (now_us - cmd.producer_mcu_us)
+                                    .saturating_add(cmd.source_age_us)
+                                    <= 200_000 =>
+                            {
                                 if ref_armed && ref_has_launched {
                                     RefCand::Failsafe
                                 } else {
@@ -2592,7 +2620,7 @@ mod tests {
                     let bad_cmd = CompanionCommand {
                         seq: 2,
                         producer_mcu_us: 100_000,
-                        estimated_mcu_us: 100_000,
+                        source_age_us: 0,
                         mode: bad_mode,
                     };
 
@@ -2604,7 +2632,7 @@ mod tests {
                         CompanionCommand {
                             seq: 1,
                             producer_mcu_us: 95_000,
-                            estimated_mcu_us: 95_000,
+                            source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 2.0,
                                 vy_m_s: -0.4,
@@ -2716,7 +2744,7 @@ mod tests {
             CompanionCommand {
                 seq: 10,
                 producer_mcu_us: 20_000,
-                estimated_mcu_us: 20_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 3.5,
                     vy_m_s: -1.2,
@@ -2863,7 +2891,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 10_000,
-                estimated_mcu_us: 10_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
                     vy_m_s: 0.0,
@@ -3670,7 +3698,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 540_000,
-                estimated_mcu_us: 540_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 1.5,
                     vy_m_s: 0.0,
@@ -3692,7 +3720,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 690_000,
-                estimated_mcu_us: 690_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3735,7 +3763,7 @@ mod tests {
             CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 720_000,
-                estimated_mcu_us: 720_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3766,7 +3794,7 @@ mod tests {
             CompanionCommand {
                 seq: 10,
                 producer_mcu_us: 540_000,
-                estimated_mcu_us: 540_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -3786,7 +3814,7 @@ mod tests {
             CompanionCommand {
                 seq: 11,
                 producer_mcu_us: 1_540_000,
-                estimated_mcu_us: 1_540_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3828,7 +3856,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 2_500,
-                estimated_mcu_us: 2_500,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3948,7 +3976,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -3971,7 +3999,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4017,7 +4045,7 @@ mod tests {
                 CompanionCommand {
                     seq: 3,
                     producer_mcu_us: 1_000_000,
-                    estimated_mcu_us: 1_000_000,
+                    source_age_us: 0,
                     mode: bad_mode,
                 },
             );
@@ -4039,7 +4067,7 @@ mod tests {
             CompanionCommand {
                 seq: 4,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 799_999,
+                source_age_us: 200_001,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4063,7 +4091,7 @@ mod tests {
             CompanionCommand {
                 seq: 5,
                 producer_mcu_us: 800_000,
-                estimated_mcu_us: 800_000, // exact 200_000 us neutral cmd boundary
+                source_age_us: 0, // exact 200_000 us neutral cmd boundary
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4086,7 +4114,7 @@ mod tests {
             CompanionCommand {
                 seq: 6,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4095,7 +4123,7 @@ mod tests {
             CompanionCommand {
                 seq: 7,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4125,7 +4153,7 @@ mod tests {
             CompanionCommand {
                 seq: 8,
                 producer_mcu_us: 1_150_001,
-                estimated_mcu_us: 1_150_001,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4134,7 +4162,7 @@ mod tests {
             CompanionCommand {
                 seq: 9,
                 producer_mcu_us: 1_150_001,
-                estimated_mcu_us: 1_150_001,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4192,7 +4220,7 @@ mod tests {
             CompanionCommand {
                 seq: 10,
                 producer_mcu_us: 1_320_000,
-                estimated_mcu_us: 1_320_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4216,7 +4244,7 @@ mod tests {
             CompanionCommand {
                 seq: 11,
                 producer_mcu_us: 1_320_000,
-                estimated_mcu_us: 1_320_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4225,7 +4253,7 @@ mod tests {
             CompanionCommand {
                 seq: 12,
                 producer_mcu_us: 1_320_000,
-                estimated_mcu_us: 1_320_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4344,7 +4372,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: cmd_ts,
-                    estimated_mcu_us: cmd_ts,
+                    source_age_us: 0,
                     mode,
                 },
             );
@@ -4368,7 +4396,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 100_000,
-                estimated_mcu_us: 100_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -4400,7 +4428,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 100_000,
-                estimated_mcu_us: 100_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4418,7 +4446,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: t,
-                    estimated_mcu_us: t,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -4435,7 +4463,7 @@ mod tests {
             CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 10_300_001,
-                estimated_mcu_us: 10_300_001,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4498,7 +4526,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 20_000,
-                estimated_mcu_us: 20_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4514,7 +4542,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 200_000,
-                estimated_mcu_us: 200_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4531,7 +4559,7 @@ mod tests {
                 CompanionCommand {
                     seq: 3,
                     producer_mcu_us: c_t,
-                    estimated_mcu_us: c_t,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4556,7 +4584,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: c_t,
-                    estimated_mcu_us: c_t,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4573,7 +4601,7 @@ mod tests {
             CompanionCommand {
                 seq: 4,
                 producer_mcu_us: 750_000,
-                estimated_mcu_us: 750_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4593,7 +4621,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: c_t,
-                    estimated_mcu_us: c_t,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4609,7 +4637,7 @@ mod tests {
             CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 1_030_000,
-                estimated_mcu_us: 1_030_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4639,7 +4667,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: c_t,
-                    estimated_mcu_us: c_t,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4650,14 +4678,14 @@ mod tests {
             );
             assert!(!q_edges.step(c_t).has_launched);
         }
-        // Feed a relayed climb packet already deadman-expired on arrival (`900_000 - 599_999 == 300_001`):
+        // Feed a relayed climb packet already deadman-expired on arrival (`source_age_us == 300_001`):
         // must NOT start launch dwell at 900_000!
         q_edges.update_companion_command(
             900_000,
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 900_000,
-                estimated_mcu_us: 599_999,
+                source_age_us: 300_001,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4673,7 +4701,7 @@ mod tests {
             CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4689,7 +4717,7 @@ mod tests {
             CompanionCommand {
                 seq: 4,
                 producer_mcu_us: 1_200_001,
-                estimated_mcu_us: 1_200_001,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4708,7 +4736,7 @@ mod tests {
             CompanionCommand {
                 seq: 5,
                 producer_mcu_us: 1_500_002,
-                estimated_mcu_us: 1_500_002,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4723,7 +4751,7 @@ mod tests {
             CompanionCommand {
                 seq: 6,
                 producer_mcu_us: 1_650_002,
-                estimated_mcu_us: 1_650_002,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4742,7 +4770,7 @@ mod tests {
                 CompanionCommand {
                     seq: 7,
                     producer_mcu_us: c_t,
-                    estimated_mcu_us: c_t,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4759,7 +4787,7 @@ mod tests {
             CompanionCommand {
                 seq: 8,
                 producer_mcu_us: 2_000_002,
-                estimated_mcu_us: 2_000_002,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4793,7 +4821,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 0,
-                estimated_mcu_us: 0,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4810,7 +4838,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: t_climb,
-                    estimated_mcu_us: t_climb,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -4826,7 +4854,7 @@ mod tests {
             CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 510_000,
-                estimated_mcu_us: 510_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -4844,7 +4872,7 @@ mod tests {
                 CompanionCommand {
                     seq: 10,
                     producer_mcu_us: t_dis,
-                    estimated_mcu_us: t_dis,
+                    source_age_us: 0,
                     mode: CompanionMode::Disarmed,
                 },
             );
@@ -4860,7 +4888,7 @@ mod tests {
             CompanionCommand {
                 seq: 11,
                 producer_mcu_us: 31_000_001,
-                estimated_mcu_us: 31_000_001,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -4876,7 +4904,7 @@ mod tests {
             CompanionCommand {
                 seq: 12,
                 producer_mcu_us: 31_010_000,
-                estimated_mcu_us: 31_010_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -4925,7 +4953,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 10_000,
-                    estimated_mcu_us: 10_000,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.03,
                         vy_m_s: 0.04,
@@ -4942,7 +4970,7 @@ mod tests {
                     CompanionCommand {
                         seq: 2,
                         producer_mcu_us: t_idle,
-                        estimated_mcu_us: t_idle,
+                        source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.03,
                             vy_m_s: 0.04,
@@ -4959,7 +4987,7 @@ mod tests {
                     CompanionCommand {
                         seq: 3,
                         producer_mcu_us: t_go,
-                        estimated_mcu_us: t_go,
+                        source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -4975,7 +5003,7 @@ mod tests {
                 CompanionCommand {
                     seq: 4,
                     producer_mcu_us: 1_250_000,
-                    estimated_mcu_us: 1_250_000,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5368,7 +5396,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 10_000,
-                estimated_mcu_us: 10_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5386,7 +5414,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 30_000,
-                estimated_mcu_us: 30_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5416,7 +5444,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 170_001,
-                estimated_mcu_us: 170_001,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5478,7 +5506,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 10_000,
-                    estimated_mcu_us: 10_000,
+                    source_age_us: 0,
                     mode: CompanionMode::Disarmed,
                 },
             );
@@ -5487,7 +5515,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: 11_000,
-                    estimated_mcu_us: 11_000,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -5513,7 +5541,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 50_000,
-                estimated_mcu_us: 50_000,
+                source_age_us: 0,
                 mode: CompanionMode::Disarmed,
             },
         );
@@ -5570,7 +5598,7 @@ mod tests {
                 let climb = CompanionCommand {
                     seq: tick as u32,
                     producer_mcu_us: t,
-                    estimated_mcu_us: t,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5599,7 +5627,7 @@ mod tests {
             let loss_climb = CompanionCommand {
                 seq: 601,
                 producer_mcu_us: 601_000,
-                estimated_mcu_us: 601_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -5632,7 +5660,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 0,
-                    estimated_mcu_us: 0,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -5645,7 +5673,7 @@ mod tests {
                 let climb = CompanionCommand {
                     seq: (tick + 1) as u32,
                     producer_mcu_us: t,
-                    estimated_mcu_us: t,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5666,7 +5694,7 @@ mod tests {
                 let hold = CompanionCommand {
                     seq: (tick + 1) as u32,
                     producer_mcu_us: t,
-                    estimated_mcu_us: t,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 };
                 let out = apply_tick(
@@ -5718,7 +5746,7 @@ mod tests {
                 Some(CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 401_000,
-                    estimated_mcu_us: 401_000,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 }),
             );
@@ -5732,7 +5760,7 @@ mod tests {
                     Some(CompanionCommand {
                         seq: 2,
                         producer_mcu_us: t,
-                        estimated_mcu_us: t,
+                        source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -5750,7 +5778,7 @@ mod tests {
                 Some(CompanionCommand {
                     seq: 3,
                     producer_mcu_us: 902_000,
-                    estimated_mcu_us: 902_000,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -5778,7 +5806,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 10_000,
-                    estimated_mcu_us: 10_000,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -5813,7 +5841,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 10_000,
-                estimated_mcu_us: 10_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5827,7 +5855,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 170_001,
-                estimated_mcu_us: 170_001,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -5878,7 +5906,7 @@ mod tests {
                     CompanionCommand {
                         seq: 1,
                         producer_mcu_us: 450_000,
-                        estimated_mcu_us: 450_000,
+                        source_age_us: 0,
                         mode: comp_mode,
                     },
                 );
@@ -5891,7 +5919,7 @@ mod tests {
                     CompanionCommand {
                         seq: 1,
                         producer_mcu_us: 400_000,
-                        estimated_mcu_us: 400_000,
+                        source_age_us: 0,
                         mode: comp_mode,
                     },
                 );
@@ -5903,7 +5931,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: 500_000,
-                    estimated_mcu_us: 500_000,
+                    source_age_us: 0,
                     mode: comp_mode,
                 },
             );
@@ -5934,7 +5962,7 @@ mod tests {
                     CompanionCommand {
                         seq: 1,
                         producer_mcu_us: 0,
-                        estimated_mcu_us: 0,
+                        source_age_us: 0,
                         mode: CompanionMode::TeleopVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -5953,7 +5981,7 @@ mod tests {
                         CompanionCommand {
                             seq: 1,
                             producer_mcu_us: 100_000,
-                            estimated_mcu_us: 100_000,
+                            source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -5969,7 +5997,7 @@ mod tests {
                         CompanionCommand {
                             seq: 1,
                             producer_mcu_us: 199_000,
-                            estimated_mcu_us: 199_000,
+                            source_age_us: 0,
                             mode: CompanionMode::TeleopVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -5992,7 +6020,7 @@ mod tests {
                         CompanionCommand {
                             seq: 1,
                             producer_mcu_us: 350_000,
-                            estimated_mcu_us: 350_000,
+                            source_age_us: 0,
                             mode: CompanionMode::HoldPosition,
                         },
                     );
@@ -6013,7 +6041,7 @@ mod tests {
                         CompanionCommand {
                             seq: 2,
                             producer_mcu_us: 401_500,
-                            estimated_mcu_us: 401_500,
+                            source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -6027,7 +6055,7 @@ mod tests {
                         CompanionCommand {
                             seq: 3,
                             producer_mcu_us: 500_000,
-                            estimated_mcu_us: 500_000,
+                            source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -6070,7 +6098,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 402_000,
-                estimated_mcu_us: 402_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             },
         );
@@ -6080,7 +6108,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 450_000,
-                estimated_mcu_us: 450_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6114,7 +6142,7 @@ mod tests {
                         CompanionCommand {
                             seq: 1,
                             producer_mcu_us: t,
-                            estimated_mcu_us: t,
+                            source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
                                 vx_m_s: 0.0,
                                 vy_m_s: 0.0,
@@ -6139,7 +6167,7 @@ mod tests {
                     CompanionCommand {
                         seq: 2,
                         producer_mcu_us: 460_000,
-                        estimated_mcu_us: 460_000,
+                        source_age_us: 0,
                         mode: CompanionMode::HoldPosition,
                     },
                 );
@@ -6149,7 +6177,7 @@ mod tests {
                 CompanionCommand {
                     seq: 3,
                     producer_mcu_us: 460_500,
-                    estimated_mcu_us: 460_500,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6163,7 +6191,7 @@ mod tests {
                 CompanionCommand {
                     seq: 4,
                     producer_mcu_us: 500_000,
-                    estimated_mcu_us: 500_000,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6195,7 +6223,7 @@ mod tests {
             let climb_460 = CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 460_000,
-                estimated_mcu_us: 460_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6216,7 +6244,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2,
                     producer_mcu_us: 500_000,
-                    estimated_mcu_us: 500_000,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6235,7 +6263,7 @@ mod tests {
                 CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 0,
-                    estimated_mcu_us: 0,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 },
             );
@@ -6249,7 +6277,7 @@ mod tests {
                     CompanionCommand {
                         seq: 2,
                         producer_mcu_us: t,
-                        estimated_mcu_us: t,
+                        source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 0.0,
                             vy_m_s: 0.0,
@@ -6265,7 +6293,7 @@ mod tests {
             let hold_460 = CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 460_000,
-                estimated_mcu_us: 460_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             };
             if rc_first {
@@ -6299,7 +6327,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 400_500,
-                estimated_mcu_us: 400_500,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6328,7 +6356,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 400_700,
-                estimated_mcu_us: 400_700,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6344,7 +6372,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 500_000,
-                estimated_mcu_us: 500_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6370,7 +6398,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 300_000,
-                estimated_mcu_us: 300_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6387,7 +6415,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 400_000,
-                estimated_mcu_us: 400_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6406,7 +6434,7 @@ mod tests {
                 CompanionCommand {
                     seq: 3,
                     producer_mcu_us: t,
-                    estimated_mcu_us: t,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6448,7 +6476,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 1_000_000,
-                estimated_mcu_us: 1_000_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -6480,8 +6508,8 @@ mod tests {
         );
 
         // 2. Delayed live-relay refresh (`producer_mcu_us = 1_300_000`, delivered at `1_350_000`)
-        //    with older stick (`estimated_mcu_us = 1_050_000`):
-        //    - stick clamps to 0.0 at `1_350_001` (`> 300_000` from `1_050_000`),
+        //    with older stick (`source_age_us = 250_000`):
+        //    - stick clamps to 0.0 at `1_350_001` (`50_001 + 250_000 == 300_001 > 300_000`),
         //    - authority stays `CompanionTeleop` through `1_500_000` (`200_000` from `1_300_000`),
         //    - failsafe engages at `1_500_001` (`200_001` from `1_300_000`, NOT `1_350_000 + 200_001`).
         mux.update_companion_command(
@@ -6489,7 +6517,7 @@ mod tests {
             CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 1_300_000,
-                estimated_mcu_us: 1_050_000,
+                source_age_us: 250_000,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -6523,14 +6551,13 @@ mod tests {
             MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
         );
 
-        // 3. `estimated_mcu_us > producer_mcu_us` clamps to `producer_ts` (`1_600_000`), so stick
-        //    deadman engages at `1_900_001` (`1_600_000 + 300_001`), never at `1_650_000 + 300_001`.
+        // 3. Saturated `source_age_us == u64::MAX` never overflows `(now_us - producer_ts) + source_age_us`.
         mux.update_companion_command(
             1_650_000,
             CompanionCommand {
                 seq: 3,
                 producer_mcu_us: 1_600_000,
-                estimated_mcu_us: 1_650_000,
+                source_age_us: u64::MAX,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
@@ -6539,11 +6566,104 @@ mod tests {
                 },
             },
         );
-        mux.note_companion_heartbeat(1_850_000);
-        assert!(!mux.step(1_900_000).teleop_deadman_active());
-        assert!(mux.step(1_900_001).teleop_deadman_active());
+        let sat_out = mux.step(1_700_000);
+        assert_eq!(sat_out.authority(), ControlAuthority::CompanionTeleop);
+        assert!(sat_out.teleop_deadman_active());
+        assert_eq!(
+            sat_out.command,
+            MuxCommand::CompanionTeleop {
+                velocity: VelocitySetpoint::ZERO,
+                deadman_active: true,
+            }
+        );
 
-        // 4. Unlaunched Quadcopter: a TeleopVelocity packet already producer-expired on arrival
+        // 4. Single retained pre-reboot `TeleopVelocity` frame (`producer_mcu_us = 10_000`,
+        //    `source_age_us = 295_000`, zero subsequent packets) on a warm-reset MCU:
+        //    - commands `1.0 m/s` at `10_000` (`295_000` stick age) and `15_000` (`300_000` stick age),
+        //    - clamps to `0.0 m/s` (`deadman_active == true`) at `15_001` (`300_001` stick age, `5_001` relay age),
+        //    - holds `CompanionTeleop` (`deadman_active == true`) through `210_000` (`200_000` relay age),
+        //    - enters `McuFailsafe` at `210_001` (`200_001` relay age).
+        let mut post_reset = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        post_reset.update_companion_command(
+            8_000,
+            CompanionCommand {
+                seq: 1,
+                producer_mcu_us: 8_000,
+                source_age_us: 0,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        post_reset.update_companion_command(
+            9_000,
+            CompanionCommand {
+                seq: 2,
+                producer_mcu_us: 9_000,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        post_reset
+            .request_network_arm(
+                9_500,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 9_500,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            )
+            .expect("post-reset headless network arm must succeed");
+        post_reset.update_companion_command(
+            10_000,
+            CompanionCommand {
+                seq: 3,
+                producer_mcu_us: 10_000,
+                source_age_us: 295_000,
+                mode: CompanionMode::TeleopVelocity {
+                    vx_m_s: 1.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            },
+        );
+        for t in [10_000_u64, 15_000] {
+            let out = post_reset.step(t);
+            assert!(out.armed);
+            assert!(!out.teleop_deadman_active());
+            assert_eq!(
+                out.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint {
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    deadman_active: false,
+                }
+            );
+        }
+        for t in [15_001_u64, 100_000, 210_000] {
+            let out = post_reset.step(t);
+            assert!(out.armed);
+            assert!(out.teleop_deadman_active());
+            assert_eq!(
+                out.command,
+                MuxCommand::CompanionTeleop {
+                    velocity: VelocitySetpoint::ZERO,
+                    deadman_active: true,
+                }
+            );
+        }
+        let post_reset_fs = post_reset.step(210_001);
+        assert!(!post_reset_fs.armed);
+        assert_eq!(
+            post_reset_fs.command,
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+        );
+
+        // 5. Unlaunched Quadcopter: a TeleopVelocity packet already producer-expired on arrival
         //    (`900_000 - 699_999 == 200_001 > 200_000`, even though `<= 300_000` stick deadman)
         //    must NOT start launch dwell at 900_000.
         let mut unlaunched =
@@ -6558,7 +6678,7 @@ mod tests {
             CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 699_999,
-                estimated_mcu_us: 699_999,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,
@@ -6576,7 +6696,7 @@ mod tests {
                 CompanionCommand {
                     seq: 2 + (idx as u32),
                     producer_mcu_us: t,
-                    estimated_mcu_us: t,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -6595,7 +6715,7 @@ mod tests {
             CompanionCommand {
                 seq: 10,
                 producer_mcu_us: 1_500_000,
-                estimated_mcu_us: 1_500_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 0.0,
                     vy_m_s: 0.0,

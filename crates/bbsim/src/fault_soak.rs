@@ -521,7 +521,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
             let frame = CompanionFrame::Command(CompanionCommand {
                 seq: companion_seq,
                 producer_mcu_us: now_mcu_us,
-                estimated_mcu_us: now_mcu_us,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 1.8,
                     vy_m_s: 0.0,
@@ -602,7 +602,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                         let frame = CompanionFrame::Command(CompanionCommand {
                             seq: 999_999,
                             producer_mcu_us: now_mcu_us,
-                            estimated_mcu_us: now_mcu_us,
+                            source_age_us: 0,
                             mode: CompanionMode::HoldPosition,
                         });
                         let len = encode_companion_frame(&frame, &mut bad)
@@ -663,7 +663,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 let frame = CompanionFrame::Command(CompanionCommand {
                     seq: companion_seq,
                     producer_mcu_us: cmd_ts,
-                    estimated_mcu_us: cmd_ts,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 1.4,
                         vy_m_s: -0.3,
@@ -687,7 +687,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     let frame = CompanionFrame::Command(CompanionCommand {
                         seq: companion_seq,
                         producer_mcu_us: relay_ts,
-                        estimated_mcu_us: frozen_ts,
+                        source_age_us: relay_ts.saturating_sub(frozen_ts),
                         mode: CompanionMode::TeleopVelocity {
                             vx_m_s: 1.4,
                             vy_m_s: -0.3,
@@ -711,7 +711,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 let frame = CompanionFrame::Command(CompanionCommand {
                     seq: companion_seq,
                     producer_mcu_us: now_mcu_us,
-                    estimated_mcu_us: now_mcu_us,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: bad_val,
                         vy_m_s: 0.5,
@@ -738,7 +738,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 let frame = CompanionFrame::Command(CompanionCommand {
                     seq: companion_seq,
                     producer_mcu_us: cmd_ts,
-                    estimated_mcu_us: cmd_ts,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 2.1,
                         vy_m_s: 0.0,
@@ -983,7 +983,7 @@ mod tests {
         let hold_frame = CompanionFrame::Command(CompanionCommand {
             seq: 0,
             producer_mcu_us: 1_000,
-            estimated_mcu_us: 1_000,
+            source_age_us: 0,
             mode: CompanionMode::HoldPosition,
         });
         node.feed_companion_bytes(
@@ -1026,7 +1026,7 @@ mod tests {
         let auto_frame = CompanionFrame::Command(CompanionCommand {
             seq: 1,
             producer_mcu_us: 10_000,
-            estimated_mcu_us: 10_000,
+            source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 2.5,
                 vy_m_s: -0.5,
@@ -1080,7 +1080,7 @@ mod tests {
                 let hold = CompanionFrame::Command(CompanionCommand {
                     seq: 2,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: now_us,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 });
                 node.feed_companion_bytes(
@@ -1102,7 +1102,7 @@ mod tests {
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 3,
             producer_mcu_us: 300_000,
-            estimated_mcu_us: 300_000,
+            source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 1.5,
                 vy_m_s: 0.0,
@@ -1138,7 +1138,7 @@ mod tests {
                 let frozen_teleop = CompanionFrame::Command(CompanionCommand {
                     seq: 500 + step as u32,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: 300_000,
+                    source_age_us: now_us - 300_000,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 1.5,
                         vy_m_s: 0.0,
@@ -1190,7 +1190,7 @@ mod tests {
         let auto_frame = CompanionFrame::Command(CompanionCommand {
             seq: 1,
             producer_mcu_us: 10_000,
-            estimated_mcu_us: 10_000,
+            source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 2.5,
                 vy_m_s: -0.5,
@@ -1280,7 +1280,7 @@ mod tests {
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 2,
             producer_mcu_us: 300_000,
-            estimated_mcu_us: 300_000,
+            source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 1.5,
                 vy_m_s: 0.0,
@@ -1325,7 +1325,7 @@ mod tests {
                 let relay_refresh = CompanionFrame::Command(CompanionCommand {
                     seq: cmd_seq,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: 300_000,
+                    source_age_us: now_us - 300_000,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 1.5,
                         vy_m_s: 0.0,
@@ -1363,7 +1363,7 @@ mod tests {
         let auto2 = CompanionFrame::Command(CompanionCommand {
             seq: cmd_seq,
             producer_mcu_us: 603_000,
-            estimated_mcu_us: 603_000,
+            source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 3.0,
                 vy_m_s: 0.0,
@@ -1407,7 +1407,7 @@ mod tests {
             let auto_frame = CompanionFrame::Command(CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 10_000,
-                estimated_mcu_us: 10_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
                     vy_m_s: 0.0,
@@ -1602,7 +1602,7 @@ mod tests {
                 let cmd = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: now_us,
+                    source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
                         vx_m_s: 2.5,
                         vy_m_s: 0.0,
@@ -1818,7 +1818,7 @@ mod tests {
                 let climb = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: now_us,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -1845,7 +1845,7 @@ mod tests {
                 let hold = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: now_us,
+                    source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
                 });
                 quad_req.feed_companion_bytes(
@@ -1890,7 +1890,7 @@ mod tests {
                 let climb = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: now_us,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 0.0,
                         vy_m_s: 0.0,
@@ -1922,7 +1922,7 @@ mod tests {
                 let drive = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
                     producer_mcu_us: now_us,
-                    estimated_mcu_us: now_us,
+                    source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
                         vx_m_s: 3.0,
                         vy_m_s: 0.0,
@@ -1978,7 +1978,7 @@ mod tests {
             let fresh_auto = CompanionFrame::Command(CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 10_000,
-                estimated_mcu_us: 10_000,
+                source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
                     vy_m_s: 0.0,
@@ -2012,7 +2012,7 @@ mod tests {
                     let dup_cmd = CompanionFrame::Command(CompanionCommand {
                         seq: 1,
                         producer_mcu_us: now_us,
-                        estimated_mcu_us: now_us,
+                        source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
                             vx_m_s: 4.0,
                             vy_m_s: 0.0,
@@ -2028,7 +2028,7 @@ mod tests {
                     let stale_cmd = CompanionFrame::Command(CompanionCommand {
                         seq: 0,
                         producer_mcu_us: now_us,
-                        estimated_mcu_us: now_us,
+                        source_age_us: 0,
                         mode: CompanionMode::HoldPosition,
                     });
                     node.feed_companion_bytes(
@@ -2067,7 +2067,7 @@ mod tests {
             let recovery_cmd = CompanionFrame::Command(CompanionCommand {
                 seq: 2,
                 producer_mcu_us: 310_000,
-                estimated_mcu_us: 310_000,
+                source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
             });
             node.feed_companion_bytes(
@@ -2131,7 +2131,7 @@ mod tests {
                 let cmd_frame = CompanionFrame::Command(CompanionCommand {
                     seq: 1,
                     producer_mcu_us: 10_000,
-                    estimated_mcu_us: 10_000,
+                    source_age_us: 0,
                     mode,
                 });
                 node.feed_companion_bytes(

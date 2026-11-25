@@ -1639,7 +1639,7 @@ impl MavlinkEdgeAdapter {
         CompanionCommand {
             seq: self.cmd_seq,
             producer_mcu_us: now_us,
-            estimated_mcu_us: now_us,
+            source_age_us: 0,
             mode,
         }
     }
@@ -3292,7 +3292,8 @@ mod tests {
         };
         let sp_out = adapter.handle_inbound_frame(1_030_000, &body_ned_sp);
         let cmd = sp_out.command.expect("accepted BODY_NED teleop");
-        assert_eq!(cmd.estimated_mcu_us, 1_030_000);
+        assert_eq!(cmd.producer_mcu_us, 1_030_000);
+        assert_eq!(cmd.source_age_us, 0);
         match cmd.mode {
             CompanionMode::TeleopVelocity {
                 vx_m_s,

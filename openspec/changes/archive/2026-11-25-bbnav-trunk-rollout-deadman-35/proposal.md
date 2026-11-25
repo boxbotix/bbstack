@@ -3,7 +3,7 @@
 Track: design
 Addresses: #35 (Parent epic: #30)
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: coby (2026-11-25) sha256:17931ea9ec74
 
 ## Why
 Cross-agent review of PR #65 at `60c4592` confirmed that delayed teleop producer expiry and pre-boot autonomous setpoint rejection are closed, and identified two remaining safety/rollout design gaps:

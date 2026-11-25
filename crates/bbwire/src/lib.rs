@@ -59,7 +59,7 @@ const fn parse_u64_dec(s: &str) -> u64 {
 }
 
 /// Wire framing protocol version carried at byte `0` of the pre-deserialize header.
-pub const WIRE_PROTOCOL_VERSION: u8 = 2;
+pub const WIRE_PROTOCOL_VERSION: u8 = 3;
 
 /// Deterministic 32-bit Castagnoli `CRC-32C` fingerprint of the canonical `bbwire` type definitions,
 /// generated at compile time by `crates/bbwire/build.rs` and checked before `postcard` deserialization.
@@ -115,7 +115,7 @@ pub enum VehicleDomain {
 pub struct CompanionCommand {
     pub seq: u32,
     pub producer_mcu_us: u64,
-    pub estimated_mcu_us: u64,
+    pub source_age_us: u64,
     pub mode: CompanionMode,
 }
 
@@ -290,7 +290,7 @@ mod tests {
             CompanionFrame::Command(CompanionCommand {
                 seq: 1,
                 producer_mcu_us: 100_000,
-                estimated_mcu_us: 100_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.25,
                     vy_m_s: -0.5,
@@ -345,7 +345,7 @@ mod tests {
         const CANONICAL_NORMALIZED_SCHEMA: &[u8] = concat!(
             "bbwire-schema-v2:",
             "pubenumVehicleDomain{Quadcopter,Rover,SurfaceBoat,}",
-            "pubstructCompanionCommand{pubseq:u32,pubproducer_mcu_us:u64,pubestimated_mcu_us:u64,pubmode:CompanionMode,}",
+            "pubstructCompanionCommand{pubseq:u32,pubproducer_mcu_us:u64,pubsource_age_us:u64,pubmode:CompanionMode,}",
             "pubenumCompanionMode{Disarmed,",
             "TeleopVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
             "AutonomousVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
@@ -386,7 +386,7 @@ mod tests {
         let cmd_disarmed = CompanionFrame::Command(CompanionCommand {
             seq: 1,
             producer_mcu_us: 2,
-            estimated_mcu_us: 3,
+            source_age_us: 3,
             mode: CompanionMode::Disarmed,
         });
         let w = encode_companion_frame(&cmd_disarmed, &mut buf).unwrap();
@@ -407,7 +407,7 @@ mod tests {
         let cmd_teleop = CompanionFrame::Command(CompanionCommand {
             seq: 3,
             producer_mcu_us: 5,
-            estimated_mcu_us: 4,
+            source_age_us: 4,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 1.0,
                 vy_m_s: -2.0,
@@ -433,7 +433,7 @@ mod tests {
         let cmd_auto = CompanionFrame::Command(CompanionCommand {
             seq: 3,
             producer_mcu_us: 5,
-            estimated_mcu_us: 4,
+            source_age_us: 4,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 1.0,
                 vy_m_s: -2.0,
@@ -452,7 +452,7 @@ mod tests {
         let cmd_hold = CompanionFrame::Command(CompanionCommand {
             seq: 5,
             producer_mcu_us: 6,
-            estimated_mcu_us: 7,
+            source_age_us: 7,
             mode: CompanionMode::HoldPosition,
         });
         let wh = encode_companion_frame(&cmd_hold, &mut buf).unwrap();
@@ -742,6 +742,35 @@ mod tests {
             }
         );
         assert!(dir_err_comp.is_protocol_mismatch());
+
+        // 4. Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) frames fail closed at byte 0
+        //    with `UnsupportedVersion(2)` (`is_protocol_mismatch() == true`) in both directions, while
+        //    upgraded Wire v3 (`WIRE_PROTOCOL_VERSION == 3`) peers interoperate cleanly.
+        assert_eq!(WIRE_PROTOCOL_VERSION, 3);
+        assert_ne!(WIRE_SCHEMA_HASH, 0xa64a_ee57);
+        let legacy_v2_comp_ping = encode_raw_payload_with_header(
+            2,
+            WireDirection::CompanionToMcu.as_byte(),
+            0xa64a_ee57,
+            &[0x01, 0x2A, 0xA0, 0x8D, 0x06],
+            &mut buf,
+        )
+        .unwrap();
+        let v2_comp_err = decode_companion_frame(legacy_v2_comp_ping).unwrap_err();
+        assert_eq!(v2_comp_err, DecodeError::UnsupportedVersion(2));
+        assert!(v2_comp_err.is_protocol_mismatch());
+
+        let legacy_v2_mcu_pong = encode_raw_payload_with_header(
+            2,
+            WireDirection::McuToCompanion.as_byte(),
+            0xa64a_ee57,
+            &[0x01, 0x2A, 0xC4, 0x8D, 0x06, 0xCE, 0x8D, 0x06],
+            &mut buf,
+        )
+        .unwrap();
+        let v2_mcu_err = decode_mcu_frame(legacy_v2_mcu_pong).unwrap_err();
+        assert_eq!(v2_mcu_err, DecodeError::UnsupportedVersion(2));
+        assert!(v2_mcu_err.is_protocol_mismatch());
 
         assert!(!DecodeError::EmptyFrame.is_protocol_mismatch());
         assert!(!DecodeError::FrameOverflow.is_protocol_mismatch());

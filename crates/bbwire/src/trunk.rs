@@ -675,7 +675,7 @@ mod tests {
         let cmd_a = CompanionCommand {
             seq: 11,
             producer_mcu_us: 500_000,
-            estimated_mcu_us: 500_000,
+            source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 1.5,
                 vy_m_s: -0.25,
@@ -686,7 +686,7 @@ mod tests {
         let cmd_b = CompanionCommand {
             seq: 12,
             producer_mcu_us: 520_000,
-            estimated_mcu_us: 520_000,
+            source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 0.75,
                 vy_m_s: 0.0,
@@ -1030,7 +1030,7 @@ mod tests {
         let mk_cmd = |seq: u32, mode: CompanionMode| CompanionCommand {
             seq,
             producer_mcu_us: 60_000,
-            estimated_mcu_us: 60_000,
+            source_age_us: 0,
             mode,
         };
         let s_cmd10 = ep.ingest_rx_bytes(
@@ -1204,7 +1204,7 @@ mod tests {
         let cmd_50 = CompanionCommand {
             seq: 50,
             producer_mcu_us: 2_000,
-            estimated_mcu_us: 2_000,
+            source_age_us: 0,
             mode: CompanionMode::HoldPosition,
         };
         let _ = ep.ingest_rx_bytes(
@@ -1227,7 +1227,7 @@ mod tests {
         let cmd_1 = CompanionCommand {
             seq: 1,
             producer_mcu_us: 4_000,
-            estimated_mcu_us: 4_000,
+            source_age_us: 0,
             mode: CompanionMode::Disarmed,
         };
         let step_after_reseed = ep.ingest_rx_bytes(
@@ -1642,5 +1642,59 @@ mod tests {
             assert!(!stuck.is_enabled);
             assert_eq!(stuck.disable_calls, 1);
         }
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn legacy_wire_v2_peer_fails_closed_at_mcu_endpoint_while_wire_v3_interoperates() {
+        let mut ep = McuTrunkEndpoint::<4>::new();
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let _ = ep.encode_hello(0, &mut cbuf).unwrap();
+
+        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) Ping, Hello, and single-timestamp
+        // Command frames must all fail closed before postcard decoding (`schema_mismatch_count += 1`,
+        // zero `valid_frames`, zero `pending_pong_count`, `peer_hello == None`, `latest_command == None`).
+        let legacy_payloads: [&[u8]; 3] = [
+            &[0x01, 0x01, 0xA0, 0x8D, 0x06],       // Wire v2 PingFrame
+            &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B], // Wire v2 HelloFrame prefix
+            &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01], // Wire v2 single-timestamp CompanionCommand(HoldPosition)
+        ];
+        for (idx, payload) in legacy_payloads.iter().enumerate() {
+            let wire = encode_raw_payload_with_header(
+                2,
+                WireDirection::CompanionToMcu.as_byte(),
+                0xa64a_ee57,
+                payload,
+                &mut cbuf,
+            )
+            .unwrap();
+            let step = ep.ingest_rx_bytes(10_000 + (idx as u64) * 1_000, wire);
+            assert_eq!(step.valid_frames, 0);
+            assert_eq!(step.schema_mismatches, 1);
+            assert_eq!(step.latest_command, None);
+            assert_eq!(step.latest_transport_rx_mcu_us, None);
+            assert!(!ep.has_pending_pong());
+            assert_eq!(ep.peer_hello(), None);
+        }
+        assert_eq!(ep.schema_mismatch_count(), 3);
+        assert_eq!(ep.crc_error_count(), 0);
+
+        // Upgraded Wire v3 (`WIRE_PROTOCOL_VERSION == 3`) Command with relative `source_age_us` succeeds.
+        let v3_cmd = CompanionCommand {
+            seq: 1,
+            producer_mcu_us: 20_000,
+            source_age_us: 295_000,
+            mode: CompanionMode::TeleopVelocity {
+                vx_m_s: 1.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        };
+        let v3_wire = encode_companion_frame(&CompanionFrame::Command(v3_cmd), &mut cbuf).unwrap();
+        let v3_step = ep.ingest_rx_bytes(20_000, v3_wire);
+        assert_eq!(v3_step.valid_frames, 1);
+        assert_eq!(v3_step.schema_mismatches, 0);
+        assert_eq!(v3_step.latest_command, Some((20_000, v3_cmd)));
     }
 }

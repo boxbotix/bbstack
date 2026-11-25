@@ -238,7 +238,7 @@ impl SoakTransport for SimulatedMcuEndpoint {
             && mcu_step_us.saturating_sub(rx_us) <= self.failsafe_delay_fault_us
         {
             cached_cmd.producer_mcu_us = mcu_step_us;
-            cached_cmd.estimated_mcu_us = mcu_step_us;
+            cached_cmd.source_age_us = 0;
             self.mux.update_companion_command(mcu_step_us, cached_cmd);
         }
 
@@ -418,7 +418,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 let cmd_frame = CompanionFrame::Command(CompanionCommand {
                     seq: cmd_seq,
                     producer_mcu_us: stamped_mcu_us,
-                    estimated_mcu_us: stamped_mcu_us,
+                    source_age_us: 0,
                     mode,
                 });
                 if let Ok(encoded) = encode_companion_frame(&cmd_frame, &mut wire_buf) {
