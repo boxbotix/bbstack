@@ -6,22 +6,36 @@ use std::path::PathBuf;
 /// - `FLASH` (`0x0800_0000..0x081C_0000`, `1792 KB`): Bank 1 (`1024 KB`) + Bank 2 Sectors 0..5 (`768 KB`).
 /// - `PARAM` (`0x081C_0000..0x0820_0000`, `256 KB`): Reserved exclusively for `Bank2ParamStorage`
 ///   A/B erase sectors (Bank 2 Sectors 6 & 7, `2 x 128 KB`). Never placed by `.text`/`.rodata`/`.data`.
-/// - `RAM` (`0x2400_0000..0x2408_0000`, `512 KB`): D1 `AXISRAM` (accessible by `DMA1`/`DMA2`).
+/// - `STACK` (`0x2400_0000..0x2401_0000`, `64 KB` at bottom of D1 `AXISRAM`): Call stack grows
+///   downward from `_stack_start = 0x2401_0000` toward `_stack_end = 0x2400_0400` (`63 KB` usable
+///   stack), away from `.data`/`.bss`. The bottom `1 KB` (`0x2400_0000..0x2400_0400`) is armed as
+///   a Cortex-M7 `MPU` Region 0 `No Access` guard in Thread/ISR mode (`HFNMIENA = 0`), escalating
+///   stack overflows immediately into `HardFault` while keeping `1 KB` of mapped SRAM available so
+///   `HardFault` entry never `Lockup`s.
+/// - `RAM` (`0x2401_0000..0x2408_0000`, `448 KB` D1 `AXISRAM`): `.data`, `.bss`, `.uninit`, and
+///   `DMA1`/`DMA2` buffers (`SPI1`, `UART7`, `USART6`), isolated strictly above `_stack_start`.
 const MEMORY_X: &str = "\
 MEMORY
 {
     FLASH : ORIGIN = 0x08000000, LENGTH = 1792K
     PARAM : ORIGIN = 0x081C0000, LENGTH =  256K
-    RAM   : ORIGIN = 0x24000000, LENGTH =  512K
+    STACK : ORIGIN = 0x24000000, LENGTH =   64K
+    RAM   : ORIGIN = 0x24010000, LENGTH =  448K
 }
+
+_stack_start = ORIGIN(STACK) + LENGTH(STACK);
+_stack_end   = ORIGIN(STACK) + 1K;
 ";
 
-/// Post-`link.x` assertions guaranteeing that neither `FLASH` nor the `.data` load image (`LMA`)
-/// crosses `0x081C_0000` into Bank 2 Sectors 6 & 7.
+/// Post-`link.x` assertions guaranteeing Flash Bank 2 `ParamStore` isolation AND bottom-of-RAM
+/// stack placement strictly below `.data` and `.bss`.
 const FLASH_GUARD_X: &str = "\
 ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) <= 0x081C0000, \"ERROR(bbpilot): FLASH region overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
 ASSERT(ADDR(.rodata) + SIZEOF(.rodata) <= 0x081C0000, \"ERROR(bbpilot): .rodata overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
 ASSERT(__sidata + (__edata - __sdata) <= 0x081C0000, \"ERROR(bbpilot): .data LMA overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
+ASSERT(_stack_start == ORIGIN(RAM), \"ERROR(bbpilot): _stack_start must sit immediately below RAM (.data/.bss)\");
+ASSERT(_stack_end == ORIGIN(STACK) + 1024, \"ERROR(bbpilot): _stack_end must reserve 1 KB MPU guard cushion at bottom of STACK\");
+ASSERT(__sdata >= _stack_start && __sbss >= _stack_start, \"ERROR(bbpilot): .data/.bss placed below _stack_start\");
 ";
 
 fn main() {

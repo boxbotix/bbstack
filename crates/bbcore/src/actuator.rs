@@ -21,6 +21,12 @@ pub const DEFAULT_PWM_HZ: u32 = 400;
 /// Default hardware timer PWM period in microseconds (`1_000_000 / 400 = 2_500 us`).
 pub const DEFAULT_PERIOD_US: u16 = 2_500;
 
+/// Surface servo and reversible-thruster PWM refresh rate (`50 Hz`).
+pub const SURFACE_PWM_HZ: u32 = 50;
+
+/// Surface servo and reversible-thruster PWM period in microseconds (`1_000_000 / 50 = 20_000 us`).
+pub const SURFACE_PERIOD_US: u16 = 20_000;
+
 /// Sub-idle disarmed pulse width (`us`) for unipolar PWM ESCs.
 pub const DEFAULT_DISARMED_MOTOR_US: u16 = 900;
 
@@ -189,6 +195,16 @@ pub struct ActuatorConfig {
 }
 
 impl ActuatorConfig {
+    /// Universal pre-parameter safe 9-channel bank emitting `0 us` (`0` compare ticks, constant
+    /// LOW) on every channel regardless of `armed` state until vehicle parameters load.
+    #[must_use]
+    pub const fn all_zero_safe() -> Self {
+        Self {
+            period_us: DEFAULT_PERIOD_US,
+            profiles: [ChannelProfile::ZeroOutput; ACTUATOR_CHANNELS],
+        }
+    }
+
     /// Default 9-channel `ARK FPV` `400 Hz` (`2_500 us`) bank with unipolar motor profiles
     /// (`900 us` disarmed, `1_000..=2_000 us` armed).
     #[must_use]
@@ -196,6 +212,18 @@ impl ActuatorConfig {
         Self {
             period_us: DEFAULT_PERIOD_US,
             profiles: [ChannelProfile::unipolar_motor_default(); ACTUATOR_CHANNELS],
+        }
+    }
+
+    /// Target hardware timer frequency in `Hz` derived from `self.period_us` (`1_000_000 / period_us`),
+    /// falling back to [`DEFAULT_PWM_HZ`] when `period_us == 0` and clamping to `>= 1 Hz`.
+    #[must_use]
+    pub const fn pwm_hz(&self) -> u32 {
+        if self.period_us == 0 {
+            DEFAULT_PWM_HZ
+        } else {
+            let hz = 1_000_000_u32 / (self.period_us as u32);
+            if hz == 0 { 1 } else { hz }
         }
     }
 
@@ -1184,5 +1212,134 @@ mod tests {
             assert_eq!(tim8.active, [24_000; 4]);
             assert_eq!(tim4.active, [24_000]);
         }
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn all_zero_safe_and_pwm_hz_pin_zero_ticks_and_boundary_rates() {
+        let safe = ActuatorConfig::all_zero_safe();
+        assert_eq!(safe.period_us, DEFAULT_PERIOD_US);
+        assert_eq!(safe.pwm_hz(), DEFAULT_PWM_HZ);
+        assert_eq!(
+            safe.profiles,
+            [ChannelProfile::ZeroOutput; ACTUATOR_CHANNELS]
+        );
+
+        let max_duties = [
+            600_000, 600_000, 600_000, 600_000, 60_000, 60_000, 60_000, 60_000, 60_000,
+        ];
+        assert_eq!(safe.disarmed_duties(&max_duties), [0; ACTUATOR_CHANNELS]);
+
+        for armed in [false, true] {
+            for cmds in [
+                [-1.0_f32; ACTUATOR_CHANNELS],
+                [0.0; ACTUATOR_CHANNELS],
+                [1.0; ACTUATOR_CHANNELS],
+                [f32::NAN; ACTUATOR_CHANNELS],
+            ] {
+                assert_eq!(safe.map_pulses_us(armed, &cmds), [0; ACTUATOR_CHANNELS]);
+                assert_eq!(
+                    safe.map_duties(armed, &cmds, &max_duties),
+                    [0; ACTUATOR_CHANNELS]
+                );
+            }
+        }
+
+        let zero_period = ActuatorConfig {
+            period_us: 0,
+            profiles: safe.profiles,
+        };
+        assert_eq!(zero_period.pwm_hz(), DEFAULT_PWM_HZ);
+
+        let surface = ActuatorConfig {
+            period_us: SURFACE_PERIOD_US,
+            profiles: safe.profiles,
+        };
+        assert_eq!(surface.pwm_hz(), SURFACE_PWM_HZ);
+
+        let sub_hz = ActuatorConfig {
+            period_us: u16::MAX,
+            profiles: safe.profiles,
+        };
+        assert_eq!(sub_hz.pwm_hz(), 1_000_000 / u32::from(u16::MAX));
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn two_phase_zero_safe_to_domain_reconfigure_holds_pins_low_until_rollover() {
+        // Phase 1 (pre-parameter load): `all_zero_safe()` starts at `ARR = 2_499` (`max_duty = 2_500`)
+        // and must emit strictly zero high ticks across multiple rollovers.
+        let safe_cfg = ActuatorConfig::all_zero_safe();
+        let phase1_arr = u32::from(safe_cfg.period_us) - 1;
+        let phase1_duties =
+            safe_cfg.disarmed_duties(&[u32::from(safe_cfg.period_us); ACTUATOR_CHANNELS]);
+
+        let mut m = Rm0433UpcountPwmModel::new_stopped(phase1_arr);
+        m.preload_ccr = [
+            phase1_duties[0],
+            phase1_duties[1],
+            phase1_duties[2],
+            phase1_duties[3],
+        ];
+        m.software_ug();
+        m.cnt = inactive_boot_counter(phase1_arr);
+        m.ccxe = [true; 4];
+        m.moe = true;
+        m.cen = true;
+
+        for _ in 0..(2 * (phase1_arr + 1)) {
+            m.tick_clock();
+            for ch in 0..4 {
+                assert!(
+                    !m.pin_high(ch),
+                    "Phase 1 pre-param pins must remain 0 V LOW"
+                );
+            }
+        }
+
+        // Phase 2 (post-parameter load for Rover/SurfaceBoat): stop bank, latch 0 CCR, disconnect
+        // CCxE, switch period to `20_000 us` (`50 Hz`), stage `1_500 us` neutral on Ch 0..=1 and
+        // `0` on Ch 2..=3, run `UG = 1`, park `CNT = inactive_boot_counter(arr)`, re-enable CCxE + CEN.
+        let surface_cfg = crate::mixer::domain_actuator_config(bbwire::VehicleDomain::Rover);
+        assert_eq!(surface_cfg.pwm_hz(), 50);
+        let phase2_max_duty = u32::from(surface_cfg.period_us);
+        let phase2_arr = phase2_max_duty - 1;
+        let phase2_duties = surface_cfg.disarmed_duties(&[phase2_max_duty; ACTUATOR_CHANNELS]);
+
+        m.cen = false;
+        m.preload_ccr = [0; 4];
+        m.software_ug();
+        m.ccxe = [false; 4];
+        m.arr = phase2_arr;
+        m.preload_ccr = [
+            phase2_duties[0],
+            phase2_duties[1],
+            phase2_duties[2],
+            phase2_duties[3],
+        ];
+        m.software_ug();
+        m.cnt = inactive_boot_counter(phase2_arr);
+
+        for ch_enable in 0..4 {
+            m.ccxe[ch_enable] = true;
+            for ch in 0..4 {
+                assert!(
+                    !m.pin_high(ch),
+                    "Phase 2 reconfigure must keep pins LOW while stopped before CEN=1"
+                );
+            }
+        }
+
+        m.cen = true;
+        let mut high_ticks = [0_u32; 4];
+        for _ in 1..=(phase2_arr + 1) {
+            m.tick_clock();
+            for (ch, count) in high_ticks.iter_mut().enumerate() {
+                if m.pin_high(ch) {
+                    *count += 1;
+                }
+            }
+        }
+        assert_eq!(high_ticks, [1_500, 1_500, 0, 0]);
     }
 }

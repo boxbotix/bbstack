@@ -3,7 +3,7 @@
 Track: `design` (alters MCU fault/panic/watchdog reset paths, boot-time actuator PWM state across vehicle domains, and firmware build/linker gates on the safety path)
 Addresses: #36 (Parent epic: #30 — Pre-bench safety, wire-contract & firmware fault-path hardening)
 Author: `gemini` (`gemini-4-carbon`, `low`)
-Approved-by:
+Approved-by: coby (2026-11-25) sha256:3586181195de
 
 ## Why
 

@@ -33,10 +33,21 @@ tasks:
       - cargo check -p bbcore -p bbwire -p bbcrsf --target {{.NOSTD_TARGET}}
 
   check:firmware:
-    desc: Check bbpilot for the ARK H7 and Lucid H7 boards
+    desc: Check and link dev + release bbpilot ELFs (verifying HardFault & stack guard symbols) for ARK H7 and Lucid H7
     cmds:
       - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
       - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
+      - "! grep -q 'name = \"panic-probe\"' firmware/bbpilot/Cargo.lock"
+      - cargo build --release --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q ' T Reset$'
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q ' T HardFault$'
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q '^24000400 A _stack_end$'
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q '^24010000 A _stack_start$'
+      - cargo build --release --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q ' T Reset$'
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q ' T HardFault$'
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q '^24000400 A _stack_end$'
+      - nm firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot | grep -q '^24010000 A _stack_start$'
 
   check:boundary:
     desc: Fail when the pure no_std crates gain lines naming a board, pin or STM32 peripheral

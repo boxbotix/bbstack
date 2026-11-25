@@ -6,8 +6,8 @@
 //! BSD-3-Clause `PX4/PX4-Autopilot` (`boards/ark/fpv/`), documented in `docs/BOOTSTRAP.md`.
 
 use bbcore::actuator::{
-    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, DEFAULT_PWM_HZ,
-    PreloadArmSequencer, inactive_boot_counter,
+    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
+    inactive_boot_counter,
 };
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{
@@ -40,7 +40,7 @@ use embassy_stm32::timer::{
 use embassy_stm32::usart::{
     self, HalfDuplexReadback, OutputConfig, RingBufferedUartRx, Uart, UartTx,
 };
-use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, peripherals};
+use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, pac, peripherals};
 use embassy_time::{Duration, Instant, Timer as AsyncTimer};
 use embedded_storage::nor_flash::{
     ErrorType as NorFlashErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
@@ -231,19 +231,25 @@ struct PwmBank<T: ParkStoppedCounter> {
 }
 
 impl<T: ParkStoppedCounter> PwmBank<T> {
-    #[allow(clippy::too_many_arguments)]
-    fn new_disarmed(
-        tim: Peri<'static, T>,
-        ch1: Option<PwmPin<'static, T, Ch1>>,
-        ch2: Option<PwmPin<'static, T, Ch2>>,
-        ch3: Option<PwmPin<'static, T, Ch3>>,
-        ch4: Option<PwmPin<'static, T, Ch4>>,
+    fn configure_disarmed_locked(
+        timer: &Timer<'static, T>,
+        has_channels: [bool; 4],
         freq: Hertz,
         config: &ActuatorConfig,
         channel_profiles: [Option<usize>; 4],
-    ) -> Self {
-        let timer = Timer::new(tim);
+    ) -> u32 {
         timer.stop();
+        let raw_channels = [Channel::Ch1, Channel::Ch2, Channel::Ch3, Channel::Ch4];
+        // Latch zero compare into active shadow registers before disconnecting CCxE so every pin
+        // enters and exits prescaler/ARR reconfiguration at 0 V LOW.
+        for &ch in &raw_channels {
+            Self::write_ccr(timer, ch, 0);
+        }
+        timer.generate_update_event();
+        for &ch in &raw_channels {
+            timer.enable_channel(ch, false);
+        }
+
         timer.set_counting_mode(CountingMode::EdgeAlignedUp);
         timer.set_frequency(freq, RoundTo::Slower);
         timer.set_autoreload_preload(true);
@@ -251,7 +257,6 @@ impl<T: ParkStoppedCounter> PwmBank<T> {
         let max_compare: u32 = timer.get_max_compare_value().into();
         let max_duty = max_compare.saturating_add(1);
 
-        let raw_channels = [Channel::Ch1, Channel::Ch2, Channel::Ch3, Channel::Ch4];
         for (idx, &ch) in raw_channels.iter().enumerate() {
             timer.set_output_compare_mode(ch, OutputCompareMode::PwmMode1);
             timer.set_output_compare_preload(ch, true);
@@ -265,30 +270,41 @@ impl<T: ParkStoppedCounter> PwmBank<T> {
                 ),
                 None => 0,
             };
-            Self::write_ccr(&timer, ch, duty.min(max_duty));
+            Self::write_ccr(timer, ch, duty.min(max_duty));
         }
 
         // 1. Transfer PSC, ARR, and disarmed CCRx preload values into active shadow registers.
         timer.generate_update_event();
         // 2. Park stopped CNT at ARR (`inactive_boot_counter(max_compare)`) AFTER `UG=1` (which
         //    resets CNT to 0) so `CNT < CCR` is FALSE when `CCxE`/`MOE` expose the pins!
-        T::park_counter_at(&timer, inactive_boot_counter(max_compare));
+        T::park_counter_at(timer, inactive_boot_counter(max_compare));
         let _ = timer.clear_update_interrupt();
 
-        if ch1.is_some() {
-            timer.enable_channel(Channel::Ch1, true);
-        }
-        if ch2.is_some() {
-            timer.enable_channel(Channel::Ch2, true);
-        }
-        if ch3.is_some() {
-            timer.enable_channel(Channel::Ch3, true);
-        }
-        if ch4.is_some() {
-            timer.enable_channel(Channel::Ch4, true);
+        for (idx, &ch) in raw_channels.iter().enumerate() {
+            if has_channels[idx] {
+                timer.enable_channel(ch, true);
+            }
         }
         timer.enable_outputs(); // Sets BDTR.MOE on advanced timer TIM8 while CNT == ARR (inactive).
         timer.start();
+        max_duty
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_disarmed(
+        tim: Peri<'static, T>,
+        ch1: Option<PwmPin<'static, T, Ch1>>,
+        ch2: Option<PwmPin<'static, T, Ch2>>,
+        ch3: Option<PwmPin<'static, T, Ch3>>,
+        ch4: Option<PwmPin<'static, T, Ch4>>,
+        freq: Hertz,
+        config: &ActuatorConfig,
+        channel_profiles: [Option<usize>; 4],
+    ) -> Self {
+        let timer = Timer::new(tim);
+        let has_channels = [ch1.is_some(), ch2.is_some(), ch3.is_some(), ch4.is_some()];
+        let max_duty =
+            Self::configure_disarmed_locked(&timer, has_channels, freq, config, channel_profiles);
 
         Self {
             timer,
@@ -298,6 +314,27 @@ impl<T: ParkStoppedCounter> PwmBank<T> {
             _ch3: ch3,
             _ch4: ch4,
         }
+    }
+
+    fn reconfigure_disarmed(
+        &mut self,
+        freq: Hertz,
+        config: &ActuatorConfig,
+        channel_profiles: [Option<usize>; 4],
+    ) {
+        let has_channels = [
+            self._ch1.is_some(),
+            self._ch2.is_some(),
+            self._ch3.is_some(),
+            self._ch4.is_some(),
+        ];
+        self.max_duty = Self::configure_disarmed_locked(
+            &self.timer,
+            has_channels,
+            freq,
+            config,
+            channel_profiles,
+        );
     }
 
     #[inline]
@@ -358,7 +395,7 @@ impl ActuatorOutputs {
         tim4: Peri<'static, peripherals::TIM4>,
         pd12: Peri<'static, peripherals::PD12>,
     ) -> Self {
-        let freq = Hertz(DEFAULT_PWM_HZ);
+        let freq = Hertz(config.pwm_hz());
 
         // TIM5 channels map inversely to ARK FPV outputs 1..=4: CH1=Out4(idx 3), CH2=Out3(idx 2), CH3=Out2(idx 1), CH4=Out1(idx 0).
         let bank_tim5 = PwmBank::new_disarmed(
@@ -415,6 +452,33 @@ impl ActuatorOutputs {
             tim8: bank_tim8,
             tim4: bank_tim4,
         }
+    }
+
+    fn reconfigure_disarmed(&mut self, config: ActuatorConfig) {
+        let freq = Hertz(config.pwm_hz());
+        self.tim5
+            .reconfigure_disarmed(freq, &config, [Some(3), Some(2), Some(1), Some(0)]);
+        self.tim8
+            .reconfigure_disarmed(freq, &config, [Some(4), Some(5), Some(6), Some(7)]);
+        self.tim4
+            .reconfigure_disarmed(freq, &config, [Some(8), None, None, None]);
+        self.max_duties = [
+            self.tim5.max_duty,
+            self.tim5.max_duty,
+            self.tim5.max_duty,
+            self.tim5.max_duty,
+            self.tim8.max_duty,
+            self.tim8.max_duty,
+            self.tim8.max_duty,
+            self.tim8.max_duty,
+            self.tim4.max_duty,
+        ];
+        self.config = config;
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &ActuatorConfig {
+        &self.config
     }
 
     #[must_use]
@@ -1401,8 +1465,8 @@ async fn usart6_rc_rx_task(mut rc_bus: ArkUsart6RcBus) {
 
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
 /// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU,
-/// `UART7` `RTS`/`CTS` companion trunk pins, `USART6` `GHST`/`CRSF` RC pins, and Bank 2 `CRC-32C`
-/// parameter storage.
+/// `UART7` `RTS`/`CTS` companion trunk pins, `USART6` `GHST`/`CRSF` RC pins, Bank 2 `CRC-32C`
+/// parameter storage, `RCC.RSR` reset-cause snapshot, and `IWDG1` hardware watchdog.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
@@ -1413,6 +1477,8 @@ pub struct Board {
     usart6: Option<ArkUsart6Pins>,
     params: Bank2ParamStorage,
     boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
+    reset_cause: super::ResetCause,
+    watchdog: super::ControlLoopWatchdog,
 }
 
 impl Board {
@@ -1441,6 +1507,22 @@ impl Board {
     #[must_use]
     pub const fn param_generation(&self) -> u32 {
         self.params.store.generation()
+    }
+
+    #[must_use]
+    pub const fn reset_cause(&self) -> super::ResetCause {
+        self.reset_cause
+    }
+
+    /// Unleashes `IWDG1` (`25 ms` window) immediately before entering the `1 kHz` control loop.
+    pub fn unleash_watchdog(&mut self) {
+        self.watchdog.unleash();
+    }
+
+    /// Pets `IWDG1`. Must ONLY be called once per completed `1 kHz` `CommandMux` + actuator step.
+    #[inline]
+    pub fn pet_watchdog(&mut self) {
+        self.watchdog.pet();
     }
 
     /// Returns bounded per-boot initialized hardware entropy words (`STM32H7` `RNG`, 96-bit
@@ -1472,7 +1554,14 @@ impl Board {
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
-        self.params.save_if_changed(params)
+        let changed = self.params.save_if_changed(params)?;
+        if !self.is_armed() && matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
+            let domain = super::decode_vehicle_domain(self.params.active_params.vehicle_domain);
+            self.arm.set_drive_low(false);
+            self.actuators
+                .reconfigure_disarmed(bbcore::domain_actuator_config(domain));
+        }
+        Ok(changed)
     }
 
     /// Configures `ARK FPV` `TELEM` (`UART7`: `PE8` `TX`, `PF6` `RX`, `PF8` `RTS`, `PE10` `CTS`)
@@ -1582,8 +1671,7 @@ impl Board {
     ///   and clears stale `SR.UIF` flags across `TIM5`/`TIM8`/`TIM4`.
     /// - Identical pending duty refresh (`write_ccr_preload == false`): leaves `CCRx`, `SR.UIF`,
     ///   and collected rollover confirmations untouched so all three banks finish rolling over within
-    ///   one `2_500 us` (`400 Hz`) period and [`Self::poll_arm_latch`] asserts `PE6` LOW on the first
-    ///   subsequent poll (`<= 2_500 us + poll_period_us`, e.g. at `3_000 us` under `1 kHz` polling).
+    ///   one PWM period and [`Self::poll_arm_latch`] asserts `PE6` LOW on the first subsequent poll.
     pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
         Self::apply_actuators_split(
             &mut self.actuators,
@@ -1617,22 +1705,106 @@ impl Board {
     }
 }
 
-/// Initializes the `ARK FPV` `480 MHz` (`VOS0`) clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO,
-/// `PLL1_Q = 160 MHz`), locks `PE6` (`nARMED`) in high-Z disarmed mode, latches disarmed PWM pulse
-/// widths across outputs 1–9, loads/initializes `Bank2Region` `CRC-32C` parameters, powers `SPI1`,
-/// and captures `TELEM` (`UART7`) + `RC` (`USART6`) DMA resources.
+#[inline(always)]
+unsafe fn force_pins_low_push_pull<const N: usize>(port: pac::gpio::Gpio, pins: [usize; N]) {
+    port.bsrr().write(|w| {
+        for pin in pins {
+            w.set_br(pin, true);
+        }
+    });
+    port.otyper().modify(|w| {
+        for pin in pins {
+            w.set_ot(pin, pac::gpio::vals::Ot::PUSH_PULL);
+        }
+    });
+    port.pupdr().modify(|w| {
+        for pin in pins {
+            w.set_pupdr(pin, pac::gpio::vals::Pupdr::PULL_DOWN);
+        }
+    });
+    port.moder().modify(|w| {
+        for pin in pins {
+            w.set_moder(pin, pac::gpio::vals::Moder::OUTPUT);
+        }
+    });
+}
+
+/// Lock-free, zero-stack-frame `ARK FPV` emergency pin-safe routine for `#[panic_handler]` and
+/// `HardFault`:
+/// 1. Masks interrupts (`cpsid i`) and enables `GPIOE`/`GPIOI`/`GPIOH`/`GPIOD` clocks in `RCC.AHB4ENR`;
+/// 2. Releases `PE6` (`nARMED`) to floating high-Z (`GPIOE.PUPDR = FLOATING`, `GPIOE.MODER = INPUT`);
+/// 3. Disables `TIM8` (`BDTR.MOE = 0`, `CCER = 0`, `CR1.CEN = 0`), `TIM5`, and `TIM4` when clocked;
+/// 4. Drives all 9 actuator pins (`PI0`, `PH12`, `PH11`, `PH10`, `PI5`, `PI6`, `PI7`, `PI2`, `PD12`)
+///    to glitch-free push-pull `0 V` LOW (`BSRR.BR -> OTYPER -> PUPDR -> MODER = OUTPUT`) + `dsb()`.
+///
+/// # Safety
+/// Bypasses Embassy peripheral borrows exclusively on terminal fault/panic paths immediately prior
+/// to `SCB::sys_reset()`.
+#[inline(always)]
+pub unsafe fn emergency_safe_actuators() {
+    cortex_m::interrupt::disable();
+
+    pac::RCC.ahb4enr().modify(|w| {
+        w.set_gpioeen(true);
+        w.set_gpioien(true);
+        w.set_gpiohen(true);
+        w.set_gpioden(true);
+    });
+    let _ = pac::RCC.ahb4enr().read();
+
+    pac::GPIOE
+        .pupdr()
+        .modify(|w| w.set_pupdr(6, pac::gpio::vals::Pupdr::FLOATING));
+    pac::GPIOE
+        .moder()
+        .modify(|w| w.set_moder(6, pac::gpio::vals::Moder::INPUT));
+
+    if pac::RCC.apb2enr().read().tim8en() {
+        pac::TIM8.bdtr().modify(|w| {
+            w.set_moe(false);
+            w.set_aoe(false);
+        });
+        pac::TIM8.ccer().write(|_| {});
+        pac::TIM8.cr1().modify(|w| w.set_cen(false));
+    }
+    if pac::RCC.apb1lenr().read().tim5en() {
+        pac::TIM5.ccer().write(|_| {});
+        pac::TIM5.cr1().modify(|w| w.set_cen(false));
+    }
+    if pac::RCC.apb1lenr().read().tim4en() {
+        pac::TIM4.ccer().write(|_| {});
+        pac::TIM4.cr1().modify(|w| w.set_cen(false));
+    }
+
+    // SAFETY: Caller is on an unrecoverable fault/panic path with interrupts masked.
+    unsafe {
+        force_pins_low_push_pull(pac::GPIOI, [0, 2, 5, 6, 7]);
+        force_pins_low_push_pull(pac::GPIOH, [10, 11, 12]);
+        force_pins_low_push_pull(pac::GPIOD, [12]);
+    }
+    cortex_m::asm::dsb();
+}
+
+/// Initializes Cortex-M7 `I-Cache` + `MPU` stack guard, configures the `ARK FPV` `480 MHz` (`VOS0`)
+/// clock tree (`16 MHz` HSE / `1` * `60` = `960 MHz` VCO, `PLL1_Q = 160 MHz`), locks `PE6` (`nARMED`)
+/// high-Z, holds all 9 actuator pins at `0 V` LOW until `Bank2Region` `CRC-32C` parameters load,
+/// reconfigures disarmed PWM (`400 Hz` Quad `900 us` / `50 Hz` Surface `1_500 us` neutral), powers
+/// `SPI1`, and captures `TELEM` (`UART7`), `RC` (`USART6`), and `IWDG1`.
 pub fn init() -> Board {
+    super::init_cortex_m7_core_and_stack_guard();
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
     let p = embassy_stm32::init(rcc);
+    let reset_cause = super::read_and_clear_reset_cause();
 
     // 1. Lock hardware arming line high-Z (DISARMED) before touching any actuator or sensor pin.
     let arm = ArmInterlock::new_disarmed(p.PE6);
     let leds = StatusLeds::new_off(p.PE3, p.PE4, p.PE5);
 
-    // 2. Latch disarmed compare duties into active shadow registers with stopped CNT parked at ARR
-    //    across TIM5, TIM8, and TIM4 before enabling channel outputs or starting counters.
-    let actuators = ActuatorOutputs::new_disarmed(
-        ActuatorConfig::ark_fpv_default(),
+    // 2. Pre-parameter universal safe state (`OPEN-Q-3` Option A): hold all 9 actuator pins at 0 V
+    //    LOW (zero pulses) across every vehicle domain while sampling TRNG and reading Bank 2 Flash
+    //    so a surface servo/ESC never sees a 900 us full-reverse pulse before `vehicle_domain` is known.
+    let mut actuators = ActuatorOutputs::new_disarmed(
+        ActuatorConfig::all_zero_safe(),
         p.TIM5,
         p.PI0,
         p.PH12,
@@ -1648,9 +1820,14 @@ pub fn init() -> Board {
     );
 
     // 3. Sample bounded per-boot hardware TRNG (`2 ms` deadline) + 96-bit UID entropy while
-    //    actuators remain locked disarmed, then load Bank 2 CRC-32C non-volatile parameters.
+    //    actuators remain locked at 0 V LOW, load Bank 2 CRC-32C non-volatile parameters, and
+    //    reconfigure TIM5/TIM8/TIM4 cleanly to the loaded domain's disarmed rate/idle pulses
+    //    (`Quadcopter`: 400 Hz 900 us Ch 1-4; `Rover`/`SurfaceBoat`: 50 Hz 1500 us Ch 1-2) while
+    //    keeping `PE6` (`nARMED`) high-Z.
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = Bank2ParamStorage::init_bank2(p.FLASH);
+    let domain = super::decode_vehicle_domain(params.active_params.vehicle_domain);
+    actuators.reconfigure_disarmed(bbcore::domain_actuator_config(domain));
 
     // 4. Enable `PI11` (`VDD_3V3_SENSORS1_EN`) and bind `SPI1` DMA (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` DRDY).
     let imu = ArkSpiImu::new_powered(ArkSpi1Pins {
@@ -1687,12 +1864,14 @@ pub fn init() -> Board {
     });
 
     defmt::info!(
-        "ark_h7 init: nARMED=high-Z (disarmed={}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}",
-        bbcore::actuator::DEFAULT_DISARMED_MOTOR_US,
+        "ark_h7 init: nARMED=high-Z (pwm={}Hz/{}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}, reset_rsr=0x{:08x}",
+        actuators.config().pwm_hz(),
+        actuators.config().period_us,
         actuators.max_duties()[0],
         actuators.max_duties()[4],
         actuators.max_duties()[8],
         params.store.generation(),
+        reset_cause.raw,
     );
 
     Board {
@@ -1705,5 +1884,7 @@ pub fn init() -> Board {
         usart6,
         params,
         boot_entropy,
+        reset_cause,
+        watchdog: super::ControlLoopWatchdog::new_unarmed(p.IWDG1),
     }
 }

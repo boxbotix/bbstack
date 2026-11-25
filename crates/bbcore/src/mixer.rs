@@ -203,32 +203,35 @@ impl DomainMixOutput {
     }
 }
 
-/// Returns the canonical `9`-channel [`ActuatorConfig`] profile layout for `domain`:
-/// - [`VehicleDomain::Quadcopter`]: `Ch 1..=4` `UnipolarMotor` (`900 us` disarmed, `1000..=2000 us`),
-///   `Ch 5..=9` `ZeroOutput`.
-/// - [`VehicleDomain::Rover`]: `Ch 1` (steer) & `Ch 2` (throttle) `BipolarServo` (`1500 us` neutral,
-///   `1000..=2000 us`), `Ch 3..=9` `ZeroOutput`.
-/// - [`VehicleDomain::SurfaceBoat`]: `Ch 1` (port thruster) & `Ch 2` (starboard thruster)
+/// Returns the canonical `9`-channel [`ActuatorConfig`] profile layout and PWM period for `domain`:
+/// - [`VehicleDomain::Quadcopter`]: `period_us = 2_500` (`400 Hz`), `Ch 1..=4` `UnipolarMotor`
+///   (`900 us` disarmed, `1000..=2000 us`), `Ch 5..=9` `ZeroOutput`.
+/// - [`VehicleDomain::Rover`]: `period_us = 20_000` (`50 Hz`), `Ch 1` (steer) & `Ch 2` (throttle)
 ///   `BipolarServo` (`1500 us` neutral, `1000..=2000 us`), `Ch 3..=9` `ZeroOutput`.
+/// - [`VehicleDomain::SurfaceBoat`]: `period_us = 20_000` (`50 Hz`), `Ch 1` (port thruster) &
+///   `Ch 2` (starboard thruster) `BipolarServo` (`1500 us` neutral, `1000..=2000 us`),
+///   `Ch 3..=9` `ZeroOutput`.
 #[must_use]
 pub const fn domain_actuator_config(domain: VehicleDomain) -> ActuatorConfig {
     let mut profiles = [ChannelProfile::ZeroOutput; ACTUATOR_CHANNELS];
-    match domain {
+    let period_us = match domain {
         VehicleDomain::Quadcopter => {
             let m = ChannelProfile::unipolar_motor_default();
             profiles[0] = m;
             profiles[1] = m;
             profiles[2] = m;
             profiles[3] = m;
+            DEFAULT_PERIOD_US
         }
         VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
             let s = ChannelProfile::bipolar_servo_default();
             profiles[0] = s;
             profiles[1] = s;
+            crate::actuator::SURFACE_PERIOD_US
         }
-    }
+    };
     ActuatorConfig {
-        period_us: DEFAULT_PERIOD_US,
+        period_us,
         profiles,
     }
 }
@@ -2107,5 +2110,44 @@ mod tests {
         assert!(boat_match.armed);
         assert_eq!(boat_match.wrench.yaw_or_steer_norm, 0.0);
         assert_eq!(boat_match.wrench.throttle_or_surge_norm, -1.0);
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn domain_actuator_config_selects_400hz_quad_and_50hz_surface_duties() {
+        let max_duties = [60_000_u32; ACTUATOR_CHANNELS];
+
+        let quad = domain_actuator_config(VehicleDomain::Quadcopter);
+        assert_eq!(quad.period_us, 2_500);
+        assert_eq!(quad.pwm_hz(), 400);
+        // Independent oracle: 900 us / 2_500 us * 60_000 = 21_600 ticks on Ch 1..=4, 0 on Ch 5..=9.
+        assert_eq!(
+            quad.disarmed_duties(&max_duties),
+            [21_600, 21_600, 21_600, 21_600, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            quad.map_duties(true, &[1.0; ACTUATOR_CHANNELS], &max_duties),
+            [48_000, 48_000, 48_000, 48_000, 0, 0, 0, 0, 0]
+        );
+
+        for surface_domain in [VehicleDomain::Rover, VehicleDomain::SurfaceBoat] {
+            let surf = domain_actuator_config(surface_domain);
+            assert_eq!(surf.period_us, 20_000);
+            assert_eq!(surf.pwm_hz(), 50);
+            // Independent oracle: at 50 Hz (20_000 us), 1_500 us neutral = 4_500 ticks (7.5% duty),
+            // NOT 36_000 ticks (60% duty at 400 Hz which overdrives 50 Hz surface servos).
+            assert_eq!(
+                surf.disarmed_duties(&max_duties),
+                [4_500, 4_500, 0, 0, 0, 0, 0, 0, 0]
+            );
+            assert_eq!(
+                surf.map_duties(
+                    true,
+                    &[-1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                    &max_duties,
+                ),
+                [3_000, 6_000, 0, 0, 0, 0, 0, 0, 0]
+            );
+        }
     }
 }

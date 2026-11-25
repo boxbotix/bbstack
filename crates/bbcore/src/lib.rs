@@ -11,8 +11,8 @@ pub mod param;
 
 pub use actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, ChannelProfile,
-    DEFAULT_PERIOD_US, DEFAULT_PWM_HZ, PreloadArmSequencer, StageDirective, channel_duty,
-    inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
+    DEFAULT_PERIOD_US, DEFAULT_PWM_HZ, PreloadArmSequencer, SURFACE_PERIOD_US, SURFACE_PWM_HZ,
+    StageDirective, channel_duty, inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
 };
 
 pub use imu::{
