@@ -15,8 +15,8 @@ use bbcore::imu::{
     ImuSession, ImuVariant, STM32H7_SPI1_KERNEL_HZ, encode_reg_read, encode_reg_write,
 };
 use bbcore::param::{
-    FLASHWORD_BYTES, ParamBlock, ParamLoadOutcome, ParamStore, ParamStoreError, RcReceiverMode,
-    STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
+    BootParamState, BootParamStatus, FLASHWORD_BYTES, ParamBlock, ParamStore, ParamStoreError,
+    RcReceiverMode, STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
     Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, evaluate_stm32h7_flashword_probe,
     stm32h7_can_start_flashword_probe,
 };
@@ -455,6 +455,9 @@ impl ActuatorOutputs {
     }
 
     fn reconfigure_disarmed(&mut self, config: ActuatorConfig) {
+        if self.config == config {
+            return;
+        }
         let freq = Hertz(config.pwm_hz());
         self.tim5
             .reconfigure_disarmed(freq, &config, [Some(3), Some(2), Some(1), Some(0)]);
@@ -1049,7 +1052,7 @@ impl SlotReadFlash for Bank2EccFlash {
 pub struct Bank2ParamStorage {
     bank2: Bank2EccFlash,
     store: ParamStore,
-    active_params: ParamBlock,
+    boot_state: BootParamState,
 }
 
 impl Bank2ParamStorage {
@@ -1063,39 +1066,37 @@ impl Bank2ParamStorage {
         )
         .expect("valid STM32H7 Bank 2 sector geometry");
         let defaults = ParamBlock::ark_fpv_default();
+        let boot_state = BootParamState::load_ecc(&mut store, &mut bank2, &defaults);
 
-        let active_params = match store.load_or_init_ecc(&mut bank2, &defaults) {
-            Ok(ParamLoadOutcome {
-                params,
+        match boot_state.status {
+            BootParamStatus::Loaded {
                 generation,
                 formatted_fresh,
                 corrupt_slots_skipped,
-            }) => {
+            } => {
                 defmt::info!(
                     "ark_h7 param: Bank2 CRC32C store ok (gen={}, fresh={}, skipped={})",
                     generation,
                     formatted_fresh,
                     corrupt_slots_skipped,
                 );
-                params
             }
-            Err(ParamStoreError::CorruptNoFallback) => {
-                defmt::warn!("ark_h7 param: Bank2 unformatted/corrupt, formatting defaults");
-                match store.format_with_defaults_ecc(&mut bank2, &defaults) {
-                    Ok(out) => out.params,
-                    Err(_) => defaults,
-                }
+            BootParamStatus::CorruptUnrecovered => {
+                defmt::warn!(
+                    "ark_h7 param: Bank2 non-blank corrupt slots (zero valid CRC32C); keeping actuators locked at 0V LOW until explicit save"
+                );
             }
-            Err(_) => {
-                defmt::warn!("ark_h7 param: Bank2 Flash error, using RAM defaults");
-                defaults
+            BootParamStatus::FlashReadFailed => {
+                defmt::warn!(
+                    "ark_h7 param: Bank2 Flash read fault; keeping actuators locked at 0V LOW"
+                );
             }
-        };
+        }
 
         Self {
             bank2,
             store,
-            active_params,
+            boot_state,
         }
     }
 
@@ -1103,9 +1104,8 @@ impl Bank2ParamStorage {
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
-        let changed = self.store.save_if_changed_ecc(&mut self.bank2, params)?;
-        self.active_params = *params;
-        Ok(changed)
+        self.boot_state
+            .save_if_changed_ecc(&mut self.store, &mut self.bank2, params)
     }
 }
 
@@ -1501,7 +1501,7 @@ impl Board {
 
     #[must_use]
     pub const fn params(&self) -> &ParamBlock {
-        &self.params.active_params
+        &self.params.boot_state.active_params
     }
 
     #[must_use]
@@ -1555,11 +1555,14 @@ impl Board {
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
         let changed = self.params.save_if_changed(params)?;
-        if !self.is_armed() && matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
-            let domain = super::decode_vehicle_domain(self.params.active_params.vehicle_domain);
+        let latch_disarmed = matches!(self.sequencer.state(), ArmLatchState::Disarmed);
+        if let Some(target_cfg) = self.params.boot_state.disarmed_reconfigure_target(
+            self.actuators.config(),
+            self.is_armed(),
+            latch_disarmed,
+        ) {
             self.arm.set_drive_low(false);
-            self.actuators
-                .reconfigure_disarmed(bbcore::domain_actuator_config(domain));
+            self.actuators.reconfigure_disarmed(target_cfg);
         }
         Ok(changed)
     }
@@ -1600,7 +1603,7 @@ impl Board {
     /// Probes `SPI1` (`IIM-42653` / `LSM6DSV32X`) while holding `PE6` (`nARMED`) disarmed.
     pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {
         self.enforce_disarmed();
-        let rotation = self.params.active_params.imu_rotation;
+        let rotation = self.params.boot_state.active_params.imu_rotation;
         let variant = self.imu.probe_and_init(rotation).await;
         self.leds.set_red(variant.is_none());
         variant
@@ -1608,7 +1611,7 @@ impl Board {
 
     /// Performs one `1 kHz` `DRDY`-paced `SPI1` DMA inertial read with active parameter calibration.
     pub async fn step_imu_1khz(&mut self) -> Option<ImuSample> {
-        let cal = self.params.active_params;
+        let cal = self.params.boot_state.active_params;
         self.imu.sample_1khz(&cal).await
     }
 
@@ -1619,7 +1622,7 @@ impl Board {
     where
         F: FnMut(),
     {
-        let cal = self.params.active_params;
+        let cal = self.params.boot_state.active_params;
         let imu = &mut self.imu;
         let actuators = &mut self.actuators;
         let sequencer = &mut self.sequencer;
@@ -1821,13 +1824,19 @@ pub fn init() -> Board {
 
     // 3. Sample bounded per-boot hardware TRNG (`2 ms` deadline) + 96-bit UID entropy while
     //    actuators remain locked at 0 V LOW, load Bank 2 CRC-32C non-volatile parameters, and
-    //    reconfigure TIM5/TIM8/TIM4 cleanly to the loaded domain's disarmed rate/idle pulses
-    //    (`Quadcopter`: 400 Hz 900 us Ch 1-4; `Rover`/`SurfaceBoat`: 50 Hz 1500 us Ch 1-2) while
-    //    keeping `PE6` (`nARMED`) high-Z.
+    //    reconfigure TIM5/TIM8/TIM4 cleanly to the loaded domain's disarmed rate/idle pulses ONLY
+    //    when Bank 2 parameters loaded cleanly (`Quadcopter`: 400 Hz 900 us Ch 1-4;
+    //    `Rover`/`SurfaceBoat`: 50 Hz 1500 us Ch 1-2). On Flash read fault or unrecovered slot
+    //    corruption, `disarmed_reconfigure_target` returns `None`, keeping all 9 pins at 0 V LOW!
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = Bank2ParamStorage::init_bank2(p.FLASH);
-    let domain = super::decode_vehicle_domain(params.active_params.vehicle_domain);
-    actuators.reconfigure_disarmed(bbcore::domain_actuator_config(domain));
+    if let Some(target_cfg) =
+        params
+            .boot_state
+            .disarmed_reconfigure_target(actuators.config(), false, true)
+    {
+        actuators.reconfigure_disarmed(target_cfg);
+    }
 
     // 4. Enable `PI11` (`VDD_3V3_SENSORS1_EN`) and bind `SPI1` DMA (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` DRDY).
     let imu = ArkSpiImu::new_powered(ArkSpi1Pins {

@@ -1136,6 +1136,145 @@ impl ParamStore {
     }
 }
 
+/// Decodes `ParamBlock::vehicle_domain` onto [`bbwire::VehicleDomain`], defaulting unknown raw
+/// values to [`bbwire::VehicleDomain::Quadcopter`].
+#[must_use]
+pub const fn decode_vehicle_domain(raw: u8) -> bbwire::VehicleDomain {
+    match raw {
+        1 => bbwire::VehicleDomain::Rover,
+        2 => bbwire::VehicleDomain::SurfaceBoat,
+        _ => bbwire::VehicleDomain::Quadcopter,
+    }
+}
+
+/// Outcome of loading non-volatile parameters at boot for actuator-profile safety gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootParamStatus {
+    /// Persisted parameters (or freshly formatted blank storage) loaded cleanly from Flash.
+    Loaded {
+        generation: u32,
+        formatted_fresh: bool,
+        corrupt_slots_skipped: u32,
+    },
+    /// Non-blank storage contained zero valid `CRC-32C` slots; Flash is left untouched and
+    /// actuators stay locked at [`crate::actuator::ActuatorConfig::all_zero_safe`] until an
+    /// explicit valid save.
+    CorruptUnrecovered,
+    /// Flash read/write/capability error prevented recovering `vehicle_domain`; actuators stay
+    /// locked at [`crate::actuator::ActuatorConfig::all_zero_safe`].
+    FlashReadFailed,
+}
+
+/// Safety-gated boot parameter snapshot pairing `active_params` with the resolved
+/// [`crate::actuator::ActuatorConfig`].
+///
+/// If Flash reading fails or all persisted slots are corrupt, `actuator_config` remains
+/// [`crate::actuator::ActuatorConfig::all_zero_safe`] (`0 us` zero pulses across all 9 channels)
+/// rather than falling back to `Quadcopter` `400 Hz / 900 us` pulses on a surface vehicle whose
+/// `vehicle_domain` could not be recovered.
+#[derive(Debug, Clone, Copy)]
+pub struct BootParamState {
+    pub active_params: ParamBlock,
+    pub actuator_config: crate::actuator::ActuatorConfig,
+    pub status: BootParamStatus,
+}
+
+impl BootParamState {
+    /// Loads non-volatile parameters over `flash` and derives the boot [`crate::actuator::ActuatorConfig`].
+    pub fn load_ecc<F: SlotReadFlash>(
+        store: &mut ParamStore,
+        flash: &mut F,
+        fallback_defaults: &ParamBlock,
+    ) -> Self {
+        match store.load_or_init_ecc(flash, fallback_defaults) {
+            Ok(ParamLoadOutcome {
+                params,
+                generation,
+                formatted_fresh,
+                corrupt_slots_skipped,
+            }) => {
+                let domain = decode_vehicle_domain(params.vehicle_domain);
+                Self {
+                    active_params: params,
+                    actuator_config: crate::mixer::domain_actuator_config(domain),
+                    status: BootParamStatus::Loaded {
+                        generation,
+                        formatted_fresh,
+                        corrupt_slots_skipped,
+                    },
+                }
+            }
+            Err(ParamStoreError::CorruptNoFallback) => Self {
+                active_params: *fallback_defaults,
+                actuator_config: crate::actuator::ActuatorConfig::all_zero_safe(),
+                status: BootParamStatus::CorruptUnrecovered,
+            },
+            Err(_) => Self {
+                active_params: *fallback_defaults,
+                actuator_config: crate::actuator::ActuatorConfig::all_zero_safe(),
+                status: BootParamStatus::FlashReadFailed,
+            },
+        }
+    }
+
+    /// Saves `params` when changed (formatting over `CorruptUnrecovered` storage only upon an
+    /// explicit valid save, or mounting cleanly after a transient `FlashReadFailed`) and updates
+    /// `self.actuator_config` to match the persisted domain.
+    pub fn save_if_changed_ecc<F: SlotReadFlash>(
+        &mut self,
+        store: &mut ParamStore,
+        flash: &mut F,
+        params: &ParamBlock,
+    ) -> Result<bool, ParamStoreError<F::Error>> {
+        if matches!(self.status, BootParamStatus::CorruptUnrecovered) {
+            let out = store.format_with_defaults_ecc(flash, params)?;
+            let domain = decode_vehicle_domain(out.params.vehicle_domain);
+            self.active_params = out.params;
+            self.actuator_config = crate::mixer::domain_actuator_config(domain);
+            self.status = BootParamStatus::Loaded {
+                generation: out.generation,
+                formatted_fresh: true,
+                corrupt_slots_skipped: 0,
+            };
+            return Ok(true);
+        }
+
+        let mut mounted_fresh = false;
+        if matches!(self.status, BootParamStatus::FlashReadFailed) {
+            let out = store.load_or_init_ecc(flash, params)?;
+            mounted_fresh = out.formatted_fresh;
+        }
+
+        let changed = store.save_if_changed_ecc(flash, params)?;
+        let domain = decode_vehicle_domain(params.vehicle_domain);
+        self.active_params = *params;
+        self.actuator_config = crate::mixer::domain_actuator_config(domain);
+        self.status = BootParamStatus::Loaded {
+            generation: store.generation(),
+            formatted_fresh: mounted_fresh,
+            corrupt_slots_skipped: 0,
+        };
+        Ok(changed)
+    }
+
+    /// Returns `Some(target)` ONLY when fully disarmed AND the desired [`crate::actuator::ActuatorConfig`]
+    /// differs from `current`, avoiding redundant timer stops/counter resets on identical saves or
+    /// unrelated parameter edits.
+    #[must_use]
+    pub fn disarmed_reconfigure_target(
+        &self,
+        current: &crate::actuator::ActuatorConfig,
+        armed: bool,
+        latch_disarmed: bool,
+    ) -> Option<crate::actuator::ActuatorConfig> {
+        if armed || !latch_disarmed || *current == self.actuator_config {
+            None
+        } else {
+            Some(self.actuator_config)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -2221,6 +2360,195 @@ mod tests {
                 decode_record(&bad_rec),
                 Err(ParamRecordError::InvalidPayload)
             );
+        }
+    }
+
+    // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
+    #[test]
+    fn boot_param_state_keeps_zero_pulses_on_rover_read_failure_and_skips_redundant_reconfig() {
+        use crate::actuator::ActuatorConfig;
+        use crate::mixer::domain_actuator_config;
+        use bbwire::VehicleDomain;
+
+        assert_eq!(decode_vehicle_domain(0), VehicleDomain::Quadcopter);
+        assert_eq!(decode_vehicle_domain(1), VehicleDomain::Rover);
+        assert_eq!(decode_vehicle_domain(2), VehicleDomain::SurfaceBoat);
+        assert_eq!(decode_vehicle_domain(99), VehicleDomain::Quadcopter);
+
+        let quad_defaults = ParamBlock::default();
+        let rover_params = ParamBlock {
+            vehicle_domain: 1,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+
+        // 1. Persist valid Rover parameters (`vehicle_domain = 1`) into NOR Flash.
+        let mut flash = StrictH7SimFlash::new(512);
+        let mut init_store = ParamStore::new(0, 256, 256).unwrap();
+        init_store
+            .load_or_init_ecc(&mut flash, &rover_params)
+            .unwrap();
+
+        // 2. Simulate a Flash read fault (`DeviceBusFault` on slot 0) on the Rover store:
+        //    `BootParamState::load_ecc` MUST retain `ActuatorConfig::all_zero_safe()` (`0 us` / `0`
+        //    compare duty across all 9 channels) rather than falling back to Quad `400 Hz / 900 us`
+        //    reverse pulses!
+        flash.device_bus_fault_offset = Some(0);
+        let mut failed_store = ParamStore::new(0, 256, 256).unwrap();
+        let failed_boot = BootParamState::load_ecc(&mut failed_store, &mut flash, &quad_defaults);
+        assert_eq!(failed_boot.status, BootParamStatus::FlashReadFailed);
+        assert_eq!(failed_boot.actuator_config, ActuatorConfig::all_zero_safe());
+        assert_eq!(
+            failed_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            None
+        );
+        assert_eq!(
+            failed_boot.actuator_config.map_pulses_us(false, &[0.0; 9]),
+            [0; 9]
+        );
+        assert_eq!(
+            failed_boot
+                .actuator_config
+                .map_duties(false, &[0.0; 9], &[60_000; 9]),
+            [0; 9]
+        );
+
+        // 3. Clear the transient bus fault on the exact same Rover Flash store:
+        //    `BootParamState::load_ecc` recovers `Rover` (`50 Hz` / `20_000 us` period, `1_500 us`
+        //    neutral on Ch 1-2, `0 us` on Ch 3-9) and yields `Some(rover_cfg)` for initial boot reconfigure.
+        flash.device_bus_fault_offset = None;
+        let mut clean_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut clean_boot = BootParamState::load_ecc(&mut clean_store, &mut flash, &quad_defaults);
+        let expected_rover_cfg = domain_actuator_config(VehicleDomain::Rover);
+        assert_eq!(
+            clean_boot.status,
+            BootParamStatus::Loaded {
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 0,
+            }
+        );
+        assert_eq!(clean_boot.actuator_config, expected_rover_cfg);
+        assert_eq!(clean_boot.actuator_config.pwm_hz(), 50);
+        assert_eq!(
+            clean_boot.actuator_config.map_pulses_us(false, &[0.0; 9]),
+            [1_500, 1_500, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            Some(expected_rover_cfg)
+        );
+        // Armed or pending-latch states never reconfigure timers:
+        assert_eq!(
+            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), true, true),
+            None
+        );
+        assert_eq!(
+            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, false),
+            None
+        );
+
+        // 4. Identical save (`Ok(false)`) and unrelated parameter edits (`imu_rotation`, `rc_policy`)
+        //    return `None` from `disarmed_reconfigure_target(&expected_rover_cfg, false, true)` so
+        //    running 50 Hz timers are NOT stopped or truncated mid-pulse.
+        assert!(
+            !clean_boot
+                .save_if_changed_ecc(&mut clean_store, &mut flash, &rover_params)
+                .unwrap()
+        );
+        assert_eq!(
+            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false, true),
+            None
+        );
+
+        let unrelated_rover_edit = ParamBlock {
+            imu_rotation: BoardRotation::Identity,
+            rc_policy: RcPolicy::Optional,
+            ..rover_params
+        };
+        assert!(
+            clean_boot
+                .save_if_changed_ecc(&mut clean_store, &mut flash, &unrelated_rover_edit)
+                .unwrap()
+        );
+        assert_eq!(
+            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false, true),
+            None
+        );
+
+        // 5. Genuine `vehicle_domain` change (`Rover -> Quadcopter`) returns `Some(quad_cfg)`:
+        let quad_edit = ParamBlock {
+            vehicle_domain: 0,
+            actuator_pwm_hz: 400,
+            ..unrelated_rover_edit
+        };
+        assert!(
+            clean_boot
+                .save_if_changed_ecc(&mut clean_store, &mut flash, &quad_edit)
+                .unwrap()
+        );
+        let expected_quad_cfg = domain_actuator_config(VehicleDomain::Quadcopter);
+        assert_eq!(
+            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false, true),
+            Some(expected_quad_cfg)
+        );
+
+        // 6. Non-blank corrupt Flash (`CorruptUnrecovered`) keeps `all_zero_safe()` across reboots
+        //    without formatting over the store until an explicit `save_if_changed_ecc`.
+        let mut corrupt_flash = StrictH7SimFlash::new(512);
+        corrupt_flash.bytes.fill(0xA5);
+        let mut corrupt_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut corrupt_boot =
+            BootParamState::load_ecc(&mut corrupt_store, &mut corrupt_flash, &quad_defaults);
+        assert_eq!(corrupt_boot.status, BootParamStatus::CorruptUnrecovered);
+        assert_eq!(corrupt_boot.erase_guard_check(&corrupt_flash), 0);
+        assert_eq!(
+            corrupt_boot.actuator_config,
+            ActuatorConfig::all_zero_safe()
+        );
+        assert_eq!(
+            corrupt_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            None
+        );
+
+        assert!(
+            corrupt_boot
+                .save_if_changed_ecc(&mut corrupt_store, &mut corrupt_flash, &rover_params)
+                .unwrap()
+        );
+        assert_eq!(corrupt_boot.actuator_config, expected_rover_cfg);
+        assert_eq!(
+            corrupt_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            Some(expected_rover_cfg)
+        );
+
+        // 7. Transient `FlashReadFailed` on blank Flash mounts cleanly on later `save_if_changed_ecc`:
+        let mut blank_flash = StrictH7SimFlash::new(512);
+        blank_flash.device_bus_fault_offset = Some(0);
+        let mut transient_store = ParamStore::new(0, 256, 256).unwrap();
+        let mut transient_boot =
+            BootParamState::load_ecc(&mut transient_store, &mut blank_flash, &quad_defaults);
+        assert_eq!(transient_boot.status, BootParamStatus::FlashReadFailed);
+        blank_flash.device_bus_fault_offset = None;
+        assert!(
+            !transient_boot
+                .save_if_changed_ecc(&mut transient_store, &mut blank_flash, &rover_params)
+                .unwrap()
+        );
+        assert_eq!(
+            transient_boot.status,
+            BootParamStatus::Loaded {
+                generation: 1,
+                formatted_fresh: true,
+                corrupt_slots_skipped: 0,
+            }
+        );
+        assert_eq!(transient_boot.actuator_config, expected_rover_cfg);
+    }
+
+    impl BootParamState {
+        fn erase_guard_check(&self, flash: &StrictH7SimFlash) -> usize {
+            flash.erase_calls
         }
     }
 }

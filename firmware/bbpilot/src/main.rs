@@ -13,7 +13,6 @@ use bbcore::{CommandMux, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
 use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry};
 use cortex_m::peripheral::SCB;
-use cortex_m_rt::exception;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
@@ -27,9 +26,21 @@ static FLASH_OVERFLOW_PROBE: [u8; 1792 * 1024] = [0xA5; 1792 * 1024];
 
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+const _: () = assert!(bbcore::FAULT_EMERGENCY_STACK_BYTES == 512);
+
+/// Dedicated 8-byte-aligned emergency fault stack in `RAM` (`0x2401_8000..0x2408_0000`), isolated
+/// above `_stack_start` so `HardFault` never executes a single `push` onto an exhausted `MSP`.
+#[repr(C, align(8))]
+struct FaultEmergencyStack([u8; bbcore::FAULT_EMERGENCY_STACK_BYTES]);
+
+#[unsafe(no_mangle)]
+static mut BBPILOT_FAULT_STACK: FaultEmergencyStack =
+    FaultEmergencyStack([0; bbcore::FAULT_EMERGENCY_STACK_BYTES]);
+
 /// Terminal Rust panic handler (`OPEN-Q-1` Option A):
 /// 1. Unconditionally releases `PE6` (`nARMED`) high-Z and forces all 9 actuator pins to `0 V` LOW;
-/// 2. Emits at most one re-entrancy-guarded non-blocking `defmt::error!` with source location;
+/// 2. Emits at most one re-entrancy-guarded non-blocking `defmt::error!` (`defmt-rtt/disable-blocking-mode`
+///    guarantees `nonblocking_write` even if a detached probe set `MODE_BLOCK_IF_FULL`);
 /// 3. Executes `dsb()` + `SCB::sys_reset()` into the disarmed boot sequence (never spins).
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
@@ -55,19 +66,38 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     SCB::sys_reset()
 }
 
-/// Terminal Cortex-M7 `HardFault` handler (`OPEN-Q-1` Option A + `OPEN-Q-4` Option B):
-/// - Never dereferences `_ef` (safe even when a stack overflow tripped `MPU` Region 0);
-/// - Immediately releases `PE6` (`nARMED`) high-Z, forces all 9 actuator pins to `0 V` LOW, and
-///   executes `dsb()` + `SCB::sys_reset()` with zero RTT/allocation work.
-#[exception]
-unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
-    // SAFETY: Unrecoverable CPU fault path; `HFNMIENA = 0` exempts `HardFault` from the stack MPU guard.
+/// Rust tail of `HardFault`, entered exclusively after `HardFault` assembly has masked interrupts
+/// (`cpsid i`) and pivoted `MSP` onto [`BBPILOT_FAULT_STACK`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bbpilot_hard_fault_reset() -> ! {
+    // SAFETY: Unrecoverable CPU fault path executing on dedicated `BBPILOT_FAULT_STACK` in `RAM`.
     unsafe {
         bsp::emergency_safe_actuators();
     }
     cortex_m::asm::dsb();
     SCB::sys_reset()
 }
+
+// Stackless Cortex-M7 `HardFault` vector entry (`OPEN-Q-1` Option A + `OPEN-Q-4` Option B):
+// - Linked directly into `__EXCEPTIONS` slot 3 (`HardFault`), bypassing `cortex-m-rt`'s
+//   `HardFaultTrampoline` / `_HardFault` Rust prologue (`push {r7, lr}`);
+// - Executes zero stack reads/writes before switching `MSP` onto `BBPILOT_FAULT_STACK + 512` in
+//   `RAM`, then branches (`b`) into `bbpilot_hard_fault_reset` to cut `PE6` + all 9 actuator pins
+//   to `0 V` LOW and trigger `SCB::sys_reset()`.
+core::arch::global_asm!(
+    ".section .HardFault.user, \"ax\"",
+    ".global HardFault",
+    ".type HardFault, %function",
+    ".thumb_func",
+    "HardFault:",
+    "cpsid i",
+    "ldr r0, =BBPILOT_FAULT_STACK + 512",
+    "msr msp, r0",
+    "dsb",
+    "isb",
+    "b bbpilot_hard_fault_reset",
+    ".size HardFault, . - HardFault",
+);
 
 fn step_mux_with_inputs(
     mux: &mut CommandMux,

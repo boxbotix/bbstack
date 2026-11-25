@@ -18,9 +18,10 @@ pub mod lucid_h7;
 #[cfg(feature = "bsp-lucid-h7")]
 pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, emergency_safe_actuators, init};
 
+pub use bbcore::decode_vehicle_domain;
 use bbwire::{
     BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BootEntropyError, BootEntropyPoll,
-    BootEntropySource, VehicleDomain, collect_bounded_boot_entropy,
+    BootEntropySource, collect_bounded_boot_entropy,
 };
 use embassy_stm32::wdg::IndependentWatchdog;
 use embassy_stm32::{Peri, pac, peripherals};
@@ -30,29 +31,23 @@ use embassy_time::Instant;
 /// the `2 ms` `SPI1` `DRDY` fallback timeout).
 pub const CONTROL_LOOP_WATCHDOG_TIMEOUT_US: u32 = 25_000;
 
-/// Base address of the bottom `1 KB` (`0x2400_0000..0x2400_0400`) Cortex-M7 `MPU` Region 0 guard
-/// inside the `64 KB` downward-growing `STACK` region (`firmware/bbpilot/build.rs`).
+/// Base address of the bottom `32 KB` (`0x2400_0000..0x2400_8000`) Cortex-M7 `MPU` Region 0 guard
+/// inside the `96 KB` downward-growing `STACK` region (`firmware/bbpilot/build.rs`).
 pub const STACK_GUARD_BASE_ADDR: u32 = 0x2400_0000;
 
-/// `MPU_RASR` for a `1 KB` (`SIZE = 9 -> 2^(9+1) = 1024 B`) `No Access` (`AP = 0b000`) + `XN = 1`
-/// guard region enabled in Thread and ISR modes.
-const STACK_GUARD_MPU_RASR: u32 = (1 << 28) | (9 << 1) | 1;
+/// `MPU_RASR` `SIZE` field (`14 -> 2^(14+1) = 32_768 B = 32 KB`) matching [`bbcore::STACK_GUARD_SIZE_BYTES`].
+const STACK_GUARD_MPU_SIZE_EXP: u32 = 14;
+const _: () = assert!(bbcore::STACK_GUARD_SIZE_BYTES == (1_u32 << (STACK_GUARD_MPU_SIZE_EXP + 1)));
+
+/// `MPU_RASR` for a `32 KB` (`SIZE = 14`) `No Access` (`AP = 0b000`) + `XN = 1` guard region
+/// enabled in Thread and ISR modes.
+const STACK_GUARD_MPU_RASR: u32 = (1 << 28) | (STACK_GUARD_MPU_SIZE_EXP << 1) | 1;
 
 /// `MPU_CTRL`: `PRIVDEFENA = 1` (preserve default memory map outside Region 0 so `D1 AXISRAM` DMA
 /// stays coherent with `D-Cache` disabled), `HFNMIENA = 0` (bypass MPU in `HardFault`/`NMI` so
-/// `HardFault` can stack into the `1 KB` mapped cushion without `Lockup`), `ENABLE = 1`.
+/// hardware exception stacking into the `32 KB` mapped SRAM cushion never `Lockup`s prior to `MSP`
+/// pivot onto `BBPILOT_FAULT_STACK`), `ENABLE = 1`.
 const STACK_GUARD_MPU_CTRL: u32 = (1 << 2) | 1;
-
-/// Decodes `ParamBlock::vehicle_domain` onto [`VehicleDomain`], defaulting unknown raw bytes to
-/// [`VehicleDomain::Quadcopter`].
-#[must_use]
-pub const fn decode_vehicle_domain(raw: u8) -> VehicleDomain {
-    match raw {
-        1 => VehicleDomain::Rover,
-        2 => VehicleDomain::SurfaceBoat,
-        _ => VehicleDomain::Quadcopter,
-    }
-}
 
 /// Decoded `STM32H743` `RCC.RSR` reset-status flags (`RM0433 §8.7.35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
@@ -96,16 +91,18 @@ pub fn read_and_clear_reset_cause() -> ResetCause {
     cause
 }
 
-/// Enables Cortex-M7 `I-Cache` (`D-Cache` intentionally kept **disabled** so `0x2401_0000..0x2408_0000`
-/// `D1 AXISRAM` DMA buffers remain hardware-coherent), arms `MPU` Region 0 over the bottom `1 KB`
-/// stack guard (`0x2400_0000..0x2400_0400`), and freezes `IWDG1` + PWM timers on SWD halt in debug builds.
+/// Enables Cortex-M7 `I-Cache` (`D-Cache` intentionally kept **disabled** so `0x2401_8000..0x2408_0000`
+/// `D1 AXISRAM` DMA buffers remain hardware-coherent), arms `MPU` Region 0 over the bottom `32 KB`
+/// stack guard (`0x2400_0000..0x2400_8000`), and freezes **only** `IWDG1` on SWD halt in debug
+/// builds (leaving PWM timers free-running so an SWD breakpoint mid-pulse never stretches a
+/// `1_500 us` or `900 us` pulse HIGH for the duration of the halt).
 pub fn init_cortex_m7_core_and_stack_guard() {
     if let Some(mut cp) = cortex_m::Peripherals::take() {
         cp.SCB.enable_icache();
         let dregions = (cp.MPU._type.read() >> 8) & 0xFF;
         if dregions > 0 {
-            // SAFETY: Region 0 covers only the dedicated 1 KB stack-floor guard below `_stack_end`
-            // (`0x2400_0400`); `PRIVDEFENA = 1` preserves the default memory map everywhere else
+            // SAFETY: Region 0 covers only the dedicated 32 KB stack-floor guard below `_stack_end`
+            // (`0x2400_8000`); `PRIVDEFENA = 1` preserves the default memory map everywhere else
             // and `HFNMIENA = 0` keeps `HardFault` exempt from the guard.
             unsafe {
                 cp.MPU.ctrl.write(0);
@@ -124,11 +121,6 @@ pub fn init_cortex_m7_core_and_stack_guard() {
     #[cfg(debug_assertions)]
     {
         pac::DBGMCU.apb4fzr1().modify(|w| w.set_iwdg1(true));
-        pac::DBGMCU.apb1lfzr1().modify(|w| {
-            w.set_tim4(true);
-            w.set_tim5(true);
-        });
-        pac::DBGMCU.apb2fzr1().modify(|w| w.set_tim8(true));
     }
 }
 

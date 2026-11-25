@@ -110,7 +110,10 @@ impl Board {
         self.params = *params;
         if !self.armed && matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
             let domain = super::decode_vehicle_domain(self.params.vehicle_domain);
-            self.config = bbcore::domain_actuator_config(domain);
+            let desired = bbcore::domain_actuator_config(domain);
+            if self.config != desired {
+                self.config = desired;
+            }
         }
         Ok(changed)
     }

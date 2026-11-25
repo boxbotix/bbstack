@@ -7,9 +7,10 @@ rustup target add thumbv7em-none-eabihf
 cargo install probe-rs-tools --locked
 ```
 
-> Stack-overflow protection is built directly into `firmware/bbpilot/build.rs` + `src/bsp/mod.rs`
-> (`64 KB` bottom-of-`AXISRAM` `STACK` region below `.data`/`.bss` + Cortex-M7 `MPU` Region 0 `1 KB`
-> `No Access` guard) using stock `rust-lld`; no external linker wrapper binary is required.
+> Stack-overflow protection is built directly into `firmware/bbpilot/build.rs` + `src/bsp/mod.rs` + `src/main.rs`
+> (`96 KB` bottom-of-`AXISRAM` `STACK` region below `.data`/`.bss` — `32 KB` Cortex-M7 `MPU` Region 0
+> `No Access` mapped guard + `64 KB` usable stack — and a stackless `HardFault` assembly `MSP` pivot onto
+> `BBPILOT_FAULT_STACK`) using stock `rust-lld`; no external linker wrapper binary is required.
 
 ## 2. ARK FPV (`STM32H743IIK6`) & ARK Just A Pi (`CM5`) Reference
 
