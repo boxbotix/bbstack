@@ -14,7 +14,7 @@ use bbcore::param::{ParamBlock, ParamStoreError, RcReceiverMode};
 use embassy_executor::Spawner;
 use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 
 pub type ParamFlashError = FlashError;
 
@@ -31,6 +31,7 @@ pub struct Board {
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     params: ParamBlock,
     armed: bool,
+    boot_entropy: [u32; 4],
 }
 
 impl Board {
@@ -52,6 +53,19 @@ impl Board {
     #[must_use]
     pub const fn param_generation(&self) -> u32 {
         1
+    }
+
+    #[must_use]
+    pub fn boot_session_entropy(&self) -> [u32; 6] {
+        let ticks = Instant::now().as_ticks();
+        [
+            self.boot_entropy[0],
+            self.boot_entropy[1],
+            self.boot_entropy[2],
+            self.boot_entropy[3],
+            ticks as u32,
+            ((ticks >> 32) as u32) ^ self.param_generation(),
+        ]
     }
 
     #[must_use]
@@ -143,12 +157,14 @@ impl Board {
 
 pub fn init() -> Board {
     let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL120);
-    let _p = embassy_stm32::init(rcc);
+    let p = embassy_stm32::init(rcc);
+    let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
     Board {
         config: ActuatorConfig::ark_fpv_default(),
         sequencer: PreloadArmSequencer::new_disarmed(),
         params: ParamBlock::ark_fpv_default(),
         armed: false,
+        boot_entropy,
     }
 }

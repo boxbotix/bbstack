@@ -1412,6 +1412,7 @@ pub struct Board {
     uart7: Option<ArkUart7Pins>,
     usart6: Option<ArkUsart6Pins>,
     params: Bank2ParamStorage,
+    boot_entropy: [u32; 4],
 }
 
 impl Board {
@@ -1440,6 +1441,22 @@ impl Board {
     #[must_use]
     pub const fn param_generation(&self) -> u32 {
         self.params.store.generation()
+    }
+
+    /// Returns per-boot hardware entropy words (`STM32H7` `RNG`, `.uninit` reset counter, 96-bit
+    /// factory UID, post-bringup timer ticks, and parameter generation) for seeding
+    /// [`bbwire::HelloFrame::session_nonce`].
+    #[must_use]
+    pub fn boot_session_entropy(&self) -> [u32; 6] {
+        let ticks = Instant::now().as_ticks();
+        [
+            self.boot_entropy[0],
+            self.boot_entropy[1],
+            self.boot_entropy[2],
+            self.boot_entropy[3],
+            ticks as u32,
+            ((ticks >> 32) as u32) ^ self.param_generation(),
+        ]
     }
 
     #[must_use]
@@ -1631,7 +1648,9 @@ pub fn init() -> Board {
         p.PD12,
     );
 
-    // 3. Load or initialize Bank 2 CRC-32C non-volatile parameters (zero Flash writes on clean boot).
+    // 3. Sample per-boot hardware TRNG + `.uninit` reset counter + 96-bit UID entropy while
+    //    actuators remain locked disarmed, then load Bank 2 CRC-32C non-volatile parameters.
+    let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = Bank2ParamStorage::init_bank2(p.FLASH);
 
     // 4. Enable `PI11` (`VDD_3V3_SENSORS1_EN`) and bind `SPI1` DMA (`PA5`/`PG9`/`PB5`/`PI9` CS, `PF2` DRDY).
@@ -1686,5 +1705,6 @@ pub fn init() -> Board {
         uart7,
         usart6,
         params,
+        boot_entropy,
     }
 }

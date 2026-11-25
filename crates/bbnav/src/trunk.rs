@@ -589,6 +589,7 @@ impl CompanionTrunkCore {
                                 .is_some_and(|prev| prev.session_nonce != hello.session_nonce)
                             {
                                 self.invalidate_clock_session();
+                                self.last_hello_tx_companion_us = None;
                             }
                             self.peer_hello = Some(hello);
                         }
@@ -3214,5 +3215,110 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn cold_mcu_reinit_with_boot_entropy_invalidates_locked_companion_clock_sync() {
+        use bbwire::{DEFAULT_PENDING_PONGS, McuTrunkEndpoint, derive_boot_session_nonce};
+
+        let mut core = CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+        let mut comp_tx = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut mcu_tx = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // Cold MCU boot #1 at young uptime (`8_000 us`):
+        let mut mcu_boot1 = McuTrunkEndpoint::<DEFAULT_PENDING_PONGS>::new();
+        mcu_boot1.reseed_session_nonce(derive_boot_session_nonce(&[
+            0xA1B2_C3D4,
+            0x0000_0001,
+            0x3800_1900,
+            8_000,
+        ]));
+
+        let comp_hello1 = core.encode_hello(10_000, &mut comp_tx).unwrap();
+        core.note_hello_sent(10_000);
+        assert!(!core.is_hello_due(10_500));
+        let _ = mcu_boot1.ingest_rx_bytes(8_000, comp_hello1);
+
+        let mcu_hello1 = mcu_boot1.encode_hello(8_000, &mut mcu_tx).unwrap();
+        assert_eq!(core.ingest_rx_bytes(10_050, mcu_hello1), None);
+
+        let ping1 = core.encode_ping(10_100, &mut comp_tx).unwrap();
+        core.note_ping_sent();
+        let _ = mcu_boot1.ingest_rx_bytes(8_120, ping1);
+        let pong1 = mcu_boot1
+            .encode_next_pong(8_140, &mut mcu_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(core.ingest_rx_bytes(10_160, pong1), None);
+
+        let s_locked = core.snapshot(10_200);
+        assert_eq!(s_locked.state, LinkHealthState::Healthy);
+        assert!(s_locked.clock_locked);
+        let cmd1 = core
+            .encode_command(10_500, CompanionMode::HoldPosition, &mut comp_tx)
+            .unwrap()
+            .expect("locked trunk must emit CompanionCommand");
+        core.note_command_sent();
+        let rx_cmd1 = mcu_boot1.ingest_rx_bytes(8_530, cmd1);
+        assert_eq!(rx_cmd1.latest_command.map(|(_, c)| c.seq), Some(1));
+
+        // Simulate a cold MCU reset (`McuTrunkEndpoint::new()` + fresh boot entropy, NOT `.reset()`),
+        // coming online at `uptime_us = 9_000 us` (`> 8_140 us`, so no uptime regression occurs) and
+        // `12_000 us` companion time (`1_840 us` after lock, well inside `200_000 us` stale timeout).
+        let mut mcu_boot2 = McuTrunkEndpoint::<DEFAULT_PENDING_PONGS>::new();
+        mcu_boot2.reseed_session_nonce(derive_boot_session_nonce(&[
+            0xF0E1_D2C3,
+            0x0000_0002,
+            0x3800_1900,
+            9_000,
+        ]));
+        assert_ne!(mcu_boot1.session_nonce(), mcu_boot2.session_nonce());
+
+        let mcu_hello2 = mcu_boot2.encode_hello(9_000, &mut mcu_tx).unwrap();
+        assert_eq!(core.ingest_rx_bytes(12_000, mcu_hello2), None);
+
+        let s_reboot = core.snapshot(12_000);
+        assert_eq!(s_reboot.state, LinkHealthState::Syncing);
+        assert!(!s_reboot.clock_locked);
+        assert_eq!(s_reboot.offset_us, None);
+        assert!(
+            core.is_hello_due(12_000),
+            "MCU session_nonce change must schedule an immediate companion Hello reply"
+        );
+        assert!(
+            core.encode_command(12_100, CompanionMode::HoldPosition, &mut comp_tx)
+                .unwrap()
+                .is_none(),
+            "commands must stay gated immediately after cold MCU reset until ClockSync re-locks"
+        );
+
+        // Fresh handshake + Ping/Pong with `mcu_boot2` re-locks ClockSync and resumes command flow.
+        let comp_hello2 = core.encode_hello(12_150, &mut comp_tx).unwrap();
+        core.note_hello_sent(12_150);
+        let _ = mcu_boot2.ingest_rx_bytes(9_150, comp_hello2);
+
+        let ping2 = core.encode_ping(12_200, &mut comp_tx).unwrap();
+        core.note_ping_sent();
+        let _ = mcu_boot2.ingest_rx_bytes(9_220, ping2);
+        let pong2 = mcu_boot2
+            .encode_next_pong(9_240, &mut mcu_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(core.ingest_rx_bytes(12_260, pong2), None);
+
+        let s_relocked = core.snapshot(12_300);
+        assert_eq!(s_relocked.state, LinkHealthState::Healthy);
+        assert!(s_relocked.clock_locked);
+        assert_eq!(s_relocked.offset_us, Some(-3_000));
+        let cmd2 = core
+            .encode_command(12_400, CompanionMode::HoldPosition, &mut comp_tx)
+            .unwrap()
+            .expect("re-locked trunk must resume CompanionCommand transmission");
+        core.note_command_sent();
+        let rx_cmd2 = mcu_boot2.ingest_rx_bytes(9_420, cmd2);
+        assert_eq!(rx_cmd2.latest_command.map(|(_, c)| c.seq), Some(2));
+        assert_eq!(rx_cmd2.latest_heartbeat_mcu_us, Some(9_420));
     }
 }

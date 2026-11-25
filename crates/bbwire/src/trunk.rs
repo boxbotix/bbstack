@@ -44,14 +44,39 @@ pub const fn is_valid_trunk_baud(baud: u32) -> bool {
     baud >= MIN_TRUNK_BAUD && baud <= MAX_TRUNK_BAUD
 }
 
+#[inline]
+const fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    h
+}
+
+/// Derives a non-zero 32-bit `HelloFrame::session_nonce` by avalanche-mixing
+/// [`crate::WIRE_SCHEMA_HASH`] with caller-supplied per-boot entropy words.
+#[must_use]
+pub const fn derive_boot_session_nonce(entropy_words: &[u32]) -> u32 {
+    let mut acc = crate::WIRE_SCHEMA_HASH ^ 0x9E37_79B9;
+    let mut rest = entropy_words;
+    while let [word, tail @ ..] = rest {
+        acc = fmix32(acc ^ *word);
+        rest = tail;
+    }
+    let out = fmix32(acc ^ (entropy_words.len() as u32));
+    if out == 0 { 1 } else { out }
+}
+
 /// Summary of a single byte chunk ingested by [`McuTrunkEndpoint::ingest_rx_bytes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TrunkRxStep {
     /// Latest fresh, strictly advancing [`CompanionCommand`] accepted in this chunk, stamped with `(rx_mcu_us, cmd)`.
     pub latest_command: Option<(u64, CompanionCommand)>,
-    /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest valid [`CompanionFrame`] observed in this chunk.
+    /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest accepted liveness [`CompanionFrame`]
+    /// (`Ping`, `Hello`, or fresh advancing `CompanionCommand`) in this chunk.
     pub latest_heartbeat_mcu_us: Option<u64>,
-    /// Number of valid [`CompanionFrame`] packets decoded in this chunk.
+    /// Number of accepted [`CompanionFrame`] packets (`Ping`, `Hello`, or fresh `Command`) in this chunk.
     pub valid_frames: u32,
     /// Number of `Ping` frames queued for priority `Pong` reply in this chunk.
     pub pongs_queued: u32,
@@ -85,7 +110,7 @@ pub struct McuTrunkEndpoint<const MAX_PONGS: usize = DEFAULT_PENDING_PONGS> {
     hello_pending: bool,
     last_hello_tx_mcu_us: Option<u64>,
     peer_hello: Option<HelloFrame>,
-    last_valid_rx_mcu_us: Option<u64>,
+    last_companion_rx_mcu_us: Option<u64>,
     last_cmd_seq: Option<u32>,
     rx_frames_ok: u32,
     crc_error_count: u32,
@@ -122,7 +147,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
             hello_pending: true,
             last_hello_tx_mcu_us: None,
             peer_hello: None,
-            last_valid_rx_mcu_us: None,
+            last_companion_rx_mcu_us: None,
             last_cmd_seq: None,
             rx_frames_ok: 0,
             crc_error_count: 0,
@@ -140,6 +165,14 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         *self = Self::with_session_nonce(next_nonce);
     }
 
+    /// Reseeds this endpoint's boot/session nonce, clearing any prior command sequence state and
+    /// queueing an immediate [`HelloFrame`] announcement.
+    pub fn reseed_session_nonce(&mut self, session_nonce: u32) {
+        self.session_nonce = if session_nonce == 0 { 1 } else { session_nonce };
+        self.last_cmd_seq = None;
+        self.hello_pending = true;
+    }
+
     /// Local MCU boot/session nonce advertised in outbound [`HelloFrame`] packets.
     #[inline]
     #[must_use]
@@ -154,7 +187,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         self.peer_hello
     }
 
-    /// Cumulative valid [`CompanionFrame`] packets decoded since boot/reset.
+    /// Cumulative accepted [`CompanionFrame`] packets (`Ping`, `Hello`, or fresh `Command`) since boot/reset.
     #[inline]
     #[must_use]
     pub const fn rx_frames_ok(&self) -> u32 {
@@ -260,21 +293,21 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
 
             match outcome {
                 Ok(frame) => {
-                    if self.last_valid_rx_mcu_us.is_some_and(|prev_rx| {
+                    if self.last_companion_rx_mcu_us.is_some_and(|prev_rx| {
                         rx_mcu_us.saturating_sub(prev_rx) > SESSION_SEQ_RESET_US
                     }) {
                         self.last_cmd_seq = None;
                     }
-                    self.last_valid_rx_mcu_us = Some(rx_mcu_us);
-                    self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
-                    step.valid_frames = step.valid_frames.saturating_add(1);
-                    step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                    self.last_companion_rx_mcu_us = Some(rx_mcu_us);
 
                     match frame {
                         CompanionFrame::Ping(PingFrame {
                             ping_seq,
                             t1_companion_tx_us,
                         }) => {
+                            self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                            step.valid_frames = step.valid_frames.saturating_add(1);
+                            step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
                             self.push_pending_pong(PendingPongSlot {
                                 ping_seq,
                                 t1_companion_tx_us,
@@ -288,6 +321,9 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                                 .is_none_or(|last_seq| seq_is_newer(cmd.seq, last_seq))
                             {
                                 self.last_cmd_seq = Some(cmd.seq);
+                                self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                                step.valid_frames = step.valid_frames.saturating_add(1);
+                                step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
                                 step.latest_command = Some((rx_mcu_us, cmd));
                             } else {
                                 self.replayed_commands = self.replayed_commands.saturating_add(1);
@@ -295,6 +331,9 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                             }
                         }
                         CompanionFrame::Hello(hello) => {
+                            self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                            step.valid_frames = step.valid_frames.saturating_add(1);
+                            step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
                             if self
                                 .peer_hello
                                 .is_none_or(|prev| prev.session_nonce != hello.session_nonce)
@@ -869,8 +908,11 @@ mod tests {
         );
         assert!(!ep.has_pending_hello());
 
-        // Replayed seq 10 and older seq 9 within `<= 200_000 us` (`270_000 - 70_000 == 200_000`) are rejected!
-        for (rx_t, stale_seq) in [(80_000u64, 10u32), (280_000u64, 1u32)] {
+        // Replayed seq 10 and older seq 1 across continuous <= 200_000 us intervals (`280_000 - 80_000 == 200_000`,
+        // then `320_000 - 280_000 == 40_000`, `260 ms` past the last accepted command!) are rejected and
+        // NEVER refresh `latest_heartbeat_mcu_us` or increment `valid_frames`!
+        let ok_before_replays = ep.rx_frames_ok();
+        for (rx_t, stale_seq) in [(80_000u64, 10u32), (280_000u64, 1u32), (320_000u64, 10u32)] {
             let stale_step = ep.ingest_rx_bytes(
                 rx_t,
                 encode_companion_frame(
@@ -880,10 +922,12 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(stale_step.latest_command, None);
+            assert_eq!(stale_step.valid_frames, 0);
             assert_eq!(stale_step.replayed_commands, 1);
-            assert_eq!(stale_step.latest_heartbeat_mcu_us, Some(rx_t));
+            assert_eq!(stale_step.latest_heartbeat_mcu_us, None);
         }
-        assert_eq!(ep.replayed_commands(), 2);
+        assert_eq!(ep.rx_frames_ok(), ok_before_replays);
+        assert_eq!(ep.replayed_commands(), 3);
 
         // Fast companion restart (< 200 ms) sending a new `session_nonce == 101` resets `last_cmd_seq` so seq 1 is accepted!
         let hello_101 = HelloFrame {
@@ -891,12 +935,12 @@ mod tests {
             ..hello_100
         };
         let _ = ep.ingest_rx_bytes(
-            290_000,
+            330_000,
             encode_companion_frame(&CompanionFrame::Hello(hello_101), &mut cbuf).unwrap(),
         );
         assert!(ep.has_pending_hello());
         let after_nonce_step = ep.ingest_rx_bytes(
-            291_000,
+            331_000,
             encode_companion_frame(
                 &CompanionFrame::Command(mk_cmd(1, CompanionMode::HoldPosition)),
                 &mut cbuf,
@@ -905,13 +949,13 @@ mod tests {
         );
         assert_eq!(
             after_nonce_step.latest_command,
-            Some((291_000, mk_cmd(1, CompanionMode::HoldPosition)))
+            Some((331_000, mk_cmd(1, CompanionMode::HoldPosition)))
         );
 
-        // Advance to seq 50 at 300_000, then stay silent for `200_001 us` (`500_001 - 300_000 > 200_000`):
+        // Advance to seq 50 at 340_000, then stay silent for `200_001 us` (`540_001 - 340_000 > 200_000`):
         // silence timeout resets `last_cmd_seq` so seq 1 is accepted even before Hello arrives!
         let _ = ep.ingest_rx_bytes(
-            300_000,
+            340_000,
             encode_companion_frame(
                 &CompanionFrame::Command(mk_cmd(50, CompanionMode::HoldPosition)),
                 &mut cbuf,
@@ -919,7 +963,7 @@ mod tests {
             .unwrap(),
         );
         let after_silence_step = ep.ingest_rx_bytes(
-            500_001,
+            540_001,
             encode_companion_frame(
                 &CompanionFrame::Command(mk_cmd(1, CompanionMode::Disarmed)),
                 &mut cbuf,
@@ -928,7 +972,7 @@ mod tests {
         );
         assert_eq!(
             after_silence_step.latest_command,
-            Some((500_001, mk_cmd(1, CompanionMode::Disarmed)))
+            Some((540_001, mk_cmd(1, CompanionMode::Disarmed)))
         );
 
         // `reset()` wraps `u32::MAX + 1 -> 0 -> 1` cleanly and resets all state.
@@ -942,5 +986,108 @@ mod tests {
         assert_eq!(ep.rx_overflows(), 0);
         assert_eq!(ep.replayed_commands(), 0);
         assert!(ep.has_pending_hello());
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn boot_session_nonce_derivation_and_reseed_avalanche_and_zero_guard() {
+        const fn mod_inv_u32(c: u32) -> u32 {
+            let mut x = c;
+            x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+            x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+            x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+            x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)))
+        }
+
+        const fn inv_fmix32(mut h: u32) -> u32 {
+            h ^= h >> 16;
+            h = h.wrapping_mul(mod_inv_u32(0xC2B2_AE35));
+            h ^= h >> 13;
+            h ^= h >> 26;
+            h = h.wrapping_mul(mod_inv_u32(0x85EB_CA6B));
+            h ^= h >> 16;
+            h
+        }
+
+        fn oracle_fmix(mut x: u32) -> u32 {
+            x ^= x >> 16;
+            x = (u64::from(x) * 0x85EB_CA6B) as u32;
+            x ^= x >> 13;
+            x = (u64::from(x) * 0xC2B2_AE35) as u32;
+            x ^= x >> 16;
+            x
+        }
+
+        fn oracle_boot_nonce(words: &[u32]) -> u32 {
+            let mut acc = WIRE_SCHEMA_HASH ^ 0x9E37_79B9;
+            for &w in words {
+                acc = oracle_fmix(acc ^ w);
+            }
+            let out = oracle_fmix(acc ^ (words.len() as u32));
+            if out == 0 { 1 } else { out }
+        }
+
+        let cases: [&[u32]; 4] = [
+            &[],
+            &[0x0000_0001],
+            &[0x1234_5678, 0x9ABC_DEF0, 0xCAFE_BABE, 0xDEAD_BEEF],
+            &[0x1234_5678, 0x9ABC_DEF1, 0xCAFE_BABE, 0xDEAD_BEEF],
+        ];
+        for words in cases {
+            let actual = derive_boot_session_nonce(words);
+            assert_eq!(actual, oracle_boot_nonce(words));
+            assert_ne!(actual, 0);
+        }
+        assert_ne!(
+            derive_boot_session_nonce(cases[2]),
+            derive_boot_session_nonce(cases[3])
+        );
+
+        // Exact algebraic preimage of `out == 0` (`fmix32(acc_1 ^ 1) == 0` <=> `acc_1 == 1`)
+        // exercises the `0 -> 1` non-zero session nonce guard regardless of `WIRE_SCHEMA_HASH`!
+        let zero_preimage = (WIRE_SCHEMA_HASH ^ 0x9E37_79B9) ^ inv_fmix32(1);
+        assert_eq!(derive_boot_session_nonce(&[zero_preimage]), 1);
+
+        // Verify `reseed_session_nonce` updates `session_nonce` (clamping `0 -> 1`), queues an
+        // immediate `HelloFrame`, and clears `last_cmd_seq` so fresh boot commands starting at 1 accept.
+        let mut ep = McuTrunkEndpoint::<2>::new();
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let _ = ep.encode_hello(1_000, &mut out).unwrap();
+        assert!(!ep.has_pending_hello());
+
+        let cmd_50 = CompanionCommand {
+            seq: 50,
+            estimated_mcu_us: 2_000,
+            mode: CompanionMode::HoldPosition,
+        };
+        let _ = ep.ingest_rx_bytes(
+            2_000,
+            encode_companion_frame(&CompanionFrame::Command(cmd_50), &mut cbuf).unwrap(),
+        );
+
+        ep.reseed_session_nonce(0);
+        assert_eq!(ep.session_nonce(), 1);
+        assert!(ep.has_pending_hello());
+
+        let _ = ep.encode_hello(3_000, &mut out).unwrap();
+        assert!(!ep.has_pending_hello());
+
+        let seeded = derive_boot_session_nonce(&[0xA5A5_0001, 0x5A5A_0002]);
+        ep.reseed_session_nonce(seeded);
+        assert_eq!(ep.session_nonce(), seeded);
+        assert!(ep.has_pending_hello());
+
+        let cmd_1 = CompanionCommand {
+            seq: 1,
+            estimated_mcu_us: 4_000,
+            mode: CompanionMode::Disarmed,
+        };
+        let step_after_reseed = ep.ingest_rx_bytes(
+            4_000,
+            encode_companion_frame(&CompanionFrame::Command(cmd_1), &mut cbuf).unwrap(),
+        );
+        assert_eq!(step_after_reseed.latest_command, Some((4_000, cmd_1)));
+        assert_eq!(step_after_reseed.latest_heartbeat_mcu_us, Some(4_000));
     }
 }

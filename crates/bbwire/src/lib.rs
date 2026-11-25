@@ -17,7 +17,8 @@ pub use frame::{
 };
 pub use trunk::{
     DEFAULT_HELLO_INTERVAL_US, DEFAULT_PENDING_PONGS, DEFAULT_TRUNK_BAUD, MAX_TRUNK_BAUD,
-    MIN_TRUNK_BAUD, McuTrunkEndpoint, SESSION_SEQ_RESET_US, TrunkRxStep, is_valid_trunk_baud,
+    MIN_TRUNK_BAUD, McuTrunkEndpoint, SESSION_SEQ_RESET_US, TrunkRxStep, derive_boot_session_nonce,
+    is_valid_trunk_baud,
 };
 
 use serde::{Deserialize, Serialize};

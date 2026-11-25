@@ -70,6 +70,7 @@ async fn main(spawner: Spawner) {
     let rc_mode = board.params().rc_receiver_mode;
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
 
+    let trunk_nonce = trunk::init_trunk_session_nonce(&board.boot_session_entropy());
     let trunk_online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
@@ -77,13 +78,14 @@ async fn main(spawner: Spawner) {
     let mut mux = CommandMux::with_rc_policy(domain, board.params().rc_policy);
 
     defmt::info!(
-        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, param_gen={}, SAFE_DISARMED)",
+        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_gen={}, SAFE_DISARMED)",
         bsp::BOARD_NAME,
         variant_name,
         rc_online,
         CRSF_BAUDRATE,
         trunk_online,
         DEFAULT_TRUNK_BAUD,
+        trunk_nonce,
         board.param_generation(),
     );
 

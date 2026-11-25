@@ -72,6 +72,17 @@ pub static TRUNK_TX_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static TRUNK_ENDPOINT: Mutex<CriticalSectionRawMutex, RefCell<TrunkSharedState>> =
     Mutex::new(RefCell::new(TrunkSharedState::new()));
 
+/// Seeds [`TRUNK_ENDPOINT`]'s boot `session_nonce` from per-boot hardware entropy before spawning
+/// the `UART7` TX/RX tasks so every cold or warm MCU reset advertises a fresh non-zero
+/// [`bbwire::HelloFrame::session_nonce`].
+pub fn init_trunk_session_nonce(entropy_words: &[u32]) -> u32 {
+    let nonce = bbwire::derive_boot_session_nonce(entropy_words);
+    TRUNK_ENDPOINT.lock(|cell| {
+        cell.borrow_mut().endpoint.reseed_session_nonce(nonce);
+    });
+    nonce
+}
+
 /// Obtains a [`Receiver`] subscribed to [`COMPANION_CMD_WATCH`].
 #[must_use]
 pub fn subscribe_companion_commands()

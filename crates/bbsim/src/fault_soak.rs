@@ -11,9 +11,9 @@ use bbcrsf::{
     ticks_to_bipolar, ticks_to_switch_active, ticks_to_unipolar,
 };
 use bbwire::{
-    ClockSync, CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode,
-    ControlAuthority, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DecodeError, HelloFrame,
-    MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, McuFrameDecoder, McuTelemetry, PingFrame,
+    ClockSync, CompanionCommand, CompanionFrame, CompanionMode, ControlAuthority,
+    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_PENDING_PONGS, HelloFrame, MAX_COBS_BODY_LEN,
+    MAX_WIRE_FRAME_LEN, McuFrame, McuFrameDecoder, McuTelemetry, McuTrunkEndpoint, PingFrame,
     PongFrame, VehicleDomain, WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
     encode_companion_frame, encode_mcu_frame, encode_raw_payload_with_header,
 };
@@ -46,22 +46,18 @@ impl SplitMix64 {
     }
 }
 
-/// Virtual 1 kHz STM32 reflex loop coupling `bbwire::CompanionFrameDecoder`, `bbcrsf::CrsfParser`,
+/// Virtual 1 kHz STM32 reflex loop coupling `bbwire::McuTrunkEndpoint`, `bbcrsf::CrsfParser`,
 /// `bbcore::CommandMux`, and optional [`SitlVehicle`] 6-DOF physics over raw byte streams.
 #[derive(Debug)]
 pub struct VirtualReflexNode {
     domain: VehicleDomain,
-    wire_rx: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+    wire_trunk: McuTrunkEndpoint<DEFAULT_PENDING_PONGS>,
     crsf_rx: CrsfParser,
     mux: CommandMux,
     physics: Option<SitlVehicle>,
     crsf_link_quality: u8,
     last_crsf_channels: [u16; CRSF_NUM_CHANNELS],
-    rx_wire_ok: u32,
-    rx_wire_overflows: u32,
-    crc_error_count: u32,
-    schema_mismatch_count: u32,
-    wrong_direction_count: u32,
+    crsf_crc_error_count: u32,
     last_step_us: Option<u64>,
     last_loop_dt_us: u16,
     max_loop_dt_us: u16,
@@ -76,17 +72,13 @@ impl VirtualReflexNode {
     pub fn with_rc_policy(domain: VehicleDomain, rc_policy: RcPolicy) -> Self {
         Self {
             domain,
-            wire_rx: CompanionFrameDecoder::new(),
+            wire_trunk: McuTrunkEndpoint::new(),
             crsf_rx: CrsfParser::new(),
             mux: CommandMux::with_rc_policy(domain, rc_policy),
             physics: None,
             crsf_link_quality: 0,
             last_crsf_channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
-            rx_wire_ok: 0,
-            rx_wire_overflows: 0,
-            crc_error_count: 0,
-            schema_mismatch_count: 0,
-            wrong_direction_count: 0,
+            crsf_crc_error_count: 0,
             last_step_us: None,
             last_loop_dt_us: 1_000,
             max_loop_dt_us: 0,
@@ -132,15 +124,21 @@ impl VirtualReflexNode {
     }
 
     pub const fn crc_error_count(&self) -> u32 {
-        self.crc_error_count
+        self.wire_trunk
+            .crc_error_count()
+            .saturating_add(self.crsf_crc_error_count)
     }
 
     pub const fn schema_mismatch_count(&self) -> u32 {
-        self.schema_mismatch_count
+        self.wire_trunk.schema_mismatch_count()
     }
 
     pub const fn wrong_direction_count(&self) -> u32 {
-        self.wrong_direction_count
+        self.wire_trunk.wrong_direction_count()
+    }
+
+    pub const fn replayed_commands(&self) -> u32 {
+        self.wire_trunk.replayed_commands()
     }
 
     pub const fn max_loop_dt_us(&self) -> u16 {
@@ -148,11 +146,11 @@ impl VirtualReflexNode {
     }
 
     pub const fn rx_wire_ok(&self) -> u32 {
-        self.rx_wire_ok
+        self.wire_trunk.rx_frames_ok()
     }
 
     pub const fn rx_wire_overflows(&self) -> u32 {
-        self.rx_wire_overflows
+        self.wire_trunk.rx_overflows()
     }
 
     fn queue_wire_frame(&mut self, frame: McuFrame) {
@@ -179,43 +177,25 @@ impl VirtualReflexNode {
 
     /// Feeds raw companion UART bytes received at MCU monotonic timestamp `rx_us`.
     pub fn feed_companion_bytes(&mut self, rx_us: u64, bytes: &[u8]) {
+        let mut scratch = [0u8; MAX_WIRE_FRAME_LEN];
         for &b in bytes {
-            match self.wire_rx.push_byte(b) {
-                None => {}
-                Some(Ok(frame)) => {
-                    self.rx_wire_ok = self.rx_wire_ok.saturating_add(1);
-                    match frame {
-                        CompanionFrame::Command(cmd) => {
-                            self.mux.update_companion_command(rx_us, cmd);
-                        }
-                        CompanionFrame::Ping(ping) => {
-                            self.mux.note_companion_heartbeat(rx_us);
-                            let pong = PongFrame {
-                                ping_seq: ping.ping_seq,
-                                t1_companion_tx_us: ping.t1_companion_tx_us,
-                                t2_mcu_rx_us: rx_us,
-                                t3_mcu_tx_us: rx_us.saturating_add(25),
-                            };
-                            self.queue_wire_frame(McuFrame::Pong(pong));
-                        }
-                        CompanionFrame::Hello(_) => {
-                            self.mux.note_companion_heartbeat(rx_us);
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    if err.is_protocol_mismatch() {
-                        self.schema_mismatch_count = self.schema_mismatch_count.saturating_add(1);
-                        if matches!(err, DecodeError::WrongDirection { .. }) {
-                            self.wrong_direction_count =
-                                self.wrong_direction_count.saturating_add(1);
-                        }
-                    } else {
-                        self.crc_error_count = self.crc_error_count.saturating_add(1);
-                        if matches!(err, DecodeError::FrameOverflow) {
-                            self.rx_wire_overflows = self.rx_wire_overflows.saturating_add(1);
-                        }
-                    }
+            let step = self
+                .wire_trunk
+                .ingest_rx_bytes(rx_us, core::slice::from_ref(&b));
+            if let Some((cmd_rx_us, cmd)) = step.latest_command {
+                self.mux.update_companion_command(cmd_rx_us, cmd);
+            }
+            if let Some(hb_us) = step.latest_heartbeat_mcu_us {
+                self.mux.note_companion_heartbeat(hb_us);
+            }
+            while self.wire_trunk.has_pending_pong() {
+                if let Ok(Some(encoded)) = self
+                    .wire_trunk
+                    .encode_next_pong(rx_us.saturating_add(25), &mut scratch)
+                {
+                    self.tx_wire_bytes.extend_from_slice(encoded);
+                } else {
+                    break;
                 }
             }
         }
@@ -241,7 +221,7 @@ impl VirtualReflexNode {
             }
             Ok(_) => false,
             Err(_) => {
-                self.crc_error_count = self.crc_error_count.saturating_add(1);
+                self.crsf_crc_error_count = self.crsf_crc_error_count.saturating_add(1);
                 true
             }
         }
@@ -303,8 +283,8 @@ impl VirtualReflexNode {
                 loop_dt_us: self.last_loop_dt_us,
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
-                crc_error_count: self.crc_error_count,
-                schema_mismatch_count: self.schema_mismatch_count,
+                crc_error_count: self.crc_error_count(),
+                schema_mismatch_count: self.schema_mismatch_count(),
             };
             self.queue_wire_frame(McuFrame::Telemetry(telem));
         }
@@ -1950,5 +1930,125 @@ mod tests {
             }
         }
         assert!(rover.physics().unwrap().state().vel_ned_m_s[0].abs() < 0.05);
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    // spec: openspec/specs/wire-link/spec.md#Requirement: Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn replayed_companion_commands_never_refresh_heartbeat_and_expire_to_failsafe_at_201ms() {
+        for domain in [
+            VehicleDomain::Quadcopter,
+            VehicleDomain::Rover,
+            VehicleDomain::SurfaceBoat,
+        ] {
+            let mut node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+            let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            arm_node_cleanly(&mut node);
+
+            // Accept fresh advancing `CompanionCommand(seq = 1)` at `10_000 us`.
+            let fresh_auto = CompanionFrame::Command(CompanionCommand {
+                seq: 1,
+                estimated_mcu_us: 10_000,
+                mode: CompanionMode::AutonomousVelocity {
+                    vx_m_s: 2.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: if domain == VehicleDomain::Quadcopter {
+                        -1.5
+                    } else {
+                        0.0
+                    },
+                    yaw_rate_rad_s: 0.0,
+                },
+            });
+            node.feed_companion_bytes(
+                10_000,
+                encode_companion_frame(&fresh_auto, &mut wire_buf).unwrap(),
+            );
+
+            // Flood `50 Hz` (`every 20 ms`) duplicate (`seq = 1`, even with updated timestamps and
+            // modes!) and out-of-order (`seq = 0`) commands with NO `Ping` or `Hello` traffic
+            // through `300_000 us`. Replays MUST NOT refresh `note_companion_heartbeat` AND MUST
+            // NOT trigger `SESSION_SEQ_RESET_US` (`> 200 ms` silence reset) to revive `seq = 1`.
+            let mut first_failsafe_elapsed_us = None;
+            for step in 0..=290_u64 {
+                let now_us = 10_000 + step * 1_000;
+                if step.is_multiple_of(20) {
+                    node.feed_crsf_bytes(
+                        now_us,
+                        build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+                    );
+                }
+                if step > 0 && step.is_multiple_of(20) {
+                    let dup_cmd = CompanionFrame::Command(CompanionCommand {
+                        seq: 1,
+                        estimated_mcu_us: now_us,
+                        mode: CompanionMode::AutonomousVelocity {
+                            vx_m_s: 4.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    });
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_companion_frame(&dup_cmd, &mut wire_buf).unwrap(),
+                    );
+
+                    let stale_cmd = CompanionFrame::Command(CompanionCommand {
+                        seq: 0,
+                        estimated_mcu_us: now_us,
+                        mode: CompanionMode::HoldPosition,
+                    });
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_companion_frame(&stale_cmd, &mut wire_buf).unwrap(),
+                    );
+                }
+
+                let (out, safe) = node.step_1khz(now_us, false);
+                let elapsed_us = now_us - 10_000;
+                if elapsed_us <= 200_000 {
+                    assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
+                } else {
+                    assert_eq!(
+                        out.authority(),
+                        ControlAuthority::McuFailsafe,
+                        "{domain:?} must remain in McuFailsafe at +{elapsed_us} us under continuous duplicate commands"
+                    );
+                    assert!(safe.is_zero_motion());
+                    if first_failsafe_elapsed_us.is_none() {
+                        first_failsafe_elapsed_us = Some(elapsed_us);
+                    }
+                }
+            }
+
+            assert_eq!(
+                first_failsafe_elapsed_us,
+                Some(201_000),
+                "{domain:?} must engage McuFailsafe at exact 201_000 us when only duplicate/stale commands arrive"
+            );
+            assert_eq!(node.replayed_commands(), 28);
+            assert_eq!(node.rx_wire_ok(), 2);
+            assert_eq!(node.crc_error_count(), 0);
+
+            // A genuinely advancing `seq = 2` command at `310_000 us` recovers companion authority cleanly.
+            let recovery_cmd = CompanionFrame::Command(CompanionCommand {
+                seq: 2,
+                estimated_mcu_us: 310_000,
+                mode: CompanionMode::HoldPosition,
+            });
+            node.feed_companion_bytes(
+                310_000,
+                encode_companion_frame(&recovery_cmd, &mut wire_buf).unwrap(),
+            );
+            node.feed_crsf_bytes(
+                310_000,
+                build_crsf_rc_bytes(992, 992, 172, 992, true, false, &mut crsf_buf),
+            );
+            let (out_rec, _) = node.step_1khz(310_000, false);
+            assert_eq!(out_rec.authority(), ControlAuthority::CompanionAutonomous);
+            assert_eq!(node.rx_wire_ok(), 3);
+        }
     }
 }

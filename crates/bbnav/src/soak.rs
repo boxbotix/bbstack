@@ -4,9 +4,9 @@ use std::collections::VecDeque;
 
 use bbcore::{COMPANION_TIMEOUT_US, CommandMux, CrsfInput, mode_is_finite};
 use bbwire::{
-    ClockSync, CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode,
-    ControlAuthority, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DecodeError, MAX_COBS_BODY_LEN,
-    MAX_WIRE_FRAME_LEN, McuFrame, McuFrameDecoder, McuTelemetry, PingFrame, PongFrame,
+    ClockSync, CompanionCommand, CompanionFrame, CompanionMode, ControlAuthority,
+    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_PENDING_PONGS, MAX_COBS_BODY_LEN,
+    MAX_WIRE_FRAME_LEN, McuFrame, McuFrameDecoder, McuTelemetry, McuTrunkEndpoint, PingFrame,
     VehicleDomain, encode_companion_frame, encode_mcu_frame,
 };
 
@@ -101,10 +101,8 @@ pub struct SimulatedMcuEndpoint {
     one_way_delay_us: u64,
     inbound_queue: VecDeque<(u64, Vec<u8>)>,
     outbound_queue: VecDeque<SoakRxChunk>,
-    wire_rx: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+    trunk: McuTrunkEndpoint<DEFAULT_PENDING_PONGS>,
     mux: CommandMux,
-    crc_error_count: u32,
-    schema_mismatch_count: u32,
     last_step_mcu_us: Option<u64>,
     max_loop_dt_us: u16,
     prev_authority: ControlAuthority,
@@ -133,10 +131,8 @@ impl SimulatedMcuEndpoint {
             one_way_delay_us,
             inbound_queue: VecDeque::new(),
             outbound_queue: VecDeque::new(),
-            wire_rx: CompanionFrameDecoder::new(),
+            trunk: McuTrunkEndpoint::new(),
             mux,
-            crc_error_count: 0,
-            schema_mismatch_count: 0,
             last_step_mcu_us: None,
             max_loop_dt_us: 0,
             prev_authority: ControlAuthority::McuFailsafe,
@@ -195,37 +191,31 @@ impl SoakTransport for SimulatedMcuEndpoint {
             }
             let (rx_mcu_us, bytes) = self.inbound_queue.pop_front().expect("checked front");
             for &b in &bytes {
-                match self.wire_rx.push_byte(b) {
-                    None => {}
-                    Some(Ok(frame)) => match frame {
-                        CompanionFrame::Command(cmd) => {
-                            if mode_is_finite(&cmd.mode) {
-                                self.last_rx_cmd = Some((rx_mcu_us, cmd));
-                            }
-                            self.mux.update_companion_command(rx_mcu_us, cmd);
-                        }
-                        CompanionFrame::Ping(ping) => {
-                            self.mux.note_companion_heartbeat(rx_mcu_us);
-                            let pong = PongFrame {
-                                ping_seq: ping.ping_seq,
-                                t1_companion_tx_us: ping.t1_companion_tx_us,
-                                t2_mcu_rx_us: rx_mcu_us,
-                                t3_mcu_tx_us: rx_mcu_us.saturating_add(30),
-                            };
-                            self.queue_outbound_frame(pong.t3_mcu_tx_us, McuFrame::Pong(pong));
-                        }
-                        CompanionFrame::Hello(_) => {
-                            self.mux.note_companion_heartbeat(rx_mcu_us);
-                        }
-                    },
-                    Some(Err(err)) => {
-                        if err.is_protocol_mismatch() {
-                            self.schema_mismatch_count =
-                                self.schema_mismatch_count.saturating_add(1);
-                        } else {
-                            let _ = matches!(err, DecodeError::FrameOverflow);
-                            self.crc_error_count = self.crc_error_count.saturating_add(1);
-                        }
+                let step = self
+                    .trunk
+                    .ingest_rx_bytes(rx_mcu_us, core::slice::from_ref(&b));
+                if let Some((cmd_rx_us, cmd)) = step.latest_command {
+                    if mode_is_finite(&cmd.mode) {
+                        self.last_rx_cmd = Some((cmd_rx_us, cmd));
+                    }
+                    self.mux.update_companion_command(cmd_rx_us, cmd);
+                }
+                if let Some(hb_us) = step.latest_heartbeat_mcu_us {
+                    self.mux.note_companion_heartbeat(hb_us);
+                }
+                while self.trunk.has_pending_pong() {
+                    let pong_tx_us = rx_mcu_us.saturating_add(30);
+                    let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                    if let Ok(Some(encoded)) = self.trunk.encode_next_pong(pong_tx_us, &mut buf) {
+                        let arrival_companion_us = self
+                            .mcu_to_companion(pong_tx_us)
+                            .saturating_add(self.one_way_delay_us);
+                        self.outbound_queue.push_back(SoakRxChunk {
+                            rx_companion_us: arrival_companion_us,
+                            bytes: encoded.to_vec(),
+                        });
+                    } else {
+                        break;
                     }
                 }
             }
@@ -287,8 +277,8 @@ impl SoakTransport for SimulatedMcuEndpoint {
                 loop_dt_us: dt_u16,
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
-                crc_error_count: self.crc_error_count,
-                schema_mismatch_count: self.schema_mismatch_count,
+                crc_error_count: self.trunk.crc_error_count(),
+                schema_mismatch_count: self.trunk.schema_mismatch_count(),
             };
             self.queue_outbound_frame(mcu_step_us, McuFrame::Telemetry(telem));
         }
