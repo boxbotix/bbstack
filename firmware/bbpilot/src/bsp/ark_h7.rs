@@ -17,11 +17,11 @@ use bbcore::imu::{
 use bbcore::param::{
     BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP,
     BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW, BANK_ERASE_SR_WBNE, BankEraseOutcome,
-    BankEraseTracker, BootParamState, BootParamStatus, FLASHWORD_BYTES, ParamBlock, ParamStore,
-    ParamStoreError, RcReceiverMode, STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED,
-    SlotReadFlash, SplitEraseFlash, Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome,
-    bank2_param_sector_number, bank2_param_sector_range, build_bank_erase_cr,
-    ensure_disarmed_for_param_save, evaluate_stm32h7_flashword_probe,
+    BankEraseTracker, BootParamState, BootParamStatus, DisarmedActuatorGuard, FLASHWORD_BYTES,
+    ParamBlock, ParamStore, ParamStoreError, RcReceiverMode, STM32H7_FLASH_SR_SNECCERR,
+    STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash, SplitEraseFlash,
+    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, bank2_param_sector_number,
+    bank2_param_sector_range, build_bank_erase_cr, evaluate_stm32h7_flashword_probe,
     stm32h7_can_start_flashword_probe,
 };
 use bbcrsf::{CRSF_BAUDRATE, RcPhysicalBus};
@@ -1291,24 +1291,44 @@ impl Bank2ParamStorage {
         Self { store, boot_state }
     }
 
-    /// Advances non-blocking Bank 2 inactive-sector pre-compaction (`< 5 us` per call, zero
-    /// interrupt masking, zero `IWDG1` feeding). Returns `Ok(true)` when idle or freshly pre-erased,
-    /// or `Ok(false)` while a hardware `FLASH_CR2` sector erase is still in flight.
-    pub fn prepare_compaction_step(
+    /// Advances non-blocking Bank 2 inactive-sector pre-compaction and bounded rescan (`<= 8`
+    /// flashword reads per watchdog-armed call, zero interrupt masking, zero `IWDG1` feeding),
+    /// applying any disarmed actuator profile transition (including `0V LOW` fallback on rescan
+    /// error) before returning the storage `Result`.
+    pub fn prepare_compaction_step_disarmed<R>(
         &mut self,
         watchdog_armed: bool,
-    ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
-        self.boot_state
-            .prepare_compaction_step(&mut self.store, watchdog_armed)
+        guard: DisarmedActuatorGuard,
+        reconfigure_disarmed: R,
+    ) -> Result<bool, ParamStoreError<Bank2FlashError>>
+    where
+        R: FnOnce(ActuatorConfig),
+    {
+        self.boot_state.prepare_compaction_step_disarmed(
+            &mut self.store,
+            watchdog_armed,
+            guard,
+            reconfigure_disarmed,
+        )
     }
 
-    pub fn save_if_changed(
+    pub fn save_if_changed_disarmed<R>(
         &mut self,
         params: &ParamBlock,
         watchdog_armed: bool,
-    ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
-        self.boot_state
-            .save_if_changed_split(&mut self.store, params, watchdog_armed)
+        guard: DisarmedActuatorGuard,
+        reconfigure_disarmed: R,
+    ) -> Result<bool, ParamStoreError<Bank2FlashError>>
+    where
+        R: FnOnce(ActuatorConfig),
+    {
+        self.boot_state.save_if_changed_split_disarmed(
+            &mut self.store,
+            params,
+            watchdog_armed,
+            guard,
+            reconfigure_disarmed,
+        )
     }
 }
 
@@ -1753,39 +1773,41 @@ impl Board {
         self.imu.session.last_sample()
     }
 
-    fn apply_disarmed_actuator_reconfig_if_needed(&mut self) {
-        let latch_disarmed = matches!(self.sequencer.state(), ArmLatchState::Disarmed);
-        if let Some(target_cfg) = self.params.boot_state.disarmed_reconfigure_target(
-            self.actuators.config(),
-            self.is_armed(),
-            latch_disarmed,
-        ) {
-            self.arm.set_drive_low(false);
-            self.actuators.reconfigure_disarmed(target_cfg);
-        }
-    }
-
     pub fn prepare_param_compaction_step(
         &mut self,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
-        ensure_disarmed_for_param_save(self.is_armed(), self.sequencer.state())?;
-        let ready = self
-            .params
-            .prepare_compaction_step(self.watchdog.is_armed())?;
-        self.apply_disarmed_actuator_reconfig_if_needed();
-        Ok(ready)
+        let guard = DisarmedActuatorGuard {
+            armed: self.is_armed(),
+            latch_state: self.sequencer.state(),
+            current_config: *self.actuators.config(),
+        };
+        let watchdog_armed = self.watchdog.is_armed();
+        let arm = &mut self.arm;
+        let actuators = &mut self.actuators;
+        self.params
+            .prepare_compaction_step_disarmed(watchdog_armed, guard, |target_cfg| {
+                arm.set_drive_low(false);
+                actuators.reconfigure_disarmed(target_cfg);
+            })
     }
 
     pub fn save_params_if_changed(
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
-        ensure_disarmed_for_param_save(self.is_armed(), self.sequencer.state())?;
-        let changed = self
-            .params
-            .save_if_changed(params, self.watchdog.is_armed())?;
-        self.apply_disarmed_actuator_reconfig_if_needed();
-        Ok(changed)
+        let guard = DisarmedActuatorGuard {
+            armed: self.is_armed(),
+            latch_state: self.sequencer.state(),
+            current_config: *self.actuators.config(),
+        };
+        let watchdog_armed = self.watchdog.is_armed();
+        let arm = &mut self.arm;
+        let actuators = &mut self.actuators;
+        self.params
+            .save_if_changed_disarmed(params, watchdog_armed, guard, |target_cfg| {
+                arm.set_drive_low(false);
+                actuators.reconfigure_disarmed(target_cfg);
+            })
     }
 
     /// Configures `ARK FPV` `TELEM` (`UART7`: `PE8` `TX`, `PF6` `RX`, `PF8` `RTS`, `PE10` `CTS`)

@@ -38,6 +38,11 @@ pub const PARAM_MAGIC: [u8; 4] = *b"BBPM";
 /// Parameter record wire-schema version (`2`).
 pub const PARAM_SCHEMA_VERSION: u16 = 2;
 
+/// Maximum `32`-byte ECC flashword reads executed in a single watchdog-armed recovery or rescan
+/// poll (`8 × 32 B = 256 B`, matching a single `v2` record readback so `1 kHz` control-loop steps
+/// never scan whole `128 KiB` sectors synchronously).
+pub const MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP: usize = 8;
+
 const PAYLOAD_OFFSET: usize = 12;
 const PAYLOAD_BYTES: usize = 240;
 const CRC_OFFSET: usize = PAYLOAD_OFFSET + PAYLOAD_BYTES;
@@ -46,6 +51,23 @@ const RECORD_FLASHWORDS: usize = PARAM_RECORD_SIZE / FLASHWORD_BYTES;
 const V2_GAINS_END: usize = PARAM_V1_PAYLOAD_BYTES + DOMAIN_GAINS_BYTES;
 
 const CRC32C: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+
+/// Resumes a Castagnoli `CRC-32C` (`CRC_32_ISCSI`) checksum from a previously finalized `prev_crc`
+/// without holding a non-`Copy` borrow across incremental state-machine polls.
+const fn crc32c_update(prev_crc: u32, bytes: &[u8]) -> u32 {
+    let mut digest = CRC32C.digest_with_initial((prev_crc ^ 0xFFFF_FFFF).reverse_bits());
+    digest.update(bytes);
+    digest.finalize()
+}
+
+const _: () = {
+    assert!(MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP == RECORD_FLASHWORDS);
+    let full = CRC32C.checksum(b"BBPM-streaming-crc32c-parity-vector-0123456789abcdef");
+    let head = CRC32C.checksum(b"BBPM-streaming-crc32c-");
+    let mid = crc32c_update(head, b"parity-vector-");
+    let tail = crc32c_update(mid, b"0123456789abcdef");
+    assert!(full == tail);
+};
 
 /// Hardware RC receiver physical topology on `ARK FPV` `RC` (`USART6`, `420,000` baud uninverted).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -419,6 +441,9 @@ pub enum ParamStoreError<E> {
     /// Caller attempted a parameter write or sector erase while hardware `nARMED` or the arm-preload
     /// latch was not disarmed.
     BusyArmed,
+    /// Watchdog-armed recovery or cursor-reconciliation scan consumed its per-step flashword
+    /// budget ([`MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP`]) and requires subsequent polls to finish.
+    ScanInProgress,
     /// Flash contains a `CRC-32C`-valid record stamped with `version > PARAM_SCHEMA_VERSION`;
     /// writes and formats are refused so downgraded firmware never wipes newer calibration.
     UnsupportedNewerVersion { version: u16, generation: u32 },
@@ -443,6 +468,16 @@ pub const fn ensure_disarmed_for_param_save<E>(
     } else {
         Ok(())
     }
+}
+
+/// Snapshot of hardware arming state and currently configured actuator PWM profile passed to
+/// [`BootParamState::prepare_compaction_step_disarmed`] and
+/// [`BootParamState::save_if_changed_split_disarmed`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisarmedActuatorGuard {
+    pub armed: bool,
+    pub latch_state: ArmLatchState,
+    pub current_config: crate::actuator::ActuatorConfig,
 }
 
 /// Dual-bank Flash status register busy bit (`BSY`, `bit 0`).
@@ -914,13 +949,404 @@ pub struct ParamLoadOutcome {
     pub corrupt_slots_skipped: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct SectorScan {
     best: Option<(u32, ParamBlock)>,
     newer_unsupported: Option<(u16, u32)>,
     trailing_erased_fw: usize,
     all_erased: bool,
     corrupt_slots: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SectorScanPhase {
+    ProbeHeader {
+        fw: usize,
+    },
+    RawCorruption {
+        fw: usize,
+        max_fw: usize,
+    },
+    KnownRecord {
+        fw: usize,
+        rec_fw: usize,
+        k: usize,
+        version: u16,
+        rec_gen: u32,
+        ecc_damaged: bool,
+        first_embedded_magic: Option<usize>,
+    },
+    NewerRecord {
+        fw: usize,
+        rec_fw: usize,
+        k: usize,
+        version: u16,
+        rec_gen: u32,
+        ecc_damaged: bool,
+        first_embedded_magic: Option<usize>,
+        crc_so_far: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SectorScanProgress {
+    sector_idx: u8,
+    scan: SectorScan,
+    phase: SectorScanPhase,
+    rec_buf: [u8; PARAM_RECORD_SIZE],
+}
+
+impl SectorScanProgress {
+    const fn new(sector_idx: u8) -> Self {
+        Self {
+            sector_idx,
+            scan: SectorScan {
+                best: None,
+                newer_unsupported: None,
+                trailing_erased_fw: 0,
+                all_erased: true,
+                corrupt_slots: 0,
+            },
+            phase: SectorScanPhase::ProbeHeader { fw: 0 },
+            rec_buf: [0u8; PARAM_RECORD_SIZE],
+        }
+    }
+
+    fn inspect_magic_header_fw(&mut self, fw: usize, hdr: &[u8; FLASHWORD_BYTES], total_fw: usize) {
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let payload_len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+        if let Some(rec_bytes) = ParamCursor::candidate_record_bytes(version, payload_len) {
+            let rec_fw = rec_bytes / FLASHWORD_BYTES;
+            if fw + rec_fw <= total_fw {
+                let rec_gen = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                if version <= PARAM_SCHEMA_VERSION {
+                    self.rec_buf = [0u8; PARAM_RECORD_SIZE];
+                    self.rec_buf[0..FLASHWORD_BYTES].copy_from_slice(hdr);
+                    self.phase = SectorScanPhase::KnownRecord {
+                        fw,
+                        rec_fw,
+                        k: 1,
+                        version,
+                        rec_gen,
+                        ecc_damaged: false,
+                        first_embedded_magic: None,
+                    };
+                    return;
+                }
+
+                if rec_fw == 1 {
+                    let expected_crc = CRC32C.checksum(&hdr[0..FLASHWORD_BYTES - 4]);
+                    let actual_crc = u32::from_le_bytes([
+                        hdr[FLASHWORD_BYTES - 4],
+                        hdr[FLASHWORD_BYTES - 3],
+                        hdr[FLASHWORD_BYTES - 2],
+                        hdr[FLASHWORD_BYTES - 1],
+                    ]);
+                    let next_fw = fw + 1;
+                    self.scan.trailing_erased_fw = next_fw;
+                    if actual_crc == expected_crc && rec_gen != 0 && rec_gen != u32::MAX {
+                        if self
+                            .scan
+                            .newer_unsupported
+                            .is_none_or(|(_, ng)| rec_gen > ng)
+                        {
+                            self.scan.newer_unsupported = Some((version, rec_gen));
+                        }
+                    } else {
+                        self.scan.corrupt_slots = self.scan.corrupt_slots.saturating_add(1);
+                    }
+                    self.phase = SectorScanPhase::ProbeHeader { fw: next_fw };
+                    return;
+                }
+
+                let crc_so_far = CRC32C.checksum(hdr);
+                self.phase = SectorScanPhase::NewerRecord {
+                    fw,
+                    rec_fw,
+                    k: 1,
+                    version,
+                    rec_gen,
+                    ecc_damaged: false,
+                    first_embedded_magic: None,
+                    crc_so_far,
+                };
+                return;
+            }
+        }
+
+        self.scan.corrupt_slots = self.scan.corrupt_slots.saturating_add(1);
+        let max_fw = (fw + RECORD_FLASHWORDS).min(total_fw);
+        self.phase = SectorScanPhase::RawCorruption { fw: fw + 1, max_fw };
+    }
+
+    fn step<F: SlotReadFlash>(
+        &mut self,
+        cursor: &ParamCursor,
+        flash: &mut F,
+        budget: &mut usize,
+    ) -> Result<Option<SectorScan>, ParamStoreError<F::Error>> {
+        let total_fw = cursor.flashwords_per_sector();
+
+        loop {
+            match &mut self.phase {
+                SectorScanPhase::ProbeHeader { fw } => {
+                    let cur_fw = *fw;
+                    if cur_fw >= total_fw {
+                        return Ok(Some(self.scan));
+                    }
+                    if *budget == 0 {
+                        return Ok(None);
+                    }
+                    *budget -= 1;
+
+                    let mut hdr = [0u8; FLASHWORD_BYTES];
+                    match flash.read(cursor.fw_addr(self.sector_idx, cur_fw), &mut hdr) {
+                        Ok(()) => {
+                            if hdr.iter().all(|&b| b == 0xFF) {
+                                self.phase = SectorScanPhase::ProbeHeader { fw: cur_fw + 1 };
+                                continue;
+                            }
+                            self.scan.all_erased = false;
+                            if hdr[0..4] == PARAM_MAGIC {
+                                self.inspect_magic_header_fw(cur_fw, &hdr, total_fw);
+                            } else {
+                                self.scan.corrupt_slots = self.scan.corrupt_slots.saturating_add(1);
+                                let max_fw = (cur_fw + RECORD_FLASHWORDS).min(total_fw);
+                                self.phase = SectorScanPhase::RawCorruption {
+                                    fw: cur_fw + 1,
+                                    max_fw,
+                                };
+                            }
+                        }
+                        Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                            self.scan.all_erased = false;
+                            self.scan.corrupt_slots = self.scan.corrupt_slots.saturating_add(1);
+                            let max_fw = (cur_fw + RECORD_FLASHWORDS).min(total_fw);
+                            self.phase = SectorScanPhase::RawCorruption {
+                                fw: cur_fw + 1,
+                                max_fw,
+                            };
+                        }
+                        Err(err) => return Err(ParamStoreError::Flash(err)),
+                    }
+                }
+                SectorScanPhase::RawCorruption { fw, max_fw } => {
+                    let cur_fw = *fw;
+                    let limit_fw = *max_fw;
+                    if cur_fw >= limit_fw {
+                        self.scan.trailing_erased_fw = cur_fw;
+                        self.phase = SectorScanPhase::ProbeHeader { fw: cur_fw };
+                        continue;
+                    }
+                    if *budget == 0 {
+                        return Ok(None);
+                    }
+                    *budget -= 1;
+
+                    let mut probe = [0u8; FLASHWORD_BYTES];
+                    match flash.read(cursor.fw_addr(self.sector_idx, cur_fw), &mut probe) {
+                        Ok(()) => {
+                            if probe.iter().all(|&b| b == 0xFF) {
+                                self.scan.trailing_erased_fw = cur_fw;
+                                self.phase = SectorScanPhase::ProbeHeader { fw: cur_fw + 1 };
+                            } else if probe[0..4] == PARAM_MAGIC {
+                                self.scan.trailing_erased_fw = cur_fw;
+                                self.inspect_magic_header_fw(cur_fw, &probe, total_fw);
+                            } else {
+                                self.phase = SectorScanPhase::RawCorruption {
+                                    fw: cur_fw + 1,
+                                    max_fw: limit_fw,
+                                };
+                            }
+                        }
+                        Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                            self.phase = SectorScanPhase::RawCorruption {
+                                fw: cur_fw + 1,
+                                max_fw: limit_fw,
+                            };
+                        }
+                        Err(err) => return Err(ParamStoreError::Flash(err)),
+                    }
+                }
+                SectorScanPhase::KnownRecord {
+                    fw,
+                    rec_fw,
+                    k,
+                    version,
+                    rec_gen,
+                    ecc_damaged,
+                    first_embedded_magic,
+                } => {
+                    if *k < *rec_fw {
+                        if *budget == 0 {
+                            return Ok(None);
+                        }
+                        *budget -= 1;
+
+                        let cur_k = *k;
+                        let addr = cursor.fw_addr(self.sector_idx, *fw + cur_k);
+                        let dst = &mut self.rec_buf
+                            [cur_k * FLASHWORD_BYTES..(cur_k + 1) * FLASHWORD_BYTES];
+                        match flash.read(addr, dst) {
+                            Ok(()) => {
+                                if first_embedded_magic.is_none() && dst[0..4] == PARAM_MAGIC {
+                                    *first_embedded_magic = Some(cur_k);
+                                }
+                            }
+                            Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                                *ecc_damaged = true;
+                            }
+                            Err(err) => return Err(ParamStoreError::Flash(err)),
+                        }
+                        *k = cur_k + 1;
+                        continue;
+                    }
+
+                    let start_fw = *fw;
+                    let total_rec_fw = *rec_fw;
+                    let rec_ver = *version;
+                    let generation = *rec_gen;
+                    let damaged = *ecc_damaged;
+                    let embedded = *first_embedded_magic;
+                    let rec_bytes = total_rec_fw * FLASHWORD_BYTES;
+
+                    if !damaged {
+                        let crc_off = rec_bytes - 4;
+                        let expected_crc = CRC32C.checksum(&self.rec_buf[0..crc_off]);
+                        let actual_crc = u32::from_le_bytes([
+                            self.rec_buf[crc_off],
+                            self.rec_buf[crc_off + 1],
+                            self.rec_buf[crc_off + 2],
+                            self.rec_buf[crc_off + 3],
+                        ]);
+                        if actual_crc == expected_crc && generation != 0 && generation != u32::MAX {
+                            let decoded = if rec_ver == 1 {
+                                let mut p1 = [0u8; PARAM_V1_PAYLOAD_BYTES];
+                                p1.copy_from_slice(&self.rec_buf[PAYLOAD_OFFSET..V1_CRC_OFFSET]);
+                                ParamBlock::decode_v1_payload(&p1)
+                            } else {
+                                let mut p2 = [0u8; PAYLOAD_BYTES];
+                                p2.copy_from_slice(&self.rec_buf[PAYLOAD_OFFSET..CRC_OFFSET]);
+                                ParamBlock::decode_payload(&p2)
+                            };
+                            if let Some(block) = decoded {
+                                let next_fw = start_fw + total_rec_fw;
+                                self.scan.trailing_erased_fw = next_fw;
+                                if self.scan.best.is_none_or(|(bg, _)| generation > bg) {
+                                    self.scan.best = Some((generation, block));
+                                }
+                                self.phase = SectorScanPhase::ProbeHeader { fw: next_fw };
+                                continue;
+                            }
+                        }
+                    }
+
+                    self.scan.corrupt_slots = self.scan.corrupt_slots.saturating_add(1);
+                    let next_fw = start_fw + embedded.unwrap_or(total_rec_fw);
+                    self.scan.trailing_erased_fw = next_fw;
+                    self.phase = SectorScanPhase::ProbeHeader { fw: next_fw };
+                }
+                SectorScanPhase::NewerRecord {
+                    fw,
+                    rec_fw,
+                    k,
+                    version,
+                    rec_gen,
+                    ecc_damaged,
+                    first_embedded_magic,
+                    crc_so_far,
+                } => {
+                    if *budget == 0 {
+                        return Ok(None);
+                    }
+                    *budget -= 1;
+
+                    let cur_k = *k;
+                    let total_rec_fw = *rec_fw;
+                    let mut chunk = [0u8; FLASHWORD_BYTES];
+                    let mut actual_crc = 0u32;
+                    match flash.read(cursor.fw_addr(self.sector_idx, *fw + cur_k), &mut chunk) {
+                        Ok(()) => {
+                            if first_embedded_magic.is_none() && chunk[0..4] == PARAM_MAGIC {
+                                *first_embedded_magic = Some(cur_k);
+                            }
+                            if cur_k + 1 == total_rec_fw {
+                                *crc_so_far =
+                                    crc32c_update(*crc_so_far, &chunk[0..FLASHWORD_BYTES - 4]);
+                                actual_crc = u32::from_le_bytes([
+                                    chunk[FLASHWORD_BYTES - 4],
+                                    chunk[FLASHWORD_BYTES - 3],
+                                    chunk[FLASHWORD_BYTES - 2],
+                                    chunk[FLASHWORD_BYTES - 1],
+                                ]);
+                            } else {
+                                *crc_so_far = crc32c_update(*crc_so_far, &chunk);
+                            }
+                        }
+                        Err(err) if F::is_uncorrectable_slot_error(&err) => {
+                            *ecc_damaged = true;
+                        }
+                        Err(err) => return Err(ParamStoreError::Flash(err)),
+                    }
+
+                    if cur_k + 1 < total_rec_fw {
+                        *k = cur_k + 1;
+                        continue;
+                    }
+
+                    let start_fw = *fw;
+                    let rec_ver = *version;
+                    let generation = *rec_gen;
+                    let damaged = *ecc_damaged;
+                    let embedded = *first_embedded_magic;
+                    let expected_crc = *crc_so_far;
+
+                    if !damaged
+                        && actual_crc == expected_crc
+                        && generation != 0
+                        && generation != u32::MAX
+                    {
+                        let next_fw = start_fw + total_rec_fw;
+                        self.scan.trailing_erased_fw = next_fw;
+                        if self
+                            .scan
+                            .newer_unsupported
+                            .is_none_or(|(_, ng)| generation > ng)
+                        {
+                            self.scan.newer_unsupported = Some((rec_ver, generation));
+                        }
+                        self.phase = SectorScanPhase::ProbeHeader { fw: next_fw };
+                    } else {
+                        self.scan.corrupt_slots = self.scan.corrupt_slots.saturating_add(1);
+                        let next_fw = start_fw + embedded.unwrap_or(total_rec_fw);
+                        self.scan.trailing_erased_fw = next_fw;
+                        self.phase = SectorScanPhase::ProbeHeader { fw: next_fw };
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DualSectorScanner {
+    scan_a: Option<SectorScan>,
+    progress: SectorScanProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRecoveryCommit {
+    ErasingTarget {
+        target_sector: u8,
+        other_all_erased: bool,
+        other_corrupt_slots: u32,
+        range: (u32, u32),
+    },
+    ReadyToCommitTarget {
+        target_sector: u8,
+        other_all_erased: bool,
+        other_corrupt_slots: u32,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -936,6 +1362,8 @@ struct ParamCursor {
     cached: Option<ParamBlock>,
     mounted: bool,
     needs_rescan: bool,
+    recovery_scan: Option<DualSectorScanner>,
+    pending_recovery_commit: Option<PendingRecoveryCommit>,
 }
 
 impl ParamCursor {
@@ -975,6 +1403,8 @@ impl ParamCursor {
             cached: None,
             mounted: false,
             needs_rescan: false,
+            recovery_scan: None,
+            pending_recovery_commit: None,
         })
     }
 
@@ -1012,6 +1442,11 @@ impl ParamCursor {
         }
     }
 
+    const fn clear_recovery_state(&mut self) {
+        self.recovery_scan = None;
+        self.pending_recovery_commit = None;
+    }
+
     const fn mark_unmounted(&mut self) {
         self.active_sector = 0;
         self.next_free_fw = 0;
@@ -1021,6 +1456,7 @@ impl ParamCursor {
         self.cached = None;
         self.mounted = false;
         self.needs_rescan = false;
+        self.clear_recovery_state();
     }
 
     const fn mount_selected(
@@ -1044,6 +1480,7 @@ impl ParamCursor {
         self.cached = Some(params);
         self.mounted = true;
         self.needs_rescan = false;
+        self.clear_recovery_state();
     }
 
     const fn sector_offset(&self, sector_idx: u8) -> u32 {
@@ -1091,217 +1528,43 @@ impl ParamCursor {
         }
     }
 
-    /// Consumes up to `RECORD_FLASHWORDS - 1` additional corrupt non-erased flashwords following an
-    /// unrecognized or ECC-damaged flashword at `start_fw`, stopping before any erased (`0xFF`) or
-    /// `"BBPM"`-magic flashword so valid `64 B` `v1` or `256 B` `v2` neighbours are never skipped.
-    fn advance_past_raw_corruption<F: SlotReadFlash>(
-        &self,
-        flash: &mut F,
-        sector_idx: u8,
-        start_fw: usize,
-        total_fw: usize,
-    ) -> Result<usize, ParamStoreError<F::Error>> {
-        let mut fw = start_fw + 1;
-        let max_fw = (start_fw + RECORD_FLASHWORDS).min(total_fw);
-        let mut probe = [0u8; FLASHWORD_BYTES];
-        while fw < max_fw {
-            match flash.read(self.fw_addr(sector_idx, fw), &mut probe) {
-                Ok(()) => {
-                    if probe.iter().all(|&b| b == 0xFF) || probe[0..4] == PARAM_MAGIC {
-                        break;
-                    }
-                    fw += 1;
-                }
-                Err(err) if F::is_uncorrectable_slot_error(&err) => {
-                    fw += 1;
-                }
-                Err(err) => return Err(ParamStoreError::Flash(err)),
-            }
-        }
-        Ok(fw)
-    }
-
     fn scan_sector<F: SlotReadFlash>(
         &self,
         flash: &mut F,
         sector_idx: u8,
     ) -> Result<SectorScan, ParamStoreError<F::Error>> {
-        let total_fw = self.flashwords_per_sector();
-        let mut best: Option<(u32, ParamBlock)> = None;
-        let mut newer_unsupported: Option<(u16, u32)> = None;
-        let mut all_erased = true;
-        let mut corrupt_slots = 0u32;
-        let mut trailing_erased_fw = 0usize;
+        let mut progress = SectorScanProgress::new(sector_idx);
+        let mut unlimited = usize::MAX;
+        Ok(progress
+            .step(self, flash, &mut unlimited)?
+            .expect("unlimited flashword budget completes sector scan"))
+    }
 
-        let mut rec_buf = [0u8; PARAM_RECORD_SIZE];
-        let mut fw = 0usize;
-        while fw < total_fw {
-            let addr = self.fw_addr(sector_idx, fw);
-            if let Err(err) = flash.read(addr, &mut rec_buf[0..FLASHWORD_BYTES]) {
-                if F::is_uncorrectable_slot_error(&err) {
-                    all_erased = false;
-                    corrupt_slots = corrupt_slots.saturating_add(1);
-                    fw = self.advance_past_raw_corruption(flash, sector_idx, fw, total_fw)?;
-                    trailing_erased_fw = fw;
-                    continue;
-                }
-                return Err(ParamStoreError::Flash(err));
-            }
+    fn step_dual_sector_scan<F: SlotReadFlash>(
+        &mut self,
+        flash: &mut F,
+        budget: &mut usize,
+    ) -> Result<Option<[SectorScan; 2]>, ParamStoreError<F::Error>> {
+        let mut scanner = self.recovery_scan.take().unwrap_or(DualSectorScanner {
+            scan_a: None,
+            progress: SectorScanProgress::new(0),
+        });
 
-            if rec_buf[0..FLASHWORD_BYTES].iter().all(|&b| b == 0xFF) {
-                fw += 1;
-                continue;
-            }
-
-            all_erased = false;
-            if rec_buf[0..4] == PARAM_MAGIC {
-                let version = u16::from_le_bytes([rec_buf[4], rec_buf[5]]);
-                let payload_len = u16::from_le_bytes([rec_buf[6], rec_buf[7]]) as usize;
-                if let Some(rec_bytes) = Self::candidate_record_bytes(version, payload_len) {
-                    let rec_fw = rec_bytes / FLASHWORD_BYTES;
-                    if fw + rec_fw <= total_fw {
-                        let rec_gen =
-                            u32::from_le_bytes([rec_buf[8], rec_buf[9], rec_buf[10], rec_buf[11]]);
-
-                        if version <= PARAM_SCHEMA_VERSION {
-                            let mut ecc_damaged = false;
-                            let mut first_embedded_magic: Option<usize> = None;
-                            for k in 1..rec_fw {
-                                let dst =
-                                    &mut rec_buf[k * FLASHWORD_BYTES..(k + 1) * FLASHWORD_BYTES];
-                                match flash.read(self.fw_addr(sector_idx, fw + k), dst) {
-                                    Ok(()) => {
-                                        if first_embedded_magic.is_none()
-                                            && dst[0..4] == PARAM_MAGIC
-                                        {
-                                            first_embedded_magic = Some(k);
-                                        }
-                                    }
-                                    Err(err) if F::is_uncorrectable_slot_error(&err) => {
-                                        ecc_damaged = true;
-                                    }
-                                    Err(err) => return Err(ParamStoreError::Flash(err)),
-                                }
-                            }
-
-                            if !ecc_damaged {
-                                let crc_off = rec_bytes - 4;
-                                let expected_crc = CRC32C.checksum(&rec_buf[0..crc_off]);
-                                let actual_crc = u32::from_le_bytes([
-                                    rec_buf[crc_off],
-                                    rec_buf[crc_off + 1],
-                                    rec_buf[crc_off + 2],
-                                    rec_buf[crc_off + 3],
-                                ]);
-
-                                if actual_crc == expected_crc && rec_gen != 0 && rec_gen != u32::MAX
-                                {
-                                    let decoded = if version == 1 {
-                                        let mut p1 = [0u8; PARAM_V1_PAYLOAD_BYTES];
-                                        p1.copy_from_slice(&rec_buf[PAYLOAD_OFFSET..V1_CRC_OFFSET]);
-                                        ParamBlock::decode_v1_payload(&p1)
-                                    } else {
-                                        let mut p2 = [0u8; PAYLOAD_BYTES];
-                                        p2.copy_from_slice(&rec_buf[PAYLOAD_OFFSET..CRC_OFFSET]);
-                                        ParamBlock::decode_payload(&p2)
-                                    };
-                                    if let Some(block) = decoded {
-                                        fw += rec_fw;
-                                        trailing_erased_fw = fw;
-                                        if best.is_none_or(|(bg, _)| rec_gen > bg) {
-                                            best = Some((rec_gen, block));
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-
-                            corrupt_slots = corrupt_slots.saturating_add(1);
-                            fw += first_embedded_magic.unwrap_or(rec_fw);
-                            trailing_erased_fw = fw;
-                            continue;
-                        }
-
-                        // Stream `CRC-32C` 32 bytes at a time across any sector-contained
-                        // `version > PARAM_SCHEMA_VERSION` record (`32 B` up to `sector_size`).
-                        let mut digest = CRC32C.digest();
-                        let mut ecc_damaged = false;
-                        let mut first_embedded_magic: Option<usize> = None;
-                        let mut actual_crc = 0u32;
-
-                        if rec_fw == 1 {
-                            digest.update(&rec_buf[0..FLASHWORD_BYTES - 4]);
-                            actual_crc = u32::from_le_bytes([
-                                rec_buf[FLASHWORD_BYTES - 4],
-                                rec_buf[FLASHWORD_BYTES - 3],
-                                rec_buf[FLASHWORD_BYTES - 2],
-                                rec_buf[FLASHWORD_BYTES - 1],
-                            ]);
-                        } else {
-                            digest.update(&rec_buf[0..FLASHWORD_BYTES]);
-                            let mut chunk = [0u8; FLASHWORD_BYTES];
-                            for k in 1..rec_fw {
-                                match flash.read(self.fw_addr(sector_idx, fw + k), &mut chunk) {
-                                    Ok(()) => {
-                                        if first_embedded_magic.is_none()
-                                            && chunk[0..4] == PARAM_MAGIC
-                                        {
-                                            first_embedded_magic = Some(k);
-                                        }
-                                        if k + 1 == rec_fw {
-                                            digest.update(&chunk[0..FLASHWORD_BYTES - 4]);
-                                            actual_crc = u32::from_le_bytes([
-                                                chunk[FLASHWORD_BYTES - 4],
-                                                chunk[FLASHWORD_BYTES - 3],
-                                                chunk[FLASHWORD_BYTES - 2],
-                                                chunk[FLASHWORD_BYTES - 1],
-                                            ]);
-                                        } else {
-                                            digest.update(&chunk);
-                                        }
-                                    }
-                                    Err(err) if F::is_uncorrectable_slot_error(&err) => {
-                                        ecc_damaged = true;
-                                    }
-                                    Err(err) => return Err(ParamStoreError::Flash(err)),
-                                }
-                            }
-                        }
-
-                        let expected_crc = digest.finalize();
-                        if !ecc_damaged
-                            && actual_crc == expected_crc
-                            && rec_gen != 0
-                            && rec_gen != u32::MAX
-                        {
-                            fw += rec_fw;
-                            trailing_erased_fw = fw;
-                            if newer_unsupported.is_none_or(|(_, ng)| rec_gen > ng) {
-                                newer_unsupported = Some((version, rec_gen));
-                            }
-                            continue;
-                        }
-
-                        corrupt_slots = corrupt_slots.saturating_add(1);
-                        fw += first_embedded_magic.unwrap_or(rec_fw);
-                        trailing_erased_fw = fw;
-                        continue;
+        loop {
+            match scanner.progress.step(self, flash, budget)? {
+                Some(done_scan) => {
+                    if let Some(scan_a) = scanner.scan_a {
+                        return Ok(Some([scan_a, done_scan]));
                     }
+                    scanner.scan_a = Some(done_scan);
+                    scanner.progress = SectorScanProgress::new(1);
+                }
+                None => {
+                    self.recovery_scan = Some(scanner);
+                    return Ok(None);
                 }
             }
-
-            corrupt_slots = corrupt_slots.saturating_add(1);
-            fw = self.advance_past_raw_corruption(flash, sector_idx, fw, total_fw)?;
-            trailing_erased_fw = fw;
         }
-
-        Ok(SectorScan {
-            best,
-            newer_unsupported,
-            trailing_erased_fw,
-            all_erased,
-            corrupt_slots,
-        })
     }
 
     fn select_newer_unsupported(scan_a: &SectorScan, scan_b: &SectorScan) -> Option<(u16, u32)> {
@@ -1341,6 +1604,7 @@ impl ParamCursor {
         &mut self,
         flash: &mut F,
     ) -> Result<(), ParamStoreError<F::Error>> {
+        self.clear_recovery_state();
         let scan_a = self.scan_sector(flash, 0)?;
         let scan_b = self.scan_sector(flash, 1)?;
         if let Some((version, generation)) = Self::select_newer_unsupported(&scan_a, &scan_b) {
@@ -1400,6 +1664,7 @@ impl ParamCursor {
             self.cached = Some(*defaults);
             self.mounted = true;
             self.needs_rescan = false;
+            self.clear_recovery_state();
             return Ok(ParamLoadOutcome {
                 params: *defaults,
                 generation: 1,
@@ -1454,6 +1719,7 @@ impl ParamCursor {
         self.cached = Some(*defaults);
         self.mounted = true;
         self.needs_rescan = false;
+        self.clear_recovery_state();
         Ok(ParamLoadOutcome {
             params: *defaults,
             generation: 1,
@@ -1512,6 +1778,7 @@ impl ParamCursor {
         if self.generation >= u32::MAX - 1 {
             return Err(ParamStoreError::GenerationOverflow);
         }
+        self.clear_recovery_state();
         let next_gen = self.generation + 1;
 
         if self.next_free_fw + RECORD_FLASHWORDS <= self.flashwords_per_sector() {
@@ -1897,36 +2164,65 @@ impl BootParamState {
         }
     }
 
+    fn finish_mounted_rescan<F>(
+        &mut self,
+        store: &mut ParamStore<F>,
+        scan_a: &SectorScan,
+        scan_b: &SectorScan,
+    ) -> Result<(), ParamStoreError<F::Error>>
+    where
+        F: NorFlashErrorType,
+    {
+        if let Some((version, generation)) = ParamCursor::select_newer_unsupported(scan_a, scan_b) {
+            store.cursor.mark_unmounted();
+            self.actuator_config = crate::actuator::ActuatorConfig::all_zero_safe();
+            self.status = BootParamStatus::UnsupportedNewerVersion {
+                version,
+                generation,
+            };
+            return Err(ParamStoreError::UnsupportedNewerVersion {
+                version,
+                generation,
+            });
+        }
+        if let Some((sector, rec_gen, params, next_fw)) = ParamCursor::select_latest(scan_a, scan_b)
+        {
+            store
+                .cursor
+                .mount_selected(sector, rec_gen, params, next_fw, scan_a, scan_b);
+            self.sync_from_mounted_store(store, true);
+            Ok(())
+        } else {
+            store.cursor.mark_unmounted();
+            self.actuator_config = crate::actuator::ActuatorConfig::all_zero_safe();
+            self.status = BootParamStatus::CorruptUnrecovered;
+            Err(ParamStoreError::CorruptNoFallback)
+        }
+    }
+
     fn reconcile_mounted_rescan<F: SlotReadFlash>(
         &mut self,
         store: &mut ParamStore<F>,
     ) -> Result<(), ParamStoreError<F::Error>> {
-        match store.cursor.rescan_mounted(&mut store.flash) {
-            Ok(()) => {
-                self.sync_from_mounted_store(store, true);
-                Ok(())
-            }
-            Err(ParamStoreError::UnsupportedNewerVersion {
-                version,
-                generation,
-            }) => {
-                self.actuator_config = crate::actuator::ActuatorConfig::all_zero_safe();
-                self.status = BootParamStatus::UnsupportedNewerVersion {
-                    version,
-                    generation,
-                };
-                Err(ParamStoreError::UnsupportedNewerVersion {
-                    version,
-                    generation,
-                })
-            }
-            Err(ParamStoreError::CorruptNoFallback) => {
-                self.actuator_config = crate::actuator::ActuatorConfig::all_zero_safe();
-                self.status = BootParamStatus::CorruptUnrecovered;
-                Err(ParamStoreError::CorruptNoFallback)
-            }
-            Err(err) => Err(err),
-        }
+        store.cursor.clear_recovery_state();
+        let scan_a = store.cursor.scan_sector(&mut store.flash, 0)?;
+        let scan_b = store.cursor.scan_sector(&mut store.flash, 1)?;
+        self.finish_mounted_rescan(store, &scan_a, &scan_b)
+    }
+
+    fn step_mounted_rescan_bounded<F: SlotReadFlash>(
+        &mut self,
+        store: &mut ParamStore<F>,
+        budget: &mut usize,
+    ) -> Result<bool, ParamStoreError<F::Error>> {
+        let Some([scan_a, scan_b]) = store
+            .cursor
+            .step_dual_sector_scan(&mut store.flash, budget)?
+        else {
+            return Ok(false);
+        };
+        self.finish_mounted_rescan(store, &scan_a, &scan_b)?;
+        Ok(true)
     }
 
     /// Saves `params` when changed (recovering `CorruptUnrecovered` storage via power-loss-safe
@@ -1998,18 +2294,22 @@ impl BootParamState {
             return Ok(true);
         }
 
-        let rescanned = store.needs_rescan();
+        if store.is_mounted() && store.needs_rescan() {
+            self.reconcile_mounted_rescan(store)?;
+        }
         let changed = store.save_if_changed_ecc(params)?;
-        self.sync_from_mounted_store(store, rescanned);
+        self.sync_from_mounted_store(store, false);
         Ok(changed)
     }
 
-    /// Advances non-blocking dual-bank inactive-sector pre-compaction (`< 5 us` per poll, zero
-    /// interrupt masking across `BSY`/`QW`).
+    /// Advances non-blocking dual-bank inactive-sector pre-compaction (`<= 8` flashword reads per
+    /// watchdog-armed poll, zero interrupt masking across `BSY`/`QW`).
     ///
     /// If a prior rollover write left `store.needs_rescan() == true` (e.g. valid record written to
     /// the alternate sector followed by a transient readback glitch), rescans and reconciles `store`
-    /// and `self` FIRST so the newly committed rollover sector is never misidentified as inactive.
+    /// and `self` FIRST (bounded to [`MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP`] flashword reads per
+    /// call when `watchdog_armed == true`, returning `Ok(false)` until the scan completes) so the
+    /// newly committed rollover sector is never misidentified as inactive.
     pub fn prepare_compaction_step<F: SplitEraseFlash>(
         &mut self,
         store: &mut ParamStore<F>,
@@ -2018,12 +2318,38 @@ impl BootParamState {
         store.flash.set_watchdog_armed(watchdog_armed);
         if store.flash.is_erase_in_flight() {
             let in_flight_range = store.flash.erase_in_flight_range();
-            let completed = store
-                .flash
-                .poll_sector_erase()
-                .map_err(ParamStoreError::Flash)?;
+            let completed = match store.flash.poll_sector_erase() {
+                Ok(done) => done,
+                Err(err) => {
+                    if matches!(
+                        store.cursor.pending_recovery_commit,
+                        Some(PendingRecoveryCommit::ErasingTarget { .. })
+                    ) {
+                        store.cursor.pending_recovery_commit = None;
+                    }
+                    return Err(ParamStoreError::Flash(err));
+                }
+            };
             if !completed {
                 return Ok(false);
+            }
+            if let Some(PendingRecoveryCommit::ErasingTarget {
+                target_sector,
+                other_all_erased,
+                other_corrupt_slots,
+                range,
+            }) = store.cursor.pending_recovery_commit
+            {
+                if in_flight_range == Some(range) {
+                    store.cursor.pending_recovery_commit =
+                        Some(PendingRecoveryCommit::ReadyToCommitTarget {
+                            target_sector,
+                            other_all_erased,
+                            other_corrupt_slots,
+                        });
+                } else {
+                    store.cursor.pending_recovery_commit = None;
+                }
             }
             if let Some(range) = in_flight_range
                 && store.inactive_sector_range() == Some(range)
@@ -2044,7 +2370,14 @@ impl BootParamState {
         }
 
         if store.is_mounted() && store.needs_rescan() {
-            self.reconcile_mounted_rescan(store)?;
+            if !watchdog_armed {
+                self.reconcile_mounted_rescan(store)?;
+            } else {
+                let mut budget = MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP;
+                if !self.step_mounted_rescan_bounded(store, &mut budget)? {
+                    return Ok(false);
+                }
+            }
         }
 
         if store.next_save_requires_erase()
@@ -2099,9 +2432,12 @@ impl BootParamState {
 
     /// Watchdog-safe split-phase variant of [`Self::save_if_changed_ecc`] over [`SplitEraseFlash`].
     ///
-    /// Preserves non-blank provisioning evidence across power loss at every erase/write boundary:
+    /// Preserves non-blank provisioning evidence across power loss at every erase/write boundary and
+    /// caps Flash reads per watchdog-armed call to [`MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP`]:
     /// 1. Validates `params.is_valid()`, Flash geometry, and newer-schema lock BEFORE any erase/write.
-    /// 2. Under `CorruptUnrecovered`, never leaves both sectors blank: if one sector is already
+    /// 2. Scans sectors incrementally (`<= 8` flashwords per step, returning
+    ///    [`ParamStoreError::ScanInProgress`] while scan work remains).
+    /// 3. Under `CorruptUnrecovered`, never leaves both sectors blank: if one sector is already
     ///    blank, writes and verifies `params` into that blank sector first while the other sector
     ///    retains non-blank evidence; if both sectors are non-blank corrupt, erases ONLY `Sector A`
     ///    first while `Sector B` retains non-blank evidence, commits and verifies `params` into
@@ -2120,6 +2456,7 @@ impl BootParamState {
         }
 
         if !watchdog_armed {
+            store.cursor.clear_recovery_state();
             return self.save_if_changed_ecc(store, params);
         }
 
@@ -2139,79 +2476,126 @@ impl BootParamState {
             return Err(ParamStoreError::InvalidParamBlock);
         }
 
+        let mut scan_budget = MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP;
+
         if matches!(
             self.status,
             BootParamStatus::FlashReadFailed | BootParamStatus::CorruptUnrecovered
         ) {
-            store.cursor.mark_unmounted();
-            let scan_a = store.cursor.scan_sector(&mut store.flash, 0)?;
-            let scan_b = store.cursor.scan_sector(&mut store.flash, 1)?;
-
-            if let Some((version, generation)) =
-                ParamCursor::select_newer_unsupported(&scan_a, &scan_b)
-            {
-                self.actuator_config = crate::actuator::ActuatorConfig::all_zero_safe();
-                self.status = BootParamStatus::UnsupportedNewerVersion {
-                    version,
-                    generation,
-                };
-                return Err(ParamStoreError::UnsupportedNewerVersion {
-                    version,
-                    generation,
-                });
+            if store.cursor.mounted {
+                store.cursor.mark_unmounted();
+            }
+            if matches!(
+                store.cursor.pending_recovery_commit,
+                Some(PendingRecoveryCommit::ErasingTarget { .. })
+            ) {
+                store.cursor.pending_recovery_commit = None;
             }
 
-            if let Some((sector, rec_gen, existing, next_fw)) =
-                ParamCursor::select_latest(&scan_a, &scan_b)
-            {
-                store
+            if !matches!(
+                store.cursor.pending_recovery_commit,
+                Some(PendingRecoveryCommit::ReadyToCommitTarget { .. })
+            ) {
+                let Some([scan_a, scan_b]) = store
                     .cursor
-                    .mount_selected(sector, rec_gen, existing, next_fw, &scan_a, &scan_b);
-                let domain = decode_vehicle_domain(existing.vehicle_domain);
-                self.active_params = existing;
-                self.actuator_config = crate::mixer::domain_actuator_config(domain);
-                self.status = BootParamStatus::Loaded {
-                    generation: rec_gen,
-                    formatted_fresh: false,
-                    corrupt_slots_skipped: store.corrupt_slots_skipped(),
+                    .step_dual_sector_scan(&mut store.flash, &mut scan_budget)?
+                else {
+                    return Err(ParamStoreError::ScanInProgress);
                 };
-                if existing.payload_eq(params) {
-                    return Ok(false);
-                }
-            } else {
-                if !scan_a.all_erased || !scan_b.all_erased {
-                    self.status = BootParamStatus::CorruptUnrecovered;
-                }
-                let (target_sector, target_all_erased, other_all_erased, other_corrupt_slots) =
-                    if !scan_a.all_erased && scan_b.all_erased {
-                        (1u8, true, false, scan_a.corrupt_slots)
-                    } else {
-                        (
-                            0u8,
-                            scan_a.all_erased,
-                            scan_b.all_erased,
-                            scan_b.corrupt_slots,
-                        )
-                    };
-                let other_sector = target_sector ^ 1;
 
-                if !target_all_erased {
-                    // Both sectors are non-blank corrupt: erase ONLY `target_sector` (`Sector A`)
-                    // while `other_sector` (`Sector B`) retains non-blank provisioning evidence.
-                    let from = store.cursor.sector_offset(target_sector);
-                    let to = from + store.cursor.sector_size;
-                    store
-                        .flash
-                        .start_sector_erase(from, to)
-                        .map_err(ParamStoreError::Flash)?;
-                    if !store
-                        .flash
-                        .poll_sector_erase()
-                        .map_err(ParamStoreError::Flash)?
-                    {
-                        return Err(ParamStoreError::Flash(F::erase_in_progress_error()));
-                    }
+                if let Some((version, generation)) =
+                    ParamCursor::select_newer_unsupported(&scan_a, &scan_b)
+                {
+                    store.cursor.clear_recovery_state();
+                    self.actuator_config = crate::actuator::ActuatorConfig::all_zero_safe();
+                    self.status = BootParamStatus::UnsupportedNewerVersion {
+                        version,
+                        generation,
+                    };
+                    return Err(ParamStoreError::UnsupportedNewerVersion {
+                        version,
+                        generation,
+                    });
                 }
+
+                if let Some((sector, rec_gen, existing, next_fw)) =
+                    ParamCursor::select_latest(&scan_a, &scan_b)
+                {
+                    store
+                        .cursor
+                        .mount_selected(sector, rec_gen, existing, next_fw, &scan_a, &scan_b);
+                    let domain = decode_vehicle_domain(existing.vehicle_domain);
+                    self.active_params = existing;
+                    self.actuator_config = crate::mixer::domain_actuator_config(domain);
+                    self.status = BootParamStatus::Loaded {
+                        generation: rec_gen,
+                        formatted_fresh: false,
+                        corrupt_slots_skipped: store.corrupt_slots_skipped(),
+                    };
+                    if existing.payload_eq(params) {
+                        return Ok(false);
+                    }
+                } else {
+                    if !scan_a.all_erased || !scan_b.all_erased {
+                        self.status = BootParamStatus::CorruptUnrecovered;
+                    }
+                    let (target_sector, target_all_erased, other_all_erased, other_corrupt_slots) =
+                        if !scan_a.all_erased && scan_b.all_erased {
+                            (1u8, true, false, scan_a.corrupt_slots)
+                        } else {
+                            (
+                                0u8,
+                                scan_a.all_erased,
+                                scan_b.all_erased,
+                                scan_b.corrupt_slots,
+                            )
+                        };
+
+                    if !target_all_erased {
+                        // Both sectors are non-blank corrupt: erase ONLY `target_sector` (`Sector A`)
+                        // while `other_sector` (`Sector B`) retains non-blank provisioning evidence.
+                        let from = store.cursor.sector_offset(target_sector);
+                        let to = from + store.cursor.sector_size;
+                        store
+                            .flash
+                            .start_sector_erase(from, to)
+                            .map_err(ParamStoreError::Flash)?;
+                        if !store
+                            .flash
+                            .poll_sector_erase()
+                            .map_err(ParamStoreError::Flash)?
+                        {
+                            store.cursor.pending_recovery_commit =
+                                Some(PendingRecoveryCommit::ErasingTarget {
+                                    target_sector,
+                                    other_all_erased,
+                                    other_corrupt_slots,
+                                    range: (from, to),
+                                });
+                            return Err(ParamStoreError::Flash(F::erase_in_progress_error()));
+                        }
+                    }
+
+                    store.cursor.pending_recovery_commit =
+                        Some(PendingRecoveryCommit::ReadyToCommitTarget {
+                            target_sector,
+                            other_all_erased,
+                            other_corrupt_slots,
+                        });
+                }
+            }
+
+            if let Some(PendingRecoveryCommit::ReadyToCommitTarget {
+                target_sector,
+                other_all_erased,
+                other_corrupt_slots,
+            }) = store.cursor.pending_recovery_commit
+            {
+                if scan_budget < RECORD_FLASHWORDS {
+                    return Err(ParamStoreError::ScanInProgress);
+                }
+                store.cursor.pending_recovery_commit = None;
+                let other_sector = target_sector ^ 1;
 
                 // `target_sector` is now blank (`0xFF`) while `other_sector` (if previously
                 // non-blank) STILL holds non-blank provisioning evidence: commit + readback-verify
@@ -2266,8 +2650,8 @@ impl BootParamState {
         if !store.is_mounted() {
             return Err(ParamStoreError::NotMounted);
         }
-        if store.needs_rescan() {
-            self.reconcile_mounted_rescan(store)?;
+        if store.needs_rescan() && !self.step_mounted_rescan_bounded(store, &mut scan_budget)? {
+            return Err(ParamStoreError::ScanInProgress);
         }
         if let Some(current) = store.cached()
             && current.payload_eq(params)
@@ -2280,6 +2664,9 @@ impl BootParamState {
         }
         if store.next_save_requires_erase() && !self.prepare_compaction_step(store, true)? {
             return Err(ParamStoreError::Flash(F::erase_in_progress_error()));
+        }
+        if scan_budget < RECORD_FLASHWORDS {
+            return Err(ParamStoreError::ScanInProgress);
         }
 
         let changed = store.save_if_changed_ecc(params)?;
@@ -2303,6 +2690,61 @@ impl BootParamState {
             Some(self.actuator_config)
         }
     }
+
+    /// Enforces [`ensure_disarmed_for_param_save`], steps [`Self::prepare_compaction_step`], and
+    /// applies any disarmed [`crate::actuator::ActuatorConfig`] transition (including fail-closed
+    /// fallback to [`crate::actuator::ActuatorConfig::all_zero_safe`] when rescan returns `Err`)
+    /// BEFORE returning the storage `Result`.
+    pub fn prepare_compaction_step_disarmed<F, R>(
+        &mut self,
+        store: &mut ParamStore<F>,
+        watchdog_armed: bool,
+        guard: DisarmedActuatorGuard,
+        reconfigure_disarmed: R,
+    ) -> Result<bool, ParamStoreError<F::Error>>
+    where
+        F: SplitEraseFlash,
+        R: FnOnce(crate::actuator::ActuatorConfig),
+    {
+        ensure_disarmed_for_param_save(guard.armed, guard.latch_state)?;
+        let res = self.prepare_compaction_step(store, watchdog_armed);
+        if let Some(target_cfg) = self.disarmed_reconfigure_target(
+            &guard.current_config,
+            guard.armed,
+            matches!(guard.latch_state, ArmLatchState::Disarmed),
+        ) {
+            reconfigure_disarmed(target_cfg);
+        }
+        res
+    }
+
+    /// Enforces [`ensure_disarmed_for_param_save`], steps [`Self::save_if_changed_split`], and
+    /// applies any disarmed [`crate::actuator::ActuatorConfig`] transition (including fail-closed
+    /// fallback to [`crate::actuator::ActuatorConfig::all_zero_safe`] when rescan returns `Err`)
+    /// BEFORE returning the storage `Result`.
+    pub fn save_if_changed_split_disarmed<F, R>(
+        &mut self,
+        store: &mut ParamStore<F>,
+        params: &ParamBlock,
+        watchdog_armed: bool,
+        guard: DisarmedActuatorGuard,
+        reconfigure_disarmed: R,
+    ) -> Result<bool, ParamStoreError<F::Error>>
+    where
+        F: SplitEraseFlash,
+        R: FnOnce(crate::actuator::ActuatorConfig),
+    {
+        ensure_disarmed_for_param_save(guard.armed, guard.latch_state)?;
+        let res = self.save_if_changed_split(store, params, watchdog_armed);
+        if let Some(target_cfg) = self.disarmed_reconfigure_target(
+            &guard.current_config,
+            guard.armed,
+            matches!(guard.latch_state, ArmLatchState::Disarmed),
+        ) {
+            reconfigure_disarmed(target_cfg);
+        }
+        res
+    }
 }
 
 #[cfg(test)]
@@ -2321,6 +2763,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct StrictH7SimFlash {
         bytes: Vec<u8>,
+        flashword_reads: usize,
         write_calls: usize,
         erase_calls: usize,
         flash_ops_attempted: usize,
@@ -2375,6 +2818,7 @@ mod tests {
         fn new(total_bytes: usize) -> Self {
             Self {
                 bytes: vec![0xFF; total_bytes],
+                flashword_reads: 0,
                 write_calls: 0,
                 erase_calls: 0,
                 flash_ops_attempted: 0,
@@ -2394,6 +2838,7 @@ mod tests {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            self.flashword_reads += bytes.len().div_ceil(FLASHWORD_BYTES);
             let is_post_write_readback = self.post_write_readback_pending;
             self.post_write_readback_pending = false;
 
@@ -4925,7 +5370,8 @@ mod tests {
             let sector = match (from, to) {
                 (0, 1024) => 6u8,
                 (1024, 2048) => 7u8,
-                _ => return Err(SimFlashErr::NotAligned),
+                _ => bank2_param_sector_number(from, to.saturating_sub(from))
+                    .ok_or(SimFlashErr::NotAligned)?,
             };
             let cr_word = build_bank_erase_cr(sector).ok_or(SimFlashErr::NotAligned)?;
             assert_eq!(cr_word & BANK_ERASE_CR_LOCK, 0);
@@ -5117,6 +5563,61 @@ mod tests {
         };
         let expected_rover_cfg = domain_actuator_config(VehicleDomain::Rover);
 
+        let step_compaction_rescan =
+            |boot: &mut BootParamState,
+             store: &mut ParamStore<SimSplitBankFlash>|
+             -> (usize, Result<bool, ParamStoreError<SimFlashErr>>) {
+                let mut steps = 0usize;
+                loop {
+                    let reads_before = store.flash().inner.flashword_reads;
+                    let erases_before = store.flash().erase_starts;
+                    let writes_before = store.flash().inner.write_calls;
+                    let res = boot.prepare_compaction_step(store, true);
+                    let reads_delta = store.flash().inner.flashword_reads - reads_before;
+                    assert!(
+                        reads_delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP,
+                        "prepare_compaction_step read {reads_delta} flashwords (> {MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP})"
+                    );
+                    steps += 1;
+                    if res == Ok(false) && store.needs_rescan() {
+                        assert_eq!(store.flash().erase_starts, erases_before);
+                        assert_eq!(store.flash().inner.write_calls, writes_before);
+                        continue;
+                    }
+                    return (steps, res);
+                }
+            };
+
+        let step_save_past_scan = |boot: &mut BootParamState,
+                                   store: &mut ParamStore<SimSplitBankFlash>,
+                                   params: &ParamBlock|
+         -> (usize, Result<bool, ParamStoreError<SimFlashErr>>) {
+            let mut scan_steps = 0usize;
+            loop {
+                let reads_before = store.flash().inner.flashword_reads;
+                let erases_before = store.flash().erase_starts;
+                let writes_before = store.flash().inner.write_calls;
+                let res = boot.save_if_changed_split(store, params, true);
+                let reads_delta = store.flash().inner.flashword_reads - reads_before;
+                assert!(
+                    reads_delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP,
+                    "save_if_changed_split read {reads_delta} flashwords (> {MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP})"
+                );
+                if res == Err(ParamStoreError::ScanInProgress) {
+                    let erases_delta = store.flash().erase_starts - erases_before;
+                    if store.cursor.pending_recovery_commit.is_some() {
+                        assert!(erases_delta <= 1);
+                    } else {
+                        assert_eq!(erases_delta, 0);
+                    }
+                    assert_eq!(store.flash().inner.write_calls, writes_before);
+                    scan_steps += 1;
+                    continue;
+                }
+                return (scan_steps, res);
+            }
+        };
+
         for use_bus_fault in [false, true] {
             let base = StrictH7SimFlash::new(2048);
             let mut store =
@@ -5175,8 +5676,11 @@ mod tests {
             assert!(!store.next_save_requires_erase());
             assert_eq!(store.inactive_sector_range(), None);
 
-            // Heartbeat runs BEFORE any retry save: reconciles `gen 9` in `Sector A` with ZERO erases!
-            assert_eq!(boot.prepare_compaction_step(&mut store, true), Ok(true));
+            // Heartbeats run BEFORE any retry save: reconciles `gen 9` in `Sector A` across 8 bounded
+            // `<= 8`-flashword steps with ZERO erases!
+            let (rescan_steps, rescan_res) = step_compaction_rescan(&mut boot, &mut store);
+            assert_eq!(rescan_steps, 8);
+            assert_eq!(rescan_res, Ok(true));
             assert_eq!(store.flash().inner.erase_calls, erases_before_rollover);
             assert!(!store.needs_rescan());
             assert_eq!(store.generation(), 9);
@@ -5209,15 +5713,20 @@ mod tests {
             invalid_guard_boot.status,
             BootParamStatus::CorruptUnrecovered
         );
+        let reads_before_invalid = invalid_guard_store.flash().inner.flashword_reads;
         assert_eq!(
             invalid_guard_boot.save_if_changed_split(&mut invalid_guard_store, &invalid_nan, true),
             Err(ParamStoreError::InvalidParamBlock)
+        );
+        assert_eq!(
+            invalid_guard_store.flash().inner.flashword_reads,
+            reads_before_invalid
         );
         assert_eq!(invalid_guard_store.flash().erase_starts, 0);
         assert_eq!(invalid_guard_store.flash().inner.write_calls, 0);
 
         // Newer-schema `v3` (`32 B` record) under `FlashReadFailed` + `watchdog_armed = true`
-        // locks read-only with ZERO erase starts and ZERO writes:
+        // locks read-only across bounded scan steps with ZERO erase starts and ZERO writes:
         let mut v3_32 = vec![0x22u8; 32];
         v3_32[0..4].copy_from_slice(&PARAM_MAGIC);
         v3_32[4..6].copy_from_slice(&3u16.to_le_bytes());
@@ -5233,8 +5742,11 @@ mod tests {
         let mut v3_split_boot = BootParamState::load_ecc(&mut v3_split_store, &quad_defaults);
         assert_eq!(v3_split_boot.status, BootParamStatus::FlashReadFailed);
         v3_split_store.flash.inner.device_bus_fault_offset = None;
+        let (v3_scan_steps, v3_res) =
+            step_save_past_scan(&mut v3_split_boot, &mut v3_split_store, &rover_params);
+        assert_eq!(v3_scan_steps, 7);
         assert_eq!(
-            v3_split_boot.save_if_changed_split(&mut v3_split_store, &rover_params, true),
+            v3_res,
             Err(ParamStoreError::UnsupportedNewerVersion {
                 version: 3,
                 generation: 9,
@@ -5271,6 +5783,7 @@ mod tests {
                     match reboot_boot.save_if_changed_split(&mut reboot_store, &rover_params, true)
                     {
                         Ok(_) => break,
+                        Err(ParamStoreError::ScanInProgress) => {}
                         Err(ParamStoreError::Flash(SimFlashErr::EraseInProgress)) => {
                             let _ = reboot_boot
                                 .prepare_compaction_step(&mut reboot_store, true)
@@ -5317,14 +5830,22 @@ mod tests {
             assert_eq!(boot.status, BootParamStatus::CorruptUnrecovered);
             assert_snapshot_rover_or_zero_safe(&store.flash().inner, "initial corrupt boot");
 
-            let first_attempt = boot.save_if_changed_split(&mut store, &rover_params, true);
-            assert_snapshot_rover_or_zero_safe(
-                &store.flash().inner,
-                "after 1st save_if_changed_split",
-            );
+            let first_attempt = loop {
+                let reads_before = store.flash().inner.flashword_reads;
+                let res = boot.save_if_changed_split(&mut store, &rover_params, true);
+                let reads_delta = store.flash().inner.flashword_reads - reads_before;
+                assert!(reads_delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP);
+                assert_snapshot_rover_or_zero_safe(
+                    &store.flash().inner,
+                    "during bounded scan / 1st save_if_changed_split",
+                );
+                if res != Err(ParamStoreError::ScanInProgress) {
+                    break res;
+                }
+            };
             if matches!(kind, 0 | 4) {
-                // Both sectors non-blank: 1st call starts ONLY Sector A erase while Sector B keeps
-                // non-blank provisioning evidence!
+                // Both sectors non-blank: scan completion starts ONLY Sector A erase while Sector B
+                // keeps non-blank provisioning evidence!
                 assert_eq!(
                     first_attempt,
                     Err(ParamStoreError::Flash(SimFlashErr::EraseInProgress))
@@ -5356,8 +5877,8 @@ mod tests {
                     "after Sector A commit while Sector B cleanup is in flight",
                 );
             } else {
-                // One sector was already blank: 1st call commits & verifies `rover_params` into the
-                // blank sector FIRST, then starts background cleanup of the corrupt sector!
+                // One sector was already blank: post-scan step commits & verifies `rover_params`
+                // into the blank sector FIRST, then starts background cleanup of the corrupt sector!
                 assert_eq!(first_attempt, Ok(true));
             }
             assert!(store.flash().is_erase_in_flight());
@@ -5398,7 +5919,7 @@ mod tests {
                         let mut cut_boot = BootParamState::load_ecc(&mut cut_store, &quad_defaults);
                         for _ in 0..6 {
                             let _ =
-                                cut_boot.save_if_changed_split(&mut cut_store, &rover_params, true);
+                                step_save_past_scan(&mut cut_boot, &mut cut_store, &rover_params);
                             assert_snapshot_rover_or_zero_safe(
                                 &cut_store.flash().inner,
                                 "erase cut boundary",
@@ -5424,7 +5945,7 @@ mod tests {
                 fw_store.flash.inner.fail_at_flash_op = Some(cut_fw);
                 let mut fw_boot = BootParamState::load_ecc(&mut fw_store, &quad_defaults);
                 assert_eq!(
-                    fw_boot.save_if_changed_split(&mut fw_store, &rover_params, true),
+                    step_save_past_scan(&mut fw_boot, &mut fw_store, &rover_params).1,
                     Err(ParamStoreError::Flash(SimFlashErr::SimulatedPowerCut))
                 );
                 assert_snapshot_rover_or_zero_safe(
@@ -5444,7 +5965,7 @@ mod tests {
             rb_store.flash.inner.corrupt_readback_once = true;
             let mut rb_boot = BootParamState::load_ecc(&mut rb_store, &quad_defaults);
             assert_eq!(
-                rb_boot.save_if_changed_split(&mut rb_store, &rover_params, true),
+                step_save_past_scan(&mut rb_boot, &mut rb_store, &rover_params).1,
                 Err(ParamStoreError::ReadbackVerifyFailed)
             );
             assert_snapshot_rover_or_zero_safe(
@@ -5452,7 +5973,7 @@ mod tests {
                 "post-write readback glitch during watchdog corrupt recovery",
             );
             assert_eq!(
-                rb_boot.save_if_changed_split(&mut rb_store, &rover_params, true),
+                step_save_past_scan(&mut rb_boot, &mut rb_store, &rover_params).1,
                 Ok(false)
             );
             assert_eq!(rb_boot.actuator_config, expected_rover_cfg);
@@ -5466,10 +5987,10 @@ mod tests {
         let mut blank_tr_boot = BootParamState::load_ecc(&mut blank_tr_store, &quad_defaults);
         assert_eq!(blank_tr_boot.status, BootParamStatus::FlashReadFailed);
         blank_tr_store.flash.inner.device_bus_fault_offset = None;
-        assert_eq!(
-            blank_tr_boot.save_if_changed_split(&mut blank_tr_store, &rover_params, true),
-            Ok(true)
-        );
+        let (blank_scan_steps, blank_res) =
+            step_save_past_scan(&mut blank_tr_boot, &mut blank_tr_store, &rover_params);
+        assert_eq!(blank_scan_steps, 8);
+        assert_eq!(blank_res, Ok(true));
         assert_eq!(blank_tr_store.flash().erase_starts, 0);
         assert_eq!(blank_tr_store.flash().inner.write_calls, 1);
         assert_eq!(blank_tr_boot.actuator_config, expected_rover_cfg);
@@ -5575,15 +6096,15 @@ mod tests {
             ParamStore::new(SimSplitBankFlash::new(mp_raw, 2), 0, 1024, 1024).unwrap();
         let mut mp_boot = BootParamState::load_ecc(&mut mp_store, &quad_defaults);
         assert_eq!(
-            mp_boot.save_if_changed_split(&mut mp_store, &rover_params, true),
-            Err(ParamStoreError::Flash(SimFlashErr::EraseInProgress))
+            step_save_past_scan(&mut mp_boot, &mut mp_store, &rover_params),
+            (7, Err(ParamStoreError::Flash(SimFlashErr::EraseInProgress)))
         );
-        // 2nd call while 2nd `BSY` poll is still pending MUST return `EraseInProgress`:
+        // Next call while 2nd `BSY` poll is still pending MUST return `EraseInProgress`:
         assert_eq!(
             mp_boot.save_if_changed_split(&mut mp_store, &rover_params, true),
             Err(ParamStoreError::Flash(SimFlashErr::EraseInProgress))
         );
-        // 3rd call pops `EOP`, commits `rover_params` into Sector A, and starts Sector B cleanup:
+        // Next call pops `EOP`, commits `rover_params` into Sector A, and starts Sector B cleanup:
         assert_eq!(
             mp_boot.save_if_changed_split(&mut mp_store, &rover_params, true),
             Ok(true)
@@ -5611,9 +6132,9 @@ mod tests {
             assert_eq!(fr_boot.status, BootParamStatus::FlashReadFailed);
             fr_store.flash.inner.device_bus_fault_offset = None;
             let fail_op = fr_store.flash().inner.flash_ops_attempted + 1;
-            fr_store.flash.inner.fail_at_flash_op = Some(fail_op); // fail 1st write/erase op after scan
+            fr_store.flash.inner.fail_at_flash_op = Some(fail_op); // fail 1st write op after scan
             assert_eq!(
-                fr_boot.save_if_changed_split(&mut fr_store, &rover_params, true),
+                step_save_past_scan(&mut fr_boot, &mut fr_store, &rover_params).1,
                 Err(ParamStoreError::Flash(SimFlashErr::SimulatedPowerCut))
             );
             assert_eq!(fr_boot.status, expected_status);
@@ -5684,6 +6205,661 @@ mod tests {
             Err(ParamStoreError::GenerationOverflow)
         );
         assert_eq!(ovf_store.flash().erase_starts, 0);
+    }
+
+    // spec: firmware-bsp / Strict `1024 KB` Bank 1 firmware `FLASH` isolation and disarmed-only Bank 2 parameter saves
+    // spec: param-store / Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
+    #[test]
+    fn watchdog_armed_full_bank2_geometry_caps_flashword_reads_per_step() {
+        use crate::mixer::domain_actuator_config;
+        use bbwire::VehicleDomain;
+
+        const BANK2_BYTES: usize = 0x0010_0000; // 1 MiB Bank 2
+        const SECTOR_6_OFFSET: u32 = 0x000C_0000;
+        const SECTOR_7_OFFSET: u32 = 0x000E_0000;
+        const SECTOR_SIZE: u32 = 0x0002_0000; // 128 KiB = 4,096 flashwords = 512 v2 slots
+        const TOTAL_SCAN_STEPS: usize =
+            (2 * (SECTOR_SIZE as usize / FLASHWORD_BYTES)) / MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP;
+        assert_eq!(TOTAL_SCAN_STEPS, 1024);
+
+        let quad_defaults = ParamBlock::default();
+        let rover_params = ParamBlock {
+            vehicle_domain: 1,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+        let boat_params = ParamBlock {
+            vehicle_domain: 2,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+        let expected_rover_cfg = domain_actuator_config(VehicleDomain::Rover);
+        let expected_boat_cfg = domain_actuator_config(VehicleDomain::SurfaceBoat);
+
+        // 1. Real `2 x 128 KiB` Bank 2 Sectors 6 & 7 rollover readback-fault recovery via both
+        //    `prepare_compaction_step(..., true)` and `save_if_changed_split(..., true)`:
+        let mut prefilled = StrictH7SimFlash::new(BANK2_BYTES);
+        for slot in 0..512u32 {
+            let mut p = quad_defaults;
+            p.actuator_pwm_hz = 400 + ((slot % 100) as u16);
+            let rec = encode_record(slot + 1, &p);
+            let off = (SECTOR_6_OFFSET as usize) + (slot as usize) * PARAM_RECORD_SIZE;
+            prefilled.bytes[off..off + PARAM_RECORD_SIZE].copy_from_slice(&rec);
+        }
+        // Dirty one byte in Sector 7 so `next_save_requires_erase()` exercises real Sector 7 pre-erase:
+        prefilled.bytes[SECTOR_7_OFFSET as usize] = 0x00;
+
+        let mut store = ParamStore::new(
+            SimSplitBankFlash::new(prefilled, 1),
+            SECTOR_6_OFFSET,
+            SECTOR_7_OFFSET,
+            SECTOR_SIZE,
+        )
+        .unwrap();
+        let mut boot = BootParamState::load_ecc(&mut store, &quad_defaults);
+        assert_eq!(store.generation(), 512);
+        assert!(store.next_save_requires_erase());
+        assert_eq!(
+            store.inactive_sector_range(),
+            Some((SECTOR_7_OFFSET, SECTOR_7_OFFSET + SECTOR_SIZE))
+        );
+
+        // Pre-erase Sector 7 across 2 non-blocking steps (`<= 8` flashword reads per step):
+        for expected in [false, true] {
+            let r0 = store.flash().inner.flashword_reads;
+            assert_eq!(boot.prepare_compaction_step(&mut store, true), Ok(expected));
+            assert_eq!(store.flash().inner.flashword_reads - r0, 0);
+        }
+        assert!(!store.next_save_requires_erase());
+        let erases_before_rollover = store.flash().erase_starts;
+
+        // Rollover `gen 513` (`rover_params`) into Sector 7 slot 0 with transient readback error:
+        store.flash.inner.corrupt_readback_once = true;
+        let r0 = store.flash().inner.flashword_reads;
+        assert_eq!(
+            boot.save_if_changed_split(&mut store, &rover_params, true),
+            Err(ParamStoreError::ReadbackVerifyFailed)
+        );
+        assert_eq!(
+            store.flash().inner.flashword_reads - r0,
+            RECORD_FLASHWORDS,
+            "write+readback reads exactly 8 flashwords"
+        );
+        assert!(store.needs_rescan());
+
+        // Step `prepare_compaction_step(&mut store, true)` across the full `2 x 128 KiB` (`8,192`
+        // flashwords = `1,024` steps of `8` flashwords):
+        let mut steps = 0usize;
+        loop {
+            let before = store.flash().inner.flashword_reads;
+            let res = boot.prepare_compaction_step(&mut store, true).unwrap();
+            let delta = store.flash().inner.flashword_reads - before;
+            assert!(
+                delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP,
+                "step {steps} read {delta} flashwords (> {MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP})"
+            );
+            assert_eq!(delta, MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP);
+            steps += 1;
+            if res {
+                break;
+            }
+            assert!(store.needs_rescan());
+        }
+        assert_eq!(steps, TOTAL_SCAN_STEPS);
+        assert_eq!(store.flash().erase_starts, erases_before_rollover);
+        assert!(!store.needs_rescan());
+        assert_eq!(store.generation(), 513);
+        assert_eq!(boot.active_params, rover_params);
+        assert_eq!(boot.actuator_config, expected_rover_cfg);
+
+        // Now trigger `needs_rescan` on `gen 514` (`boat_params`) and recover via
+        // `save_if_changed_split(&mut store, &quad_defaults, true)` (which rescans `1,024` steps
+        // at `<= 8` flashwords/step and defers the `gen 515` write+readback to step `1,025` so
+        // step `1,024` never exceeds `8` flashword reads!):
+        store.flash.inner.fail_readback_err_once = true;
+        assert_eq!(
+            boot.save_if_changed_split(&mut store, &boat_params, true),
+            Err(ParamStoreError::Flash(SimFlashErr::DeviceBusFault))
+        );
+        assert!(store.needs_rescan());
+
+        let mut save_scan_steps = 0usize;
+        loop {
+            let before = store.flash().inner.flashword_reads;
+            let res = boot.save_if_changed_split(&mut store, &quad_defaults, true);
+            let delta = store.flash().inner.flashword_reads - before;
+            assert!(
+                delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP,
+                "save step {save_scan_steps} read {delta} flashwords (> {MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP})"
+            );
+            match res {
+                Err(ParamStoreError::ScanInProgress) => {
+                    save_scan_steps += 1;
+                }
+                Ok(changed) => {
+                    assert!(changed);
+                    assert_eq!(delta, RECORD_FLASHWORDS);
+                    break;
+                }
+                other => panic!("unexpected save_if_changed_split result: {other:?}"),
+            }
+        }
+        assert_eq!(save_scan_steps, TOTAL_SCAN_STEPS);
+        assert_eq!(store.generation(), 515);
+        assert_eq!(boot.active_params, quad_defaults);
+
+        // Also verify `save_if_changed_split` when `params` ALREADY matches the unverified `gen 516`
+        // (`boat_params`) completes on step `1,024` with `Ok(false)` and ZERO extra writes:
+        store.flash.inner.corrupt_readback_once = true;
+        assert_eq!(
+            boot.save_if_changed_split(&mut store, &boat_params, true),
+            Err(ParamStoreError::ReadbackVerifyFailed)
+        );
+        let writes_before_idempotent = store.flash().inner.write_calls;
+        let mut idem_steps = 0usize;
+        loop {
+            let before = store.flash().inner.flashword_reads;
+            let res = boot.save_if_changed_split(&mut store, &boat_params, true);
+            let delta = store.flash().inner.flashword_reads - before;
+            assert!(delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP);
+            idem_steps += 1;
+            match res {
+                Err(ParamStoreError::ScanInProgress) => {}
+                Ok(changed) => {
+                    assert!(!changed);
+                    break;
+                }
+                other => panic!("unexpected idempotent rescan result: {other:?}"),
+            }
+        }
+        assert_eq!(idem_steps, TOTAL_SCAN_STEPS);
+        assert_eq!(store.flash().inner.write_calls, writes_before_idempotent);
+        assert_eq!(store.generation(), 516);
+        assert_eq!(boot.actuator_config, expected_boat_cfg);
+
+        // 2. Streaming `CRC-32C` over a maximal `128 KiB` (`4,096`-flashword) `v3` newer-schema
+        //    record in Sector 6 caps every watchdog-armed step at `<= 8` flashword reads:
+        let mut max_v3_raw = StrictH7SimFlash::new(BANK2_BYTES);
+        let s6 = SECTOR_6_OFFSET as usize;
+        let s6_end = s6 + (SECTOR_SIZE as usize);
+        max_v3_raw.bytes[s6..s6_end].fill(0x3C);
+        let max_payload_len = (SECTOR_SIZE as usize) - 16; // 131,056 > u16::MAX? Wait: payload_len is u16!
+        let _ = max_payload_len;
+        // Max u16 32B-aligned v3 record: header (12 B) + payload (65,520 B) + crc (4 B) = 65,536 B (2,048 flashwords):
+        let v3_rec_bytes = 65_536usize;
+        let v3_payload_len = (v3_rec_bytes - 16) as u16; // 65,520 B
+        max_v3_raw.bytes[s6..s6 + 4].copy_from_slice(&PARAM_MAGIC);
+        max_v3_raw.bytes[s6 + 4..s6 + 6].copy_from_slice(&3u16.to_le_bytes());
+        max_v3_raw.bytes[s6 + 6..s6 + 8].copy_from_slice(&v3_payload_len.to_le_bytes());
+        max_v3_raw.bytes[s6 + 8..s6 + 12].copy_from_slice(&777u32.to_le_bytes());
+        let big_crc = CRC32C.checksum(&max_v3_raw.bytes[s6..s6 + v3_rec_bytes - 4]);
+        max_v3_raw.bytes[s6 + v3_rec_bytes - 4..s6 + v3_rec_bytes]
+            .copy_from_slice(&big_crc.to_le_bytes());
+        max_v3_raw.device_bus_fault_offset = Some(SECTOR_6_OFFSET);
+
+        let mut v3_store = ParamStore::new(
+            SimSplitBankFlash::new(max_v3_raw, 1),
+            SECTOR_6_OFFSET,
+            SECTOR_7_OFFSET,
+            SECTOR_SIZE,
+        )
+        .unwrap();
+        let mut v3_boot = BootParamState::load_ecc(&mut v3_store, &quad_defaults);
+        assert_eq!(v3_boot.status, BootParamStatus::FlashReadFailed);
+        v3_store.flash.inner.device_bus_fault_offset = None;
+
+        let mut v3_steps = 0usize;
+        let v3_terminal = loop {
+            let before = v3_store.flash().inner.flashword_reads;
+            let res = v3_boot.save_if_changed_split(&mut v3_store, &rover_params, true);
+            let delta = v3_store.flash().inner.flashword_reads - before;
+            assert!(
+                delta <= MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP,
+                "streaming v3 step {v3_steps} read {delta} flashwords"
+            );
+            v3_steps += 1;
+            if res != Err(ParamStoreError::ScanInProgress) {
+                break res;
+            }
+        };
+        assert_eq!(v3_steps, TOTAL_SCAN_STEPS);
+        assert_eq!(
+            v3_terminal,
+            Err(ParamStoreError::UnsupportedNewerVersion {
+                version: 3,
+                generation: 777,
+            })
+        );
+        assert_eq!(v3_store.flash().erase_starts, 0);
+        assert_eq!(v3_store.flash().inner.write_calls, 0);
+
+        // 3. With `watchdog_armed == false`, both `prepare_compaction_step` and
+        //    `save_if_changed_split` complete synchronously in a SINGLE call:
+        store.flash.inner.corrupt_readback_once = true;
+        assert_eq!(
+            boot.save_if_changed_split(&mut store, &rover_params, false),
+            Err(ParamStoreError::ReadbackVerifyFailed)
+        );
+        assert!(store.needs_rescan());
+        assert_eq!(boot.prepare_compaction_step(&mut store, false), Ok(true));
+        assert!(!store.needs_rescan());
+        assert_eq!(store.generation(), 517);
+        assert_eq!(boot.active_params, rover_params);
+
+        // 4. Scanner boundary invariants (`1`-flashword newer-schema headers, bad-length magic
+        //    headers, single-read corruption transitions, and interrupted recovery-state reset):
+        let mut seed_store = ParamStore::new(StrictH7SimFlash::new(2048), 0, 1024, 1024).unwrap();
+        seed_store.load_or_init_ecc(&quad_defaults).unwrap();
+        let mut valid_v2_rec = [0u8; PARAM_RECORD_SIZE];
+        valid_v2_rec.copy_from_slice(&seed_store.flash().bytes[..PARAM_RECORD_SIZE]);
+
+        let write_short_newer =
+            |buf: &mut [u8], fw: usize, ver: u16, rec_gen: u32, bad_crc: bool| {
+                let off = fw * FLASHWORD_BYTES;
+                let mut rec = [0x5Au8; FLASHWORD_BYTES];
+                rec[0..4].copy_from_slice(&PARAM_MAGIC);
+                rec[4..6].copy_from_slice(&ver.to_le_bytes());
+                rec[6..8].copy_from_slice(&16u16.to_le_bytes());
+                rec[8..12].copy_from_slice(&rec_gen.to_le_bytes());
+                let mut crc = CRC32C.checksum(&rec[..28]);
+                if bad_crc {
+                    crc ^= 1;
+                }
+                rec[28..32].copy_from_slice(&crc.to_le_bytes());
+                buf[off..off + FLASHWORD_BYTES].copy_from_slice(&rec);
+            };
+
+        // 4a. `32 B` (`rec_fw == 1`) newer-schema records with `gen == 0`, `gen == u32::MAX`, or
+        //     bad `CRC-32C` are counted as corrupt slots rather than `UnsupportedNewerVersion`:
+        let mut bad_short_raw = StrictH7SimFlash::new(2048);
+        bad_short_raw.bytes[1024..1024 + PARAM_RECORD_SIZE].copy_from_slice(&valid_v2_rec);
+        write_short_newer(&mut bad_short_raw.bytes, 0, 3, 0, false);
+        write_short_newer(&mut bad_short_raw.bytes, 1, 3, u32::MAX, false);
+        write_short_newer(&mut bad_short_raw.bytes, 2, 3, 5, true);
+        let mut bad_short_store = ParamStore::new(bad_short_raw, 0, 1024, 1024).unwrap();
+        assert_eq!(
+            bad_short_store.load_or_init_ecc(&quad_defaults),
+            Ok(ParamLoadOutcome {
+                params: quad_defaults,
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 3,
+            })
+        );
+
+        // Highest-generation `32 B` newer-schema ordering (`>` strictly keeps first on ties):
+        for ((v0, g0), (v1, g1), exp_v, exp_g) in [
+            ((3u16, 20u32), (4u16, 10u32), 3u16, 20u32),
+            ((3u16, 10u32), (4u16, 20u32), 4u16, 20u32),
+            ((3u16, 10u32), (4u16, 10u32), 3u16, 10u32),
+        ] {
+            let mut order_raw = StrictH7SimFlash::new(2048);
+            write_short_newer(&mut order_raw.bytes, 0, v0, g0, false);
+            write_short_newer(&mut order_raw.bytes, 1, v1, g1, false);
+            let mut order_store = ParamStore::new(order_raw, 0, 1024, 1024).unwrap();
+            assert_eq!(
+                order_store.load_or_init_ecc(&quad_defaults),
+                Err(ParamStoreError::UnsupportedNewerVersion {
+                    version: exp_v,
+                    generation: exp_g,
+                })
+            );
+        }
+
+        // 4b. Bad-length `"BBPM"` header at `fw = 2` caps its `RawCorruption` window at
+        //     `fw + RECORD_FLASHWORDS = 10` (`corrupt_slots_skipped == 2` across `fw = 2..12`):
+        let mut bad_len_raw = StrictH7SimFlash::new(2048);
+        bad_len_raw.bytes[1024..1024 + PARAM_RECORD_SIZE].copy_from_slice(&valid_v2_rec);
+        bad_len_raw.bytes[64..68].copy_from_slice(&PARAM_MAGIC);
+        bad_len_raw.bytes[68..70].copy_from_slice(&2u16.to_le_bytes());
+        bad_len_raw.bytes[70..72].copy_from_slice(&999u16.to_le_bytes());
+        bad_len_raw.bytes[96..384].fill(0xA5);
+        let mut bad_len_store = ParamStore::new(bad_len_raw, 0, 1024, 1024).unwrap();
+        assert_eq!(
+            bad_len_store.load_or_init_ecc(&quad_defaults),
+            Ok(ParamLoadOutcome {
+                params: quad_defaults,
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 2,
+            })
+        );
+
+        // 4c. `ProbeHeader` ECC faults (`fw = 2`) and `RawCorruption` `0xFF` exits (`fw = 3`)
+        //     each advance `fw` by `+ 1` so every flashword across both sectors (`64` total) is
+        //     read exactly once:
+        let mut ecc_fw2_raw = StrictH7SimFlash::new(2048);
+        ecc_fw2_raw.bytes[1024..1024 + PARAM_RECORD_SIZE].copy_from_slice(&valid_v2_rec);
+        ecc_fw2_raw.uncorrectable_ecc_flashwords.push(2);
+        let mut ecc_fw2_store = ParamStore::new(ecc_fw2_raw, 0, 1024, 1024).unwrap();
+        assert_eq!(
+            ecc_fw2_store.load_or_init_ecc(&quad_defaults),
+            Ok(ParamLoadOutcome {
+                params: quad_defaults,
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 1,
+            })
+        );
+        assert_eq!(ecc_fw2_store.flash().flashword_reads, 64);
+
+        let mut raw_fw2 = StrictH7SimFlash::new(2048);
+        raw_fw2.bytes[1024..1024 + PARAM_RECORD_SIZE].copy_from_slice(&valid_v2_rec);
+        raw_fw2.bytes[64..96].fill(0xA5);
+        let mut raw_fw2_store = ParamStore::new(raw_fw2, 0, 1024, 1024).unwrap();
+        assert_eq!(
+            raw_fw2_store.load_or_init_ecc(&quad_defaults),
+            Ok(ParamLoadOutcome {
+                params: quad_defaults,
+                generation: 1,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 1,
+            })
+        );
+        assert_eq!(raw_fw2_store.flash().flashword_reads, 64);
+
+        // 4d. Interrupting a partial `watchdog_armed = true` scan with a synchronous recovery
+        //     clears `ParamCursor::recovery_scan` so a subsequent rollover fault at `Sector A`
+        //     `fw = 0..8` scans from `fw = 0` rather than resuming at a stale `fw = 8` cursor:
+        let boat_params = ParamBlock {
+            vehicle_domain: 2,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+        let mut reset_store = ParamStore::new(
+            SimSplitBankFlash::new(StrictH7SimFlash::new(2048), 0),
+            0,
+            1024,
+            1024,
+        )
+        .unwrap();
+        let mut reset_boot = BootParamState::load_ecc(&mut reset_store, &quad_defaults);
+        reset_store.flash.inner.corrupt_readback_once = true;
+        assert_eq!(
+            reset_boot.save_if_changed_split(&mut reset_store, &rover_params, true),
+            Err(ParamStoreError::ReadbackVerifyFailed)
+        );
+        assert_eq!(
+            reset_boot.prepare_compaction_step(&mut reset_store, true),
+            Ok(false)
+        );
+        assert_eq!(
+            reset_boot.prepare_compaction_step(&mut reset_store, false),
+            Ok(true)
+        );
+        assert_eq!(reset_store.generation(), 2);
+
+        for g in 3..=8u32 {
+            let p = if g % 2 == 1 {
+                quad_defaults
+            } else {
+                rover_params
+            };
+            assert_eq!(
+                reset_boot.save_if_changed_split(&mut reset_store, &p, false),
+                Ok(true)
+            );
+            assert_eq!(reset_store.generation(), g);
+        }
+        assert_eq!(
+            reset_boot.prepare_compaction_step(&mut reset_store, false),
+            Ok(true)
+        );
+        reset_store.flash.inner.corrupt_readback_once = true;
+        assert_eq!(
+            reset_boot.save_if_changed_split(&mut reset_store, &boat_params, true),
+            Err(ParamStoreError::ReadbackVerifyFailed)
+        );
+        while reset_boot.prepare_compaction_step(&mut reset_store, true) == Ok(false) {}
+        assert_eq!(reset_store.generation(), 9);
+        assert_eq!(reset_boot.active_params, boat_params);
+    }
+
+    // spec: firmware-bsp / Strict `1024 KB` Bank 1 firmware `FLASH` isolation and disarmed-only Bank 2 parameter saves
+    // spec: param-store / Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
+    #[test]
+    fn disarmed_storage_helpers_apply_zero_safe_pwm_on_rescan_errors() {
+        use crate::actuator::ActuatorConfig;
+        use crate::mixer::domain_actuator_config;
+        use bbwire::VehicleDomain;
+
+        #[derive(Debug, Clone)]
+        struct SimBspActuatorSpy {
+            current_cfg: ActuatorConfig,
+            arm_driven_low: bool,
+            reconfig_calls: usize,
+        }
+
+        impl SimBspActuatorSpy {
+            fn new(initial: ActuatorConfig) -> Self {
+                Self {
+                    current_cfg: initial,
+                    arm_driven_low: true,
+                    reconfig_calls: 0,
+                }
+            }
+
+            fn apply_disarmed(&mut self, target_cfg: ActuatorConfig) {
+                self.arm_driven_low = false;
+                self.current_cfg = target_cfg;
+                self.reconfig_calls += 1;
+            }
+        }
+
+        let quad_defaults = ParamBlock::default();
+        let rover_params = ParamBlock {
+            vehicle_domain: 1,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+        let boat_params = ParamBlock {
+            vehicle_domain: 2,
+            actuator_pwm_hz: 50,
+            ..quad_defaults
+        };
+        let expected_quad_cfg = domain_actuator_config(VehicleDomain::Quadcopter);
+        let expected_rover_cfg = domain_actuator_config(VehicleDomain::Rover);
+        let zero_cfg = ActuatorConfig::all_zero_safe();
+
+        // 1. Both `prepare_compaction_step_disarmed` AND `save_if_changed_split_disarmed`, across
+        //    both `watchdog_armed = false` and `watchdog_armed = true`, MUST reconfigure disarmed
+        //    PWM outputs to `ActuatorConfig::all_zero_safe()` (`0 us`, `arm_driven_low == false`)
+        //    BEFORE returning `Err(CorruptNoFallback)` or `Err(UnsupportedNewerVersion)`!
+        for use_save_path in [false, true] {
+            for watchdog_armed in [false, true] {
+                for fault_newer_v3 in [false, true] {
+                    let mut store = ParamStore::new(
+                        SimSplitBankFlash::new(StrictH7SimFlash::new(2048), 1),
+                        0,
+                        1024,
+                        1024,
+                    )
+                    .unwrap();
+                    let mut boot = BootParamState::load_ecc(&mut store, &rover_params);
+                    assert_eq!(boot.actuator_config, expected_rover_cfg);
+                    let mut spy = SimBspActuatorSpy::new(boot.actuator_config);
+
+                    // Force `store.needs_rescan == true` while Rover (`50 Hz / 1500 us`) is active,
+                    // then inject unrecoverable corruption or newer-schema `v3` in Flash:
+                    store.flash.inner.fail_second_flashword_once = true;
+                    assert_eq!(
+                        boot.save_if_changed_split(&mut store, &boat_params, true),
+                        Err(ParamStoreError::Flash(SimFlashErr::SimulatedPowerCut))
+                    );
+                    assert!(store.needs_rescan());
+
+                    if fault_newer_v3 {
+                        // Replace slot 0 (`gen 1`) with a valid `32 B` `v3` record:
+                        let mut v3_32 = [0x44u8; 32];
+                        v3_32[0..4].copy_from_slice(&PARAM_MAGIC);
+                        v3_32[4..6].copy_from_slice(&3u16.to_le_bytes());
+                        v3_32[6..8].copy_from_slice(&16u16.to_le_bytes());
+                        v3_32[8..12].copy_from_slice(&99u32.to_le_bytes());
+                        let crc = CRC32C.checksum(&v3_32[..28]);
+                        v3_32[28..32].copy_from_slice(&crc.to_le_bytes());
+                        store.flash.inner.bytes[0..32].copy_from_slice(&v3_32);
+                    } else {
+                        // Inject uncorrectable ECC on `gen 1` (`fw = 0`) so zero valid slots remain:
+                        store.flash.inner.uncorrectable_ecc_flashwords.push(0);
+                    }
+
+                    let terminal_res = loop {
+                        let guard = DisarmedActuatorGuard {
+                            armed: false,
+                            latch_state: ArmLatchState::Disarmed,
+                            current_config: spy.current_cfg,
+                        };
+                        let res = if use_save_path {
+                            boot.save_if_changed_split_disarmed(
+                                &mut store,
+                                &boat_params,
+                                watchdog_armed,
+                                guard,
+                                |cfg| spy.apply_disarmed(cfg),
+                            )
+                        } else {
+                            boot.prepare_compaction_step_disarmed(
+                                &mut store,
+                                watchdog_armed,
+                                guard,
+                                |cfg| spy.apply_disarmed(cfg),
+                            )
+                        };
+                        match res {
+                            Ok(false) if !use_save_path => {
+                                // Bounded scan slice still in progress: timers untouched!
+                                assert_eq!(spy.reconfig_calls, 0);
+                                assert_eq!(spy.current_cfg, expected_rover_cfg);
+                            }
+                            Err(ParamStoreError::ScanInProgress) if use_save_path => {
+                                // Bounded scan slice still in progress: timers untouched!
+                                assert_eq!(spy.reconfig_calls, 0);
+                                assert_eq!(spy.current_cfg, expected_rover_cfg);
+                            }
+                            other => break other,
+                        }
+                    };
+
+                    if fault_newer_v3 {
+                        assert_eq!(
+                            terminal_res,
+                            Err(ParamStoreError::UnsupportedNewerVersion {
+                                version: 3,
+                                generation: 99,
+                            })
+                        );
+                        assert_eq!(
+                            boot.status,
+                            BootParamStatus::UnsupportedNewerVersion {
+                                version: 3,
+                                generation: 99,
+                            }
+                        );
+                    } else {
+                        assert_eq!(terminal_res, Err(ParamStoreError::CorruptNoFallback));
+                        assert_eq!(boot.status, BootParamStatus::CorruptUnrecovered);
+                    }
+                    assert_eq!(boot.actuator_config, zero_cfg);
+                    assert_eq!(
+                        spy.current_cfg, zero_cfg,
+                        "PWM outputs MUST lock to all_zero_safe (0 us) BEFORE returning Err (save={use_save_path}, wdg={watchdog_armed}, v3={fault_newer_v3})"
+                    );
+                    assert!(!spy.arm_driven_low);
+                    assert_eq!(spy.reconfig_calls, 1);
+
+                    // Subsequent call when already at `zero_cfg` MUST NOT redundantly reset timers:
+                    if fault_newer_v3 {
+                        let again = boot.save_if_changed_split_disarmed(
+                            &mut store,
+                            &boat_params,
+                            watchdog_armed,
+                            DisarmedActuatorGuard {
+                                armed: false,
+                                latch_state: ArmLatchState::Disarmed,
+                                current_config: spy.current_cfg,
+                            },
+                            |cfg| spy.apply_disarmed(cfg),
+                        );
+                        assert_eq!(
+                            again,
+                            Err(ParamStoreError::UnsupportedNewerVersion {
+                                version: 3,
+                                generation: 99,
+                            })
+                        );
+                        assert_eq!(spy.reconfig_calls, 1);
+                    }
+                }
+            }
+        }
+
+        // 2. Armed / staging calls fail closed with `BusyArmed` BEFORE touching Flash or timers,
+        //    and clean Quad -> Rover save + rollover rescan recovery apply `expected_rover_cfg`:
+        let mut clean_store = ParamStore::new(
+            SimSplitBankFlash::new(StrictH7SimFlash::new(2048), 1),
+            0,
+            1024,
+            1024,
+        )
+        .unwrap();
+        let mut clean_boot = BootParamState::load_ecc(&mut clean_store, &quad_defaults);
+        let mut clean_spy = SimBspActuatorSpy::new(clean_boot.actuator_config);
+        assert_eq!(clean_spy.current_cfg, expected_quad_cfg);
+
+        for (armed_flag, latch) in [
+            (true, ArmLatchState::Disarmed),
+            (
+                false,
+                ArmLatchState::ArmingPendingLatch {
+                    bank_latched: [false; 3],
+                    pending_duties: [0; 9],
+                },
+            ),
+            (false, ArmLatchState::ArmedLatched),
+        ] {
+            let reads_before = clean_store.flash().inner.flashword_reads;
+            let guard = DisarmedActuatorGuard {
+                armed: armed_flag,
+                latch_state: latch,
+                current_config: clean_spy.current_cfg,
+            };
+            assert_eq!(
+                clean_boot.prepare_compaction_step_disarmed(&mut clean_store, true, guard, |cfg| {
+                    clean_spy.apply_disarmed(cfg)
+                },),
+                Err(ParamStoreError::BusyArmed)
+            );
+            assert_eq!(
+                clean_boot.save_if_changed_split_disarmed(
+                    &mut clean_store,
+                    &rover_params,
+                    true,
+                    guard,
+                    |cfg| clean_spy.apply_disarmed(cfg),
+                ),
+                Err(ParamStoreError::BusyArmed)
+            );
+            assert_eq!(clean_store.flash().inner.flashword_reads, reads_before);
+            assert_eq!(clean_spy.reconfig_calls, 0);
+        }
+
+        // Clean disarmed Quad -> Rover save updates PWM profile once (`400 Hz/900 us` -> `50 Hz/1500 us`):
+        assert_eq!(
+            clean_boot.save_if_changed_split_disarmed(
+                &mut clean_store,
+                &rover_params,
+                true,
+                DisarmedActuatorGuard {
+                    armed: false,
+                    latch_state: ArmLatchState::Disarmed,
+                    current_config: clean_spy.current_cfg,
+                },
+                |cfg| clean_spy.apply_disarmed(cfg),
+            ),
+            Ok(true)
+        );
+        assert_eq!(clean_spy.current_cfg, expected_rover_cfg);
+        assert_eq!(clean_spy.reconfig_calls, 1);
     }
 
     impl BootParamState {
