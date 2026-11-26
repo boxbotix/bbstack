@@ -282,6 +282,7 @@ pub struct CompanionTrunkCore {
     last_rx_companion_us: Option<u64>,
     stale_invalidated: bool,
     pending_stale_tx_purge: bool,
+    stale_purge_epoch: u64,
     last_mcu_telem_uptime_us: Option<u64>,
     last_pong_mcu_t3_us: Option<u64>,
     stream_closed: bool,
@@ -332,6 +333,7 @@ impl CompanionTrunkCore {
             last_rx_companion_us: None,
             stale_invalidated: false,
             pending_stale_tx_purge: false,
+            stale_purge_epoch: 0,
             last_mcu_telem_uptime_us: None,
             last_pong_mcu_t3_us: None,
             stream_closed: false,
@@ -358,8 +360,36 @@ impl CompanionTrunkCore {
     }
 
     #[inline]
+    #[must_use]
+    const fn stale_purge_epoch(&self) -> u64 {
+        self.stale_purge_epoch
+    }
+
+    #[inline]
+    #[must_use]
+    const fn has_pending_stale_tx_purge(&self) -> bool {
+        self.pending_stale_tx_purge && !self.stream_closed
+    }
+
+    #[inline]
+    #[must_use]
+    const fn next_stale_deadline_us(&self) -> Option<u64> {
+        if self.stream_closed || self.stale_invalidated {
+            None
+        } else if let Some(last_rx_us) = self.last_rx_companion_us {
+            Some(
+                last_rx_us
+                    .saturating_add(self.stale_timeout_us)
+                    .saturating_add(1),
+            )
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn take_pending_stale_tx_purge(&mut self) -> bool {
-        let pending = self.pending_stale_tx_purge && !self.stream_closed;
+        let pending = self.has_pending_stale_tx_purge();
         self.pending_stale_tx_purge = false;
         pending
     }
@@ -412,6 +442,7 @@ impl CompanionTrunkCore {
             self.invalidate_clock_session();
             self.stale_invalidated = true;
             if !self.stream_closed {
+                self.stale_purge_epoch = self.stale_purge_epoch.wrapping_add(1);
                 self.pending_stale_tx_purge = true;
             }
             return;
@@ -1086,6 +1117,7 @@ where
     let (telemetry_tx, telemetry_rx) = watch::channel(None);
     let (health_tx, health_rx) = watch::channel(initial_health);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (purge_tx, purge_rx) = watch::channel(0u64);
     let cmd_wake = Arc::new(Notify::new());
 
     let reader_core = Arc::clone(&core);
@@ -1122,19 +1154,21 @@ where
                             break;
                         }
                         Ok(n) => {
-                            let (maybe_telem, wake_writer) = {
+                            let (maybe_telem, wake_cmd, purge_epoch) = {
                                 let mut guard = reader_core
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let prev_epoch = guard.clock_lock_epoch();
                                 let telem = guard.ingest_rx_bytes(now_us, &rx_buf[..n]);
-                                (
-                                    telem,
-                                    guard.clock_lock_epoch() != prev_epoch
-                                        || guard.pending_stale_tx_purge,
-                                )
+                                let purge_epoch = guard
+                                    .has_pending_stale_tx_purge()
+                                    .then(|| guard.stale_purge_epoch());
+                                (telem, guard.clock_lock_epoch() != prev_epoch, purge_epoch)
                             };
-                            if wake_writer {
+                            if let Some(epoch) = purge_epoch {
+                                let _ = purge_tx.send(epoch);
+                            }
+                            if wake_cmd {
                                 reader_cmd_wake.notify_one();
                             }
                             if let Some(telem) = maybe_telem {
@@ -1156,6 +1190,7 @@ where
     let writer_core = Arc::clone(&core);
     let writer_stop_tx = shutdown_tx.clone();
     let mut writer_shutdown = shutdown_rx;
+    let mut writer_purge_rx = purge_rx;
     let mut writer_mode_rx = mode_rx;
     let writer_cmd_wake = cmd_wake;
     let write_timeout = Duration::from_micros(cfg.write_timeout_us);
@@ -1175,21 +1210,6 @@ where
         let mut need_resync_delimiter = false;
         let mut last_delivered_cmd: Option<(u64, u64)> = None;
 
-        let fail_writer_transport =
-            |core: &Mutex<CompanionTrunkCore>,
-             health_tx: &watch::Sender<TrunkHealthSnapshot>,
-             stop_tx: &watch::Sender<bool>| {
-                let now_err_us = elapsed_us(boot);
-                {
-                    let mut guard = core
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.note_stream_closed();
-                    let _ = health_tx.send(guard.snapshot(now_err_us));
-                }
-                let _ = stop_tx.send(true);
-            };
-
         loop {
             if *writer_shutdown.borrow_and_update() {
                 break;
@@ -1205,6 +1225,7 @@ where
                         break;
                     }
                 }
+                Ok(()) = writer_purge_rx.changed() => {}
                 _ = ping_ticker.tick() => {
                     send_ping = true;
                 }
@@ -1224,20 +1245,15 @@ where
                 }
             }
 
-            let now_pre_us = elapsed_us(boot);
-            let purge_before_write = {
-                let mut guard = writer_core
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.expire_if_stale(now_pre_us);
-                guard.take_pending_stale_tx_purge()
-            };
-            if purge_before_write {
-                if on_tx_discard().is_err() {
-                    fail_writer_transport(&writer_core, &health_tx, &writer_stop_tx);
-                    break;
-                }
-                need_resync_delimiter = true;
+            if !drain_pending_stale_purge(
+                boot,
+                &writer_core,
+                &health_tx,
+                &writer_stop_tx,
+                &mut need_resync_delimiter,
+                &mut on_tx_discard,
+            ) {
+                break;
             }
 
             if send_ping {
@@ -1256,6 +1272,9 @@ where
                         &mut writer,
                         &wire_buf[..len],
                         write_timeout,
+                        boot,
+                        &writer_core,
+                        &mut writer_purge_rx,
                         &mut writer_shutdown,
                         &mut need_resync_delimiter,
                     )
@@ -1270,6 +1289,22 @@ where
                                 send_hello = true;
                             }
                         }
+                        WriteOutcome::StalePurge => {
+                            writer_core
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .abort_last_ping();
+                            if !drain_pending_stale_purge(
+                                boot,
+                                &writer_core,
+                                &health_tx,
+                                &writer_stop_tx,
+                                &mut need_resync_delimiter,
+                                &mut on_tx_discard,
+                            ) {
+                                break;
+                            }
+                        }
                         WriteOutcome::TimedOut => {
                             {
                                 let mut guard = writer_core
@@ -1279,7 +1314,12 @@ where
                                 guard.note_tx_write_timeout();
                             }
                             if on_tx_discard().is_err() {
-                                fail_writer_transport(&writer_core, &health_tx, &writer_stop_tx);
+                                fail_writer_transport(
+                                    boot,
+                                    &writer_core,
+                                    &health_tx,
+                                    &writer_stop_tx,
+                                );
                                 break;
                             }
                         }
@@ -1288,7 +1328,7 @@ where
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .abort_last_ping();
-                            fail_writer_transport(&writer_core, &health_tx, &writer_stop_tx);
+                            fail_writer_transport(boot, &writer_core, &health_tx, &writer_stop_tx);
                             break;
                         }
                         WriteOutcome::Shutdown => {
@@ -1322,6 +1362,9 @@ where
                         &mut writer,
                         &wire_buf[..len],
                         write_timeout,
+                        boot,
+                        &writer_core,
+                        &mut writer_purge_rx,
                         &mut writer_shutdown,
                         &mut need_resync_delimiter,
                     )
@@ -1333,18 +1376,35 @@ where
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .note_hello_sent(now_us);
                         }
+                        WriteOutcome::StalePurge => {
+                            if !drain_pending_stale_purge(
+                                boot,
+                                &writer_core,
+                                &health_tx,
+                                &writer_stop_tx,
+                                &mut need_resync_delimiter,
+                                &mut on_tx_discard,
+                            ) {
+                                break;
+                            }
+                        }
                         WriteOutcome::TimedOut => {
                             writer_core
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .note_tx_write_timeout();
                             if on_tx_discard().is_err() {
-                                fail_writer_transport(&writer_core, &health_tx, &writer_stop_tx);
+                                fail_writer_transport(
+                                    boot,
+                                    &writer_core,
+                                    &health_tx,
+                                    &writer_stop_tx,
+                                );
                                 break;
                             }
                         }
                         WriteOutcome::FatalIo => {
-                            fail_writer_transport(&writer_core, &health_tx, &writer_stop_tx);
+                            fail_writer_transport(boot, &writer_core, &health_tx, &writer_stop_tx);
                             break;
                         }
                         WriteOutcome::Shutdown => break,
@@ -1386,6 +1446,9 @@ where
                                 &mut writer,
                                 &wire_buf[..len],
                                 write_timeout,
+                                boot,
+                                &writer_core,
+                                &mut writer_purge_rx,
                                 &mut writer_shutdown,
                                 &mut need_resync_delimiter,
                             )
@@ -1398,6 +1461,18 @@ where
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .note_command_sent();
                                 }
+                                WriteOutcome::StalePurge => {
+                                    if !drain_pending_stale_purge(
+                                        boot,
+                                        &writer_core,
+                                        &health_tx,
+                                        &writer_stop_tx,
+                                        &mut need_resync_delimiter,
+                                        &mut on_tx_discard,
+                                    ) {
+                                        break;
+                                    }
+                                }
                                 WriteOutcome::TimedOut => {
                                     writer_core
                                         .lock()
@@ -1405,6 +1480,7 @@ where
                                         .note_tx_write_timeout();
                                     if on_tx_discard().is_err() {
                                         fail_writer_transport(
+                                            boot,
                                             &writer_core,
                                             &health_tx,
                                             &writer_stop_tx,
@@ -1414,6 +1490,7 @@ where
                                 }
                                 WriteOutcome::FatalIo => {
                                     fail_writer_transport(
+                                        boot,
                                         &writer_core,
                                         &health_tx,
                                         &writer_stop_tx,
@@ -1427,22 +1504,12 @@ where
                 }
             }
 
-            let now_post_us = elapsed_us(boot);
-            let purge_after_write = {
-                let mut guard = writer_core
+            {
+                let now_post_us = elapsed_us(boot);
+                let guard = writer_core
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.expire_if_stale(now_post_us);
-                let purge = guard.take_pending_stale_tx_purge();
                 let _ = health_tx.send(guard.snapshot(now_post_us));
-                purge
-            };
-            if purge_after_write {
-                if on_tx_discard().is_err() {
-                    fail_writer_transport(&writer_core, &health_tx, &writer_stop_tx);
-                    break;
-                }
-                need_resync_delimiter = true;
             }
         }
     });
@@ -1461,18 +1528,110 @@ where
     })
 }
 
+fn fail_writer_transport(
+    boot: Instant,
+    core: &Mutex<CompanionTrunkCore>,
+    health_tx: &watch::Sender<TrunkHealthSnapshot>,
+    stop_tx: &watch::Sender<bool>,
+) {
+    let now_err_us = elapsed_us(boot);
+    {
+        let mut guard = core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.note_stream_closed();
+        let _ = health_tx.send(guard.snapshot(now_err_us));
+    }
+    let _ = stop_tx.send(true);
+}
+
+fn drain_pending_stale_purge<F>(
+    boot: Instant,
+    core: &Mutex<CompanionTrunkCore>,
+    health_tx: &watch::Sender<TrunkHealthSnapshot>,
+    stop_tx: &watch::Sender<bool>,
+    need_resync_delimiter: &mut bool,
+    on_tx_discard: &mut F,
+) -> bool
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let now_purge_us = elapsed_us(boot);
+    let should_purge = {
+        let mut guard = core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.expire_if_stale(now_purge_us);
+        guard.take_pending_stale_tx_purge()
+    };
+    if should_purge {
+        if on_tx_discard().is_err() {
+            fail_writer_transport(boot, core, health_tx, stop_tx);
+            return false;
+        }
+        *need_resync_delimiter = true;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteOutcome {
     Delivered,
+    StalePurge,
     TimedOut,
     FatalIo,
     Shutdown,
 }
 
+struct PurgeGuardedWriter<'a, W> {
+    inner: &'a mut W,
+    boot: Instant,
+    core: &'a Mutex<CompanionTrunkCore>,
+    aborted_for_stale_purge: bool,
+}
+
+impl<W: AsyncWrite + Unpin> PurgeGuardedWriter<'_, W> {
+    fn stale_purge_due(&self) -> bool {
+        let now_us = elapsed_us(self.boot);
+        let mut guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.expire_if_stale(now_us);
+        guard.has_pending_stale_tx_purge()
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for PurgeGuardedWriter<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.stale_purge_due() {
+            self.aborted_for_stale_purge = true;
+            return Poll::Ready(Err(std::io::Error::other("stale tx purge due")));
+        }
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_frame_bounded<W: AsyncWrite + Unpin>(
     writer: &mut W,
     wire: &[u8],
     write_timeout: Duration,
+    boot: Instant,
+    core: &Mutex<CompanionTrunkCore>,
+    purge_rx: &mut watch::Receiver<u64>,
     shutdown_rx: &mut watch::Receiver<bool>,
     need_resync_delimiter: &mut bool,
 ) -> WriteOutcome {
@@ -1480,21 +1639,58 @@ async fn write_frame_bounded<W: AsyncWrite + Unpin>(
         return WriteOutcome::Shutdown;
     }
     let prepend_resync = *need_resync_delimiter;
+    let mut guarded = PurgeGuardedWriter {
+        inner: writer,
+        boot,
+        core,
+        aborted_for_stale_purge: false,
+    };
+    let stale_due = async {
+        loop {
+            let _ = *purge_rx.borrow_and_update();
+            let now_us = elapsed_us(boot);
+            let deadline_us = {
+                let mut guard = core
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.expire_if_stale(now_us);
+                if guard.has_pending_stale_tx_purge() {
+                    return;
+                }
+                guard.next_stale_deadline_us()
+            };
+            match deadline_us {
+                Some(us) => {
+                    tokio::select! {
+                        Ok(()) = purge_rx.changed() => {}
+                        () = tokio::time::sleep_until(boot + Duration::from_micros(us)) => {}
+                    }
+                }
+                None => {
+                    if purge_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    };
     let send_fut = async {
         if prepend_resync {
-            writer.write_all(&[0x00]).await?;
+            guarded.write_all(&[0x00]).await?;
         }
-        writer.write_all(wire).await
+        guarded.write_all(wire).await
     };
     tokio::select! {
         biased;
         _ = shutdown_rx.changed() => WriteOutcome::Shutdown,
+        () = stale_due => WriteOutcome::StalePurge,
         res = tokio::time::timeout(write_timeout, send_fut) => {
             match res {
                 Ok(Ok(())) => {
                     *need_resync_delimiter = false;
                     WriteOutcome::Delivered
                 }
+                Ok(Err(_)) if guarded.aborted_for_stale_purge => WriteOutcome::StalePurge,
                 Ok(Err(err))
                     if matches!(
                         err.kind(),
@@ -6923,5 +7119,893 @@ mod tests {
         let state = inner.lock().unwrap();
         assert!(state.flushed);
         assert!(state.shut_down);
+    }
+
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[tokio::test(start_paused = true)]
+    async fn pending_write_cancelled_on_stale_reconnect_before_tty_unblocks_and_preserves_healthy_refresh()
+     {
+        use std::sync::atomic::AtomicBool;
+        use std::task::Waker;
+
+        #[derive(Default)]
+        struct TtySimState {
+            blocked: bool,
+            prefix_allowance: usize,
+            writes_allowed_before_block: usize,
+            pending_polls: u32,
+            kernel_tx_fifo: Vec<u8>,
+            wire_bytes: Vec<u8>,
+            events: Vec<&'static str>,
+            waker: Option<Waker>,
+        }
+
+        #[derive(Clone)]
+        struct BackpressuredTtyWriter(Arc<Mutex<TtySimState>>);
+
+        impl BackpressuredTtyWriter {
+            fn new() -> Self {
+                Self(Arc::new(Mutex::new(TtySimState::default())))
+            }
+
+            fn block_with_prefix(&self, prefix_allowance: usize) {
+                let mut g = self.0.lock().unwrap();
+                g.blocked = true;
+                g.prefix_allowance = prefix_allowance;
+                g.writes_allowed_before_block = 0;
+                g.pending_polls = 0;
+            }
+
+            fn block_after_writes(&self, writes_allowed: usize) {
+                let mut g = self.0.lock().unwrap();
+                g.blocked = true;
+                g.prefix_allowance = 0;
+                g.writes_allowed_before_block = writes_allowed;
+                g.pending_polls = 0;
+            }
+
+            fn release(&self) {
+                let waker = {
+                    let mut g = self.0.lock().unwrap();
+                    g.blocked = false;
+                    g.prefix_allowance = 0;
+                    g.writes_allowed_before_block = 0;
+                    let drained = std::mem::take(&mut g.kernel_tx_fifo);
+                    if !drained.is_empty() {
+                        g.wire_bytes.extend_from_slice(&drained);
+                        g.events.push("tty_fifo_drained");
+                    }
+                    g.waker.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+
+            fn clear_wire_and_events(&self) {
+                let mut g = self.0.lock().unwrap();
+                g.wire_bytes.clear();
+                g.events.clear();
+            }
+
+            fn pending_polls(&self) -> u32 {
+                self.0.lock().unwrap().pending_polls
+            }
+
+            fn record_event(&self, ev: &'static str) {
+                self.0.lock().unwrap().events.push(ev);
+            }
+
+            fn discard_kernel_tx(&self) {
+                let mut g = self.0.lock().unwrap();
+                g.kernel_tx_fifo.clear();
+                g.events.push("purged");
+            }
+
+            fn take_wire_bytes(&self) -> Vec<u8> {
+                std::mem::take(&mut self.0.lock().unwrap().wire_bytes)
+            }
+
+            fn events(&self) -> Vec<&'static str> {
+                self.0.lock().unwrap().events.clone()
+            }
+        }
+
+        impl AsyncWrite for BackpressuredTtyWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut g = self.0.lock().unwrap();
+                if g.blocked {
+                    if g.writes_allowed_before_block > 0 {
+                        g.writes_allowed_before_block -= 1;
+                        g.wire_bytes.extend_from_slice(buf);
+                        g.events.push("wire_write");
+                        return Poll::Ready(Ok(buf.len()));
+                    }
+                    if g.prefix_allowance > 0 && !buf.is_empty() {
+                        let take = g.prefix_allowance.min(buf.len());
+                        g.prefix_allowance -= take;
+                        g.kernel_tx_fifo.extend_from_slice(&buf[..take]);
+                        g.events.push("partial_prefix_queued");
+                        return Poll::Ready(Ok(take));
+                    }
+                    g.pending_polls = g.pending_polls.saturating_add(1);
+                    g.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    g.wire_bytes.extend_from_slice(buf);
+                    g.events.push("wire_write");
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn decode_outbound_companion_frames(bytes: &[u8]) -> (Vec<CompanionFrame>, u32) {
+            let mut frames = Vec::new();
+            let mut non_empty_errors = 0u32;
+            for chunk in bytes.split(|&b| b == 0x00) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mut framed = chunk.to_vec();
+                framed.push(0x00);
+                match decode_companion_frame(&framed) {
+                    Ok(frame) => frames.push(frame),
+                    Err(_) => non_empty_errors = non_empty_errors.saturating_add(1),
+                }
+            }
+            (frames, non_empty_errors)
+        }
+
+        // 1a. Codex exact reproduction (both 0-byte stall and 5-byte partial-prefix stall):
+        //     Lock with Pong -> advance 195 ms -> stage HoldPosition & hit Poll::Pending ->
+        //     advance 7 ms (202 ms) -> receive Hello & observe !clock_locked -> release write
+        //     before its 25 ms write_timeout -> old HoldPosition NEVER completes (`tx_commands_sent == 0`,
+        //     `tx_write_timeouts == 0`), TX purge runs before post-reconnect frames with leading `0x00`,
+        //     and a fresh Pong re-locks and delivers HoldPosition cleanly.
+        for prefix_allowance in [0usize, 5usize] {
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            let discard_tty = tty.clone();
+            let discard_calls = Arc::new(AtomicU32::new(0));
+            let discard_counter = Arc::clone(&discard_calls);
+
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig {
+                    write_timeout_us: 25_000,
+                    ..TrunkConfig::default()
+                },
+                move || {
+                    discard_tty.discard_kernel_tx();
+                    discard_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            // Yield so initial Ping is emitted at `t = 0`, decode it, and lock ClockSync with Pong:
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let init_bytes = tty.take_wire_bytes();
+            let (init_frames, init_errs) = decode_outbound_companion_frames(&init_bytes);
+            assert_eq!(init_errs, 0);
+            let first_ping = init_frames
+                .iter()
+                .find_map(|f| match f {
+                    CompanionFrame::Ping(p) => Some(*p),
+                    _ => None,
+                })
+                .expect("expected initial Ping");
+
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let pong = McuFrame::Pong(PongFrame {
+                ping_seq: first_ping.ping_seq,
+                t1_companion_tx_us: first_ping.t1_companion_tx_us,
+                t2_mcu_rx_us: 500_000,
+                t3_mcu_tx_us: 500_050,
+            });
+            let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(handle.latest_health().clock_locked);
+
+            // Advance 195 ms after Pong receipt (still healthy, <= 200 ms):
+            tokio::time::advance(Duration::from_millis(195)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(handle.latest_health().clock_locked);
+            tty.clear_wire_and_events();
+
+            // Backpressure tty, stage HoldPosition, and wait for Poll::Pending:
+            tty.block_with_prefix(prefix_allowance);
+            assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                tty.pending_polls() >= 1,
+                "expected HoldPosition write to be blocked in Poll::Pending (prefix={prefix_allowance})"
+            );
+            assert_eq!(handle.latest_health().tx_commands_sent, 0);
+
+            // Advance 7 ms (202 ms since Pong, < 25 ms write_timeout), send Hello, and wait for
+            // reader to count Hello and report loss of lock:
+            tokio::time::advance(Duration::from_millis(7)).await;
+            let hello = McuFrame::Hello(HelloFrame::current(0xCAFE_2020));
+            let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hello_len]).await.unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let snap_reconnect = handle.latest_health();
+            assert!(snap_reconnect.rx_hello_frames >= 1);
+            assert!(!snap_reconnect.clock_locked);
+            tty.record_event("reconnect_processed");
+
+            // Release the backpressured tty well before its 25 ms write timeout (`7 ms < 25 ms`):
+            tty.release();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+
+            let snap_after_release = handle.latest_health();
+            assert_eq!(
+                snap_after_release.tx_commands_sent, 0,
+                "stale in-flight HoldPosition must never complete after reconnect (prefix={prefix_allowance})"
+            );
+            assert_eq!(
+                snap_after_release.tx_write_timeouts, 0,
+                "stale cancellation must not be miscounted as a write timeout (prefix={prefix_allowance})"
+            );
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 1);
+
+            let events = tty.events();
+            let purged_idx = events
+                .iter()
+                .position(|&e| e == "purged")
+                .expect("expected TX purge event");
+            assert!(
+                !events.contains(&"tty_fifo_drained"),
+                "partial pre-reconnect command bytes must be purged before tty drains (events={events:?})"
+            );
+            if let Some(first_wire_idx) = events.iter().position(|&e| e == "wire_write") {
+                assert!(
+                    purged_idx < first_wire_idx,
+                    "TX purge must precede any post-reconnect wire write (events={events:?})"
+                );
+            }
+
+            let post_release_wire = tty.take_wire_bytes();
+            assert_eq!(
+                post_release_wire.first().copied(),
+                Some(0x00),
+                "first post-purge byte must be 0x00 COBS resync delimiter"
+            );
+            let (post_frames, post_errs) = decode_outbound_companion_frames(&post_release_wire);
+            assert_eq!(
+                post_errs, 0,
+                "post-purge frames must decode cleanly without partial-frame corruption"
+            );
+            assert!(
+                !post_frames
+                    .iter()
+                    .any(|f| matches!(f, CompanionFrame::Command(_))),
+                "zero CompanionFrame::Command frames may appear on wire before re-lock: {post_frames:?}"
+            );
+            let post_ping = post_frames
+                .iter()
+                .rev()
+                .find_map(|f| match f {
+                    CompanionFrame::Ping(p) => Some(*p),
+                    _ => None,
+                })
+                .expect("expected post-reconnect Ping");
+
+            // Reply with a valid Pong for the post-reconnect Ping -> re-locks and delivers HoldPosition:
+            let relock_pong = McuFrame::Pong(PongFrame {
+                ping_seq: post_ping.ping_seq,
+                t1_companion_tx_us: post_ping.t1_companion_tx_us,
+                t2_mcu_rx_us: 705_000,
+                t3_mcu_tx_us: 705_050,
+            });
+            let relock_len = encode_mcu_frame(&relock_pong, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..relock_len]).await.unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(handle.latest_health().clock_locked);
+            assert_eq!(handle.latest_health().tx_commands_sent, 1);
+            tokio::time::advance(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(handle.latest_health().tx_write_timeouts, 0);
+
+            let _ = handle.shutdown().await;
+        }
+
+        // 1b. Healthy mid-write RX refresh at `198 ms` extends stale deadline to `398.001 ms`
+        //     so a Pending command released at `205 ms` completes normally without false purge.
+        {
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            let discard_calls = Arc::new(AtomicU32::new(0));
+            let discard_counter = Arc::clone(&discard_calls);
+
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig {
+                    write_timeout_us: 25_000,
+                    ..TrunkConfig::default()
+                },
+                move || {
+                    discard_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let (init_frames, _) = decode_outbound_companion_frames(&tty.take_wire_bytes());
+            let first_ping = init_frames
+                .iter()
+                .find_map(|f| match f {
+                    CompanionFrame::Ping(p) => Some(*p),
+                    _ => None,
+                })
+                .unwrap();
+
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let pong = McuFrame::Pong(PongFrame {
+                ping_seq: first_ping.ping_seq,
+                t1_companion_tx_us: first_ping.t1_companion_tx_us,
+                t2_mcu_rx_us: 500_000,
+                t3_mcu_tx_us: 500_050,
+            });
+            let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+
+            tokio::time::advance(Duration::from_millis(195)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            tty.clear_wire_and_events();
+            tty.block_with_prefix(0);
+            assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty.pending_polls() >= 1);
+
+            // At `198 ms` (still healthy), McuTelemetry arrives and refreshes `last_rx_companion_us`:
+            tokio::time::advance(Duration::from_millis(3)).await;
+            let telem = McuFrame::Telemetry(sample_mcu_telemetry(
+                699_000,
+                ControlAuthority::McuFailsafe,
+                0,
+                0,
+            ));
+            let telem_len = encode_mcu_frame(&telem, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..telem_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+
+            // Advance past original `200.001 ms` deadline to `205 ms` (`10 ms < 25 ms` write timeout):
+            tokio::time::advance(Duration::from_millis(7)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 0);
+
+            tty.release();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let snap = handle.latest_health();
+            assert_eq!(snap.tx_commands_sent, 1);
+            assert_eq!(snap.tx_write_timeouts, 0);
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 0);
+            let _ = handle.shutdown().await;
+        }
+
+        // 1c. Pending `Ping` at `200 ms` and Pending `Hello` at `1_000 ms` cancel on `StalePurge`
+        //     (revoking aborted `Ping` correlation slot), and `on_tx_discard -> Err` fails closed
+        //     across `Command`, `Ping`, and `Hello` `StalePurge` paths.
+        {
+            // Pending `Ping` cancelled at `200.001 ms` -> `abort_last_ping()` rejects late Pong:
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            let discard_calls = Arc::new(AtomicU32::new(0));
+            let discard_counter = Arc::clone(&discard_calls);
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig::default(),
+                move || {
+                    discard_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let hello = McuFrame::Hello(HelloFrame::current(0x1111_2222));
+            let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hello_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+
+            // Advance through `175 ms` (`8` Pings at `0,25,50,75,100,125,150,175 ms`, seq `1..=8`):
+            for _ in 0..7 {
+                tokio::time::advance(Duration::from_millis(25)).await;
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(handle.latest_health().tx_pings_sent, 8);
+
+            // Stall right before the `200 ms` Ping (`ping_seq == 9`, `t1 == 200_000`, `200_000 - 0 <= 200_000`):
+            tty.block_with_prefix(0);
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty.pending_polls() >= 1);
+            assert_eq!(handle.latest_health().tx_pings_sent, 8);
+
+            // Advance `2 ms` to `202 ms` -> `StalePurge` cancels Ping #9 and calls `abort_last_ping()`:
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(handle.latest_health().tx_pings_sent, 8);
+            assert_eq!(handle.latest_health().tx_write_timeouts, 0);
+
+            tty.release();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            // A late/spoofed Pong referencing aborted Ping #9 (`t1 == 200_000`) must be rejected:
+            let spoof_pong = McuFrame::Pong(PongFrame {
+                ping_seq: 9,
+                t1_companion_tx_us: 200_000,
+                t2_mcu_rx_us: 201_000,
+                t3_mcu_tx_us: 201_050,
+            });
+            let spoof_len = encode_mcu_frame(&spoof_pong, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..spoof_len]).await.unwrap();
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let snap = handle.latest_health();
+            assert_eq!(snap.unmatched_pongs, 1);
+            assert!(!snap.clock_locked);
+            assert!(
+                snap.tx_pings_sent >= 9,
+                "writer_task must keep running and emit subsequent Pings after successful Ping StalePurge"
+            );
+            let _ = handle.shutdown().await;
+        }
+
+        // Pending `Hello` at `1_000 ms` (`last_rx == 800 ms`) cancels on `StalePurge`, and
+        // `on_tx_discard -> Err` fails closed on `Command`, `Ping`, and `Hello` `StalePurge`:
+        for fail_discard in [false, true] {
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            let should_fail = Arc::new(AtomicBool::new(false));
+            let fail_flag = Arc::clone(&should_fail);
+            let discard_calls = Arc::new(AtomicU32::new(0));
+            let discard_counter = Arc::clone(&discard_calls);
+
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig::default(),
+                move || {
+                    discard_counter.fetch_add(1, Ordering::Relaxed);
+                    if fail_flag.load(Ordering::Relaxed) {
+                        Err(std::io::Error::other(
+                            "simulated discard error on Hello StalePurge",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            for step in 0..=8 {
+                if step > 0 {
+                    tokio::time::advance(Duration::from_millis(100)).await;
+                }
+                let telem = McuFrame::Telemetry(sample_mcu_telemetry(
+                    step * 100_000,
+                    ControlAuthority::McuFailsafe,
+                    0,
+                    0,
+                ));
+                let len = encode_mcu_frame(&telem, &mut wire_buf).unwrap().len();
+                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            // Now at `t = 800 ms` (`last_rx == 800_000 us`, `tx_hellos_sent == 1` from `t = 0`).
+            // Advance to `975 ms`, then allow 1 write (`1_000 ms` Ping) and block on the 2nd write (`1_000 ms` Hello):
+            for _ in 0..7 {
+                tokio::time::advance(Duration::from_millis(25)).await;
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(handle.latest_health().tx_hellos_sent, 1);
+            should_fail.store(fail_discard, Ordering::Relaxed);
+            tty.block_after_writes(1);
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty.pending_polls() >= 1);
+            assert_eq!(handle.latest_health().tx_hellos_sent, 1);
+
+            // Advance `2 ms` to `1_002 ms` (`1_002_000 - 800_000 > 200_000`) -> `Hello` hits `StalePurge`:
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let snap = handle.latest_health();
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(snap.tx_hellos_sent, 1);
+            assert_eq!(snap.tx_write_timeouts, 0);
+            assert_eq!(snap.transport_closed, fail_discard);
+            tty.release();
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if !fail_discard {
+                assert_eq!(
+                    handle.latest_health().tx_hellos_sent,
+                    2,
+                    "writer_task must keep running and re-send overdue Hello after successful Hello StalePurge"
+                );
+            }
+            let _ = handle.shutdown().await;
+        }
+
+        // `on_tx_discard -> Err` on `Command` `StalePurge` and `Ping` `StalePurge` also fail closed:
+        {
+            // Command `StalePurge` discard error:
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig::default(),
+                || Err(std::io::Error::other("discard error on Command StalePurge")),
+            )
+            .unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let (init_frames, _) = decode_outbound_companion_frames(&tty.take_wire_bytes());
+            let first_ping = init_frames
+                .iter()
+                .find_map(|f| match f {
+                    CompanionFrame::Ping(p) => Some(*p),
+                    _ => None,
+                })
+                .unwrap();
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let pong = McuFrame::Pong(PongFrame {
+                ping_seq: first_ping.ping_seq,
+                t1_companion_tx_us: first_ping.t1_companion_tx_us,
+                t2_mcu_rx_us: 500_000,
+                t3_mcu_tx_us: 500_050,
+            });
+            let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(handle.latest_health().clock_locked);
+            tokio::time::advance(Duration::from_millis(195)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            tty.block_with_prefix(0);
+            assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty.pending_polls() >= 1);
+            let out = drive_trunk_until_exit(handle, Some(50)).await;
+            assert!(!out.healthy);
+            assert!(out.snapshot.transport_closed);
+            assert_eq!(out.snapshot.tx_commands_sent, 0);
+
+            // Ping `StalePurge` discard error:
+            let (mut mcu_tx_p, comp_rx_p) = tokio::io::duplex(4096);
+            let tty_p = BackpressuredTtyWriter::new();
+            let handle_p = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx_p,
+                tty_p.clone(),
+                TrunkConfig::default(),
+                || Err(std::io::Error::other("discard error on Ping StalePurge")),
+            )
+            .unwrap();
+            let hello = McuFrame::Hello(HelloFrame::current(0x3333_4444));
+            let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
+            mcu_tx_p.write_all(&wire_buf[..hello_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..7 {
+                tokio::time::advance(Duration::from_millis(25)).await;
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tty_p.block_with_prefix(0);
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty_p.pending_polls() >= 1);
+            let out_p = drive_trunk_until_exit(handle_p, Some(50)).await;
+            assert!(!out_p.healthy);
+            assert!(out_p.snapshot.transport_closed);
+        }
+    }
+
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[tokio::test(start_paused = true)]
+    async fn stale_purge_deadline_epoch_and_guarded_writer_unit_boundaries() {
+        use std::task::Waker;
+
+        // 1. Direct `next_stale_deadline_us`, `stale_purge_epoch`, and `has_pending_stale_tx_purge`:
+        let mut core = CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+        assert_eq!(core.next_stale_deadline_us(), None);
+        assert_eq!(core.stale_purge_epoch(), 0);
+        assert!(!core.has_pending_stale_tx_purge());
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let hello = McuFrame::Hello(HelloFrame::current(0x55AA_0001));
+        let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
+        core.ingest_rx_bytes(1_000, &wire_buf[..hello_len]);
+        assert_eq!(core.next_stale_deadline_us(), Some(201_001));
+
+        // Exact boundary `201_000 us` (`200_000 us` elapsed) is NOT stale yet:
+        core.expire_if_stale(201_000);
+        assert!(!core.has_pending_stale_tx_purge());
+        assert_eq!(core.stale_purge_epoch(), 0);
+        assert_eq!(core.next_stale_deadline_us(), Some(201_001));
+
+        // `201_001 us` (`200_001 us` elapsed) enters Stale once and increments epoch to 1:
+        core.expire_if_stale(201_001);
+        assert!(core.has_pending_stale_tx_purge());
+        assert_eq!(core.stale_purge_epoch(), 1);
+        assert_eq!(core.next_stale_deadline_us(), None);
+
+        // Repeated `expire_if_stale` while already stale does not bump epoch again:
+        core.expire_if_stale(250_000);
+        assert_eq!(core.stale_purge_epoch(), 1);
+        assert!(core.take_pending_stale_tx_purge());
+        assert!(!core.has_pending_stale_tx_purge());
+
+        // Reconnect RX + second stale transition increments epoch to 2:
+        core.ingest_rx_bytes(300_000, &wire_buf[..hello_len]);
+        assert_eq!(core.next_stale_deadline_us(), Some(500_001));
+        core.expire_if_stale(500_001);
+        assert_eq!(core.stale_purge_epoch(), 2);
+        assert!(core.has_pending_stale_tx_purge());
+
+        // `note_stream_closed` clears pending purge and suppresses `next_stale_deadline_us`:
+        let mut closed_core =
+            CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+        closed_core.ingest_rx_bytes(1_000, &wire_buf[..hello_len]);
+        assert_eq!(closed_core.next_stale_deadline_us(), Some(201_001));
+        closed_core.note_stream_closed();
+        assert_eq!(closed_core.next_stale_deadline_us(), None);
+        assert!(!closed_core.has_pending_stale_tx_purge());
+        closed_core.expire_if_stale(500_000);
+        assert!(!closed_core.has_pending_stale_tx_purge());
+
+        // 2. `PurgeGuardedWriter` delegates `flush`/`shutdown` and aborts `poll_write` in the
+        //    sub-millisecond window (`200_500 us` < Tokio's `201 ms` timer wheel slot) if the
+        //    tty waker fires before `sleep_until` ticks:
+        #[derive(Default)]
+        struct SubMsWriterState {
+            blocked: bool,
+            flushed: bool,
+            shut_down: bool,
+            bytes_written: usize,
+            waker: Option<Waker>,
+        }
+
+        #[derive(Clone, Default)]
+        struct SubMsWriter(Arc<Mutex<SubMsWriterState>>);
+
+        impl AsyncWrite for SubMsWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut g = self.0.lock().unwrap();
+                if g.blocked {
+                    g.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    g.bytes_written += buf.len();
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.lock().unwrap().flushed = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.lock().unwrap().shut_down = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let boot = Instant::now();
+        let shared_core = Arc::new(Mutex::new(CompanionTrunkCore::new(
+            200_000,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        )));
+        shared_core
+            .lock()
+            .unwrap()
+            .ingest_rx_bytes(0, &wire_buf[..hello_len]);
+
+        let mut raw_writer = SubMsWriter::default();
+        {
+            let mut guarded = PurgeGuardedWriter {
+                inner: &mut raw_writer,
+                boot,
+                core: &shared_core,
+                aborted_for_stale_purge: false,
+            };
+            guarded.flush().await.unwrap();
+            guarded.shutdown().await.unwrap();
+        }
+        assert!(raw_writer.0.lock().unwrap().flushed);
+        assert!(raw_writer.0.lock().unwrap().shut_down);
+
+        // Block `raw_writer` at `t = 200_000 us` (`<= 200_000`, healthy; `sleep_until(200_001 us)`
+        // rounds up to `201 ms` on Tokio's timer wheel), then advance `500 us` (`200_500 us`) and
+        // wake `raw_writer`'s `Waker` directly -> `PurgeGuardedWriter::poll_write` aborts immediately!
+        tokio::time::advance(Duration::from_millis(200)).await;
+        raw_writer.0.lock().unwrap().blocked = true;
+        let (_purge_tx, purge_rx) = watch::channel(0u64);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let core_for_task = Arc::clone(&shared_core);
+        let mut task_writer = raw_writer.clone();
+        let mut task_purge_rx = purge_rx;
+        let mut task_stop_rx = stop_rx;
+        let write_handle = tokio::spawn(async move {
+            let mut need_resync = false;
+            write_frame_bounded(
+                &mut task_writer,
+                &[0x01, 0x02, 0x00],
+                Duration::from_millis(50),
+                boot,
+                &core_for_task,
+                &mut task_purge_rx,
+                &mut task_stop_rx,
+                &mut need_resync,
+            )
+            .await
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!write_handle.is_finished());
+
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let waker = {
+            let mut g = raw_writer.0.lock().unwrap();
+            g.blocked = false;
+            g.waker.take().expect("expected pending writer waker")
+        };
+        waker.wake();
+        let sub_ms_outcome = write_handle.await.unwrap();
+        assert_eq!(sub_ms_outcome, WriteOutcome::StalePurge);
+        assert_eq!(raw_writer.0.lock().unwrap().bytes_written, 0);
+
+        // 3. `purge_rx.changed()` ignores spurious wakeups when `!has_pending_stale_tx_purge()` and
+        //    cancels immediately when `has_pending_stale_tx_purge()` becomes true (even when
+        //    `next_stale_deadline_us() == None`):
+        let fresh_core = Arc::new(Mutex::new(CompanionTrunkCore::new(
+            200_000,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        )));
+        let (purge_tx2, mut purge_rx2) = watch::channel(0u64);
+        let (_stop_tx2, mut stop_rx2) = watch::channel(false);
+        let blocked_writer = SubMsWriter::default();
+        blocked_writer.0.lock().unwrap().blocked = true;
+        let mut task_writer2 = blocked_writer.clone();
+        let core_for_task2 = Arc::clone(&fresh_core);
+        let write_handle2 = tokio::spawn(async move {
+            let mut need_resync = false;
+            write_frame_bounded(
+                &mut task_writer2,
+                &[0x01, 0x02, 0x00],
+                Duration::from_millis(50),
+                boot,
+                &core_for_task2,
+                &mut purge_rx2,
+                &mut stop_rx2,
+                &mut need_resync,
+            )
+            .await
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        // Spurious `purge_tx2.send(1)` without `pending_stale_tx_purge` does NOT cancel:
+        purge_tx2.send(1).unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!write_handle2.is_finished());
+
+        // Setting `pending_stale_tx_purge = true` and notifying `purge_tx2.send(2)` cancels immediately:
+        fresh_core.lock().unwrap().pending_stale_tx_purge = true;
+        purge_tx2.send(2).unwrap();
+        let purge_rx_outcome = write_handle2.await.unwrap();
+        assert_eq!(purge_rx_outcome, WriteOutcome::StalePurge);
     }
 }
