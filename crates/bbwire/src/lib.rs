@@ -148,14 +148,26 @@ pub enum ControlAuthority {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ImuTelemetry {
+    Unavailable,
+    Sample {
+        sample_mcu_us: u64,
+        latest_read_ok: bool,
+        body_rates_rad_s: [f32; 3],
+        accel_body_m_s2: [f32; 3],
+        temp_c: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct McuTelemetry {
     pub uptime_us: u64,
     pub domain: VehicleDomain,
     pub active_authority: ControlAuthority,
     pub armed: bool,
     pub quat_wxyz: [f32; 4],
-    pub body_rates_rad_s: [f32; 3],
-    pub accel_body_m_s2: [f32; 3],
+    pub imu: ImuTelemetry,
+    pub imu_fault_count: u32,
     pub loop_dt_us: u16,
     pub max_loop_dt_us: u16,
     pub failsafe_count: u32,
@@ -199,6 +211,55 @@ pub enum McuFrame {
     Hello(HelloFrame),
 }
 // END_WIRE_SCHEMA
+
+impl ImuTelemetry {
+    /// Returns `true` iff a sample is present and all 7 inertial and temperature `f32` values are finite.
+    #[inline]
+    #[must_use]
+    pub fn is_finite_sample(&self) -> bool {
+        match self {
+            Self::Unavailable => false,
+            Self::Sample {
+                body_rates_rad_s,
+                accel_body_m_s2,
+                temp_c,
+                ..
+            } => {
+                body_rates_rad_s[0].is_finite()
+                    && body_rates_rad_s[1].is_finite()
+                    && body_rates_rad_s[2].is_finite()
+                    && accel_body_m_s2[0].is_finite()
+                    && accel_body_m_s2[1].is_finite()
+                    && accel_body_m_s2[2].is_finite()
+                    && temp_c.is_finite()
+            }
+        }
+    }
+}
+
+impl McuTelemetry {
+    /// Returns `(sample_age_us, body_rates_rad_s)` when `self.imu` is [`ImuTelemetry::Sample`],
+    /// `sample_mcu_us <= self.uptime_us`, `self.uptime_us - sample_mcu_us <= max_age_us`, and all
+    /// sample floats are finite.
+    #[inline]
+    #[must_use]
+    pub fn fresh_body_rates(&self, max_age_us: u64) -> Option<(u64, [f32; 3])> {
+        if !self.imu.is_finite_sample() {
+            return None;
+        }
+        match self.imu {
+            ImuTelemetry::Unavailable => None,
+            ImuTelemetry::Sample {
+                sample_mcu_us,
+                body_rates_rad_s,
+                ..
+            } => {
+                let age_us = self.uptime_us.checked_sub(sample_mcu_us)?;
+                (age_us <= max_age_us).then_some((age_us, body_rates_rad_s))
+            }
+        }
+    }
+}
 
 impl HelloFrame {
     #[inline]
@@ -321,8 +382,14 @@ mod tests {
                 active_authority: ControlAuthority::CompanionTeleop,
                 armed: true,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                body_rates_rad_s: [0.01, -0.02, 0.15],
-                accel_body_m_s2: [0.1, 0.0, -9.806_65],
+                imu: ImuTelemetry::Sample {
+                    sample_mcu_us: 104_000,
+                    latest_read_ok: true,
+                    body_rates_rad_s: [0.01, -0.02, 0.15],
+                    accel_body_m_s2: [0.1, 0.0, -9.806_65],
+                    temp_c: 31.25,
+                },
+                imu_fault_count: 4,
                 loop_dt_us: 1_000,
                 max_loop_dt_us: 1_120,
                 failsafe_count: 1,
@@ -353,9 +420,11 @@ mod tests {
             "AutonomousVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
             "HoldPosition,}",
             "pubenumControlAuthority{DirectCrsfOverride,CompanionTeleop,CompanionAutonomous,McuFailsafe,}",
+            "pubenumImuTelemetry{Unavailable,",
+            "Sample{sample_mcu_us:u64,latest_read_ok:bool,body_rates_rad_s:[f32;3],accel_body_m_s2:[f32;3],temp_c:f32,},}",
             "pubstructMcuTelemetry{pubuptime_us:u64,pubdomain:VehicleDomain,",
             "pubactive_authority:ControlAuthority,pubarmed:bool,pubquat_wxyz:[f32;4],",
-            "pubbody_rates_rad_s:[f32;3],pubaccel_body_m_s2:[f32;3],publoop_dt_us:u16,",
+            "pubimu:ImuTelemetry,pubimu_fault_count:u32,publoop_dt_us:u16,",
             "pubmax_loop_dt_us:u16,pubfailsafe_count:u32,pubcrc_error_count:u32,pubschema_mismatch_count:u32,}",
             "pubstructPingFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,}",
             "pubstructPongFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,pubt2_mcu_rx_us:u64,pubt3_mcu_tx_us:u64,}",
@@ -503,40 +572,88 @@ mod tests {
         ];
         for (domain, dom_disc) in domain_cases {
             for (authority, auth_disc) in auth_cases {
-                let telem_frame = McuFrame::Telemetry(McuTelemetry {
+                let telem_unavailable = McuFrame::Telemetry(McuTelemetry {
                     uptime_us: 7,
                     domain,
                     active_authority: authority,
                     armed: true,
                     quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                    body_rates_rad_s: [0.0, 0.0, 0.0],
-                    accel_body_m_s2: [0.0, 0.0, 0.0],
+                    imu: ImuTelemetry::Unavailable,
+                    imu_fault_count: 13,
                     loop_dt_us: 8,
                     max_loop_dt_us: 9,
                     failsafe_count: 10,
                     crc_error_count: 11,
                     schema_mismatch_count: 12,
                 });
-                let mut expected_telem_payload = [0u8; 51];
-                expected_telem_payload[0] = 0x00; // McuFrame::Telemetry discriminant = 0
-                expected_telem_payload[1] = 0x07; // uptime_us = 7
-                expected_telem_payload[2] = dom_disc;
-                expected_telem_payload[3] = auth_disc;
-                expected_telem_payload[4] = 0x01; // armed = true
-                expected_telem_payload[5..9].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
-                expected_telem_payload[45] = 0x08; // loop_dt_us
-                expected_telem_payload[46] = 0x09; // max_loop_dt_us
-                expected_telem_payload[47] = 0x0A; // failsafe_count
-                expected_telem_payload[48] = 0x0B; // crc_error_count
-                expected_telem_payload[49] = 0x0C; // schema_mismatch_count
+                let mut expected_unavail_payload = [0u8; 28];
+                expected_unavail_payload[0] = 0x00; // McuFrame::Telemetry discriminant = 0
+                expected_unavail_payload[1] = 0x07; // uptime_us = 7
+                expected_unavail_payload[2] = dom_disc;
+                expected_unavail_payload[3] = auth_disc;
+                expected_unavail_payload[4] = 0x01; // armed = true
+                expected_unavail_payload[5..9].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
+                expected_unavail_payload[21] = 0x00; // ImuTelemetry::Unavailable discriminant = 0
+                expected_unavail_payload[22] = 0x0D; // imu_fault_count = 13
+                expected_unavail_payload[23] = 0x08; // loop_dt_us = 8
+                expected_unavail_payload[24] = 0x09; // max_loop_dt_us = 9
+                expected_unavail_payload[25] = 0x0A; // failsafe_count = 10
+                expected_unavail_payload[26] = 0x0B; // crc_error_count = 11
+                expected_unavail_payload[27] = 0x0C; // schema_mismatch_count = 12
 
-                let wt = encode_mcu_frame(&telem_frame, &mut buf).unwrap();
+                let wu = encode_mcu_frame(&telem_unavailable, &mut buf).unwrap();
                 assert_matches_oracle_wire(
-                    wt,
+                    wu,
                     WireDirection::McuToCompanion,
-                    &expected_telem_payload[..50],
+                    &expected_unavail_payload,
                 );
-                assert_eq!(decode_mcu_frame(wt), Ok(telem_frame));
+                assert_eq!(decode_mcu_frame(wu), Ok(telem_unavailable));
+
+                let telem_sample = McuFrame::Telemetry(McuTelemetry {
+                    uptime_us: 7,
+                    domain,
+                    active_authority: authority,
+                    armed: true,
+                    quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                    imu: ImuTelemetry::Sample {
+                        sample_mcu_us: 6,
+                        latest_read_ok: true,
+                        body_rates_rad_s: [0.0, 0.0, 0.0],
+                        accel_body_m_s2: [0.0, 0.0, 0.0],
+                        temp_c: 25.0,
+                    },
+                    imu_fault_count: 13,
+                    loop_dt_us: 8,
+                    max_loop_dt_us: 9,
+                    failsafe_count: 10,
+                    crc_error_count: 11,
+                    schema_mismatch_count: 12,
+                });
+                let mut expected_sample_payload = [0u8; 58];
+                expected_sample_payload[0] = 0x00; // McuFrame::Telemetry discriminant = 0
+                expected_sample_payload[1] = 0x07; // uptime_us = 7
+                expected_sample_payload[2] = dom_disc;
+                expected_sample_payload[3] = auth_disc;
+                expected_sample_payload[4] = 0x01; // armed = true
+                expected_sample_payload[5..9].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
+                expected_sample_payload[21] = 0x01; // ImuTelemetry::Sample discriminant = 1
+                expected_sample_payload[22] = 0x06; // sample_mcu_us = 6
+                expected_sample_payload[23] = 0x01; // latest_read_ok = true
+                expected_sample_payload[48..52].copy_from_slice(&25.0f32.to_le_bytes()); // temp_c = 25.0
+                expected_sample_payload[52] = 0x0D; // imu_fault_count = 13
+                expected_sample_payload[53] = 0x08; // loop_dt_us = 8
+                expected_sample_payload[54] = 0x09; // max_loop_dt_us = 9
+                expected_sample_payload[55] = 0x0A; // failsafe_count = 10
+                expected_sample_payload[56] = 0x0B; // crc_error_count = 11
+                expected_sample_payload[57] = 0x0C; // schema_mismatch_count = 12
+
+                let ws = encode_mcu_frame(&telem_sample, &mut buf).unwrap();
+                assert_matches_oracle_wire(
+                    ws,
+                    WireDirection::McuToCompanion,
+                    &expected_sample_payload,
+                );
+                assert_eq!(decode_mcu_frame(ws), Ok(telem_sample));
             }
         }
 
@@ -1084,8 +1201,14 @@ mod tests {
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
             quat_wxyz: [0.5, -0.5, 0.5, -0.5],
-            body_rates_rad_s: [-3.5, 2.25, 1.125],
-            accel_body_m_s2: [0.25, -0.75, -9.806_65],
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: u64::MAX - 4_000,
+                latest_read_ok: false,
+                body_rates_rad_s: [-3.5, 2.25, 1.125],
+                accel_body_m_s2: [0.25, -0.75, -9.806_65],
+                temp_c: 42.5,
+            },
+            imu_fault_count: u32::MAX - 3,
             loop_dt_us: 1_000,
             max_loop_dt_us: u16::MAX,
             failsafe_count: u32::MAX - 2,
@@ -1104,6 +1227,7 @@ mod tests {
         assert_eq!(decoded, frame);
         match decoded {
             McuFrame::Telemetry(t) => {
+                assert_eq!(t.imu_fault_count, u32::MAX - 3);
                 assert_eq!(t.loop_dt_us, 1_000);
                 assert_eq!(t.max_loop_dt_us, u16::MAX);
                 assert_eq!(t.failsafe_count, u32::MAX - 2);
@@ -1121,5 +1245,112 @@ mod tests {
             env!("BBWIRE_BUILD_ID_DEC").parse::<u64>().unwrap()
         );
         assert_eq!(parse_u64_dec("18446744073709551615"), u64::MAX);
+    }
+
+    // spec: wire-link / Explicit IMU measurement availability, sample age, and fault count in McuTelemetry
+    #[test]
+    fn imu_telemetry_freshness_and_finiteness_boundaries() {
+        let base = McuTelemetry {
+            uptime_us: 100_000,
+            domain: VehicleDomain::Quadcopter,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        assert!(!base.imu.is_finite_sample());
+        assert_eq!(base.fresh_body_rates(50_000), None);
+
+        let rates = [0.125, -0.25, 0.5];
+        let at_exact_cutoff = McuTelemetry {
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: 50_000,
+                latest_read_ok: false,
+                body_rates_rad_s: rates,
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                temp_c: 28.0,
+            },
+            ..base
+        };
+        assert!(at_exact_cutoff.imu.is_finite_sample());
+        assert_eq!(
+            at_exact_cutoff.fresh_body_rates(50_000),
+            Some((50_000, rates))
+        );
+
+        let one_us_stale = McuTelemetry {
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: 49_999,
+                latest_read_ok: false,
+                body_rates_rad_s: rates,
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                temp_c: 28.0,
+            },
+            ..base
+        };
+        assert_eq!(one_us_stale.fresh_body_rates(50_000), None);
+
+        let future_sample = McuTelemetry {
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: 100_001,
+                latest_read_ok: true,
+                body_rates_rad_s: rates,
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                temp_c: 28.0,
+            },
+            ..base
+        };
+        assert_eq!(future_sample.fresh_body_rates(50_000), None);
+
+        for axis in 0..3 {
+            let mut bad_gyro = rates;
+            bad_gyro[axis] = f32::NAN;
+            let bad_g = McuTelemetry {
+                imu: ImuTelemetry::Sample {
+                    sample_mcu_us: 100_000,
+                    latest_read_ok: true,
+                    body_rates_rad_s: bad_gyro,
+                    accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                    temp_c: 28.0,
+                },
+                ..base
+            };
+            assert!(!bad_g.imu.is_finite_sample());
+            assert_eq!(bad_g.fresh_body_rates(50_000), None);
+
+            let mut bad_accel = [0.0, 0.0, -9.806_65];
+            bad_accel[axis] = f32::INFINITY;
+            let bad_a = McuTelemetry {
+                imu: ImuTelemetry::Sample {
+                    sample_mcu_us: 100_000,
+                    latest_read_ok: true,
+                    body_rates_rad_s: rates,
+                    accel_body_m_s2: bad_accel,
+                    temp_c: 28.0,
+                },
+                ..base
+            };
+            assert!(!bad_a.imu.is_finite_sample());
+            assert_eq!(bad_a.fresh_body_rates(50_000), None);
+        }
+
+        let bad_temp = McuTelemetry {
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: 100_000,
+                latest_read_ok: true,
+                body_rates_rad_s: rates,
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                temp_c: f32::NEG_INFINITY,
+            },
+            ..base
+        };
+        assert!(!bad_temp.imu.is_finite_sample());
+        assert_eq!(bad_temp.fresh_body_rates(50_000), None);
     }
 }

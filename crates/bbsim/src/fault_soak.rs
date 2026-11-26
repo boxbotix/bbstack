@@ -255,7 +255,7 @@ impl VirtualReflexNode {
         let out = self.mux.step(now_us);
         let env = out.safe_envelope();
 
-        let (quat_wxyz, body_rates_rad_s, accel_body_m_s2) = if let Some(sim) = &mut self.physics {
+        let (quat_wxyz, imu) = if let Some(sim) = &mut self.physics {
             let was_airborne =
                 self.domain == VehicleDomain::Quadcopter && sim.state().pos_ned_m[2] < 0.0;
             let _ = sim.step(dt_u64, &env);
@@ -263,9 +263,18 @@ impl VirtualReflexNode {
             if was_airborne && s.pos_ned_m[2] >= 0.0 && s.vel_ned_m_s[2] >= 0.0 {
                 self.mux.note_touchdown();
             }
-            (s.quat_wxyz, s.body_rates_rad_s, s.accel_body_m_s2)
+            (
+                s.quat_wxyz,
+                bbwire::ImuTelemetry::Sample {
+                    sample_mcu_us: now_us,
+                    latest_read_ok: true,
+                    body_rates_rad_s: s.body_rates_rad_s,
+                    accel_body_m_s2: s.accel_body_m_s2,
+                    temp_c: 25.0,
+                },
+            )
         } else {
-            ([1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0, 0.0, -9.806_65])
+            ([1.0, 0.0, 0.0, 0.0], bbwire::ImuTelemetry::Unavailable)
         };
 
         if emit_telemetry {
@@ -275,8 +284,8 @@ impl VirtualReflexNode {
                 active_authority: out.authority(),
                 armed: self.mux.is_armed(),
                 quat_wxyz,
-                body_rates_rad_s,
-                accel_body_m_s2,
+                imu,
+                imu_fault_count: 0,
                 loop_dt_us: self.last_loop_dt_us,
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
@@ -546,8 +555,8 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                 active_authority: prev_authority,
                 armed: true,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                body_rates_rad_s: [0.0; 3],
-                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                imu: bbwire::ImuTelemetry::Unavailable,
+                imu_fault_count: 0,
                 loop_dt_us: 1_000,
                 max_loop_dt_us: 1_420,
                 failsafe_count: 0,
@@ -1443,8 +1452,8 @@ mod tests {
                         domain,
                         armed: true,
                         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                        body_rates_rad_s: [0.0; 3],
-                        accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                        imu: bbwire::ImuTelemetry::Unavailable,
+                        imu_fault_count: 0,
                         loop_dt_us: 1_000,
                         max_loop_dt_us: 1_000,
                         failsafe_count: 0,
@@ -1575,8 +1584,7 @@ mod tests {
             })
             .expect("static node must emit McuTelemetry");
         assert_eq!(static_telem.quat_wxyz, [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(static_telem.body_rates_rad_s, [0.0; 3]);
-        assert_eq!(static_telem.accel_body_m_s2, [0.0, 0.0, -9.806_65]);
+        assert_eq!(static_telem.imu, bbwire::ImuTelemetry::Unavailable);
 
         let mut node =
             VirtualReflexNode::with_physics(VehicleDomain::SurfaceBoat, SitlConfig::default());
@@ -1632,15 +1640,27 @@ mod tests {
             active_t.quat_wxyz != [1.0, 0.0, 0.0, 0.0],
             "live physics must update quaternion away from static identity"
         );
+        let bbwire::ImuTelemetry::Sample {
+            sample_mcu_us: active_sample_us,
+            latest_read_ok: active_ok,
+            body_rates_rad_s: active_rates,
+            accel_body_m_s2: active_accel,
+            ..
+        } = active_t.imu
+        else {
+            panic!("expected ImuTelemetry::Sample during live physics");
+        };
+        assert!(active_ok);
+        assert_eq!(active_sample_us, active_t.uptime_us);
         assert!(
-            active_t.body_rates_rad_s[2].abs() > 0.2,
+            active_rates[2].abs() > 0.2,
             "live physics must report yaw rate in McuTelemetry: {:?}",
-            active_t.body_rates_rad_s
+            active_rates
         );
         assert!(
-            active_t.accel_body_m_s2[1].abs() > 0.2,
+            active_accel[1].abs() > 0.2,
             "live physics must report lateral centripetal specific force in McuTelemetry: {:?}",
-            active_t.accel_body_m_s2
+            active_accel
         );
         let wgs_active = node.physics().unwrap().wgs84_pose();
         assert!(wgs_active.hdg_cdeg > 0 && wgs_active.hdg_cdeg < 36_000);
@@ -1686,10 +1706,17 @@ mod tests {
         assert_eq!(fs_t.active_authority, ControlAuthority::McuFailsafe);
         assert!(!fs_t.armed);
         assert_eq!(fs_t.failsafe_count, 1);
+        let bbwire::ImuTelemetry::Sample {
+            body_rates_rad_s: fs_rates,
+            ..
+        } = fs_t.imu
+        else {
+            panic!("expected ImuTelemetry::Sample after blackout");
+        };
         assert!(
-            fs_t.body_rates_rad_s[2].abs() < 0.02,
+            fs_rates[2].abs() < 0.02,
             "expected damped yaw rate < 0.02 after ZeroThrust coast, got {}",
-            fs_t.body_rates_rad_s[2]
+            fs_rates[2]
         );
         let fs_state = node.physics().unwrap().state();
         assert_eq!(fs_state.actuators, [0.0; 9]);

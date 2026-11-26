@@ -18,6 +18,7 @@ pub use actuator::{
     evaluate_stack_overflow_guard, inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
 };
 
+pub use imu::ImuTelemetryTracker;
 pub use imu::{
     AccelFullScale, ArkImuCodec, BoardRotation, DrdyWaitOutcome, GyroFullScale, IMU_BURST14_LEN,
     IMU_DMA_FRAME_LEN, IMU_PROBE_MAX_SPI_HZ, IMU_PROBE_SPI_HZ, IMU_RAIL_DISCHARGE_MS,

@@ -270,8 +270,14 @@ impl SoakTransport for SimulatedMcuEndpoint {
                 active_authority: out.authority(),
                 armed: safe.is_armed(),
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                body_rates_rad_s: [0.0; 3],
-                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                imu: bbwire::ImuTelemetry::Sample {
+                    sample_mcu_us: mcu_step_us,
+                    latest_read_ok: true,
+                    body_rates_rad_s: [0.0; 3],
+                    accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                    temp_c: 25.0,
+                },
+                imu_fault_count: 0,
                 loop_dt_us: dt_u16,
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
@@ -449,8 +455,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                             max_loop_dt_us = max_loop_dt_us.max(t.max_loop_dt_us);
 
                             if t.quat_wxyz.iter().any(|v| !v.is_finite())
-                                || t.body_rates_rad_s.iter().any(|v| !v.is_finite())
-                                || t.accel_body_m_s2.iter().any(|v| !v.is_finite())
+                                || !t.imu.is_finite_sample()
                                 || t.active_authority == ControlAuthority::DirectCrsfOverride
                             {
                                 envelope_violations += 1;
@@ -958,5 +963,79 @@ mod tests {
         assert!(parse_soak_args(&["--ticks".to_string(), "0".to_string()]).is_err());
         assert!(parse_soak_args(&["--ticks".to_string()]).is_err());
         assert!(parse_soak_args(&["--unknown".to_string(), "1".to_string()]).is_err());
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_runner_verifies_ned_gravity_and_rejects_unavailable_imu_telemetry() {
+        struct UnavailableImuTamperTransport<T> {
+            inner: T,
+            checked_ned_gravity: bool,
+            injected_unavailable: bool,
+        }
+
+        impl<T: SoakTransport> SoakTransport for UnavailableImuTamperTransport<T> {
+            fn exchange(
+                &mut self,
+                companion_now_us: u64,
+                tx_bytes: &[u8],
+                rx_out: &mut Vec<SoakRxChunk>,
+            ) {
+                let mut raw = Vec::new();
+                self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+                let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                for mut chunk in raw {
+                    let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let mut rewritten = Vec::new();
+                    let mut changed = false;
+                    for &b in &chunk.bytes {
+                        if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                            if let McuFrame::Telemetry(ref mut t) = frame {
+                                if !self.checked_ned_gravity {
+                                    assert_eq!(
+                                        t.imu,
+                                        bbwire::ImuTelemetry::Sample {
+                                            sample_mcu_us: t.uptime_us,
+                                            latest_read_ok: true,
+                                            body_rates_rad_s: [0.0; 3],
+                                            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                                            temp_c: 25.0,
+                                        }
+                                    );
+                                    self.checked_ned_gravity = true;
+                                } else if !self.injected_unavailable {
+                                    t.imu = bbwire::ImuTelemetry::Unavailable;
+                                    self.injected_unavailable = true;
+                                    changed = true;
+                                }
+                            }
+                            if let Ok(enc) = encode_mcu_frame(&frame, &mut buf) {
+                                rewritten.extend_from_slice(enc);
+                            }
+                        }
+                    }
+                    if changed {
+                        chunk.bytes = rewritten;
+                    }
+                    rx_out.push(chunk);
+                }
+            }
+        }
+
+        let cfg = SoakConfig {
+            ticks: 1_500,
+            seed: 0x55AA_1122,
+            blackout_ms: 250,
+        };
+        let mut tx = UnavailableImuTamperTransport {
+            inner: SimulatedMcuEndpoint::new(420_000, 80),
+            checked_ned_gravity: false,
+            injected_unavailable: false,
+        };
+        let sum = run_soak(&cfg, &mut tx);
+        assert!(tx.checked_ned_gravity);
+        assert!(tx.injected_unavailable);
+        assert!(sum.envelope_violations >= 1);
+        assert!(!sum.passed());
     }
 }

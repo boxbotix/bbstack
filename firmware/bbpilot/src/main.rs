@@ -9,7 +9,7 @@ pub mod trunk;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bbcore::imu::ImuVariant;
-use bbcore::{CommandMux, await_step_servicing_rc};
+use bbcore::{CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
 use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry};
 use cortex_m::peripheral::SCB;
@@ -181,6 +181,7 @@ async fn main(spawner: Spawner) {
     let mut tick_1khz: u32 = 0;
     let mut last_step_mcu_us: Option<u64> = None;
     let mut max_loop_dt_us: u16 = 0;
+    let mut imu_telem = ImuTelemetryTracker::new();
 
     // Unleash `IWDG1` (`25 ms` window) right after disarmed bring-up immediately before the 1 kHz
     // loop (`OPEN-Q-2` Option A). Background DMA/UART/RC tasks never pet `IWDG1`.
@@ -211,6 +212,7 @@ async fn main(spawner: Spawner) {
         };
 
         let now_mcu_us = Instant::now().as_micros();
+        let imu_wire = imu_telem.record_poll(now_mcu_us, imu_sample);
         let dt_u64 = last_step_mcu_us
             .and_then(|prev| now_mcu_us.checked_sub(prev))
             .unwrap_or(1_000);
@@ -228,11 +230,6 @@ async fn main(spawner: Spawner) {
 
         // Stream 250 Hz (`4 ms`) `McuTelemetry` over `UART7` without awaiting serial I/O.
         if tick_1khz.is_multiple_of(4) {
-            let sample = imu_sample.or_else(|| board.last_imu_sample());
-            let (body_rates_rad_s, accel_body_m_s2) = match sample {
-                Some(s) => (s.gyro_rad_s, s.accel_m_s2),
-                None => ([0.0; 3], [0.0, 0.0, -9.806_65]),
-            };
             let total_crc_errors =
                 trunk::trunk_crc_error_count().saturating_add(rc::rc_rx_error_count());
             trunk::publish_mcu_telemetry(McuTelemetry {
@@ -241,8 +238,8 @@ async fn main(spawner: Spawner) {
                 active_authority: mux_out.authority(),
                 armed: board.is_armed(),
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                body_rates_rad_s,
-                accel_body_m_s2,
+                imu: imu_wire,
+                imu_fault_count: board.imu_health().total_faults(),
                 loop_dt_us,
                 max_loop_dt_us,
                 failsafe_count: mux.transitions().to_mcu_failsafe,
