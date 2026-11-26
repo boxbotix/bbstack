@@ -2,7 +2,6 @@
 
 ## Purpose
 Defines the pure `#![no_std]`, `32`-byte-aligned (`64`-byte record) `CRC-32C` (`CRC_32_ISCSI`) dual-sector A/B NOR-flash parameter store (`bbcore::param`) for wear-safe, tear-resistant `STM32H7` calibration and configuration persistence.
-
 ## Requirements
 ### Requirement: Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
 The `bbcore::param` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocation, storing versioned parameter blocks over any `embedded_storage::nor_flash::NorFlash` (`WRITE_SIZE <= 32`) using `32`-byte-multiple (`64`-byte) fixed-size records protected by magic bytes, schema version, monotonic `u32` generation counter, and Castagnoli `CRC-32C` (`crc::CRC_32_ISCSI`) across two alternating erase sectors (`Sector A` and `Sector B`), including the provisioning-only `RcPolicy` (`0x00` = `Required` default, `0x01` = `Optional`, failing closed on `2..=255` and non-zero reserved tail bytes `42..48`) at payload byte `41` with binary backward compatibility for existing `BBPM` v1 records and zero write path over the companion trunk.
@@ -14,3 +13,10 @@ The `bbcore::param` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 #### Scenario: Single-bit `CRC-32C` corruption and mid-write power loss fall back to last valid generation
 - **WHEN** any header, payload, or `CRC-32C` bit in the newest slot is flipped, or a simulated mid-write power cut leaves a partially programmed trailing slot
 - **THEN** `ParamStore` rejects the corrupted/torn slot via `CRC-32C` / header validation and deterministically loads the preceding valid generation (or returns `CorruptNoFallback` / initializes defaults only when no valid record exists in either sector)
+
+### Requirement: Versioned `256`-byte `BBPM` `v2` migration and newer-schema preservation
+`bbcore::param` SHALL write `256`-byte (`32`-byte-aligned, `240`-byte payload) `BBPM` `v2` records carrying IMU calibration, board/RC policy, and per-domain controller gains, losslessly up-migrating existing `64`-byte `BBPM` `v1` records on read with zero boot Flash writes, and refusing to overwrite or format storage when a `CRC-32C`-valid record with `version > PARAM_SCHEMA_VERSION` is present.
+
+#### Scenario: `v1` calibration upgrades losslessly to `v2` while `version > 2` records stay intact
+- **WHEN** `ParamStore` loads a sector containing `64`-byte `BBPM` `v1` records (followed by `v2` saves and A/B compaction), or encounters a `CRC-32C`-valid record stamped with `version = 3`
+- **THEN** `v1` calibration, domain, PWM rate, `RcReceiverMode`, and `RcPolicy` load verbatim alongside default `DomainGains` with zero boot writes, subsequent saves append `256`-byte `v2` records, and a `version = 3` store returns `UnsupportedNewerVersion` and refuses `save` or `format_with_defaults` while holding `BootParamState` at `all_zero_safe()`

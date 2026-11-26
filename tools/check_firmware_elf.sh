@@ -111,6 +111,51 @@ printf '%s\n' "$FAULT_STACK_HEX" | awk '
     }
 '
 
+# Enforce strict Bank 1 (`0x0800_0000..0x0810_0000`, 1024 KB) isolation so Bank 2 (`0x0810_0000..0x0820_0000`)
+# parameter writes and sector erases never stall Cortex-M7 instruction/literal fetches or .data LMA loads.
+"$OBJDUMP_BIN" -h "$ELF" | awk -v elf="$ELF" '
+    function strtonum_hex(h,    i, c, v, n) {
+        n = 0
+        for (i = 1; i <= length(h); i++) {
+            c = tolower(substr(h, i, 1))
+            v = index("0123456789abcdef", c) - 1
+            if (v < 0) return -1
+            n = n * 16 + v
+        }
+        return n
+    }
+    $1 ~ /^[0-9]+$/ && NF >= 5 {
+        sec = $2
+        sz = strtonum_hex($3)
+        vma = strtonum_hex($4)
+        lma = strtonum_hex($5)
+        bank1_base = 134217728
+        bank2_base = 135266304
+        bank2_end  = 136314880
+        if (vma >= bank1_base && vma < bank2_end) {
+            seen_flash_sec = 1
+            if (vma >= bank2_base || (vma + sz) > bank2_base) {
+                printf "check_firmware_elf(%s): section %s VMA 0x%s (size 0x%s) crosses into Bank 2 (>= 0x08100000)\n", elf, sec, $4, $3 > "/dev/stderr"
+                bad = 1
+            }
+        }
+        if (lma >= bank1_base && lma < bank2_end) {
+            seen_flash_sec = 1
+            if (lma >= bank2_base || (lma + sz) > bank2_base) {
+                printf "check_firmware_elf(%s): section %s LMA 0x%s (size 0x%s) crosses into Bank 2 (>= 0x08100000)\n", elf, sec, $5, $3 > "/dev/stderr"
+                bad = 1
+            }
+        }
+    }
+    END {
+        if (!seen_flash_sec) {
+            printf "check_firmware_elf(%s): no Flash sections detected in [0x08000000, 0x08100000)\n", elf > "/dev/stderr"
+            exit 1
+        }
+        if (bad) exit 1
+    }
+'
+
 HF_DISASM=$("$OBJDUMP_BIN" -d --disassemble-symbols=HardFault "$ELF")
 printf '%s\n' "$HF_DISASM" | grep -Eq 'cpsid[[:space:]]+i' || {
     echo "check_firmware_elf($ELF): HardFault missing 'cpsid i'" >&2

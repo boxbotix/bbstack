@@ -96,6 +96,147 @@ const BOAT_YAW_RATE_TRIM_GATE_RAD_S: f32 = 0.000_976_562_5;
 /// Exact dyadic `2^-20 = (1/1024)^2` minimum valid quaternion norm-squared threshold.
 const QUAT_NORM_MIN_SQ: f64 = 0.000_000_953_674_316_406_25;
 
+/// Serialized byte length of [`DomainGains`] (`20 × 4 = 80` bytes little-endian `IEEE-754` `f32`).
+pub const DOMAIN_GAINS_BYTES: usize = 80;
+
+/// Persistable multi-domain outer-loop and control-allocation gains (`20 × f32 = 80` bytes)
+/// carried in `BBPM` `v2` [`crate::param::ParamBlock`] payloads (`bytes 48..128`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DomainGains {
+    pub quad_hover_throttle_norm: f32,
+    pub quad_descent_throttle_norm: f32,
+    pub quad_descent_max_throttle_norm: f32,
+    pub quad_max_tilt_rad: f32,
+    pub quad_max_yaw_rate_rad_s: f32,
+    pub quad_vel_xy_kp: f32,
+    pub quad_vel_z_kp: f32,
+    pub quad_att_kp: f32,
+    pub quad_rate_rp_kp: f32,
+    pub quad_rate_yaw_kp: f32,
+    pub rover_max_speed_m_s: f32,
+    pub rover_max_yaw_rate_rad_s: f32,
+    pub rover_speed_kp: f32,
+    pub rover_yaw_rate_kp: f32,
+    pub rover_course_kp: f32,
+    pub boat_max_surge_m_s: f32,
+    pub boat_max_yaw_rate_rad_s: f32,
+    pub boat_surge_kp: f32,
+    pub boat_yaw_rate_kp: f32,
+    pub boat_lat_trim_kp: f32,
+}
+
+impl Default for DomainGains {
+    fn default() -> Self {
+        Self::SEED_DEFAULTS
+    }
+}
+
+impl DomainGains {
+    /// Default multi-domain controller gains matching the compiled-in seed constants (`QUAD_*`,
+    /// `ROVER_*`, `BOAT_*`).
+    pub const SEED_DEFAULTS: Self = Self {
+        quad_hover_throttle_norm: QUAD_HOVER_THROTTLE_NORM,
+        quad_descent_throttle_norm: QUAD_DESCENT_THROTTLE_NORM,
+        quad_descent_max_throttle_norm: QUAD_DESCENT_MAX_THROTTLE_NORM,
+        quad_max_tilt_rad: QUAD_MAX_TILT_RAD,
+        quad_max_yaw_rate_rad_s: QUAD_MAX_YAW_RATE_RAD_S,
+        quad_vel_xy_kp: QUAD_VEL_XY_KP,
+        quad_vel_z_kp: QUAD_VEL_Z_KP,
+        quad_att_kp: QUAD_ATT_KP,
+        quad_rate_rp_kp: QUAD_RATE_RP_KP,
+        quad_rate_yaw_kp: QUAD_RATE_YAW_KP,
+        rover_max_speed_m_s: ROVER_MAX_SPEED_M_S,
+        rover_max_yaw_rate_rad_s: ROVER_MAX_YAW_RATE_RAD_S,
+        rover_speed_kp: ROVER_SPEED_KP,
+        rover_yaw_rate_kp: ROVER_YAW_RATE_KP,
+        rover_course_kp: ROVER_COURSE_KP,
+        boat_max_surge_m_s: BOAT_MAX_SURGE_M_S,
+        boat_max_yaw_rate_rad_s: BOAT_MAX_YAW_RATE_RAD_S,
+        boat_surge_kp: BOAT_SURGE_KP,
+        boat_yaw_rate_kp: BOAT_YAW_RATE_KP,
+        boat_lat_trim_kp: BOAT_LAT_TRIM_KP,
+    };
+
+    /// Returns `true` when every gain/limit scalar is finite and strictly positive, and the
+    /// quadcopter failsafe descent throttle envelope stays strictly sub-hover (`0 < descent <= max_descent < hover < 1`).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.as_array().iter().all(|v| v.is_finite() && *v > 0.0)
+            && self.quad_hover_throttle_norm < 1.0
+            && self.quad_descent_throttle_norm <= self.quad_descent_max_throttle_norm
+            && self.quad_descent_max_throttle_norm < self.quad_hover_throttle_norm
+    }
+
+    #[must_use]
+    const fn as_array(&self) -> [f32; 20] {
+        [
+            self.quad_hover_throttle_norm,
+            self.quad_descent_throttle_norm,
+            self.quad_descent_max_throttle_norm,
+            self.quad_max_tilt_rad,
+            self.quad_max_yaw_rate_rad_s,
+            self.quad_vel_xy_kp,
+            self.quad_vel_z_kp,
+            self.quad_att_kp,
+            self.quad_rate_rp_kp,
+            self.quad_rate_yaw_kp,
+            self.rover_max_speed_m_s,
+            self.rover_max_yaw_rate_rad_s,
+            self.rover_speed_kp,
+            self.rover_yaw_rate_kp,
+            self.rover_course_kp,
+            self.boat_max_surge_m_s,
+            self.boat_max_yaw_rate_rad_s,
+            self.boat_surge_kp,
+            self.boat_yaw_rate_kp,
+            self.boat_lat_trim_kp,
+        ]
+    }
+
+    /// Encodes [`DomainGains`] into `80` deterministic little-endian bytes.
+    #[must_use]
+    pub fn encode_le(&self) -> [u8; DOMAIN_GAINS_BYTES] {
+        let mut out = [0u8; DOMAIN_GAINS_BYTES];
+        for (idx, val) in self.as_array().into_iter().enumerate() {
+            let base = idx * 4;
+            out[base..base + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decodes and validates [`DomainGains`] from `80` little-endian bytes.
+    #[must_use]
+    pub fn decode_le(buf: &[u8; DOMAIN_GAINS_BYTES]) -> Option<Self> {
+        let f = |idx: usize| -> f32 {
+            let b = idx * 4;
+            f32::from_le_bytes([buf[b], buf[b + 1], buf[b + 2], buf[b + 3]])
+        };
+        let gains = Self {
+            quad_hover_throttle_norm: f(0),
+            quad_descent_throttle_norm: f(1),
+            quad_descent_max_throttle_norm: f(2),
+            quad_max_tilt_rad: f(3),
+            quad_max_yaw_rate_rad_s: f(4),
+            quad_vel_xy_kp: f(5),
+            quad_vel_z_kp: f(6),
+            quad_att_kp: f(7),
+            quad_rate_rp_kp: f(8),
+            quad_rate_yaw_kp: f(9),
+            rover_max_speed_m_s: f(10),
+            rover_max_yaw_rate_rad_s: f(11),
+            rover_speed_kp: f(12),
+            rover_yaw_rate_kp: f(13),
+            rover_course_kp: f(14),
+            boat_max_surge_m_s: f(15),
+            boat_max_yaw_rate_rad_s: f(16),
+            boat_surge_kp: f(17),
+            boat_yaw_rate_kp: f(18),
+            boat_lat_trim_kp: f(19),
+        };
+        gains.is_valid().then_some(gains)
+    }
+}
+
 /// Estimated body-frame & local-NED kinematic feedback consumed by [`mix_safe_envelope`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyFeedback {

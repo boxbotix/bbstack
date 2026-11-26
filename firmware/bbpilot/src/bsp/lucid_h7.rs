@@ -99,21 +99,27 @@ impl Board {
         None
     }
 
+    pub fn prepare_param_compaction_step(
+        &mut self,
+    ) -> Result<bool, ParamStoreError<ParamFlashError>> {
+        bbcore::ensure_disarmed_for_param_save(self.armed, self.sequencer.state())?;
+        Ok(true)
+    }
+
     pub fn save_params_if_changed(
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
+        bbcore::ensure_disarmed_for_param_save(self.armed, self.sequencer.state())?;
         if !params.is_valid() {
             return Err(ParamStoreError::InvalidParamBlock);
         }
         let changed = !self.params.payload_eq(params);
         self.params = *params;
-        if !self.armed && matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
-            let domain = super::decode_vehicle_domain(self.params.vehicle_domain);
-            let desired = bbcore::domain_actuator_config(domain);
-            if self.config != desired {
-                self.config = desired;
-            }
+        let domain = super::decode_vehicle_domain(self.params.vehicle_domain);
+        let desired = bbcore::domain_actuator_config(domain);
+        if self.config != desired {
+            self.config = desired;
         }
         Ok(changed)
     }
