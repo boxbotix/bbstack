@@ -648,9 +648,13 @@ impl CompanionTrunkCore {
             match outcome {
                 Ok(frame) => {
                     self.expire_if_stale(rx_companion_us);
+                    let had_deadline = self.next_stale_deadline_us().is_some();
                     self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                     self.last_rx_companion_us = Some(rx_companion_us);
                     self.stale_invalidated = false;
+                    if !had_deadline && self.next_stale_deadline_us().is_some() {
+                        self.stale_purge_epoch = self.stale_purge_epoch.wrapping_add(1);
+                    }
 
                     match frame {
                         McuFrame::Pong(pong) => {
@@ -1159,10 +1163,12 @@ where
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let prev_epoch = guard.clock_lock_epoch();
+                                let prev_purge_epoch = guard.stale_purge_epoch();
                                 let telem = guard.ingest_rx_bytes(now_us, &rx_buf[..n]);
-                                let purge_epoch = guard
-                                    .has_pending_stale_tx_purge()
-                                    .then(|| guard.stale_purge_epoch());
+                                let next_purge_epoch = guard.stale_purge_epoch();
+                                let purge_epoch = (guard.has_pending_stale_tx_purge()
+                                    || next_purge_epoch != prev_purge_epoch)
+                                    .then_some(next_purge_epoch);
                                 (telem, guard.clock_lock_epoch() != prev_epoch, purge_epoch)
                             };
                             if let Some(epoch) = purge_epoch {
@@ -7209,6 +7215,10 @@ mod tests {
             fn events(&self) -> Vec<&'static str> {
                 self.0.lock().unwrap().events.clone()
             }
+
+            fn queued_fifo_len(&self) -> usize {
+                self.0.lock().unwrap().kernel_tx_fifo.len()
+            }
         }
 
         impl AsyncWrite for BackpressuredTtyWriter {
@@ -7795,6 +7805,176 @@ mod tests {
             assert!(!out_p.healthy);
             assert!(out_p.snapshot.transport_closed);
         }
+
+        // 1d. Pending write started while `next_stale_deadline_us() == None` arms the stale timer
+        //     as soon as accepted RX transitions `None -> Some`, both at startup (before the first
+        //     RX frame ever arrives) and when a fresh RX frame arrives after a prior stale interval:
+        {
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            tty.block_with_prefix(1);
+            let discard_tty = tty.clone();
+            let discard_calls = Arc::new(AtomicU32::new(0));
+            let discard_counter = Arc::clone(&discard_calls);
+
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig {
+                    write_timeout_us: 1_000_000,
+                    ..TrunkConfig::default()
+                },
+                move || {
+                    discard_tty.discard_kernel_tx();
+                    discard_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            // Startup Ping #1 queues 1 byte into `kernel_tx_fifo` and parks in `Poll::Pending`
+            // while `next_stale_deadline_us() == None`:
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty.pending_polls() >= 1);
+            assert_eq!(tty.queued_fifo_len(), 1);
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 0);
+
+            // At `t = 1 ms`, send the first valid RX `Hello` (`None -> Some(201_001 us)`), then
+            // keep RX open & silent and leave TX blocked:
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let hello = McuFrame::Hello(HelloFrame::current(0x7788_99AA));
+            let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hello_len]).await.unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.latest_health().rx_hello_frames, 1);
+
+            // At `t = 200 ms` (`199 ms <= 200 ms` since Hello), byte is still queued with 0 discards:
+            tokio::time::advance(Duration::from_millis(199)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tty.queued_fifo_len(), 1);
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(handle.latest_health().tx_write_timeouts, 0);
+
+            // Advance `2 ms` to `t = 202 ms` (just past `201.001 ms` stale deadline, well before
+            // `1 s` write timeout) with TX still held `Pending`:
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let snap_startup_purge = handle.latest_health();
+            assert_eq!(discard_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(tty.queued_fifo_len(), 0);
+            assert_eq!(snap_startup_purge.tx_write_timeouts, 0);
+            assert_eq!(snap_startup_purge.tx_pings_sent, 0);
+
+            let _ = handle.shutdown().await;
+        }
+
+        // 1e. Pending write started during a prior `Stale` interval (`stale_invalidated == true`,
+        //     `next_stale_deadline_us() == None`) ALSO arms the stale timer when the next valid RX
+        //     frame arrives (`None -> Some`), purging queued bytes just past the new stale deadline:
+        {
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let tty = BackpressuredTtyWriter::new();
+            let discard_tty = tty.clone();
+            let discard_calls = Arc::new(AtomicU32::new(0));
+            let discard_counter = Arc::clone(&discard_calls);
+
+            let handle = spawn_companion_trunk_io_with_tx_discard(
+                comp_rx,
+                tty.clone(),
+                TrunkConfig {
+                    write_timeout_us: 1_000_000,
+                    ..TrunkConfig::default()
+                },
+                move || {
+                    discard_tty.discard_kernel_tx();
+                    discard_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let hello = McuFrame::Hello(HelloFrame::current(0xA1B2_C3D4));
+            let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hello_len]).await.unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.latest_health().rx_hello_frames, 1);
+
+            // Advance `205 ms` (`8` Pings + `Stale` transition at `200.001 ms`) so the session is
+            // already in a prior stale interval (`stale_invalidated == true`, `next_stale_deadline_us() == None`):
+            for _ in 0..8 {
+                tokio::time::advance(Duration::from_millis(25)).await;
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::time::advance(Duration::from_millis(5)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            // Wait for the `225 ms` Ping to consume the initial stale purge cleanly:
+            tokio::time::advance(Duration::from_millis(20)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.latest_health().state, LinkHealthState::Stale);
+            let baseline_discards = discard_calls.load(Ordering::Relaxed);
+            assert_eq!(baseline_discards, 1);
+            assert_eq!(tty.queued_fifo_len(), 0);
+
+            // Now block TX with a 1-byte prefix and advance `25 ms` to `t = 250 ms` so Ping starts
+            // `Pending` while `stale_invalidated == true` (`next_stale_deadline_us() == None`):
+            tty.block_with_prefix(1);
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(tty.pending_polls() >= 1);
+            assert_eq!(tty.queued_fifo_len(), 1);
+            assert_eq!(discard_calls.load(Ordering::Relaxed), baseline_discards);
+
+            // At `t = 251 ms`, send a valid `Hello` following the prior stale interval (`None -> Some`),
+            // then keep RX silent and TX held `Pending`:
+            tokio::time::advance(Duration::from_millis(1)).await;
+            mcu_tx.write_all(&wire_buf[..hello_len]).await.unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.latest_health().rx_hello_frames, 2);
+
+            // At `t = 450 ms` (`199 ms <= 200 ms` since Hello), byte is still queued with 0 new discards:
+            tokio::time::advance(Duration::from_millis(199)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tty.queued_fifo_len(), 1);
+            assert_eq!(discard_calls.load(Ordering::Relaxed), baseline_discards);
+            assert_eq!(handle.latest_health().tx_write_timeouts, 0);
+
+            // Advance `2 ms` to `t = 452 ms` (just past `451.001 ms` stale deadline, far below `1 s`
+            // write timeout) with TX still held `Pending`:
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let snap_post_stale = handle.latest_health();
+            assert_eq!(discard_calls.load(Ordering::Relaxed), baseline_discards + 1);
+            assert_eq!(tty.queued_fifo_len(), 0);
+            assert_eq!(snap_post_stale.tx_write_timeouts, 0);
+
+            let _ = handle.shutdown().await;
+        }
     }
 
     // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
@@ -7813,40 +7993,50 @@ mod tests {
         let hello_len = encode_mcu_frame(&hello, &mut wire_buf).unwrap().len();
         core.ingest_rx_bytes(1_000, &wire_buf[..hello_len]);
         assert_eq!(core.next_stale_deadline_us(), Some(201_001));
-
-        // Exact boundary `201_000 us` (`200_000 us` elapsed) is NOT stale yet:
-        core.expire_if_stale(201_000);
-        assert!(!core.has_pending_stale_tx_purge());
-        assert_eq!(core.stale_purge_epoch(), 0);
-        assert_eq!(core.next_stale_deadline_us(), Some(201_001));
-
-        // `201_001 us` (`200_001 us` elapsed) enters Stale once and increments epoch to 1:
-        core.expire_if_stale(201_001);
-        assert!(core.has_pending_stale_tx_purge());
         assert_eq!(core.stale_purge_epoch(), 1);
+
+        // Steady-state RX while `next_stale_deadline_us().is_some()` does NOT bump `stale_purge_epoch`:
+        core.ingest_rx_bytes(2_000, &wire_buf[..hello_len]);
+        assert_eq!(core.next_stale_deadline_us(), Some(202_001));
+        assert_eq!(core.stale_purge_epoch(), 1);
+
+        // Exact boundary `202_000 us` (`200_000 us` elapsed) is NOT stale yet:
+        core.expire_if_stale(202_000);
+        assert!(!core.has_pending_stale_tx_purge());
+        assert_eq!(core.stale_purge_epoch(), 1);
+        assert_eq!(core.next_stale_deadline_us(), Some(202_001));
+
+        // `202_001 us` (`200_001 us` elapsed) enters Stale once and increments epoch to 2:
+        core.expire_if_stale(202_001);
+        assert!(core.has_pending_stale_tx_purge());
+        assert_eq!(core.stale_purge_epoch(), 2);
         assert_eq!(core.next_stale_deadline_us(), None);
 
         // Repeated `expire_if_stale` while already stale does not bump epoch again:
         core.expire_if_stale(250_000);
-        assert_eq!(core.stale_purge_epoch(), 1);
+        assert_eq!(core.stale_purge_epoch(), 2);
         assert!(core.take_pending_stale_tx_purge());
         assert!(!core.has_pending_stale_tx_purge());
 
-        // Reconnect RX + second stale transition increments epoch to 2:
+        // Reconnect RX (`None -> Some`) increments epoch to 3, and second stale transition to 4:
         core.ingest_rx_bytes(300_000, &wire_buf[..hello_len]);
         assert_eq!(core.next_stale_deadline_us(), Some(500_001));
+        assert_eq!(core.stale_purge_epoch(), 3);
         core.expire_if_stale(500_001);
-        assert_eq!(core.stale_purge_epoch(), 2);
+        assert_eq!(core.stale_purge_epoch(), 4);
         assert!(core.has_pending_stale_tx_purge());
 
-        // `note_stream_closed` clears pending purge and suppresses `next_stale_deadline_us`:
+        // `note_stream_closed` clears pending purge and suppresses `next_stale_deadline_us` + epoch bumps:
         let mut closed_core =
             CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
         closed_core.ingest_rx_bytes(1_000, &wire_buf[..hello_len]);
         assert_eq!(closed_core.next_stale_deadline_us(), Some(201_001));
+        assert_eq!(closed_core.stale_purge_epoch(), 1);
         closed_core.note_stream_closed();
         assert_eq!(closed_core.next_stale_deadline_us(), None);
         assert!(!closed_core.has_pending_stale_tx_purge());
+        closed_core.ingest_rx_bytes(2_000, &wire_buf[..hello_len]);
+        assert_eq!(closed_core.stale_purge_epoch(), 1);
         closed_core.expire_if_stale(500_000);
         assert!(!closed_core.has_pending_stale_tx_purge());
 
