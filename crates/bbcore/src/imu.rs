@@ -860,6 +860,71 @@ pub struct ImuHealth {
     pub drdy_timeouts: u32,
 }
 
+impl ImuHealth {
+    /// Returns the saturating sum of runtime inertial fault counters
+    /// (`invalid_samples + spi_errors + drdy_timeouts`).
+    #[must_use]
+    #[inline]
+    pub const fn total_faults(&self) -> u32 {
+        self.invalid_samples
+            .saturating_add(self.spi_errors)
+            .saturating_add(self.drdy_timeouts)
+    }
+}
+
+/// Pure `#![no_std]` state machine tracking the latest valid `1 kHz` [`ImuSample`] timestamp and
+/// poll outcome to compose [`bbwire::ImuTelemetry`] without substituting stationary placeholders
+/// before the first sample or disguising cached readings as live after a missed poll.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImuTelemetryTracker {
+    last_valid: Option<(u64, ImuSample)>,
+    latest_read_ok: bool,
+}
+
+impl ImuTelemetryTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_valid: None,
+            latest_read_ok: false,
+        }
+    }
+
+    /// Records one `1 kHz` inertial poll result at `now_mcu_us` and returns the current wire
+    /// [`bbwire::ImuTelemetry`] observation.
+    pub fn record_poll(
+        &mut self,
+        now_mcu_us: u64,
+        poll: Option<ImuSample>,
+    ) -> bbwire::ImuTelemetry {
+        match poll {
+            Some(sample) if sample.is_finite() => {
+                self.last_valid = Some((now_mcu_us, sample));
+                self.latest_read_ok = true;
+            }
+            _ => {
+                self.latest_read_ok = false;
+            }
+        }
+        self.snapshot()
+    }
+
+    /// Returns the current [`bbwire::ImuTelemetry`] observation without advancing poll state.
+    #[must_use]
+    pub const fn snapshot(&self) -> bbwire::ImuTelemetry {
+        match self.last_valid {
+            None => bbwire::ImuTelemetry::Unavailable,
+            Some((sample_mcu_us, sample)) => bbwire::ImuTelemetry::Sample {
+                sample_mcu_us,
+                latest_read_ok: self.latest_read_ok,
+                body_rates_rad_s: sample.gyro_rad_s,
+                accel_body_m_s2: sample.accel_m_s2,
+                temp_c: sample.temp_c,
+            },
+        }
+    }
+}
+
 /// Outcome of waiting for a `DRDY` rising edge vs the bounded fallback timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrdyWaitOutcome {
@@ -2806,5 +2871,158 @@ mod tests {
         assert_eq!(session.health().valid_samples, 1);
         assert_eq!(session.health().invalid_samples, 1 + 9);
         assert_eq!(session.last_sample(), Some(good_sample));
+    }
+
+    // spec: wire-link / Explicit IMU measurement availability, sample age, and fault count in McuTelemetry
+    #[test]
+    fn imu_telemetry_tracker_and_fault_count_wire_round_trip() {
+        use bbwire::{
+            ControlAuthority, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry,
+            VehicleDomain, decode_mcu_frame, encode_mcu_frame,
+        };
+
+        let mut bus = MockImuBus::new(MockChip::Iim42653, 0);
+        let cal = ParamBlock::default();
+        let mut session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(session.probe_and_init(&mut bus, BoardRotation::Identity)),
+            Some(ImuVariant::Iim42653)
+        );
+
+        let mut tracker = ImuTelemetryTracker::new();
+        assert_eq!(tracker.snapshot(), ImuTelemetry::Unavailable);
+        assert_eq!(session.health().total_faults(), 0);
+
+        let encode_and_decode = |uptime_us: u64, imu: ImuTelemetry, imu_fault_count: u32| {
+            let frame = McuFrame::Telemetry(McuTelemetry {
+                uptime_us,
+                domain: VehicleDomain::Quadcopter,
+                active_authority: ControlAuthority::McuFailsafe,
+                armed: false,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu,
+                imu_fault_count,
+                loop_dt_us: 1_000,
+                max_loop_dt_us: 1_000,
+                failsafe_count: 0,
+                crc_error_count: 0,
+                schema_mismatch_count: 0,
+            });
+            let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let wire = encode_mcu_frame(&frame, &mut buf).expect("encode McuTelemetry");
+            assert!(wire.len() <= MAX_WIRE_FRAME_LEN);
+            assert!(!wire[..wire.len() - 1].contains(&0x00));
+            match decode_mcu_frame(wire).expect("decode McuTelemetry") {
+                McuFrame::Telemetry(t) => t,
+                other => panic!("expected Telemetry, got {other:?}"),
+            }
+        };
+
+        // 1. Pre-boot / pre-first-sample missed poll: stays Unavailable (never [0, 0, -9.806_65]).
+        bus.fail_next_burst = true;
+        let p0 = block_on_ready(session.sample_1khz(&mut bus, &cal));
+        assert_eq!(p0, None);
+        let imu0 = tracker.record_poll(4_000, p0);
+        let t0 = encode_and_decode(4_000, imu0, session.health().total_faults());
+        assert_eq!(t0.imu, ImuTelemetry::Unavailable);
+        assert_eq!(t0.imu_fault_count, 1);
+        assert_eq!(t0.fresh_body_rates(50_000), None);
+
+        // 2. Live 1 kHz sample at 8_000 us: Sample with latest_read_ok == true and age == 0.
+        bus.burst_payload = pack_be_burst(132, [2048, -1024, 512], [256, -128, 64]);
+        let p1 = block_on_ready(session.sample_1khz(&mut bus, &cal));
+        assert!(p1.is_some());
+        let first_sample = p1.unwrap();
+        let imu1 = tracker.record_poll(8_000, p1);
+        let t1 = encode_and_decode(8_000, imu1, session.health().total_faults());
+        assert_eq!(
+            t1.imu,
+            ImuTelemetry::Sample {
+                sample_mcu_us: 8_000,
+                latest_read_ok: true,
+                body_rates_rad_s: first_sample.gyro_rad_s,
+                accel_body_m_s2: first_sample.accel_m_s2,
+                temp_c: first_sample.temp_c,
+            }
+        );
+        assert_eq!(t1.imu_fault_count, 1);
+        assert_eq!(
+            t1.fresh_body_rates(50_000),
+            Some((0, first_sample.gyro_rad_s))
+        );
+
+        // 3. Non-finite sample injection: rejected by tracker without clobbering last_valid, flips latest_read_ok -> false.
+        let mut bad_sample = first_sample;
+        bad_sample.temp_c = f32::NAN;
+        let imu_bad = tracker.record_poll(9_000, Some(bad_sample));
+        assert_eq!(
+            imu_bad,
+            ImuTelemetry::Sample {
+                sample_mcu_us: 8_000,
+                latest_read_ok: false,
+                body_rates_rad_s: first_sample.gyro_rad_s,
+                accel_body_m_s2: first_sample.accel_m_s2,
+                temp_c: first_sample.temp_c,
+            }
+        );
+
+        // 4. Disconnect at 60_000 us (age = 52_000 us > 50_000 us): sample_mcu_us stays 8_000, latest_read_ok == false, stale!
+        bus.fail_next_burst = true;
+        let p2 = block_on_ready(session.sample_1khz(&mut bus, &cal));
+        assert_eq!(p2, None);
+        let imu2 = tracker.record_poll(60_000, p2);
+        let t2 = encode_and_decode(60_000, imu2, session.health().total_faults());
+        assert_eq!(
+            t2.imu,
+            ImuTelemetry::Sample {
+                sample_mcu_us: 8_000,
+                latest_read_ok: false,
+                body_rates_rad_s: first_sample.gyro_rad_s,
+                accel_body_m_s2: first_sample.accel_m_s2,
+                temp_c: first_sample.temp_c,
+            }
+        );
+        assert_eq!(t2.imu_fault_count, 2);
+        assert_eq!(t2.fresh_body_rates(50_000), None);
+
+        // 5. Recovery at 64_000 us: sample_mcu_us advances to 64_000, latest_read_ok == true, cumulative faults preserved.
+        bus.burst_payload = pack_be_burst(264, [1024, 0, -2048], [-64, 32, 128]);
+        let p3 = block_on_ready(session.sample_1khz(&mut bus, &cal));
+        let recovered_sample = p3.expect("recovered sample");
+        let imu3 = tracker.record_poll(64_000, p3);
+        let t3 = encode_and_decode(64_000, imu3, session.health().total_faults());
+        assert_eq!(
+            t3.imu,
+            ImuTelemetry::Sample {
+                sample_mcu_us: 64_000,
+                latest_read_ok: true,
+                body_rates_rad_s: recovered_sample.gyro_rad_s,
+                accel_body_m_s2: recovered_sample.accel_m_s2,
+                temp_c: recovered_sample.temp_c,
+            }
+        );
+        assert_eq!(t3.imu_fault_count, 2);
+        assert_eq!(
+            t3.fresh_body_rates(50_000),
+            Some((0, recovered_sample.gyro_rad_s))
+        );
+
+        // 6. Saturating fault-counter sum across all 3 fault categories:
+        let sat = ImuHealth {
+            variant: Some(ImuVariant::Iim42653),
+            valid_samples: 10,
+            invalid_samples: u32::MAX - 5,
+            spi_errors: 3,
+            drdy_timeouts: 10,
+        };
+        assert_eq!(sat.total_faults(), u32::MAX);
+        let exact = ImuHealth {
+            variant: Some(ImuVariant::Iim42653),
+            valid_samples: 99,
+            invalid_samples: 2,
+            spi_errors: 5,
+            drdy_timeouts: 11,
+        };
+        assert_eq!(exact.total_faults(), 18);
     }
 }
