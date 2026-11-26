@@ -8,7 +8,8 @@ pub mod trunk;
 
 pub use clock_sync::{
     CLOCK_DRIFT_GUARD_US, ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US,
-    DEFAULT_MAX_SLEW_US,
+    DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US, MAX_CLOCK_SKEW_PPM,
+    scale_interval_upper_bound_us, skew_bound_us,
 };
 pub use frame::{
     CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, MAX_RAW_PAYLOAD_LEN,

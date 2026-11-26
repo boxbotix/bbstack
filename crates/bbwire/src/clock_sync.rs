@@ -6,10 +6,35 @@ pub const DEFAULT_MAX_RTT_US: u64 = 5_000;
 /// Default maximum per-sample clock offset step (`500 us`) applied after initial lock.
 pub const DEFAULT_MAX_SLEW_US: u64 = 500;
 
-/// Conservative oscillator-drift margin (`25 us`: `10x` the `2.5 us` `±50 ppm` differential
-/// crystal drift across a `25 ms` `40 Hz` `Ping` interval, and `>= 20 us` across a `200 ms`
-/// session window) subtracted from causal clock-offset lower bounds.
+/// Base quantisation and short-interval jitter margin (`25 us`) subtracted from causal
+/// clock-offset lower bounds in addition to proportional [`MAX_CLOCK_SKEW_PPM`] rate scaling.
 pub const CLOCK_DRIFT_GUARD_US: u64 = 25;
+
+/// Worst-case differential crystal frequency skew (`100 ppm`: covering two independent `±50 ppm`
+/// oscillators across temperature and aging) applied to clock-offset extrapolation and relative
+/// interval-age bounds.
+pub const MAX_CLOCK_SKEW_PPM: u64 = 100;
+
+/// Default maximum companion time (`1_000_000 us` = `1 s`, `40` `Ping` intervals at `40 Hz`)
+/// allowed since the latest accepted `Pong` before `ClockSync` lock expires back to `Syncing`.
+pub const DEFAULT_MAX_SYNC_AGE_US: u64 = 1_000_000;
+
+/// Computes `ceil(span_us * MAX_CLOCK_SKEW_PPM / 1_000_000)` using exact `u128` integer
+/// arithmetic without intermediate overflow.
+#[inline]
+#[must_use]
+pub const fn skew_bound_us(span_us: u64) -> u64 {
+    ((span_us as u128) * (MAX_CLOCK_SKEW_PPM as u128)).div_ceil(1_000_000) as u64
+}
+
+/// Conservatively scales a companion-measured elapsed interval `span_us` into an upper bound on
+/// true MCU elapsed microseconds (`span_us + skew_bound_us(span_us)`), ensuring a slow companion
+/// crystal (`-MAX_CLOCK_SKEW_PPM`) never undercounts stick or setpoint age.
+#[inline]
+#[must_use]
+pub const fn scale_interval_upper_bound_us(span_us: u64) -> u64 {
+    span_us.saturating_add(skew_bound_us(span_us))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockSyncSample {
@@ -39,7 +64,7 @@ pub enum ClockSyncReject {
 ///
 /// Rejects scheduling spikes (`rtt_us > max_rtt_us`) and bounds post-lock midpoint updates
 /// to `±max_slew_us` per sample.
-// shortcut: steps offset without crystal PPM rate-tracking, upgrade if Ping cadence drops below 1 Hz
+// shortcut: steps offset without PLL rate-estimation, bounded by MAX_CLOCK_SKEW_PPM + DEFAULT_MAX_SYNC_AGE_US; upgrade if Ping cadence drops below 1 Hz
 #[derive(Debug, Clone, Copy)]
 pub struct ClockSync {
     max_rtt_us: u64,
@@ -85,6 +110,25 @@ impl ClockSync {
     /// or `None` if unlocked.
     pub const fn sample_offset_bounds_us(&self) -> Option<(i64, i64)> {
         self.sample_offset_bounds_us
+    }
+
+    /// Returns the companion RX timestamp (`t4_companion_rx_us`) of the latest accepted sample,
+    /// or `None` if unlocked. Rejected samples never update this timestamp.
+    pub const fn last_accepted_t4_us(&self) -> Option<u64> {
+        match self.last_pong_t3_t4_us {
+            Some((_t3_us, t4_us)) => Some(t4_us),
+            None => None,
+        }
+    }
+
+    /// Clears the active clock lock, causal bounds, and accepted-sample anchor while preserving
+    /// cumulative `valid_samples` / `rejected_samples` counters (used when accepted-`Pong` age
+    /// exceeds `max_sync_age_us` while transport RX remains alive).
+    pub fn clear_lock(&mut self) {
+        self.offset_us = None;
+        self.sample_offset_bounds_us = None;
+        self.last_pong_t3_t4_us = None;
+        self.last_rtt_us = None;
     }
 
     pub const fn last_rtt_us(&self) -> Option<u64> {
@@ -181,16 +225,20 @@ impl ClockSync {
     }
 
     /// Converts a companion monotonic timestamp (`u64` microseconds) into a conservative
-    /// lower-bound MCU monotonic timestamp (`companion_us + min(offset_us, t3 - t4) - CLOCK_DRIFT_GUARD_US`,
+    /// lower-bound MCU monotonic timestamp:
+    /// `companion_us + min(offset_us, t3 - t4) - (CLOCK_DRIFT_GUARD_US + skew_bound_us(|companion_us - t4|))`,
     /// floored at `t3_mcu_tx_us` when `companion_us >= t4_companion_rx_us` because `Pong` receipt
-    /// at `t4` causally follows `Pong` transmission at MCU uptime `t3 >= 0`), returning `None` if
-    /// unlocked, if the lower-bound MCU timestamp is negative (precedes or cannot be causally
-    /// separated from the MCU boot epoch), or if it overflows `u64`.
+    /// at `t4` causally follows `Pong` transmission at MCU uptime `t3 >= 0`.
+    ///
+    /// Returns `None` if unlocked, if the lower-bound MCU timestamp is negative (precedes or
+    /// cannot be causally separated from the MCU boot epoch), or if it overflows `u64`.
     pub fn companion_to_mcu_lower_bound_us(&self, companion_us: u64) -> Option<u64> {
         let offset = self.offset_us?;
         let (sample_min, _sample_max) = self.sample_offset_bounds_us?;
         let (last_t3_us, last_t4_us) = self.last_pong_t3_t4_us?;
-        let lower_offset = i128::from(offset.min(sample_min)) - i128::from(CLOCK_DRIFT_GUARD_US);
+        let span_from_t4_us = companion_us.abs_diff(last_t4_us);
+        let drift_guard_us = CLOCK_DRIFT_GUARD_US.saturating_add(skew_bound_us(span_from_t4_us));
+        let lower_offset = i128::from(offset.min(sample_min)) - i128::from(drift_guard_us);
         let raw_translated = i128::from(companion_us) + lower_offset;
         let translated = if companion_us >= last_t4_us {
             raw_translated.max(i128::from(last_t3_us))
@@ -291,6 +339,19 @@ mod tests {
     // spec: wire-link / Four-timestamp ping-pong microsecond clock synchronization
     #[test]
     fn causal_lower_bound_handles_asymmetry_slew_lag_post_pong_floor_and_overflow_bounds() {
+        // 0. Exact integer `100 ppm` ceiling (`skew_bound_us` + `scale_interval_upper_bound_us`):
+        assert_eq!(skew_bound_us(0), 0);
+        assert_eq!(skew_bound_us(1), 1);
+        assert_eq!(skew_bound_us(10_000), 1);
+        assert_eq!(skew_bound_us(10_001), 2);
+        assert_eq!(skew_bound_us(200_000), 20);
+        assert_eq!(skew_bound_us(299_976), 30);
+        assert_eq!(skew_bound_us(300_000), 30);
+        assert_eq!(skew_bound_us(30_000_000), 3_000);
+        assert_eq!(scale_interval_upper_bound_us(0), 0);
+        assert_eq!(scale_interval_upper_bound_us(299_976), 300_006);
+        assert_eq!(scale_interval_upper_bound_us(u64::MAX), u64::MAX);
+
         // 1. Asymmetric forward delay `(t1, t2, t3, t4) = (295_000, 4_200, 4_300, 299_500)`
         //    (true MCU boot at `295_000`, `true_offset = -295_000`, `rtt = 4_400`, `midpoint = -293_000`):
         let mut sync = ClockSync::default();
@@ -298,28 +359,49 @@ mod tests {
         assert_eq!(s.offset_us, -293_000);
         assert_eq!(s.rtt_us, 4_400);
         assert_eq!(sync.sample_offset_bounds_us(), Some((-295_200, -290_800)));
+        assert_eq!(sync.last_accepted_t4_us(), Some(299_500));
 
-        // Pre-boot `294_000` (`1 ms` before MCU boot) and `295_224` (`< 295_225` lower bound)
-        // MUST return `None`, whereas `295_225` (`< t4 = 299_500`) translates to exact `0`!
+        // Rejected over-RTT sample (`rtt = 6_200 > 5_000`) MUST NOT advance `last_accepted_t4_us`:
+        assert_eq!(
+            sync.observe(320_000, 29_200, 29_300, 326_300),
+            Err(ClockSyncReject::RttTooHigh {
+                rtt_us: 6_200,
+                max_rtt_us: DEFAULT_MAX_RTT_US,
+            })
+        );
+        assert_eq!(sync.last_accepted_t4_us(), Some(299_500));
+
+        // Pre-boot `294_000` (`1 ms` before MCU boot) and `295_225` (`|295_225 - 299_500| = 4_275`
+        // -> `drift_guard = 25 + 1 = 26` -> `295_225 - 295_226 = -1`) MUST return `None`,
+        // whereas `295_226` (`< t4 = 299_500`) translates to exact `0`!
         assert_eq!(sync.companion_to_mcu_lower_bound_us(294_000), None);
-        assert_eq!(sync.companion_to_mcu_lower_bound_us(295_224), None);
-        assert_eq!(sync.companion_to_mcu_lower_bound_us(295_225), Some(0));
-        // At `305_000` (true MCU `10_000`), lower bound is `305_000 - 295_225 = 9_775 <= 10_000`.
-        assert_eq!(sync.companion_to_mcu_lower_bound_us(305_000), Some(9_775));
+        assert_eq!(sync.companion_to_mcu_lower_bound_us(295_225), None);
+        assert_eq!(sync.companion_to_mcu_lower_bound_us(295_226), Some(0));
+        // At `305_000` (`|305_000 - 299_500| = 5_500` -> `drift_guard = 26`),
+        // lower bound is `305_000 - 295_226 = 9_774 <= 10_000`.
+        assert_eq!(sync.companion_to_mcu_lower_bound_us(305_000), Some(9_774));
 
         // 2. Post-Pong causal monotonicity floor (`companion_us >= t4` => `>= t3`):
-        //    `(t1, t2, t3, t4) = (100, 0, 10, 110)` -> `offset = -100`, `sample_min = -100`,
-        //    `lower_offset = -125`:
-        //    - `109` (`< t4 = 110`): `109 - 125 = -16 -> None`
-        //    - `110` (`== t4`): floored at `t3 = 10` (`Some(10)`)
-        //    - `111` (`> t4`, still `111 - 125 = -14 < 10`): floored at `t3 = 10` (`Some(10)`)
-        //    - `136`: `136 - 125 = 11 > t3 = 10` (`Some(11)`).
+        //    `(t1, t2, t3, t4) = (100, 0, 10, 110)` -> `offset = -100`, `sample_min = -100`:
+        //    - `109` (`< t4 = 110`, `span = 1` -> `guard = 26`): `109 - 126 = -17 -> None`
+        //    - `110` (`== t4`, `span = 0` -> `guard = 25`): floored at `t3 = 10` (`Some(10)`)
+        //    - `111` (`> t4`, `span = 1` -> `guard = 26`, `111 - 126 = -15 < 10`): floored at `10`
+        //    - `137` (`span = 27` -> `guard = 26`): `137 - 126 = 11 > t3 = 10` (`Some(11)`).
         let mut floor_sync = ClockSync::default();
         floor_sync.observe(100, 0, 10, 110).unwrap();
         assert_eq!(floor_sync.companion_to_mcu_lower_bound_us(109), None);
         assert_eq!(floor_sync.companion_to_mcu_lower_bound_us(110), Some(10));
         assert_eq!(floor_sync.companion_to_mcu_lower_bound_us(111), Some(10));
-        assert_eq!(floor_sync.companion_to_mcu_lower_bound_us(136), Some(11));
+        assert_eq!(floor_sync.companion_to_mcu_lower_bound_us(137), Some(11));
+
+        // `clear_lock()` resets lock, bounds, and `last_accepted_t4_us` while keeping sample counts:
+        floor_sync.clear_lock();
+        assert!(!floor_sync.is_locked());
+        assert_eq!(floor_sync.offset_us(), None);
+        assert_eq!(floor_sync.sample_offset_bounds_us(), None);
+        assert_eq!(floor_sync.last_accepted_t4_us(), None);
+        assert_eq!(floor_sync.last_rtt_us(), None);
+        assert_eq!(floor_sync.valid_samples(), 1);
 
         // 3. Upward vs downward `max_slew_us` lag (`offset < sample_min` vs `sample_min < offset`):
         let mut slew_sync = ClockSync::new(5_000, 500);
@@ -330,7 +412,7 @@ mod tests {
         assert_eq!(slew_sync.sample_offset_bounds_us(), Some((12_000, 12_000)));
         assert_eq!(
             slew_sync.companion_to_mcu_lower_bound_us(20_000),
-            Some(20_000 + 10_500 - CLOCK_DRIFT_GUARD_US)
+            Some(20_000 + 10_500 - CLOCK_DRIFT_GUARD_US - skew_bound_us(18_000))
         );
         // Step down to raw 8_000 (`t3 = 38_000, t4 = 30_000`): slewed `offset = 10_000 > sample_min = 8_000`
         slew_sync.observe(30_000, 38_000, 38_000, 30_000).unwrap();
@@ -338,22 +420,40 @@ mod tests {
         assert_eq!(slew_sync.sample_offset_bounds_us(), Some((8_000, 8_000)));
         assert_eq!(
             slew_sync.companion_to_mcu_lower_bound_us(40_000),
-            Some(40_000 + 8_000 - CLOCK_DRIFT_GUARD_US)
+            Some(40_000 + 8_000 - CLOCK_DRIFT_GUARD_US - skew_bound_us(10_000))
         );
 
-        // 4. `u64::MAX` upper overflow and `i64` causal bound overflow rejections:
+        // 4. Exact `100 ppm` ceiling arithmetic, `u64::MAX` saturation, and `u64::MAX` / `i64` overflow rejections:
+        assert_eq!(skew_bound_us(0), 0);
+        assert_eq!(skew_bound_us(1), 1);
+        assert_eq!(skew_bound_us(10_000), 1);
+        assert_eq!(skew_bound_us(10_001), 2);
+        assert_eq!(skew_bound_us(299_976), 30);
+        assert_eq!(scale_interval_upper_bound_us(0), 0);
+        assert_eq!(scale_interval_upper_bound_us(299_976), 300_006);
+        assert_eq!(scale_interval_upper_bound_us(u64::MAX), u64::MAX);
+
+        let i64_max_u64 = i64::MAX as u64;
+        let mut hi_sync = ClockSync::new(5_000, 500);
+        hi_sync
+            .observe(1_000, i64_max_u64, i64_max_u64, 1_000)
+            .unwrap();
+        let c_est = (((u64::MAX as u128 - (i64_max_u64 as u128 - 1_000) + 25) * 1_000_000)
+            / (1_000_000 - MAX_CLOCK_SKEW_PPM as u128)) as u64;
+        let max_valid_comp = ((c_est - 10)..=(c_est + 10))
+            .find(|&c| hi_sync.companion_to_mcu_lower_bound_us(c) == Some(u64::MAX))
+            .expect("exact u64::MAX lower-bound timestamp must exist");
         assert_eq!(
-            slew_sync.companion_to_mcu_lower_bound_us(u64::MAX - 8_000 + CLOCK_DRIFT_GUARD_US),
+            hi_sync.companion_to_mcu_lower_bound_us(max_valid_comp),
             Some(u64::MAX)
         );
         assert_eq!(
-            slew_sync.companion_to_mcu_lower_bound_us(u64::MAX - 8_000 + CLOCK_DRIFT_GUARD_US + 1),
+            hi_sync.companion_to_mcu_lower_bound_us(max_valid_comp + 1),
             None
         );
 
         let mut ovf_sync = ClockSync::new(5_000, 500);
         // `sample_min = i64::MAX` fits, `sample_max = i64::MAX + 1` overflows `i64` (`rtt = 1 <= 5_000`):
-        let i64_max_u64 = i64::MAX as u64;
         assert_eq!(
             ovf_sync.observe(0, i64_max_u64 + 1, i64_max_u64 + 1, 1),
             Err(ClockSyncReject::OffsetOverflow)
