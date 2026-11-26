@@ -7,7 +7,9 @@ pub mod frame;
 pub mod trunk;
 
 pub use clock_sync::{
-    ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
+    CLOCK_DRIFT_GUARD_US, ClockSync, ClockSyncReject, ClockSyncSample, DEFAULT_MAX_RTT_US,
+    DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US, MAX_CLOCK_SKEW_PPM,
+    scale_interval_upper_bound_us, skew_bound_us,
 };
 pub use frame::{
     CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, MAX_RAW_PAYLOAD_LEN,
@@ -59,7 +61,7 @@ const fn parse_u64_dec(s: &str) -> u64 {
 }
 
 /// Wire framing protocol version carried at byte `0` of the pre-deserialize header.
-pub const WIRE_PROTOCOL_VERSION: u8 = 2;
+pub const WIRE_PROTOCOL_VERSION: u8 = 3;
 
 /// Deterministic 32-bit Castagnoli `CRC-32C` fingerprint of the canonical `bbwire` type definitions,
 /// generated at compile time by `crates/bbwire/build.rs` and checked before `postcard` deserialization.
@@ -114,7 +116,8 @@ pub enum VehicleDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CompanionCommand {
     pub seq: u32,
-    pub estimated_mcu_us: u64,
+    pub producer_mcu_us: u64,
+    pub source_age_us: u64,
     pub mode: CompanionMode,
 }
 
@@ -288,7 +291,8 @@ mod tests {
         [
             CompanionFrame::Command(CompanionCommand {
                 seq: 1,
-                estimated_mcu_us: 100_000,
+                producer_mcu_us: 100_000,
+                source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
                     vx_m_s: 1.25,
                     vy_m_s: -0.5,
@@ -343,7 +347,7 @@ mod tests {
         const CANONICAL_NORMALIZED_SCHEMA: &[u8] = concat!(
             "bbwire-schema-v2:",
             "pubenumVehicleDomain{Quadcopter,Rover,SurfaceBoat,}",
-            "pubstructCompanionCommand{pubseq:u32,pubestimated_mcu_us:u64,pubmode:CompanionMode,}",
+            "pubstructCompanionCommand{pubseq:u32,pubproducer_mcu_us:u64,pubsource_age_us:u64,pubmode:CompanionMode,}",
             "pubenumCompanionMode{Disarmed,",
             "TeleopVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
             "AutonomousVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
@@ -383,11 +387,16 @@ mod tests {
         // CompanionFrame::Command(0) + CompanionMode::Disarmed(0)
         let cmd_disarmed = CompanionFrame::Command(CompanionCommand {
             seq: 1,
-            estimated_mcu_us: 2,
+            producer_mcu_us: 2,
+            source_age_us: 3,
             mode: CompanionMode::Disarmed,
         });
         let w = encode_companion_frame(&cmd_disarmed, &mut buf).unwrap();
-        assert_matches_oracle_wire(w, WireDirection::CompanionToMcu, &[0x00, 0x01, 0x02, 0x00]);
+        assert_matches_oracle_wire(
+            w,
+            WireDirection::CompanionToMcu,
+            &[0x00, 0x01, 0x02, 0x03, 0x00],
+        );
         assert_eq!(decode_companion_frame(w), Ok(cmd_disarmed));
 
         // CompanionFrame::Command(0) + CompanionMode::TeleopVelocity(1) vs AutonomousVelocity(2)
@@ -399,7 +408,8 @@ mod tests {
 
         let cmd_teleop = CompanionFrame::Command(CompanionCommand {
             seq: 3,
-            estimated_mcu_us: 4,
+            producer_mcu_us: 5,
+            source_age_us: 4,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 1.0,
                 vy_m_s: -2.0,
@@ -407,12 +417,12 @@ mod tests {
                 yaw_rate_rad_s: 0.25,
             },
         });
-        let mut expected_teleop_payload = [0u8; 20];
-        expected_teleop_payload[..4].copy_from_slice(&[0x00, 0x03, 0x04, 0x01]);
-        expected_teleop_payload[4..8].copy_from_slice(&f_1);
-        expected_teleop_payload[8..12].copy_from_slice(&f_2);
-        expected_teleop_payload[12..16].copy_from_slice(&f_3);
-        expected_teleop_payload[16..20].copy_from_slice(&f_4);
+        let mut expected_teleop_payload = [0u8; 21];
+        expected_teleop_payload[..5].copy_from_slice(&[0x00, 0x03, 0x05, 0x04, 0x01]);
+        expected_teleop_payload[5..9].copy_from_slice(&f_1);
+        expected_teleop_payload[9..13].copy_from_slice(&f_2);
+        expected_teleop_payload[13..17].copy_from_slice(&f_3);
+        expected_teleop_payload[17..21].copy_from_slice(&f_4);
         let mut teleop_wire_copy = [0u8; MAX_WIRE_FRAME_LEN];
         let teleop_len = {
             let wt = encode_companion_frame(&cmd_teleop, &mut buf).unwrap();
@@ -424,7 +434,8 @@ mod tests {
 
         let cmd_auto = CompanionFrame::Command(CompanionCommand {
             seq: 3,
-            estimated_mcu_us: 4,
+            producer_mcu_us: 5,
+            source_age_us: 4,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 1.0,
                 vy_m_s: -2.0,
@@ -433,7 +444,7 @@ mod tests {
             },
         });
         let mut expected_auto_payload = expected_teleop_payload;
-        expected_auto_payload[3] = 0x02; // AutonomousVelocity discriminant = 2
+        expected_auto_payload[4] = 0x02; // AutonomousVelocity discriminant = 2
         let wa = encode_companion_frame(&cmd_auto, &mut buf).unwrap();
         assert_matches_oracle_wire(wa, WireDirection::CompanionToMcu, &expected_auto_payload);
         assert_ne!(wa, &teleop_wire_copy[..teleop_len]);
@@ -442,11 +453,16 @@ mod tests {
         // CompanionFrame::Command(0) + CompanionMode::HoldPosition(3)
         let cmd_hold = CompanionFrame::Command(CompanionCommand {
             seq: 5,
-            estimated_mcu_us: 6,
+            producer_mcu_us: 6,
+            source_age_us: 7,
             mode: CompanionMode::HoldPosition,
         });
         let wh = encode_companion_frame(&cmd_hold, &mut buf).unwrap();
-        assert_matches_oracle_wire(wh, WireDirection::CompanionToMcu, &[0x00, 0x05, 0x06, 0x03]);
+        assert_matches_oracle_wire(
+            wh,
+            WireDirection::CompanionToMcu,
+            &[0x00, 0x05, 0x06, 0x07, 0x03],
+        );
         assert_eq!(decode_companion_frame(wh), Ok(cmd_hold));
 
         // CompanionFrame::Ping(1)
@@ -728,6 +744,35 @@ mod tests {
             }
         );
         assert!(dir_err_comp.is_protocol_mismatch());
+
+        // 4. Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) frames fail closed at byte 0
+        //    with `UnsupportedVersion(2)` (`is_protocol_mismatch() == true`) in both directions, while
+        //    upgraded Wire v3 (`WIRE_PROTOCOL_VERSION == 3`) peers interoperate cleanly.
+        assert_eq!(WIRE_PROTOCOL_VERSION, 3);
+        assert_ne!(WIRE_SCHEMA_HASH, 0xa64a_ee57);
+        let legacy_v2_comp_ping = encode_raw_payload_with_header(
+            2,
+            WireDirection::CompanionToMcu.as_byte(),
+            0xa64a_ee57,
+            &[0x01, 0x2A, 0xA0, 0x8D, 0x06],
+            &mut buf,
+        )
+        .unwrap();
+        let v2_comp_err = decode_companion_frame(legacy_v2_comp_ping).unwrap_err();
+        assert_eq!(v2_comp_err, DecodeError::UnsupportedVersion(2));
+        assert!(v2_comp_err.is_protocol_mismatch());
+
+        let legacy_v2_mcu_pong = encode_raw_payload_with_header(
+            2,
+            WireDirection::McuToCompanion.as_byte(),
+            0xa64a_ee57,
+            &[0x01, 0x2A, 0xC4, 0x8D, 0x06, 0xCE, 0x8D, 0x06],
+            &mut buf,
+        )
+        .unwrap();
+        let v2_mcu_err = decode_mcu_frame(legacy_v2_mcu_pong).unwrap_err();
+        assert_eq!(v2_mcu_err, DecodeError::UnsupportedVersion(2));
+        assert!(v2_mcu_err.is_protocol_mismatch());
 
         assert!(!DecodeError::EmptyFrame.is_protocol_mismatch());
         assert!(!DecodeError::FrameOverflow.is_protocol_mismatch());

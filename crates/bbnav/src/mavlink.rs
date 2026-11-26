@@ -1638,7 +1638,8 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = Some(mode);
         CompanionCommand {
             seq: self.cmd_seq,
-            estimated_mcu_us: now_us,
+            producer_mcu_us: now_us,
+            source_age_us: 0,
             mode,
         }
     }
@@ -3291,7 +3292,8 @@ mod tests {
         };
         let sp_out = adapter.handle_inbound_frame(1_030_000, &body_ned_sp);
         let cmd = sp_out.command.expect("accepted BODY_NED teleop");
-        assert_eq!(cmd.estimated_mcu_us, 1_030_000);
+        assert_eq!(cmd.producer_mcu_us, 1_030_000);
+        assert_eq!(cmd.source_age_us, 0);
         match cmd.mode {
             CompanionMode::TeleopVelocity {
                 vx_m_s,
@@ -4998,9 +5000,7 @@ mod tests {
                     if let Some(res) = mcu_rx.push_byte(b) {
                         let frame = res.expect("valid companion->MCU wire frame");
                         match frame {
-                            CompanionFrame::Ping(_) | CompanionFrame::Hello(_) => {
-                                mux.note_companion_heartbeat(now_mcu_us);
-                            }
+                            CompanionFrame::Ping(_) | CompanionFrame::Hello(_) => {}
                             CompanionFrame::Command(cmd) => {
                                 mux.update_companion_command(now_mcu_us, cmd);
                             }

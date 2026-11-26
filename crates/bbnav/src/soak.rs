@@ -200,9 +200,6 @@ impl SoakTransport for SimulatedMcuEndpoint {
                     }
                     self.mux.update_companion_command(cmd_rx_us, cmd);
                 }
-                if let Some(hb_us) = step.latest_heartbeat_mcu_us {
-                    self.mux.note_companion_heartbeat(hb_us);
-                }
                 while self.trunk.has_pending_pong() {
                     let pong_tx_us = rx_mcu_us.saturating_add(30);
                     let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
@@ -240,7 +237,8 @@ impl SoakTransport for SimulatedMcuEndpoint {
             && mcu_step_us > rx_us
             && mcu_step_us.saturating_sub(rx_us) <= self.failsafe_delay_fault_us
         {
-            cached_cmd.estimated_mcu_us = mcu_step_us;
+            cached_cmd.producer_mcu_us = mcu_step_us;
+            cached_cmd.source_age_us = 0;
             self.mux.update_companion_command(mcu_step_us, cached_cmd);
         }
 
@@ -414,17 +412,13 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         yaw_rate_rad_s: -0.08,
                     }
                 };
-                if tick < blackout_start_tick {
-                    let anchor_mcu_us = if is_auto {
-                        stamped_mcu_us
-                    } else {
-                        stamped_mcu_us.saturating_add(clock_sync.last_rtt_us().unwrap_or(0) / 2)
-                    };
-                    last_pre_blackout_expiry_anchor_mcu_us = Some(anchor_mcu_us);
+                if blackout_end_mcu_us.is_none() {
+                    last_pre_blackout_expiry_anchor_mcu_us = Some(stamped_mcu_us);
                 }
                 let cmd_frame = CompanionFrame::Command(CompanionCommand {
                     seq: cmd_seq,
-                    estimated_mcu_us: stamped_mcu_us,
+                    producer_mcu_us: stamped_mcu_us,
+                    source_age_us: 0,
                     mode,
                 });
                 if let Ok(encoded) = encode_companion_frame(&cmd_frame, &mut wire_buf) {

@@ -113,13 +113,10 @@ fn step_mux_with_inputs(
     // in causal order (any intermediate `lq == 0` disconnect BEFORE recovered channels).
     let _ = rc::drain_and_apply_rc_to_mux(mux);
 
-    // Apply `update_companion_command` first and `note_companion_heartbeat` second so a `Ping`
-    // arriving later in the same `1 ms` tick never has its fresher `hb_us` overwritten.
+    // Refresh `CommandMux` `200 ms` companion liveness exclusively on fresh advancing
+    // `CompanionCommand` frames (`Ping`/`Hello` maintain `ClockSync` and link diagnostics only).
     if let Some(stamped) = cmd_rx.try_changed() {
         mux.update_companion_command(stamped.rx_mcu_us, stamped.command);
-    }
-    if let Some(hb_us) = trunk::latest_companion_heartbeat_mcu_us() {
-        mux.note_companion_heartbeat(hb_us);
     }
 
     mux.step(now_mcu_us)

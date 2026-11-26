@@ -209,10 +209,15 @@ pub const fn derive_boot_session_nonce(entropy_words: &[u32]) -> u32 {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TrunkRxStep {
     /// Latest fresh, strictly advancing [`CompanionCommand`] accepted in this chunk, stamped with `(rx_mcu_us, cmd)`.
+    ///
+    /// This is the **sole** signal that refreshes `CommandMux`'s `200 ms` companion command-stream liveness.
     pub latest_command: Option<(u64, CompanionCommand)>,
-    /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest accepted liveness [`CompanionFrame`]
-    /// (`Ping`, `Hello`, or fresh advancing `CompanionCommand`) in this chunk.
-    pub latest_heartbeat_mcu_us: Option<u64>,
+    /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest accepted companion transport frame
+    /// (`Ping`, `Hello`, or fresh advancing `CompanionCommand`) in this chunk for link diagnostics.
+    ///
+    /// Never wire this field to `CommandMux` authority liveness: `Ping` and `Hello` maintain
+    /// `ClockSync` and session state only and MUST NOT sustain `CommandMux` when a producer dies.
+    pub latest_transport_rx_mcu_us: Option<u64>,
     /// Number of accepted [`CompanionFrame`] packets (`Ping`, `Hello`, or fresh `Command`) in this chunk.
     pub valid_frames: u32,
     /// Number of `Ping` frames queued for priority `Pong` reply in this chunk.
@@ -444,7 +449,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                         }) => {
                             self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                             step.valid_frames = step.valid_frames.saturating_add(1);
-                            step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                            step.latest_transport_rx_mcu_us = Some(rx_mcu_us);
                             self.push_pending_pong(PendingPongSlot {
                                 ping_seq,
                                 t1_companion_tx_us,
@@ -460,7 +465,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                                 self.last_cmd_seq = Some(cmd.seq);
                                 self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                                 step.valid_frames = step.valid_frames.saturating_add(1);
-                                step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                                step.latest_transport_rx_mcu_us = Some(rx_mcu_us);
                                 step.latest_command = Some((rx_mcu_us, cmd));
                             } else {
                                 self.replayed_commands = self.replayed_commands.saturating_add(1);
@@ -470,7 +475,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                         CompanionFrame::Hello(hello) => {
                             self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                             step.valid_frames = step.valid_frames.saturating_add(1);
-                            step.latest_heartbeat_mcu_us = Some(rx_mcu_us);
+                            step.latest_transport_rx_mcu_us = Some(rx_mcu_us);
                             if self
                                 .peer_hello
                                 .is_none_or(|prev| prev.session_nonce != hello.session_nonce)
@@ -669,7 +674,8 @@ mod tests {
 
         let cmd_a = CompanionCommand {
             seq: 11,
-            estimated_mcu_us: 500_000,
+            producer_mcu_us: 500_000,
+            source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
                 vx_m_s: 1.5,
                 vy_m_s: -0.25,
@@ -679,7 +685,8 @@ mod tests {
         };
         let cmd_b = CompanionCommand {
             seq: 12,
-            estimated_mcu_us: 520_000,
+            producer_mcu_us: 520_000,
+            source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
                 vx_m_s: 0.75,
                 vy_m_s: 0.0,
@@ -731,7 +738,7 @@ mod tests {
             } else {
                 assert_eq!(step.valid_frames, 1);
                 assert_eq!(step.pongs_queued, 1);
-                assert_eq!(step.latest_heartbeat_mcu_us, Some(rx_t));
+                assert_eq!(step.latest_transport_rx_mcu_us, Some(rx_t));
             }
         }
         let expected_t2 = 610_000 + ((wire_p.chunks(3).len() - 1) as u64) * 10;
@@ -739,14 +746,14 @@ mod tests {
         let bad_step = ep.ingest_rx_bytes(615_000, &corrupted[..wire_a.len()]);
         assert_eq!(bad_step.decode_errors, 1);
         assert_eq!(bad_step.schema_mismatches, 0);
-        assert_eq!(bad_step.latest_heartbeat_mcu_us, None);
+        assert_eq!(bad_step.latest_transport_rx_mcu_us, None);
         assert_eq!(ep.crc_error_count(), 2);
         assert_eq!(ep.schema_mismatch_count(), 0);
 
         let good_step = ep.ingest_rx_bytes(620_000, wire_b);
         assert_eq!(good_step.valid_frames, 1);
         assert_eq!(good_step.latest_command, Some((620_000, cmd_b)));
-        assert_eq!(good_step.latest_heartbeat_mcu_us, Some(620_000));
+        assert_eq!(good_step.latest_transport_rx_mcu_us, Some(620_000));
         assert_eq!(ep.rx_frames_ok(), 2);
 
         // 3. Outbound priority: Pong #1 -> startup Hello #2 -> McuTelemetry #3 -> None -> 1 Hz Hello #4.
@@ -853,7 +860,7 @@ mod tests {
         )
         .unwrap();
         let ping_step = ep.ingest_rx_bytes(15_100, ping_wire);
-        assert_eq!(ping_step.latest_heartbeat_mcu_us, Some(15_100));
+        assert_eq!(ping_step.latest_transport_rx_mcu_us, Some(15_100));
 
         let pong_echo_len = ep
             .encode_next_pong(15_120, &mut out)
@@ -864,7 +871,7 @@ mod tests {
         pong_echo[..pong_echo_len].copy_from_slice(&out[..pong_echo_len]);
 
         // Feed echoed MCU Hello, Telemetry, and Pong back into MCU RX:
-        // None of them may refresh `latest_heartbeat_mcu_us` or increment `crc_error_count`!
+        // None of them may refresh `latest_transport_rx_mcu_us` or increment `crc_error_count`!
         for (idx, echoed) in [
             &hello_echo[..hello_echo_len],
             &telem_echo[..telem_echo_len],
@@ -874,7 +881,7 @@ mod tests {
         .enumerate()
         {
             let step = ep.ingest_rx_bytes(50_000 + (idx as u64) * 4_000, echoed);
-            assert_eq!(step.latest_heartbeat_mcu_us, None);
+            assert_eq!(step.latest_transport_rx_mcu_us, None);
             assert_eq!(step.valid_frames, 0);
             assert_eq!(step.decode_errors, 0);
             assert_eq!(step.schema_mismatches, 1);
@@ -894,7 +901,7 @@ mod tests {
         )
         .unwrap();
         let ver_step = ep.ingest_rx_bytes(70_000, bad_ver);
-        assert_eq!(ver_step.latest_heartbeat_mcu_us, None);
+        assert_eq!(ver_step.latest_transport_rx_mcu_us, None);
         assert_eq!(ver_step.decode_errors, 0);
         assert_eq!(ver_step.schema_mismatches, 1);
 
@@ -908,7 +915,7 @@ mod tests {
         )
         .unwrap();
         let schema_step = ep.ingest_rx_bytes(75_000, bad_schema);
-        assert_eq!(schema_step.latest_heartbeat_mcu_us, None);
+        assert_eq!(schema_step.latest_transport_rx_mcu_us, None);
         assert_eq!(schema_step.decode_errors, 0);
         assert_eq!(schema_step.schema_mismatches, 1);
 
@@ -1014,7 +1021,7 @@ mod tests {
             encode_companion_frame(&CompanionFrame::Hello(hello_100), &mut cbuf).unwrap(),
         );
         assert_eq!(h1_step.hellos_received, 1);
-        assert_eq!(h1_step.latest_heartbeat_mcu_us, Some(50_000));
+        assert_eq!(h1_step.latest_transport_rx_mcu_us, Some(50_000));
         assert_eq!(ep.peer_hello(), Some(hello_100));
         assert!(ep.has_pending_hello());
         let _ = ep.encode_hello(50_100, &mut out).unwrap();
@@ -1022,7 +1029,8 @@ mod tests {
 
         let mk_cmd = |seq: u32, mode: CompanionMode| CompanionCommand {
             seq,
-            estimated_mcu_us: 60_000,
+            producer_mcu_us: 60_000,
+            source_age_us: 0,
             mode,
         };
         let s_cmd10 = ep.ingest_rx_bytes(
@@ -1047,7 +1055,7 @@ mod tests {
 
         // Replayed seq 10 and older seq 1 across continuous <= 200_000 us intervals (`280_000 - 80_000 == 200_000`,
         // then `320_000 - 280_000 == 40_000`, `260 ms` past the last accepted command!) are rejected and
-        // NEVER refresh `latest_heartbeat_mcu_us` or increment `valid_frames`!
+        // NEVER refresh `latest_transport_rx_mcu_us` or increment `valid_frames`!
         let ok_before_replays = ep.rx_frames_ok();
         for (rx_t, stale_seq) in [(80_000u64, 10u32), (280_000u64, 1u32), (320_000u64, 10u32)] {
             let stale_step = ep.ingest_rx_bytes(
@@ -1061,7 +1069,7 @@ mod tests {
             assert_eq!(stale_step.latest_command, None);
             assert_eq!(stale_step.valid_frames, 0);
             assert_eq!(stale_step.replayed_commands, 1);
-            assert_eq!(stale_step.latest_heartbeat_mcu_us, None);
+            assert_eq!(stale_step.latest_transport_rx_mcu_us, None);
         }
         assert_eq!(ep.rx_frames_ok(), ok_before_replays);
         assert_eq!(ep.replayed_commands(), 3);
@@ -1195,7 +1203,8 @@ mod tests {
 
         let cmd_50 = CompanionCommand {
             seq: 50,
-            estimated_mcu_us: 2_000,
+            producer_mcu_us: 2_000,
+            source_age_us: 0,
             mode: CompanionMode::HoldPosition,
         };
         let _ = ep.ingest_rx_bytes(
@@ -1217,7 +1226,8 @@ mod tests {
 
         let cmd_1 = CompanionCommand {
             seq: 1,
-            estimated_mcu_us: 4_000,
+            producer_mcu_us: 4_000,
+            source_age_us: 0,
             mode: CompanionMode::Disarmed,
         };
         let step_after_reseed = ep.ingest_rx_bytes(
@@ -1225,7 +1235,7 @@ mod tests {
             encode_companion_frame(&CompanionFrame::Command(cmd_1), &mut cbuf).unwrap(),
         );
         assert_eq!(step_after_reseed.latest_command, Some((4_000, cmd_1)));
-        assert_eq!(step_after_reseed.latest_heartbeat_mcu_us, Some(4_000));
+        assert_eq!(step_after_reseed.latest_transport_rx_mcu_us, Some(4_000));
     }
 
     // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
@@ -1632,5 +1642,59 @@ mod tests {
             assert!(!stuck.is_enabled);
             assert_eq!(stuck.disable_calls, 1);
         }
+    }
+
+    // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
+    #[test]
+    fn legacy_wire_v2_peer_fails_closed_at_mcu_endpoint_while_wire_v3_interoperates() {
+        let mut ep = McuTrunkEndpoint::<4>::new();
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let _ = ep.encode_hello(0, &mut cbuf).unwrap();
+
+        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) Ping, Hello, and single-timestamp
+        // Command frames must all fail closed before postcard decoding (`schema_mismatch_count += 1`,
+        // zero `valid_frames`, zero `pending_pong_count`, `peer_hello == None`, `latest_command == None`).
+        let legacy_payloads: [&[u8]; 3] = [
+            &[0x01, 0x01, 0xA0, 0x8D, 0x06],       // Wire v2 PingFrame
+            &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B], // Wire v2 HelloFrame prefix
+            &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01], // Wire v2 single-timestamp CompanionCommand(HoldPosition)
+        ];
+        for (idx, payload) in legacy_payloads.iter().enumerate() {
+            let wire = encode_raw_payload_with_header(
+                2,
+                WireDirection::CompanionToMcu.as_byte(),
+                0xa64a_ee57,
+                payload,
+                &mut cbuf,
+            )
+            .unwrap();
+            let step = ep.ingest_rx_bytes(10_000 + (idx as u64) * 1_000, wire);
+            assert_eq!(step.valid_frames, 0);
+            assert_eq!(step.schema_mismatches, 1);
+            assert_eq!(step.latest_command, None);
+            assert_eq!(step.latest_transport_rx_mcu_us, None);
+            assert!(!ep.has_pending_pong());
+            assert_eq!(ep.peer_hello(), None);
+        }
+        assert_eq!(ep.schema_mismatch_count(), 3);
+        assert_eq!(ep.crc_error_count(), 0);
+
+        // Upgraded Wire v3 (`WIRE_PROTOCOL_VERSION == 3`) Command with relative `source_age_us` succeeds.
+        let v3_cmd = CompanionCommand {
+            seq: 1,
+            producer_mcu_us: 20_000,
+            source_age_us: 295_000,
+            mode: CompanionMode::TeleopVelocity {
+                vx_m_s: 1.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        };
+        let v3_wire = encode_companion_frame(&CompanionFrame::Command(v3_cmd), &mut cbuf).unwrap();
+        let v3_step = ep.ingest_rx_bytes(20_000, v3_wire);
+        assert_eq!(v3_step.valid_frames, 1);
+        assert_eq!(v3_step.schema_mismatches, 0);
+        assert_eq!(v3_step.latest_command, Some((20_000, v3_cmd)));
     }
 }
