@@ -1785,11 +1785,14 @@ impl MavlinkEdgeAdapter {
         }
 
         // Withhold #31 ATTITUDE_QUATERNION unless an explicit AttitudeObservation::Valid, fresh
-        // trunk telemetry receipt, and a finite, fresh (`<= 50 ms`) MCU IMU sample are all present.
+        // trunk telemetry receipt, and a finite, fresh (`<= 50 ms` total age including companion
+        // time elapsed since `telemetry_rx_us`) MCU IMU sample are all present.
         if let AttitudeObservation::Valid { quat_wxyz, .. } = self.fresh_attitude(now_us)
-            && is_fresh_sample(now_us, input.telemetry_rx_us, COMPANION_TIMEOUT_US)
-            && let Some((_imu_age_us, [rollspeed, pitchspeed, yawspeed])) =
+            && input.telemetry_rx_us <= now_us
+            && let Some((imu_age_at_tx_us, [rollspeed, pitchspeed, yawspeed])) =
                 input.telemetry.fresh_body_rates(MAX_IMU_SAMPLE_AGE_US)
+            && imu_age_at_tx_us.saturating_add(now_us - input.telemetry_rx_us)
+                <= MAX_IMU_SAMPLE_AGE_US
             && is_due(self.last_attitude_tx_us, now_us, kin_interval_us)
         {
             let [q1, q2, q3, q4] = quat_wxyz;
@@ -3119,7 +3122,7 @@ mod tests {
             observed_us: 250_000,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         };
-        unfixed.telemetry_rx_us = 250_000 - COMPANION_TIMEOUT_US - 1; // stale body rates (+1 us past 200 ms)
+        unfixed.telemetry_rx_us = 250_000 - MAX_IMU_SAMPLE_AGE_US - 1; // stale body rates (+1 us past 50 ms)
         unfixed.local_position = Some(LocalPositionSample {
             pos_ned_m: [f32::NAN, 0.0, 0.0],
             vel_ned_m_s: [0.0; 3],
@@ -3139,13 +3142,13 @@ mod tests {
                 && f.message.message_id() != MSG_ID_GLOBAL_POSITION_INT
         }));
 
-        // Fresh telemetry_rx_us at exact +200_000 us boundary with NaN body_rates_rad_s still withholds #31,
+        // Fresh telemetry_rx_us at exact +50_000 us boundary with NaN body_rates_rad_s still withholds #31,
         // then finite body_rates_rad_s emits #31:
         unfixed.attitude = AttitudeObservation::Valid {
             observed_us: 260_000,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         };
-        unfixed.telemetry_rx_us = 260_000 - COMPANION_TIMEOUT_US;
+        unfixed.telemetry_rx_us = 260_000 - MAX_IMU_SAMPLE_AGE_US;
         unfixed.telemetry.imu = ImuTelemetry::Sample {
             sample_mcu_us: unfixed.telemetry.uptime_us,
             latest_read_ok: true,
@@ -3879,6 +3882,7 @@ mod tests {
 
         // Saturate uptime_us -> u32::MAX at next 50 ms attitude tick:
         set_fresh_uptime_us(&mut inp.telemetry, u64::MAX);
+        inp.telemetry_rx_us = 51_000;
         let frames_sat = adapter.poll_outbound(51_000, &inp);
         let att_sat = frames_sat
             .iter()
@@ -5837,6 +5841,122 @@ mod tests {
             out_post_disconnect
                 .iter()
                 .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
+        );
+
+        // 5. Unrefreshed cached telemetry (`telemetry_rx_us` fixed while companion `now_us` advances):
+        //    exercise exact `50_000 us` vs `50_001 us` emission-time age with separate adapters so
+        //    rate limiting cannot mask stale republication, plus `0 -> 100_000 us` on one adapter.
+        let cached_zero_rx = sample_edge_input(LinkTier::DirectBench);
+        let mut adapter_50k = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .unwrap();
+        assert!(
+            adapter_50k
+                .poll_outbound(MAX_IMU_SAMPLE_AGE_US, &cached_zero_rx)
+                .iter()
+                .any(|f| f.message.message_id() == MSG_ID_ATTITUDE_QUATERNION),
+            "cached sample aged exactly 50_000 us since receipt must emit #31"
+        );
+
+        let mut adapter_50k_plus_1 = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .unwrap();
+        assert!(
+            adapter_50k_plus_1
+                .poll_outbound(MAX_IMU_SAMPLE_AGE_US + 1, &cached_zero_rx)
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION),
+            "cached sample aged 50_001 us since receipt must withhold #31"
+        );
+
+        let mut adapter_repub = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .unwrap();
+        assert!(
+            adapter_repub
+                .poll_outbound(0, &cached_zero_rx)
+                .iter()
+                .any(|f| f.message.message_id() == MSG_ID_ATTITUDE_QUATERNION)
+        );
+        assert!(
+            adapter_repub
+                .poll_outbound(100_000, &cached_zero_rx)
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION),
+            "cached sample from t=0 must not be republished at t=100_000 us"
+        );
+
+        // Combined MCU sample age (`20_000 us`) + companion receipt age (`30_000` vs `30_001 us`):
+        let mut combined_input = sample_edge_input(LinkTier::DirectBench);
+        combined_input.telemetry.uptime_us = 500_000;
+        combined_input.telemetry.imu = ImuTelemetry::Sample {
+            sample_mcu_us: 480_000,
+            latest_read_ok: false,
+            body_rates_rad_s: [0.1, 0.2, 0.3],
+            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 25.0,
+        };
+        combined_input.telemetry_rx_us = 100_000;
+        combined_input.attitude = AttitudeObservation::Valid {
+            observed_us: 100_000,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        };
+
+        let mut adapter_combined_ok = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .unwrap();
+        assert!(
+            adapter_combined_ok
+                .poll_outbound(130_000, &combined_input)
+                .iter()
+                .any(|f| f.message.message_id() == MSG_ID_ATTITUDE_QUATERNION)
+        );
+
+        let mut adapter_combined_stale = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .unwrap();
+        assert!(
+            adapter_combined_stale
+                .poll_outbound(130_001, &combined_input)
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
+        );
+
+        let mut future_rx_input = sample_edge_input(LinkTier::DirectBench);
+        future_rx_input.telemetry_rx_us = 100_001;
+        let mut adapter_future_rx = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .unwrap();
+        assert!(
+            adapter_future_rx
+                .poll_outbound(100_000, &future_rx_input)
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION),
+            "future telemetry_rx_us > now_us must withhold #31"
         );
     }
 }

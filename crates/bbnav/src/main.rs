@@ -119,3 +119,19 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[test]
+    fn run_trunk_cli_returns_failure_when_serial_port_cannot_open() {
+        let cfg = TrunkConfig {
+            serial_port: "/dev/bbstack-nonexistent-serial-port-test".to_string(),
+            duration_ms: Some(10),
+            ..TrunkConfig::default()
+        };
+        assert_eq!(run_trunk_cli(cfg), ExitCode::FAILURE);
+    }
+}
