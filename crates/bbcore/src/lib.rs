@@ -49,10 +49,11 @@ pub use mux::{
 pub use param::{
     BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_CR_SER, BANK_ERASE_CR_STRT,
     BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP, BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW,
-    BANK_ERASE_SR_WBNE, BankErasePoll, BootParamState, BootParamStatus, FLASHWORD_BYTES,
-    PARAM_RECORD_SIZE, PARAM_SCHEMA_VERSION, PARAM_V1_PAYLOAD_BYTES, PARAM_V1_RECORD_SIZE,
-    ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore, ParamStoreError, PlainNorFlash,
-    RcPolicy, RcReceiverMode, SlotReadFlash, bank2_param_sector_number, build_bank_erase_cr,
+    BANK_ERASE_SR_WBNE, BankEraseOutcome, BankErasePoll, BankEraseStep, BankEraseTracker,
+    BootParamState, BootParamStatus, FLASHWORD_BYTES, PARAM_RECORD_SIZE, PARAM_SCHEMA_VERSION,
+    PARAM_V1_PAYLOAD_BYTES, PARAM_V1_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError,
+    ParamStore, ParamStoreError, PlainNorFlash, RcPolicy, RcReceiverMode, SlotReadFlash,
+    SplitEraseFlash, bank2_param_sector_number, bank2_param_sector_range, build_bank_erase_cr,
     decode_v1_record, decode_vehicle_domain, encode_v1_record, ensure_disarmed_for_param_save,
     evaluate_bank_erase_sr,
 };
