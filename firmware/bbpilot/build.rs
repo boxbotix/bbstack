@@ -3,9 +3,12 @@
 use std::path::PathBuf;
 
 /// Linker memory map for `STM32H743` (`2 MB` dual-bank internal Flash + `512 KB` AXI SRAM):
-/// - `FLASH` (`0x0800_0000..0x081C_0000`, `1792 KB`): Bank 1 (`1024 KB`) + Bank 2 Sectors 0..5 (`768 KB`).
+/// - `FLASH` (`0x0800_0000..0x0810_0000`, `1024 KB`): Strictly isolated to Bank 1 (`Sectors 0..7`)
+///   so any Bank 2 (`0x0810_0000..0x0820_0000`, `FLASH_CR2`) parameter write or sector erase never
+///   stalls Cortex-M7 AXI instruction fetches, `.rodata` literal loads, or ISR vector dispatch.
 /// - `PARAM` (`0x081C_0000..0x0820_0000`, `256 KB`): Reserved exclusively for `Bank2ParamStorage`
-///   A/B erase sectors (Bank 2 Sectors 6 & 7, `2 x 128 KB`). Never placed by `.text`/`.rodata`/`.data`.
+///   A/B erase sectors (Bank 2 Sectors 6 & 7, `2 x 128 KB`). Bank 2 Sectors 0..5 (`0x0810_0000..0x081C_0000`,
+///   `768 KB`) remain unallocated (`OPEN-Q-1` Option A, reserved for future signed A/B OTA staging).
 /// - `STACK` (`0x2400_0000..0x2401_8000`, `96 KB` at bottom of D1 `AXISRAM`): Call stack grows
 ///   downward from `_stack_start = 0x2401_8000` toward `_stack_end = 0x2400_8000` (`64 KB` usable
 ///   stack), away from `.data`/`.bss`. The bottom `32 KB` (`0x2400_0000..0x2400_8000`) is armed as
@@ -19,7 +22,7 @@ use std::path::PathBuf;
 const MEMORY_X: &str = "\
 MEMORY
 {
-    FLASH : ORIGIN = 0x08000000, LENGTH = 1792K
+    FLASH : ORIGIN = 0x08000000, LENGTH = 1024K
     PARAM : ORIGIN = 0x081C0000, LENGTH =  256K
     STACK : ORIGIN = 0x24000000, LENGTH =   96K
     RAM   : ORIGIN = 0x24018000, LENGTH =  416K
@@ -29,12 +32,13 @@ _stack_start = ORIGIN(STACK) + LENGTH(STACK);
 _stack_end   = ORIGIN(STACK) + 32K;
 ";
 
-/// Post-`link.x` assertions guaranteeing Flash Bank 2 `ParamStore` isolation AND bottom-of-RAM
-/// stack placement strictly below `.data` and `.bss`.
+/// Post-`link.x` assertions guaranteeing strict Bank 1 (`0x0800_0000..0x0810_0000`) code/literal/LMA
+/// isolation from Bank 2 (`0x0810_0000..0x0820_0000`) AND bottom-of-RAM stack placement below `.data`/`.bss`.
 const FLASH_GUARD_X: &str = "\
-ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) <= 0x081C0000, \"ERROR(bbpilot): FLASH region overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
-ASSERT(ADDR(.rodata) + SIZEOF(.rodata) <= 0x081C0000, \"ERROR(bbpilot): .rodata overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
-ASSERT(__sidata + (__edata - __sdata) <= 0x081C0000, \"ERROR(bbpilot): .data LMA overlaps Bank 2 ParamStore (0x081C0000..0x08200000)\");
+ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) <= 0x08100000, \"ERROR(bbpilot): FLASH region crosses into Bank 2 (0x08100000..0x08200000)\");
+ASSERT(ADDR(.text) + SIZEOF(.text) <= 0x08100000, \"ERROR(bbpilot): .text crosses into Bank 2 (0x08100000..0x08200000)\");
+ASSERT(ADDR(.rodata) + SIZEOF(.rodata) <= 0x08100000, \"ERROR(bbpilot): .rodata crosses into Bank 2 (0x08100000..0x08200000)\");
+ASSERT(__sidata + (__edata - __sdata) <= 0x08100000, \"ERROR(bbpilot): .data LMA crosses into Bank 2 (0x08100000..0x08200000)\");
 ASSERT(_stack_start == ORIGIN(RAM), \"ERROR(bbpilot): _stack_start must sit immediately below RAM (.data/.bss)\");
 ASSERT(_stack_end == ORIGIN(STACK) + 32768, \"ERROR(bbpilot): _stack_end must reserve 32 KB MPU guard cushion at bottom of STACK\");
 ASSERT(__sdata >= _stack_start && __sbss >= _stack_start, \"ERROR(bbpilot): .data/.bss placed below _stack_start\");

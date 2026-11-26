@@ -3,7 +3,7 @@
 Track: `design` (alters MCU Flash linker memory layout, parameter-sector erase/save gating on the safety path, and persistent calibration schema migration)
 Addresses: #37, #38 (Parent epic: #30 — Pre-bench safety, wire-contract & firmware fault-path hardening)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-26) sha256:f124c4da8d30
 
 ## Decisions you are making by approving
 

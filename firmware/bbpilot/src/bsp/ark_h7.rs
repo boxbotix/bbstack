@@ -15,10 +15,13 @@ use bbcore::imu::{
     ImuSession, ImuVariant, STM32H7_SPI1_KERNEL_HZ, encode_reg_read, encode_reg_write,
 };
 use bbcore::param::{
-    BootParamState, BootParamStatus, FLASHWORD_BYTES, ParamBlock, ParamStore, ParamStoreError,
-    RcReceiverMode, STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
-    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, evaluate_stm32h7_flashword_probe,
-    stm32h7_can_start_flashword_probe,
+    BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP,
+    BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW, BANK_ERASE_SR_WBNE, BankErasePoll, BootParamState,
+    BootParamStatus, FLASHWORD_BYTES, ParamBlock, ParamStore, ParamStoreError, RcReceiverMode,
+    STM32H7_FLASH_SR_SNECCERR, STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash,
+    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, bank2_param_sector_number,
+    build_bank_erase_cr, ensure_disarmed_for_param_save, evaluate_bank_erase_sr,
+    evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
 };
 use bbcrsf::{CRSF_BAUDRATE, RcPhysicalBus};
 use bbwire::{DEFAULT_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, is_valid_trunk_baud};
@@ -67,12 +70,21 @@ pub const HSE_FREQ_HZ: u32 = 16_000_000;
 const BANK2_BASE_ADDR: u32 = 0x0810_0000;
 /// Bank 2 capacity in bytes (`1 MB`).
 const BANK2_SIZE_BYTES: u32 = 1024 * 1024;
-/// `STM32H743` Flash Bank 2 `FLASH_SR2` register (`RM0433 §4.9.15`).
+/// `STM32H743` Flash Bank 2 `FLASH_KEYR2` unlock register (`RM0433 §4.9.13`).
+const STM32H7_FLASH_KEYR2_ADDR: usize = 0x5200_2104;
+/// `STM32H743` Flash Bank 2 `FLASH_CR2` control register (`RM0433 §4.9.14`).
+const STM32H7_FLASH_CR2_ADDR: usize = 0x5200_210C;
+/// `STM32H743` Flash Bank 2 `FLASH_SR2` status register (`RM0433 §4.9.15`).
 const STM32H7_FLASH_SR2_ADDR: usize = 0x5200_2110;
-/// `STM32H743` Flash Bank 2 `FLASH_CCR2` register (`RM0433 §4.9.16`).
+/// `STM32H743` Flash Bank 2 `FLASH_CCR2` clear register (`RM0433 §4.9.16`).
 const STM32H7_FLASH_CCR2_ADDR: usize = 0x5200_2114;
 /// `STM32H743` Flash Bank 2 `FLASH_ECC_FA2R` register (`RM0433 §4.9.25`).
 const STM32H7_FLASH_ECC_FA2R_ADDR: usize = 0x5200_2160;
+/// `STM32H743` Flash control register unlock keys (`RM0433 §4.4.2`).
+const STM32H7_FLASH_KEY1: u32 = 0x4567_0123;
+const STM32H7_FLASH_KEY2: u32 = 0xCDEF_89AB;
+/// Bounded `3 s` hardware ceiling for a single `128 KB` Bank 2 sector erase (`RM0433` `t_SER`).
+const BANK2_ERASE_TIMEOUT_US: u64 = 3_000_000;
 /// Cortex-M7 `SCB->CCR` Configuration and Control Register (`BFHFNMIGN = bit 8`).
 const CORTEX_M7_SCB_CCR_ADDR: usize = 0xE000_ED14;
 const CORTEX_M7_SCB_CCR_BFHFNMIGN: u32 = 1 << 8;
@@ -800,8 +812,8 @@ impl ArkSpiImu {
 }
 
 /// Bank 2 NOR-flash error wrapper distinguishing localized uncorrectable `32`-byte flashword ECC
-/// errors (`FLASH_SR2.DBECCERR2`, e.g. from a brownout/power-cut mid-program) from underlying
-/// `embassy-stm32` driver or bus errors.
+/// errors (`FLASH_SR2.DBECCERR2`, e.g. from a brownout/power-cut mid-program) and non-blocking
+/// Bank 2 sector-erase progress/faults from underlying `embassy-stm32` driver or bus errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bank2FlashError {
     Flash(FlashError),
@@ -809,6 +821,9 @@ pub enum Bank2FlashError {
     BusFault,
     OutOfBounds,
     NotAligned,
+    EraseInProgress,
+    EraseFault(u32),
+    EraseTimeout,
 }
 
 pub type ParamFlashError = Bank2FlashError;
@@ -817,33 +832,182 @@ impl NorFlashError for Bank2FlashError {
     fn kind(&self) -> NorFlashErrorKind {
         match self {
             Self::Flash(err) => err.kind(),
-            Self::UncorrectableEcc | Self::BusFault => NorFlashErrorKind::Other,
+            Self::UncorrectableEcc
+            | Self::BusFault
+            | Self::EraseInProgress
+            | Self::EraseFault(_)
+            | Self::EraseTimeout => NorFlashErrorKind::Other,
             Self::OutOfBounds => NorFlashErrorKind::OutOfBounds,
             Self::NotAligned => NorFlashErrorKind::NotAligned,
         }
     }
 }
 
-/// Fault-masked `STM32H743` Bank 2 (`0x0810_0000..0x0820_0000`) `NorFlash` + [`SlotReadFlash`]
-/// adapter.
+/// Fault-masked, non-masking `STM32H743` Bank 2 (`0x0810_0000..0x0820_0000`) `NorFlash` +
+/// [`SlotReadFlash`] adapter.
 ///
 /// Why this wrapper is required on `STM32H7`:
-/// `Bank2Region::read` in `embassy-stm32` performs a raw `core::slice::from_raw_parts` `memcpy`
-/// over memory-mapped AXI Flash. Per `RM0433 §4.3.9`, reading a `256`-bit (`32`-byte) flashword
-/// whose `9`-bit ECC syndrome was left corrupt by a power-cut write raises `FLASH_SR2.DBECCERR2`
-/// and a synchronous Cortex-M7 precise `BusFault` (escalating to `HardFault` at boot before
-/// `ParamStore` can inspect `CRC-32C`). [`Bank2EccFlash`] probes each `32`-byte flashword under
-/// `FAULTMASK = 1` + `SCB->CCR.BFHFNMIGN = 1`, synchronizes AXI loads with `DSB`/`ISB` before
-/// re-enabling faults, inspects `FLASH_SR2` / `FLASH_ECC_FA2R` / `SCB->CFSR`, clears sticky fault
-/// flags, and converts localized `DBECCERR2` into [`Bank2FlashError::UncorrectableEcc`] so
-/// [`ParamStore`] skips the torn slot and recovers the highest-generation valid record.
+/// 1. `Bank2Region::read` in `embassy-stm32` performs a raw `core::slice::from_raw_parts` `memcpy`
+///    over memory-mapped AXI Flash. Per `RM0433 §4.3.9`, reading a `256`-bit (`32`-byte) flashword
+///    whose `9`-bit ECC syndrome was left corrupt by a power-cut write raises `FLASH_SR2.DBECCERR2`
+///    and a synchronous Cortex-M7 precise `BusFault`. [`Bank2EccFlash`] probes each `32`-byte
+///    flashword under `FAULTMASK = 1` + `SCB->CCR.BFHFNMIGN = 1`, synchronizes AXI loads with
+///    `DSB`/`ISB`, and converts localized `DBECCERR2` into [`Bank2FlashError::UncorrectableEcc`].
+/// 2. `Bank2Region::erase` in `embassy-stm32` wraps the entire `1–2 s` `128 KB` sector erase inside
+///    `critical_section::with`, masking every interrupt and starving the `25 ms` `IWDG1` watchdog.
+///    Because `firmware/bbpilot/build.rs` restricts all executable code, `.rodata`, and `.data` LMAs
+///    strictly to Bank 1 (`0x0800_0000..0x0810_0000`), [`Bank2EccFlash`] drives `FLASH_KEYR2` /
+///    `FLASH_CR2` / `FLASH_SR2` / `FLASH_CCR2` directly for Bank 2 Sectors `6` and `7` WITHOUT
+///    masking interrupts across `QW2`/`BSY2`, and refuses Bank 2 AXI reads/writes with
+///    [`Bank2FlashError::EraseInProgress`] while an asynchronous disarmed erase is active.
 struct Bank2EccFlash {
     inner: Bank2Region<'static, FlashBlocking>,
+    erase_in_flight: Option<(u8, Instant)>,
+    pre_erased_mask: u8,
+    watchdog_armed: bool,
 }
 
 impl Bank2EccFlash {
     const fn new(inner: Bank2Region<'static, FlashBlocking>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            erase_in_flight: None,
+            pre_erased_mask: 0,
+            watchdog_armed: false,
+        }
+    }
+
+    const fn is_erase_in_flight(&self) -> bool {
+        self.erase_in_flight.is_some()
+    }
+
+    fn set_watchdog_armed(&mut self, armed: bool) {
+        self.watchdog_armed = armed;
+    }
+
+    fn clear_pre_erased_for_span(&mut self, offset: u32, len: u32) {
+        let end = offset.saturating_add(len);
+        if offset < PARAM_SECTOR_B_OFFSET && end > PARAM_SECTOR_A_OFFSET {
+            self.pre_erased_mask &= !(1 << 6);
+        }
+        if end > PARAM_SECTOR_B_OFFSET {
+            self.pre_erased_mask &= !(1 << 7);
+        }
+    }
+
+    /// Unlocks `FLASH_CR2` and starts a hardware `128 KB` sector erase (`PSIZE = 64-bit | SER2 | SNB2 | STRT2`)
+    /// strictly on Bank 2 Sector `6` (`0x000C_0000`) or Sector `7` (`0x000E_0000`) without masking
+    /// interrupts across the `1–2 s` `QW2`/`BSY2` erase window.
+    fn start_sector_erase(&mut self, from: u32, to: u32) -> Result<u8, Bank2FlashError> {
+        let erase_len = to.checked_sub(from).ok_or(Bank2FlashError::OutOfBounds)?;
+        let sector =
+            bank2_param_sector_number(from, erase_len).ok_or(Bank2FlashError::OutOfBounds)?;
+        let cr_start = build_bank_erase_cr(sector).ok_or(Bank2FlashError::OutOfBounds)?;
+
+        if let Some((active_sector, _)) = self.erase_in_flight {
+            if active_sector == sector {
+                return Ok(sector);
+            }
+            return Err(Bank2FlashError::EraseInProgress);
+        }
+
+        // SAFETY: Accesses dedicated `STM32H743` Bank 2 Flash control/status registers (`0x5200_2104..0x5200_2114`);
+        // `sector` is validated by `bank2_param_sector_number` to be strictly Sector 6 or Sector 7,
+        // and all firmware instructions/literals reside in Bank 1 (`< 0x0810_0000`).
+        unsafe {
+            let keyr2_ptr = STM32H7_FLASH_KEYR2_ADDR as *mut u32;
+            let cr2_ptr = STM32H7_FLASH_CR2_ADDR as *mut u32;
+            let sr2_ptr = STM32H7_FLASH_SR2_ADDR as *const u32;
+            let ccr2_ptr = STM32H7_FLASH_CCR2_ADDR as *mut u32;
+
+            let sr2 = core::ptr::read_volatile(sr2_ptr);
+            if (sr2 & (BANK_ERASE_SR_BSY | BANK_ERASE_SR_WBNE | BANK_ERASE_SR_QW)) != 0 {
+                return Err(Bank2FlashError::EraseInProgress);
+            }
+            let clear_flags = sr2 & (BANK_ERASE_SR_EOP | BANK_ERASE_SR_ERROR_MASK);
+            if clear_flags != 0 {
+                core::ptr::write_volatile(ccr2_ptr, clear_flags);
+            }
+
+            if (core::ptr::read_volatile(cr2_ptr) & BANK_ERASE_CR_LOCK) != 0 {
+                core::ptr::write_volatile(keyr2_ptr, STM32H7_FLASH_KEY1);
+                core::ptr::write_volatile(keyr2_ptr, STM32H7_FLASH_KEY2);
+                cortex_m::asm::dsb();
+                if (core::ptr::read_volatile(cr2_ptr) & BANK_ERASE_CR_LOCK) != 0 {
+                    return Err(Bank2FlashError::EraseFault(0));
+                }
+            }
+
+            core::ptr::write_volatile(cr2_ptr, cr_start);
+            cortex_m::asm::dsb();
+        }
+
+        self.pre_erased_mask &= !(1 << sector);
+        self.erase_in_flight = Some((sector, Instant::now()));
+        Ok(sector)
+    }
+
+    /// Polls `FLASH_SR2` once (`< 1 us`, zero interrupt masking). Returns `Ok(Some(sector))` when
+    /// the in-flight erase completed and `FLASH_CR2` was re-locked, or `Ok(None)` while `Busy` / idle.
+    fn poll_sector_erase(&mut self) -> Result<Option<u8>, Bank2FlashError> {
+        let Some((sector, started_at)) = self.erase_in_flight else {
+            return Ok(None);
+        };
+
+        // SAFETY: Volatile read/clear/re-lock of Bank 2 `FLASH_SR2`/`FLASH_CCR2`/`FLASH_CR2` (`RM0433 §4.9`).
+        let poll = unsafe {
+            let cr2_ptr = STM32H7_FLASH_CR2_ADDR as *mut u32;
+            let sr2_ptr = STM32H7_FLASH_SR2_ADDR as *const u32;
+            let ccr2_ptr = STM32H7_FLASH_CCR2_ADDR as *mut u32;
+
+            let sr2 = core::ptr::read_volatile(sr2_ptr);
+            let outcome = evaluate_bank_erase_sr(sr2);
+            match outcome {
+                BankErasePoll::Completed { clear_mask } => {
+                    if clear_mask != 0 {
+                        core::ptr::write_volatile(ccr2_ptr, clear_mask);
+                    }
+                    core::ptr::write_volatile(cr2_ptr, BANK_ERASE_CR_PSIZE_64BIT);
+                    core::ptr::write_volatile(
+                        cr2_ptr,
+                        BANK_ERASE_CR_PSIZE_64BIT | BANK_ERASE_CR_LOCK,
+                    );
+                    cortex_m::asm::dsb();
+                }
+                BankErasePoll::Fault { clear_mask, .. } => {
+                    if clear_mask != 0 {
+                        core::ptr::write_volatile(ccr2_ptr, clear_mask);
+                    }
+                    core::ptr::write_volatile(cr2_ptr, BANK_ERASE_CR_PSIZE_64BIT);
+                    core::ptr::write_volatile(
+                        cr2_ptr,
+                        BANK_ERASE_CR_PSIZE_64BIT | BANK_ERASE_CR_LOCK,
+                    );
+                    cortex_m::asm::dsb();
+                }
+                BankErasePoll::Busy => {}
+            }
+            outcome
+        };
+
+        match poll {
+            BankErasePoll::Completed { .. } => {
+                self.erase_in_flight = None;
+                self.pre_erased_mask |= 1 << sector;
+                Ok(Some(sector))
+            }
+            BankErasePoll::Fault { error_flags, .. } => {
+                self.erase_in_flight = None;
+                Err(Bank2FlashError::EraseFault(error_flags))
+            }
+            BankErasePoll::Busy => {
+                if started_at.elapsed().as_micros() > BANK2_ERASE_TIMEOUT_US {
+                    Err(Bank2FlashError::EraseTimeout)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     fn read_flashword_guarded(
@@ -995,6 +1159,9 @@ impl ReadNorFlash for Bank2EccFlash {
     const READ_SIZE: usize = 1;
 
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        if self.erase_in_flight.is_some() {
+            return Err(Bank2FlashError::EraseInProgress);
+        }
         let len_u32 = u32::try_from(bytes.len()).map_err(|_| Bank2FlashError::OutOfBounds)?;
         let end = offset
             .checked_add(len_u32)
@@ -1032,10 +1199,44 @@ impl NorFlash for Bank2EccFlash {
     const ERASE_SIZE: usize = <Bank2Region<'static, FlashBlocking> as NorFlash>::ERASE_SIZE;
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        self.inner.erase(from, to).map_err(Bank2FlashError::Flash)
+        let erase_len = to.checked_sub(from).ok_or(Bank2FlashError::OutOfBounds)?;
+        let sector =
+            bank2_param_sector_number(from, erase_len).ok_or(Bank2FlashError::OutOfBounds)?;
+
+        if self.erase_in_flight.is_some() {
+            let _ = self.poll_sector_erase()?;
+            if self.erase_in_flight.is_some() {
+                return Err(Bank2FlashError::EraseInProgress);
+            }
+        }
+        if (self.pre_erased_mask & (1 << sector)) != 0 {
+            self.pre_erased_mask &= !(1 << sector);
+            return Ok(());
+        }
+
+        self.start_sector_erase(from, to)?;
+        if self.watchdog_armed {
+            if self.poll_sector_erase()?.is_some() {
+                self.pre_erased_mask &= !(1 << sector);
+                return Ok(());
+            }
+            return Err(Bank2FlashError::EraseInProgress);
+        }
+
+        loop {
+            if self.poll_sector_erase()?.is_some() {
+                self.pre_erased_mask &= !(1 << sector);
+                return Ok(());
+            }
+        }
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        if self.erase_in_flight.is_some() {
+            return Err(Bank2FlashError::EraseInProgress);
+        }
+        let len_u32 = u32::try_from(bytes.len()).map_err(|_| Bank2FlashError::OutOfBounds)?;
+        self.clear_pre_erased_for_span(offset, len_u32);
         self.inner
             .write(offset, bytes)
             .map_err(Bank2FlashError::Flash)
@@ -1075,10 +1276,20 @@ impl Bank2ParamStorage {
                 corrupt_slots_skipped,
             } => {
                 defmt::info!(
-                    "ark_h7 param: Bank2 CRC32C store ok (gen={}, fresh={}, skipped={})",
+                    "ark_h7 param: Bank2 CRC32C v2 store ok (gen={}, fresh={}, skipped={})",
                     generation,
                     formatted_fresh,
                     corrupt_slots_skipped,
+                );
+            }
+            BootParamStatus::UnsupportedNewerVersion {
+                version,
+                generation,
+            } => {
+                defmt::warn!(
+                    "ark_h7 param: Bank2 holds newer BBPM schema v{} (gen={}); locking store read-only and keeping actuators at 0V LOW",
+                    version,
+                    generation,
                 );
             }
             BootParamStatus::CorruptUnrecovered => {
@@ -1100,10 +1311,87 @@ impl Bank2ParamStorage {
         }
     }
 
+    /// Advances non-blocking Bank 2 inactive-sector pre-compaction (`< 5 us` per call, zero
+    /// interrupt masking, zero `IWDG1` feeding). Returns `Ok(true)` when idle or freshly pre-erased,
+    /// or `Ok(false)` while a hardware `FLASH_CR2` sector erase is still in flight.
+    pub fn prepare_compaction_step(
+        &mut self,
+        watchdog_armed: bool,
+    ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
+        self.bank2.set_watchdog_armed(watchdog_armed);
+        if self.bank2.is_erase_in_flight() {
+            if let Some(erased_sector) = self
+                .bank2
+                .poll_sector_erase()
+                .map_err(ParamStoreError::Flash)?
+            {
+                let matches_inactive = self
+                    .store
+                    .inactive_sector_range()
+                    .and_then(|(from, to)| bank2_param_sector_number(from, to - from))
+                    == Some(erased_sector);
+                if matches_inactive {
+                    self.store.mark_inactive_sector_pre_erased();
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        if self.store.next_save_requires_erase()
+            && let Some((from, to)) = self.store.inactive_sector_range()
+        {
+            let sector = self
+                .bank2
+                .start_sector_erase(from, to)
+                .map_err(ParamStoreError::Flash)?;
+            if self
+                .bank2
+                .poll_sector_erase()
+                .map_err(ParamStoreError::Flash)?
+                .is_some()
+            {
+                self.bank2.pre_erased_mask &= !(1 << sector);
+                self.store.mark_inactive_sector_pre_erased();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
     pub fn save_if_changed(
         &mut self,
         params: &ParamBlock,
+        watchdog_armed: bool,
     ) -> Result<bool, ParamStoreError<Bank2FlashError>> {
+        if !self.prepare_compaction_step(watchdog_armed)? {
+            return Err(ParamStoreError::Flash(Bank2FlashError::EraseInProgress));
+        }
+
+        // If `IWDG1` (`25 ms`) is armed and both sectors were corrupt at boot (`CorruptUnrecovered`),
+        // pre-erase Sector 6 then Sector 7 via non-blocking `FLASH_CR2` steps before invoking
+        // `format_with_defaults_ecc` so `main` never stalls across `IWDG1`.
+        if watchdog_armed && matches!(self.boot_state.status, BootParamStatus::CorruptUnrecovered) {
+            for (sector, offset) in [(6u8, PARAM_SECTOR_A_OFFSET), (7u8, PARAM_SECTOR_B_OFFSET)] {
+                if (self.bank2.pre_erased_mask & (1 << sector)) == 0 {
+                    self.bank2
+                        .start_sector_erase(offset, offset + PARAM_SECTOR_SIZE)
+                        .map_err(ParamStoreError::Flash)?;
+                    if self
+                        .bank2
+                        .poll_sector_erase()
+                        .map_err(ParamStoreError::Flash)?
+                        .is_none()
+                    {
+                        return Err(ParamStoreError::Flash(Bank2FlashError::EraseInProgress));
+                    }
+                }
+            }
+            self.bank2.pre_erased_mask &= !((1 << 6) | (1 << 7));
+        }
+
         self.boot_state
             .save_if_changed_ecc(&mut self.store, &mut self.bank2, params)
     }
@@ -1550,11 +1838,22 @@ impl Board {
         self.imu.session.last_sample()
     }
 
+    pub fn prepare_param_compaction_step(
+        &mut self,
+    ) -> Result<bool, ParamStoreError<ParamFlashError>> {
+        ensure_disarmed_for_param_save(self.is_armed(), self.sequencer.state())?;
+        self.params
+            .prepare_compaction_step(self.watchdog.is_armed())
+    }
+
     pub fn save_params_if_changed(
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
-        let changed = self.params.save_if_changed(params)?;
+        ensure_disarmed_for_param_save(self.is_armed(), self.sequencer.state())?;
+        let changed = self
+            .params
+            .save_if_changed(params, self.watchdog.is_armed())?;
         let latch_disarmed = matches!(self.sequencer.state(), ArmLatchState::Disarmed);
         if let Some(target_cfg) = self.params.boot_state.disarmed_reconfigure_target(
             self.actuators.config(),
@@ -1699,11 +1998,13 @@ impl Board {
         self.apply_actuators(false, &[0.0; ACTUATOR_CHANNELS]);
     }
 
-    /// Toggles the disarmed heartbeat indicator (`nLED_BLUE`) while enforcing disarmed interlock state.
+    /// Toggles the disarmed heartbeat indicator (`nLED_BLUE`), enforces disarmed interlock state,
+    /// and opportunistically steps non-blocking Bank 2 inactive-sector pre-compaction.
     pub fn heartbeat_disarmed(&mut self) {
         if self.is_armed() || !matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
             self.enforce_disarmed();
         }
+        let _ = self.prepare_param_compaction_step();
         self.leds.toggle_blue();
     }
 }

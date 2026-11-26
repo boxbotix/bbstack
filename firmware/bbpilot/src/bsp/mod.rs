@@ -161,6 +161,11 @@ impl ControlLoopWatchdog {
         }
     }
 
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        matches!(self.state, WatchdogState::Armed(_))
+    }
+
     /// Reloads `IWDG1`. Must ONLY be called once per completed `1 kHz` `CommandMux` + actuator step.
     #[inline]
     pub fn pet(&mut self) {

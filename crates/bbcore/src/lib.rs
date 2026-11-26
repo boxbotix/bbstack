@@ -27,11 +27,12 @@ pub use imu::{
 };
 
 pub use mixer::{
-    BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback, DomainMixOutput,
-    DomainWrench, QUAD_DESCENT_MAX_THROTTLE_NORM, QUAD_DESCENT_THROTTLE_NORM,
-    QUAD_HOVER_THROTTLE_NORM, QUAD_MAX_TILT_RAD, QUAD_MAX_YAW_RATE_RAD_S, ROVER_COURSE_KP,
-    ROVER_MAX_SPEED_M_S, ROVER_MAX_YAW_RATE_RAD_S, allocate_differential_thrusters,
-    allocate_quad_x, domain_actuator_config, mix_safe_envelope, normalize_quat, quat_to_euler_rad,
+    BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback,
+    DOMAIN_GAINS_BYTES, DomainGains, DomainMixOutput, DomainWrench, QUAD_DESCENT_MAX_THROTTLE_NORM,
+    QUAD_DESCENT_THROTTLE_NORM, QUAD_HOVER_THROTTLE_NORM, QUAD_MAX_TILT_RAD,
+    QUAD_MAX_YAW_RATE_RAD_S, ROVER_COURSE_KP, ROVER_MAX_SPEED_M_S, ROVER_MAX_YAW_RATE_RAD_S,
+    allocate_differential_thrusters, allocate_quad_x, domain_actuator_config, mix_safe_envelope,
+    normalize_quat, quat_to_euler_rad,
 };
 
 pub use mux::{
@@ -46,11 +47,19 @@ pub use mux::{
 };
 
 pub use param::{
-    BootParamState, BootParamStatus, FLASHWORD_BYTES, PARAM_RECORD_SIZE, ParamBlock,
-    ParamLoadOutcome, ParamRecordError, ParamStore, ParamStoreError, PlainNorFlash, RcPolicy,
-    RcReceiverMode, SlotReadFlash, Stm32h7FlashwordProbeDecision, Stm32h7FlashwordProbeSnapshot,
-    Stm32h7FlashwordReadOutcome, classify_stm32h7_flashword_probe, decode_vehicle_domain,
-    evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
+    BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_CR_SER, BANK_ERASE_CR_STRT,
+    BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP, BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW,
+    BANK_ERASE_SR_WBNE, BankErasePoll, BootParamState, BootParamStatus, FLASHWORD_BYTES,
+    PARAM_RECORD_SIZE, PARAM_SCHEMA_VERSION, PARAM_V1_PAYLOAD_BYTES, PARAM_V1_RECORD_SIZE,
+    ParamBlock, ParamLoadOutcome, ParamRecordError, ParamStore, ParamStoreError, PlainNorFlash,
+    RcPolicy, RcReceiverMode, SlotReadFlash, bank2_param_sector_number, build_bank_erase_cr,
+    decode_v1_record, decode_vehicle_domain, encode_v1_record, ensure_disarmed_for_param_save,
+    evaluate_bank_erase_sr,
+};
+pub use param::{
+    Stm32h7FlashwordProbeDecision, Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome,
+    classify_stm32h7_flashword_probe, evaluate_stm32h7_flashword_probe,
+    stm32h7_can_start_flashword_probe,
 };
 
 #[cfg(test)]

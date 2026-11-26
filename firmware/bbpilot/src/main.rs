@@ -18,11 +18,11 @@ use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
 
 // Compile-time verification probe (`RUSTFLAGS="--cfg bbpilot_link_overflow_probe"`) proving that a
-// firmware image exceeding the 1792 KB `0x0800_0000..0x081C_0000` ceiling fails to link rather than
-// spilling into Bank 2 Sectors 6 & 7 (`0x081C_0000..0x0820_0000`).
+// firmware image exceeding the 1024 KB Bank 1 `0x0800_0000..0x0810_0000` ceiling fails to link rather
+// than crossing into Bank 2 (`0x0810_0000..0x0820_0000`).
 #[cfg(bbpilot_link_overflow_probe)]
 #[used]
-static FLASH_OVERFLOW_PROBE: [u8; 1792 * 1024] = [0xA5; 1792 * 1024];
+static FLASH_OVERFLOW_PROBE: [u8; 1024 * 1024] = [0xA5; 1024 * 1024];
 
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
