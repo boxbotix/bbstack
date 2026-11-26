@@ -175,6 +175,16 @@ pub struct ImuSample {
     pub temp_c: f32,
 }
 
+impl ImuSample {
+    /// Returns `true` iff all gyroscope, accelerometer, and die-temperature fields are finite.
+    #[must_use]
+    fn is_finite(&self) -> bool {
+        self.gyro_rad_s.iter().all(|v| v.is_finite())
+            && self.accel_m_s2.iter().all(|v| v.is_finite())
+            && self.temp_c.is_finite()
+    }
+}
+
 /// Single `(register_addr, value, mask)` SPI configuration entry with readback verification mask.
 ///
 /// When `mask == 0xFF`, `value` is written directly and verified exact (`readback == value`).
@@ -1263,6 +1273,9 @@ impl ImuSession {
     ///   expected `WHO_AM_I` (`0x56` / `0x70`) before accepting the sample — keeping the common
     ///   non-uniform edge path zero-overhead while allowing a connected sensor to legitimately report
     ///   all-`0` (`0` motion, `25 °C`) or all-`-1` LSB (`0xFFFF`).
+    /// - Rejects any calibrated sample whose transformed `gyro_rad_s`, `accel_m_s2`, or `temp_c` is
+    ///   non-finite (for example extreme `f32` scale/bias overflow), incrementing `invalid_samples`
+    ///   and returning `None` without replacing `last_sample` or incrementing `valid_samples`.
     pub async fn sample_1khz<B: ImuBus>(
         &mut self,
         bus: &mut B,
@@ -1315,6 +1328,10 @@ impl ImuSession {
                     sample.gyro_rad_s[axis] -= cal.gyro_bias_rad_s[axis];
                     sample.accel_m_s2[axis] = (sample.accel_m_s2[axis] - cal.accel_bias_m_s2[axis])
                         * cal.accel_scale[axis];
+                }
+                if !sample.is_finite() {
+                    self.health.invalid_samples = self.health.invalid_samples.saturating_add(1);
+                    return None;
                 }
                 self.health.valid_samples = self.health.valid_samples.saturating_add(1);
                 self.last_sample = Some(sample);
@@ -2670,5 +2687,124 @@ mod tests {
             );
             assert!(rail_err_bus.write_history.is_empty());
         }
+    }
+
+    // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
+    // spec: openspec/specs/param-store/spec.md#Requirement: Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
+    #[test]
+    fn calibrated_sample_rejects_nonfinite_overflow_and_nan_without_corrupting_last_sample() {
+        // Direct unit check on `ImuSample::is_finite` across all 7 scalar fields:
+        let baseline_finite = ImuSample {
+            gyro_rad_s: [0.0, -0.5, 1.25],
+            accel_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 25.0,
+        };
+        assert!(baseline_finite.is_finite());
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for axis in 0..3 {
+                let mut g = baseline_finite;
+                g.gyro_rad_s[axis] = bad;
+                assert!(!g.is_finite());
+
+                let mut a = baseline_finite;
+                a.accel_m_s2[axis] = bad;
+                assert!(!a.is_finite());
+            }
+            let mut t = baseline_finite;
+            t.temp_c = bad;
+            assert!(!t.is_finite());
+        }
+
+        // Initialize `IIM-42653` under `Identity` rotation (`chip_flu (x, y, z) -> body_frd (x, -y, -z)`):
+        // At `±32 g` (`IIM-42653` default), `1024 LSB = 1024 / 32768 * 32 g = 1 g = 9.80665 m/s^2`.
+        // At `±4000 dps` (`IIM-42653` default), `32767 LSB = 32767 / 32768 * (4000 * pi / 180) rad/s = 69.811035 rad/s`.
+        let mut bus = MockImuBus::new(MockChip::Iim42653, 0);
+        let mut session = ImuSession::new();
+        assert_eq!(
+            block_on_ready(session.probe_and_init(&mut bus, BoardRotation::Identity)),
+            Some(ImuVariant::Iim42653)
+        );
+
+        // 1. Pre-first-sample CRC-valid `ParamBlock` roundtrip with `accel_scale = [f32::MAX; 3]` (#68 F2 reproducer):
+        let mut overflow_scale_params = ParamBlock::default();
+        overflow_scale_params.accel_scale = [f32::MAX; 3];
+        assert!(overflow_scale_params.is_valid());
+        let encoded_scale = crate::param::encode_record(1, &overflow_scale_params);
+        let (_, restored_scale) = crate::param::decode_record(&encoded_scale).unwrap();
+
+        bus.burst_payload = pack_be_burst(0, [4096, 0, 0], [0, 0, 0]);
+        assert_eq!(
+            block_on_ready(session.sample_1khz(&mut bus, &restored_scale)),
+            None
+        );
+        assert_eq!(session.last_sample(), None);
+        assert_eq!(session.health().valid_samples, 0);
+        assert_eq!(session.health().invalid_samples, 1);
+
+        // 2. Ordinary valid calibration roundtrip succeeds with literal SI expected values:
+        // `accel_flu = [1024, 0, 1024]` -> `accel_frd = [9.80665, -0.0, -9.80665]`;
+        // with `accel_bias = [0.80665, 0.0, -0.80665]` and `accel_scale = [1.5, 1.0, 2.0]`:
+        // `accel_cal = [(9.80665 - 0.80665) * 1.5, 0.0, (-9.80665 - (-0.80665)) * 2.0] = [13.5, 0.0, -18.0]`.
+        // `gyro_flu = [0, 0, 0]` with `gyro_bias = [0.25, -0.5, 1.0]` -> `gyro_cal = [-0.25, 0.5, -1.0]`.
+        let mut good_params = ParamBlock::default();
+        good_params.gyro_bias_rad_s = [0.25, -0.5, 1.0];
+        good_params.accel_bias_m_s2 = [0.806_65, 0.0, -0.806_65];
+        good_params.accel_scale = [1.5, 1.0, 2.0];
+        assert!(good_params.is_valid());
+        let encoded_good = crate::param::encode_record(2, &good_params);
+        let (_, restored_good) = crate::param::decode_record(&encoded_good).unwrap();
+
+        bus.burst_payload = pack_be_burst(0, [1024, 0, 1024], [0, 0, 0]);
+        let good_sample = block_on_ready(session.sample_1khz(&mut bus, &restored_good))
+            .expect("ordinary finite calibration must succeed");
+        assert_vec3_approx(good_sample.gyro_rad_s, [-0.25, 0.5, -1.0]);
+        assert_vec3_approx(good_sample.accel_m_s2, [13.5, 0.0, -18.0]);
+        assert!((good_sample.temp_c - 25.0).abs() <= EPS);
+        assert_eq!(session.last_sample(), Some(good_sample));
+        assert_eq!(session.health().valid_samples, 1);
+        assert_eq!(session.health().invalid_samples, 1);
+
+        // 3. Subsequent extreme calibration failures across every axis MUST return `None`, increment
+        // `invalid_samples`, and leave `valid_samples == 1` + `last_sample == Some(good_sample)` intact:
+        for axis in 0..3 {
+            // 3a. Accel scale overflow on `axis`:
+            let mut scale_axis = ParamBlock::default();
+            scale_axis.accel_scale[axis] = f32::MAX;
+            let raw_accel = match axis {
+                0 => [1024, 0, 0],
+                1 => [0, 1024, 0],
+                _ => [0, 0, 1024],
+            };
+            bus.burst_payload = pack_be_burst(0, raw_accel, [0, 0, 0]);
+            assert_eq!(
+                block_on_ready(session.sample_1khz(&mut bus, &scale_axis)),
+                None
+            );
+
+            // 3b. Accel bias subtraction overflow (`-9.80665 - f32::MAX` or `+9.80665 - (-f32::MAX)`):
+            // Note `f32::MAX` has ULP `2^(127 - 23) = 2^104 >> 9.80665`, so use `-f32::MAX` subtracted
+            // from `+f32::MAX` isn't needed if `accel_bias = [-f32::MAX]` with `accel_scale = [2.0]`:
+            // `(0.0 - (-f32::MAX)) * 2.0 == +inf` via CRC-valid `ParamBlock` roundtrip!
+            let mut bias_scale_axis = ParamBlock::default();
+            bias_scale_axis.accel_bias_m_s2[axis] = -f32::MAX;
+            bias_scale_axis.accel_scale[axis] = 2.0;
+            assert!(bias_scale_axis.is_valid());
+            let enc_bs = crate::param::encode_record(3 + axis as u32, &bias_scale_axis);
+            let (_, dec_bs) = crate::param::decode_record(&enc_bs).unwrap();
+            bus.burst_payload = pack_be_burst(0, [1024, 0, 0], [0, 0, 0]);
+            assert_eq!(block_on_ready(session.sample_1khz(&mut bus, &dec_bs)), None);
+
+            // 3c. Direct `NaN` / `±inf` caller-constructed `ParamBlock` on gyro bias:
+            let mut nan_gyro = ParamBlock::default();
+            nan_gyro.gyro_bias_rad_s[axis] = f32::NAN;
+            assert_eq!(
+                block_on_ready(session.sample_1khz(&mut bus, &nan_gyro)),
+                None
+            );
+        }
+
+        assert_eq!(session.health().valid_samples, 1);
+        assert_eq!(session.health().invalid_samples, 1 + 9);
+        assert_eq!(session.last_sample(), Some(good_sample));
     }
 }
