@@ -270,8 +270,14 @@ impl SoakTransport for SimulatedMcuEndpoint {
                 active_authority: out.authority(),
                 armed: safe.is_armed(),
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                body_rates_rad_s: [0.0; 3],
-                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                imu: bbwire::ImuTelemetry::Sample {
+                    sample_mcu_us: mcu_step_us,
+                    latest_read_ok: true,
+                    body_rates_rad_s: [0.0; 3],
+                    accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                    temp_c: 25.0,
+                },
+                imu_fault_count: 0,
                 loop_dt_us: dt_u16,
                 max_loop_dt_us: self.max_loop_dt_us,
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
@@ -449,8 +455,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                             max_loop_dt_us = max_loop_dt_us.max(t.max_loop_dt_us);
 
                             if t.quat_wxyz.iter().any(|v| !v.is_finite())
-                                || t.body_rates_rad_s.iter().any(|v| !v.is_finite())
-                                || t.accel_body_m_s2.iter().any(|v| !v.is_finite())
+                                || !t.imu.is_finite_sample()
                                 || t.active_authority == ControlAuthority::DirectCrsfOverride
                             {
                                 envelope_violations += 1;

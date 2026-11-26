@@ -3,7 +3,7 @@
 Track: `design` (alters wire telemetry schema, firmware telemetry composition, and companion serial trunk behavior on the safety path)
 Addresses: #69, #9 (Gate 3 producer), #55 (companion serial trunk)
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-26) sha256:237b420abd86
 
 ## Decisions you are making by approving
 

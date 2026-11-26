@@ -9,23 +9,28 @@
 //! (e.g. `/dev/ttyTHS0` on `ARK Just A Jetson`) and `--baud` (`921_600..=3_000_000`).
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
 use bbwire::{
     ClockSync, CompanionCommand, CompanionFrame, CompanionMode, DEFAULT_HELLO_INTERVAL_US,
     DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US, DEFAULT_TRUNK_BAUD,
-    DecodeError, EncodeError, HelloFrame, MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN,
-    MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry, PingFrame, encode_companion_frame,
-    is_valid_trunk_baud, scale_interval_upper_bound_us,
+    DecodeError, EncodeError, HelloFrame, ImuTelemetry, MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD,
+    MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry, PingFrame,
+    encode_companion_frame, is_valid_trunk_baud, scale_interval_upper_bound_us,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
-use tokio_serial::{DataBits, FlowControl, Parity, SerialPortBuilder, SerialStream, StopBits};
+use tokio_serial::{
+    ClearBuffer, DataBits, FlowControl, Parity, SerialPort, SerialPortBuilder, SerialStream,
+    StopBits,
+};
 
 static SESSION_NONCE_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -90,6 +95,9 @@ pub struct TrunkConfig {
     pub max_slew_us: u64,
     pub write_timeout_us: u64,
     pub duration_ms: Option<u64>,
+    /// Opt-in Gate-3 bench mode: stages `50 Hz` [`CompanionMode::HoldPosition`] commands once
+    /// `ClockSync` locks while keeping default `bbnav trunk` startup strictly passive.
+    pub bench_hold: bool,
 }
 
 impl Default for TrunkConfig {
@@ -104,6 +112,7 @@ impl Default for TrunkConfig {
             max_slew_us: DEFAULT_MAX_SLEW_US,
             write_timeout_us: DEFAULT_WRITE_TIMEOUT_US,
             duration_ms: None,
+            bench_hold: false,
         }
     }
 }
@@ -142,7 +151,8 @@ impl TrunkConfig {
     }
 }
 
-/// Parses CLI arguments for `bbnav trunk [--serial-port <path>] [--baud <bps>] [--duration-ms <N>]`.
+/// Parses CLI arguments for
+/// `bbnav trunk [--serial-port <path>] [--baud <bps>] [--duration-ms <N>] [--bench-hold]`.
 pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
     let mut cfg = TrunkConfig::default();
     let mut iter = args.iter();
@@ -170,6 +180,9 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --duration-ms '{val}': {e}"))?;
                 cfg.duration_ms = Some(ms);
+            }
+            "--bench-hold" => {
+                cfg.bench_hold = true;
             }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
@@ -228,6 +241,10 @@ pub struct TrunkHealthSnapshot {
     pub mcu_schema_mismatch_count: u32,
     pub mcu_failsafe_count: u32,
     pub mcu_max_loop_dt_us: u16,
+    pub mcu_imu_available: bool,
+    pub mcu_imu_latest_ok: bool,
+    pub mcu_imu_sample_age_us: Option<u64>,
+    pub mcu_imu_fault_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,14 +768,32 @@ impl CompanionTrunkCore {
             mcu_schema_mismatch_count,
             mcu_failsafe_count,
             mcu_max_loop_dt_us,
+            mcu_imu_available,
+            mcu_imu_latest_ok,
+            mcu_imu_sample_age_us,
+            mcu_imu_fault_count,
         ) = match self.latest_telemetry {
-            Some(t) => (
-                t.crc_error_count,
-                t.schema_mismatch_count,
-                t.failsafe_count,
-                t.max_loop_dt_us,
-            ),
-            None => (0, 0, 0, 0),
+            Some(t) => {
+                let (avail, latest_ok, age_us) = match t.imu {
+                    ImuTelemetry::Unavailable => (false, false, None),
+                    ImuTelemetry::Sample {
+                        sample_mcu_us,
+                        latest_read_ok,
+                        ..
+                    } => (true, latest_read_ok, t.uptime_us.checked_sub(sample_mcu_us)),
+                };
+                (
+                    t.crc_error_count,
+                    t.schema_mismatch_count,
+                    t.failsafe_count,
+                    t.max_loop_dt_us,
+                    avail,
+                    latest_ok,
+                    age_us,
+                    t.imu_fault_count,
+                )
+            }
+            None => (0, 0, 0, 0, false, false, None, 0),
         };
 
         TrunkHealthSnapshot {
@@ -791,6 +826,10 @@ impl CompanionTrunkCore {
             mcu_schema_mismatch_count,
             mcu_failsafe_count,
             mcu_max_loop_dt_us,
+            mcu_imu_available,
+            mcu_imu_latest_ok,
+            mcu_imu_sample_age_us,
+            mcu_imu_fault_count,
         }
     }
 
@@ -809,13 +848,18 @@ pub fn build_serial_port_builder(cfg: &TrunkConfig) -> Result<SerialPortBuilder,
         .flow_control(FlowControl::Hardware))
 }
 
-/// Opens the configured OS serial port (`8N1`, `FlowControl::Hardware`) as a non-blocking Tokio
-/// [`SerialStream`].
+#[cfg(unix)]
+fn enforce_exclusive_serial_stream(stream: &mut SerialStream) -> Result<(), TrunkError> {
+    stream.set_exclusive(true).map_err(TrunkError::SerialOpen)
+}
+
+/// Opens the configured OS serial port (`8N1`, `FlowControl::Hardware`, exclusive lock on Unix) as
+/// a non-blocking Tokio [`SerialStream`].
 pub fn open_serial_trunk(cfg: &TrunkConfig) -> Result<SerialStream, TrunkError> {
     let builder = build_serial_port_builder(cfg)?;
     let mut stream = SerialStream::open(&builder).map_err(TrunkError::SerialOpen)?;
     #[cfg(unix)]
-    let _ = stream.set_exclusive(true);
+    enforce_exclusive_serial_stream(&mut stream)?;
     Ok(stream)
 }
 
@@ -837,6 +881,8 @@ impl Drop for ShutdownOnDrop {
 /// final [`TrunkHealthSnapshot`].
 pub struct CompanionTrunkHandle {
     boot: Instant,
+    bench_hold: bool,
+    command_interval_us: u64,
     next_cmd_revision: AtomicU64,
     mode_tx: watch::Sender<Option<StagedCommand>>,
     telemetry_rx: watch::Receiver<Option<McuTelemetry>>,
@@ -940,11 +986,20 @@ impl CompanionTrunkHandle {
         *self.health_rx.borrow()
     }
 
+    /// Returns `true` when this trunk handle was configured with `--bench-hold` (`50 Hz`
+    /// [`CompanionMode::HoldPosition`] staging in [`drive_trunk_until_exit`]).
+    #[must_use]
+    pub const fn bench_hold(&self) -> bool {
+        self.bench_hold
+    }
+
     /// Signals both reader and writer tasks to stop, awaits their completion, and returns the
     /// final [`TrunkHealthSnapshot`].
     pub async fn shutdown(self) -> TrunkHealthSnapshot {
         let Self {
             boot: _,
+            bench_hold: _,
+            command_interval_us: _,
             next_cmd_revision: _,
             mode_tx: _,
             telemetry_rx: _,
@@ -969,17 +1024,38 @@ fn elapsed_us(boot: Instant) -> u64 {
 /// full-duplex `AsyncRead` + `AsyncWrite` byte stream (`tokio_serial::SerialStream` or
 /// `tokio::io::DuplexStream`).
 pub fn spawn_companion_trunk_io<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     cfg: TrunkConfig,
 ) -> Result<CompanionTrunkHandle, TrunkError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, || {})
+}
+
+/// Spawns split async COBS reader and scheduled `Ping` + `CompanionCommand` writer tasks with an
+/// `on_tx_discard` callback invoked whenever the link transitions into [`LinkHealthState::Stale`]
+/// (with `!transport_closed`) or encounters a bounded TX write timeout, allowing OS serial streams
+/// to flush queued kernel output bytes (`ClearBuffer::Output`) alongside prepending a `0x00` COBS
+/// resynchronization delimiter before the next frame.
+pub fn spawn_companion_trunk_io_with_tx_discard<R, W, F>(
+    mut reader: R,
+    mut writer: W,
+    cfg: TrunkConfig,
+    mut on_tx_discard: F,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: FnMut() + Send + 'static,
+{
     cfg.validate().map_err(TrunkError::InvalidConfig)?;
 
     let boot = Instant::now();
+    let bench_hold = cfg.bench_hold;
+    let command_interval_us = cfg.command_interval_us;
     let core = Arc::new(Mutex::new(CompanionTrunkCore::with_session_nonce(
         cfg.stale_timeout_us,
         cfg.max_rtt_us,
@@ -1078,6 +1154,7 @@ where
 
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let mut need_resync_delimiter = false;
+        let mut was_stale = false;
         let mut last_delivered_cmd: Option<(u64, u64)> = None;
 
         loop {
@@ -1145,6 +1222,7 @@ where
                             }
                         }
                         WriteOutcome::TimedOut => {
+                            on_tx_discard();
                             let mut guard = writer_core
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1207,6 +1285,7 @@ where
                                 .note_hello_sent(now_us);
                         }
                         WriteOutcome::TimedOut => {
+                            on_tx_discard();
                             writer_core
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1276,6 +1355,7 @@ where
                                         .note_command_sent();
                                 }
                                 WriteOutcome::TimedOut => {
+                                    on_tx_discard();
                                     writer_core
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1301,18 +1381,29 @@ where
             }
 
             let now_us = elapsed_us(boot);
-            {
+            let entered_stale = {
                 let mut guard = writer_core
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.expire_if_stale(now_us);
-                let _ = health_tx.send(guard.snapshot(now_us));
+                let snap = guard.snapshot(now_us);
+                let is_stale = snap.state == LinkHealthState::Stale;
+                let entered = is_stale && !was_stale && !snap.transport_closed;
+                was_stale = is_stale;
+                let _ = health_tx.send(snap);
+                entered
+            };
+            if entered_stale {
+                on_tx_discard();
+                need_resync_delimiter = true;
             }
         }
     });
 
     Ok(CompanionTrunkHandle {
         boot,
+        bench_hold,
+        command_interval_us,
         next_cmd_revision: AtomicU64::new(1),
         mode_tx,
         telemetry_rx,
@@ -1376,12 +1467,76 @@ async fn write_frame_bounded<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Opens the configured OS serial port (`8N1` + hardware `RTS`/`CTS`) and spawns the companion
-/// trunk reader and writer tasks.
+struct SharedSerialHalf<T>(Arc<Mutex<T>>);
+
+impl<T: AsyncRead + Unpin> AsyncRead for SharedSerialHalf<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *guard).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for SharedSerialHalf<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *guard).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *guard).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *guard).poll_shutdown(cx)
+    }
+}
+
+/// Spawns the companion trunk reader and writer tasks over an already-opened [`SerialStream`],
+/// purging queued OS tty TX bytes (`ClearBuffer::Output`) on [`LinkHealthState::Stale`] or bounded
+/// write timeout.
+pub fn spawn_serial_trunk_stream(
+    port: SerialStream,
+    cfg: TrunkConfig,
+) -> Result<CompanionTrunkHandle, TrunkError> {
+    let shared = Arc::new(Mutex::new(port));
+    let reader = SharedSerialHalf(Arc::clone(&shared));
+    let writer = SharedSerialHalf(Arc::clone(&shared));
+    let discard_port = shared;
+    spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, move || {
+        let guard = discard_port
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = SerialPort::clear(&*guard, ClearBuffer::Output);
+    })
+}
+
+/// Opens the configured OS serial port (`8N1` + hardware `RTS`/`CTS`, exclusive lock on Unix) and
+/// spawns the companion trunk reader and writer tasks.
 pub fn spawn_serial_trunk(cfg: TrunkConfig) -> Result<CompanionTrunkHandle, TrunkError> {
     let port = open_serial_trunk(&cfg)?;
-    let (reader, writer) = tokio::io::split(port);
-    spawn_companion_trunk_io(reader, writer, cfg)
+    spawn_serial_trunk_stream(port, cfg)
 }
 
 /// Outcome of [`drive_trunk_until_exit`] carrying final health status and telemetry snapshot.
@@ -1398,6 +1553,9 @@ pub struct TrunkRunOutcome {
 ///   read/write I/O error (`transport_closed`), while staying alive across transient MCU silence
 ///   (`LinkHealthState::Stale` with `transport_closed == false`) so rebooting or hot-plugged MCUs
 ///   can recover.
+/// - When `handle.bench_hold()` is `true` (`--bench-hold`), stages fresh `50 Hz`
+///   [`CompanionMode::HoldPosition`] updates while `clock_locked == true` (and clears staged
+///   commands while unlocked); when `false` (default), leaves startup passive (`tx_cmds == 0`).
 ///
 /// Sets `healthy = true` iff the final snapshot is [`LinkHealthState::Healthy`] and
 /// `!snapshot.transport_closed`.
@@ -1406,27 +1564,44 @@ pub async fn drive_trunk_until_exit(
     duration_ms: Option<u64>,
 ) -> TrunkRunOutcome {
     let mut health_rx = handle.health_receiver();
-    match duration_ms {
-        Some(ms) => {
-            let sleep = tokio::time::sleep(Duration::from_millis(ms));
-            tokio::pin!(sleep);
-            while !health_rx.borrow_and_update().transport_closed {
-                tokio::select! {
-                    biased;
-                    () = &mut sleep => break,
-                    changed = health_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
+    let bench_hold = handle.bench_hold;
+    let mut hold_ticker = tokio::time::interval(Duration::from_micros(handle.command_interval_us));
+    hold_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let sync_bench_hold = |clock_locked: bool| {
+        if bench_hold {
+            if clock_locked {
+                let _ = handle.set_command_mode(CompanionMode::HoldPosition);
+            } else {
+                handle.clear_command_mode();
             }
         }
-        None => {
-            while !health_rx.borrow_and_update().transport_closed {
-                if health_rx.changed().await.is_err() {
+    };
+
+    let mut deadline =
+        duration_ms.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+    loop {
+        let snap = *health_rx.borrow_and_update();
+        if snap.transport_closed {
+            break;
+        }
+        sync_bench_hold(snap.clock_locked);
+
+        tokio::select! {
+            biased;
+            () = async {
+                match deadline.as_mut() {
+                    Some(sleep) => sleep.await,
+                    None => std::future::pending().await,
+                }
+            } => break,
+            changed = health_rx.changed() => {
+                if changed.is_err() {
                     break;
                 }
+            }
+            _ = hold_ticker.tick(), if bench_hold => {
+                sync_bench_hold(health_rx.borrow().clock_locked);
             }
         }
     }
@@ -1447,9 +1622,6 @@ mod tests {
         WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection, decode_companion_frame,
         encode_mcu_frame, encode_raw_payload_with_header,
     };
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::ReadBuf;
 
     fn sample_mcu_telemetry(
         uptime_us: u64,
@@ -1463,8 +1635,14 @@ mod tests {
             active_authority: authority,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-            body_rates_rad_s: [0.02, -0.01, 0.05],
-            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: uptime_us,
+                latest_read_ok: true,
+                body_rates_rad_s: [0.02, -0.01, 0.05],
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                temp_c: 29.0,
+            },
+            imu_fault_count: 0,
             loop_dt_us: 1_000,
             max_loop_dt_us: 1_042,
             failsafe_count,
@@ -5825,5 +6003,563 @@ mod tests {
         let _ = handle.shutdown().await;
         let _ = stop_tx.send(true);
         let _ = mcu_task.await;
+    }
+
+    // spec: wire-link / Explicit IMU measurement availability, sample age, and fault count in McuTelemetry
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[test]
+    fn parse_trunk_args_bench_hold_and_imu_snapshot_fields_enforce_exact_semantics() {
+        let def = parse_trunk_args(&[]).unwrap();
+        assert!(!def.bench_hold);
+
+        let hold = parse_trunk_args(&[
+            "--serial-port".into(),
+            "/dev/ttyAMA3".into(),
+            "--baud".into(),
+            "921600".into(),
+            "--bench-hold".into(),
+            "--duration-ms".into(),
+            "10000".into(),
+        ])
+        .unwrap();
+        assert!(hold.bench_hold);
+        assert_eq!(hold.duration_ms, Some(10_000));
+
+        let mut core = CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+        let s0 = core.snapshot(0);
+        assert!(!s0.mcu_imu_available);
+        assert!(!s0.mcu_imu_latest_ok);
+        assert_eq!(s0.mcu_imu_sample_age_us, None);
+        assert_eq!(s0.mcu_imu_fault_count, 0);
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Pre-boot `Unavailable` with non-zero fault count.
+        let mut t_unavail = sample_mcu_telemetry(50_000, ControlAuthority::McuFailsafe, 0, 0);
+        t_unavail.imu = ImuTelemetry::Unavailable;
+        t_unavail.imu_fault_count = 3;
+        let w = encode_mcu_frame(&McuFrame::Telemetry(t_unavail), &mut wire_buf).unwrap();
+        let _ = core.ingest_rx_bytes(50_000, w);
+        let s1 = core.snapshot(50_000);
+        assert!(!s1.mcu_imu_available);
+        assert!(!s1.mcu_imu_latest_ok);
+        assert_eq!(s1.mcu_imu_sample_age_us, None);
+        assert_eq!(s1.mcu_imu_fault_count, 3);
+
+        // 2. Exact zero-age boundary (`uptime_us == sample_mcu_us`).
+        let mut t_live = sample_mcu_telemetry(100_000, ControlAuthority::McuFailsafe, 0, 0);
+        t_live.imu_fault_count = 3;
+        let w = encode_mcu_frame(&McuFrame::Telemetry(t_live), &mut wire_buf).unwrap();
+        let _ = core.ingest_rx_bytes(100_000, w);
+        let s2 = core.snapshot(100_000);
+        assert!(s2.mcu_imu_available);
+        assert!(s2.mcu_imu_latest_ok);
+        assert_eq!(s2.mcu_imu_sample_age_us, Some(0));
+        assert_eq!(s2.mcu_imu_fault_count, 3);
+
+        // 3. Disconnected / missed-poll sample (`latest_read_ok == false`, exact age `48_000 us`).
+        let mut t_stale = sample_mcu_telemetry(148_000, ControlAuthority::McuFailsafe, 0, 0);
+        t_stale.imu = ImuTelemetry::Sample {
+            sample_mcu_us: 100_000,
+            latest_read_ok: false,
+            body_rates_rad_s: [0.02, -0.01, 0.05],
+            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 29.0,
+        };
+        t_stale.imu_fault_count = 15;
+        let w = encode_mcu_frame(&McuFrame::Telemetry(t_stale), &mut wire_buf).unwrap();
+        let _ = core.ingest_rx_bytes(148_000, w);
+        let s3 = core.snapshot(148_000);
+        assert!(s3.mcu_imu_available);
+        assert!(!s3.mcu_imu_latest_ok);
+        assert_eq!(s3.mcu_imu_sample_age_us, Some(48_000));
+        assert_eq!(s3.mcu_imu_fault_count, 15);
+
+        // 4. Corrupt future timestamp (`sample_mcu_us > uptime_us`) yields `None` age.
+        let mut t_future = sample_mcu_telemetry(150_000, ControlAuthority::McuFailsafe, 0, 0);
+        t_future.imu = ImuTelemetry::Sample {
+            sample_mcu_us: 150_001,
+            latest_read_ok: true,
+            body_rates_rad_s: [0.02, -0.01, 0.05],
+            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 29.0,
+        };
+        let w = encode_mcu_frame(&McuFrame::Telemetry(t_future), &mut wire_buf).unwrap();
+        let _ = core.ingest_rx_bytes(150_000, w);
+        let s4 = core.snapshot(150_000);
+        assert!(s4.mcu_imu_available);
+        assert_eq!(s4.mcu_imu_sample_age_us, None);
+    }
+
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[tokio::test(start_paused = true)]
+    async fn stale_transition_and_write_timeout_purge_tx_queue_and_prepend_cobs_resync() {
+        struct SimulatedKernelTxWriter {
+            tx_fifo: Arc<Mutex<Vec<u8>>>,
+            drain_sink: tokio::io::DuplexStream,
+            cts_stalled: Arc<std::sync::atomic::AtomicBool>,
+            fifo_only: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl AsyncWrite for SimulatedKernelTxWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.cts_stalled.load(Ordering::Relaxed) {
+                    return Poll::Pending;
+                }
+                if self.fifo_only.load(Ordering::Relaxed) {
+                    self.tx_fifo.lock().unwrap().extend_from_slice(buf);
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                let mut drained = {
+                    let mut guard = self.tx_fifo.lock().unwrap();
+                    std::mem::take(&mut *guard)
+                };
+                drained.extend_from_slice(buf);
+                match Pin::new(&mut self.drain_sink).poll_write(cx, &drained) {
+                    Poll::Ready(Ok(n)) if n >= drained.len() => Poll::Ready(Ok(buf.len())),
+                    other => other,
+                }
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.drain_sink).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.drain_sink).poll_shutdown(cx)
+            }
+        }
+
+        let boot = Instant::now();
+        let (mut mcu_tx, comp_rx) = tokio::io::duplex(8192);
+        let (comp_tx_sink, mut mcu_rx) = tokio::io::duplex(8192);
+
+        let tx_fifo = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cts_stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fifo_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let discard_calls = Arc::new(AtomicU32::new(0));
+
+        let writer = SimulatedKernelTxWriter {
+            tx_fifo: Arc::clone(&tx_fifo),
+            drain_sink: comp_tx_sink,
+            cts_stalled: Arc::clone(&cts_stalled),
+            fifo_only: Arc::clone(&fifo_only),
+        };
+
+        let discard_fifo = Arc::clone(&tx_fifo);
+        let discard_counter = Arc::clone(&discard_calls);
+        let cfg = TrunkConfig {
+            ping_interval_us: 20_000,
+            command_interval_us: 20_000,
+            stale_timeout_us: 200_000,
+            write_timeout_us: 5_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io_with_tx_discard(comp_rx, writer, cfg, move || {
+            discard_fifo.lock().unwrap().clear();
+            discard_counter.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+
+        let mut ep = McuTrunkEndpoint::<8>::new();
+        ep.reseed_session_nonce(0x1122_3344);
+        let mut rx_buf = [0u8; 512];
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Exchange Ping/Pong + Telemetry so trunk reaches `Healthy` (`clock_locked == true`).
+        tokio::task::yield_now().await;
+        let n = mcu_rx.read(&mut rx_buf).await.unwrap();
+        let now_us = compute_mcu_us(boot, 0);
+        let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+        while ep.has_pending_pong() {
+            let tx_us = compute_mcu_us(boot, 0);
+            let len = ep
+                .encode_next_pong(tx_us, &mut wire_buf)
+                .unwrap()
+                .unwrap()
+                .len();
+            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+        }
+        let telem = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
+        if let (Some(slice), _) = ep
+            .encode_next_outbound(now_us, Some(telem), &mut wire_buf)
+            .unwrap()
+        {
+            let len = slice.len();
+            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+        }
+        for _ in 0..8 {
+            if handle.latest_health().state == LinkHealthState::Healthy {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(2)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.latest_health().state, LinkHealthState::Healthy);
+        assert_eq!(discard_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Simulate cable unplug where OS tty buffers TX bytes locally (`fifo_only = true`) while
+        //    MCU goes silent. Stage `HoldPosition` before `Stale` so a command sits in `tx_fifo`.
+        fifo_only.store(true, Ordering::Relaxed);
+        assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
+        assert!(!tx_fifo.lock().unwrap().is_empty());
+        assert_eq!(discard_calls.load(Ordering::Relaxed), 0);
+
+        // Advance past `200 ms` `stale_timeout_us`: transition to `Stale` MUST purge `tx_fifo`
+        // exactly once (and NOT re-fire on subsequent ticks while already `Stale`).
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_millis(25)).await;
+            tokio::task::yield_now().await;
+            if handle.latest_health().state == LinkHealthState::Stale {
+                break;
+            }
+        }
+        assert_eq!(handle.latest_health().state, LinkHealthState::Stale);
+        assert_eq!(discard_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            tx_fifo.lock().unwrap().is_empty(),
+            "transition to Stale must flush queued OS TX bytes immediately"
+        );
+
+        // Additional ticks while remaining `Stale` do not re-trigger the `Stale`-entry purge.
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(discard_calls.load(Ordering::Relaxed), 1);
+
+        // Clear any post-stale Ping queued in `tx_fifo` before re-attaching wire so we observe the
+        // very next write's leading `0x00` COBS resync delimiter, or verify the first byte queued
+        // immediately after `Stale` was `0x00`!
+        {
+            let queued_after_stale = tx_fifo.lock().unwrap().clone();
+            assert_eq!(
+                queued_after_stale.first().copied(),
+                Some(0x00),
+                "first frame emitted after Stale TX purge must prepend a 0x00 COBS resync delimiter"
+            );
+        }
+
+        // 3. Reconnect wire (`fifo_only = false`), recover to `Healthy`, then verify a second
+        //    `Stale` outage triggers `on_tx_discard` again (`was_stale` reset on recovery), and a
+        //    `WriteOutcome::TimedOut` stall ALSO invokes `on_tx_discard`.
+        fifo_only.store(false, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
+        let n_rec = mcu_rx.read(&mut rx_buf).await.unwrap();
+        let rec_us = compute_mcu_us(boot, 0);
+        let _ = ep.ingest_rx_bytes(rec_us, &rx_buf[..n_rec]);
+        while ep.has_pending_pong() {
+            let tx_us = compute_mcu_us(boot, 0);
+            let len = ep
+                .encode_next_pong(tx_us, &mut wire_buf)
+                .unwrap()
+                .unwrap()
+                .len();
+            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+        }
+        let telem_rec = sample_mcu_telemetry(rec_us, ControlAuthority::McuFailsafe, 0, 0);
+        if let (Some(slice), _) = ep
+            .encode_next_outbound(rec_us, Some(telem_rec), &mut wire_buf)
+            .unwrap()
+        {
+            let len = slice.len();
+            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+        }
+        for _ in 0..8 {
+            if handle.latest_health().state == LinkHealthState::Healthy {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.latest_health().state, LinkHealthState::Healthy);
+
+        // Stall `CTS` (`Poll::Pending` past `5 ms` `write_timeout_us`): `WriteOutcome::TimedOut`
+        // invokes `on_tx_discard` across Ping, Hello, and Command writes.
+        let before_timeout_discards = discard_calls.load(Ordering::Relaxed);
+        cts_stalled.store(true, Ordering::Relaxed);
+        assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+        for _ in 0..8 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(handle.latest_health().tx_write_timeouts >= 2);
+        assert!(discard_calls.load(Ordering::Relaxed) >= before_timeout_discards + 2);
+
+        let _ = handle.shutdown().await;
+    }
+
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_pty_exclusive_lock_tx_clear_and_bench_hold_gate3_failsafe() {
+        // 1. OS-level exclusive tty lock (`TIOCEXCL` + `flock` via `enforce_exclusive_serial_stream`
+        //    / `open_serial_trunk`) rejects concurrent locks and opens on a real Unix pty.
+        let (mut master_a, mut slave_a) = SerialStream::pair().unwrap();
+        let pty_path_a =
+            SerialPort::name(&slave_a).expect("Unix pty slave must expose device path");
+        slave_a.set_exclusive(false).unwrap();
+        assert!(!slave_a.exclusive());
+
+        {
+            let conflicting_holder = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pty_path_a)
+                .unwrap();
+            conflicting_holder.try_lock_shared().unwrap();
+            let lock_err = enforce_exclusive_serial_stream(&mut slave_a);
+            assert!(matches!(lock_err, Err(TrunkError::SerialOpen(_))));
+        }
+
+        enforce_exclusive_serial_stream(&mut slave_a).unwrap();
+        assert!(slave_a.exclusive());
+
+        if let Ok(second_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pty_path_a)
+        {
+            assert!(
+                second_file.try_lock().is_err(),
+                "exclusive lock on {pty_path_a} must block concurrent OS flock acquisition"
+            );
+        }
+        let second_trunk_open = open_serial_trunk(&TrunkConfig {
+            serial_port: pty_path_a.clone(),
+            ..TrunkConfig::default()
+        });
+        assert!(matches!(second_trunk_open, Err(TrunkError::SerialOpen(_))));
+
+        // 2. Default passive `drive_trunk_until_exit` (`bench_hold: false`) over `spawn_serial_trunk_stream`
+        //    locks `ClockSync` (`healthy == true`) while keeping `tx_commands_sent == 0` and MCU in
+        //    initial `McuFailsafe` (`failsafe_count == 0`).
+        let passive_cfg = TrunkConfig {
+            serial_port: pty_path_a,
+            ping_interval_us: 10_000,
+            command_interval_us: 20_000,
+            duration_ms: Some(120),
+            bench_hold: false,
+            ..TrunkConfig::default()
+        };
+        let passive_handle = spawn_serial_trunk_stream(slave_a, passive_cfg.clone()).unwrap();
+        assert!(!passive_handle.bench_hold());
+
+        let boot_a = Instant::now();
+        let (stop_a_tx, mut stop_a_rx) = watch::channel(false);
+        let mcu_passive = tokio::spawn(async move {
+            let mut ep = McuTrunkEndpoint::<8>::new();
+            ep.reseed_session_nonce(0xCAFE_1234);
+            let mut mux = CommandMux::new();
+            let mut rx_buf = [0u8; 512];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_a_rx.changed() => break,
+                    res = master_a.read(&mut rx_buf) => {
+                        let Ok(n) = res else { break; };
+                        if n == 0 { break; }
+                        let now_us = compute_mcu_us(boot_a, 0);
+                        let outcome = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+                        if let Some((cmd_us, cmd)) = outcome.latest_command {
+                            mux.update_companion_command(cmd_us, cmd);
+                        }
+                        while ep.has_pending_pong() {
+                            let tx_us = compute_mcu_us(boot_a, 0);
+                            let len = ep.encode_next_pong(tx_us, &mut wire_buf).unwrap().unwrap().len();
+                            let _ = master_a.write_all(&wire_buf[..len]).await;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let now_us = compute_mcu_us(boot_a, 0);
+                        let mux_out = mux.step(now_us);
+                        let telem = sample_mcu_telemetry(
+                            now_us,
+                            mux_out.authority(),
+                            mux.transitions().to_mcu_failsafe,
+                            ep.crc_error_count(),
+                        );
+                        if let (Some(slice), _) = ep.encode_next_outbound(now_us, Some(telem), &mut wire_buf).unwrap() {
+                            let len = slice.len();
+                            let _ = master_a.write_all(&wire_buf[..len]).await;
+                        }
+                    }
+                }
+            }
+            mux.transitions().to_mcu_failsafe
+        });
+
+        let passive_out = drive_trunk_until_exit(passive_handle, passive_cfg.duration_ms).await;
+        let _ = stop_a_tx.send(true);
+        let passive_fs = mcu_passive.await.unwrap();
+        assert!(passive_out.healthy);
+        assert_eq!(passive_out.snapshot.tx_commands_sent, 0);
+        assert_eq!(passive_fs, 0);
+
+        // 3. Opt-in `--bench-hold` (`bench_hold: true`) over a real Unix pty pair stages `50 Hz`
+        //    `HoldPosition` (`P4 -> P3`), survives a `260 ms` (`> 200 ms`) blackout with OS tty
+        //    `ClearBuffer::Output` (`tcflush`) + `0x00` resync (`P3 -> P4`, `failsafe_count == 1`),
+        //    and recovers to `Healthy` (`P4 -> P3`) before exiting cleanly.
+        let (mut master_b, mut slave_b) = SerialStream::pair().unwrap();
+        let pty_path_b = SerialPort::name(&slave_b).unwrap();
+        enforce_exclusive_serial_stream(&mut slave_b).unwrap();
+
+        let hold_cfg = TrunkConfig {
+            serial_port: pty_path_b,
+            ping_interval_us: 10_000,
+            command_interval_us: 20_000,
+            stale_timeout_us: 200_000,
+            duration_ms: Some(680),
+            bench_hold: true,
+            ..TrunkConfig::default()
+        };
+        let hold_handle = spawn_serial_trunk_stream(slave_b, hold_cfg.clone()).unwrap();
+        assert!(hold_handle.bench_hold());
+
+        let boot_b = Instant::now();
+        let (stop_b_tx, mut stop_b_rx) = watch::channel(false);
+        let mcu_hold = tokio::spawn(async move {
+            let mut ep = McuTrunkEndpoint::<8>::new();
+            ep.reseed_session_nonce(0xBEEF_5678);
+            let mut mux = CommandMux::new();
+            let mut rx_buf = [0u8; 512];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut saw_p3_before_blackout = false;
+            let mut saw_p3_after_blackout = false;
+
+            loop {
+                let elapsed_ms = boot_b.elapsed().as_millis();
+                let cable_unplugged = (150..410).contains(&elapsed_ms);
+
+                tokio::select! {
+                    biased;
+                    _ = stop_b_rx.changed() => break,
+                    res = master_b.read(&mut rx_buf), if !cable_unplugged => {
+                        let Ok(n) = res else { break; };
+                        if n == 0 { break; }
+                        let now_us = compute_mcu_us(boot_b, 0);
+                        let outcome = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+                        if let Some((cmd_us, cmd)) = outcome.latest_command {
+                            assert_eq!(cmd.mode, CompanionMode::HoldPosition);
+                            mux.update_companion_command(cmd_us, cmd);
+                        }
+                        while ep.has_pending_pong() {
+                            let tx_us = compute_mcu_us(boot_b, 0);
+                            let len = ep.encode_next_pong(tx_us, &mut wire_buf).unwrap().unwrap().len();
+                            let _ = master_b.write_all(&wire_buf[..len]).await;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let now_us = compute_mcu_us(boot_b, 0);
+                        let mux_out = mux.step(now_us);
+                        assert!(!mux_out.safe_envelope().is_armed(), "--bench-hold must remain disarmed");
+                        if mux_out.authority() == ControlAuthority::CompanionAutonomous {
+                            if elapsed_ms < 150 {
+                                saw_p3_before_blackout = true;
+                            } else if elapsed_ms >= 410 {
+                                saw_p3_after_blackout = true;
+                            }
+                        }
+                        if !cable_unplugged {
+                            let telem = sample_mcu_telemetry(
+                                now_us,
+                                mux_out.authority(),
+                                mux.transitions().to_mcu_failsafe,
+                                ep.crc_error_count(),
+                            );
+                            if let (Some(slice), _) = ep.encode_next_outbound(now_us, Some(telem), &mut wire_buf).unwrap() {
+                                let len = slice.len();
+                                let _ = master_b.write_all(&wire_buf[..len]).await;
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                saw_p3_before_blackout,
+                saw_p3_after_blackout,
+                mux.transitions().to_mcu_failsafe,
+            )
+        });
+
+        let hold_out = drive_trunk_until_exit(hold_handle, hold_cfg.duration_ms).await;
+        let _ = stop_b_tx.send(true);
+        let (saw_p3_pre, saw_p3_post, final_fs) = mcu_hold.await.unwrap();
+
+        assert!(
+            saw_p3_pre,
+            "--bench-hold must establish P3 CompanionAutonomous before blackout"
+        );
+        assert!(
+            saw_p3_post,
+            "--bench-hold must re-establish P3 CompanionAutonomous after reconnect"
+        );
+        assert_eq!(
+            final_fs, 1,
+            "single >200 ms blackout from P3 must increment failsafe_count by +1"
+        );
+        assert!(hold_out.healthy);
+        assert!(hold_out.snapshot.tx_commands_sent >= 4);
+        assert_eq!(hold_out.snapshot.mcu_failsafe_count, 1);
+    }
+
+    // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+    #[tokio::test]
+    async fn shared_serial_half_delegates_flush_and_shutdown() {
+        #[derive(Default)]
+        struct SpyWriter {
+            flushed: bool,
+            shut_down: bool,
+        }
+
+        impl AsyncWrite for SpyWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.flushed = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.shut_down = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let inner = Arc::new(Mutex::new(SpyWriter::default()));
+        let mut half = SharedSerialHalf(Arc::clone(&inner));
+        half.flush().await.unwrap();
+        half.shutdown().await.unwrap();
+        let state = inner.lock().unwrap();
+        assert!(state.flushed);
+        assert!(state.shut_down);
     }
 }

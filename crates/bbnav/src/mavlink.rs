@@ -15,6 +15,10 @@ use bbcore::{
 };
 use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, McuTelemetry, VehicleDomain};
 
+/// Maximum MCU-domain IMU sample age (`50_000 us` = `50 ms`) permitted when emitting MAVLink `#31`
+/// `ATTITUDE_QUATERNION` body rates.
+pub const MAX_IMU_SAMPLE_AGE_US: u64 = 50_000;
+
 /// MAVLink v2 packet start byte (`STX`).
 pub const MAVLINK_V2_MAGIC: u8 = 0xFD;
 /// Fixed unsigned MAVLink v2 header byte length (`STX + len + incompat + compat + seq + sysid + compid + msgid[3]`).
@@ -1780,19 +1784,15 @@ impl MavlinkEdgeAdapter {
             self.last_sys_status_tx_us = Some(now_us);
         }
 
-        // Withhold #31 ATTITUDE_QUATERNION unless both an explicit AttitudeObservation::Valid and
-        // fresh finite body rates are present (matching OPEN-Q-3 Option A pose gating).
+        // Withhold #31 ATTITUDE_QUATERNION unless an explicit AttitudeObservation::Valid, fresh
+        // trunk telemetry receipt, and a finite, fresh (`<= 50 ms`) MCU IMU sample are all present.
         if let AttitudeObservation::Valid { quat_wxyz, .. } = self.fresh_attitude(now_us)
             && is_fresh_sample(now_us, input.telemetry_rx_us, COMPANION_TIMEOUT_US)
-            && input
-                .telemetry
-                .body_rates_rad_s
-                .iter()
-                .all(|v| v.is_finite())
+            && let Some((_imu_age_us, [rollspeed, pitchspeed, yawspeed])) =
+                input.telemetry.fresh_body_rates(MAX_IMU_SAMPLE_AGE_US)
             && is_due(self.last_attitude_tx_us, now_us, kin_interval_us)
         {
             let [q1, q2, q3, q4] = quat_wxyz;
-            let [rollspeed, pitchspeed, yawspeed] = input.telemetry.body_rates_rad_s;
             out.push(
                 self.next_frame(MavlinkMessage::AttitudeQuaternion(AttitudeQuaternionMsg {
                     time_boot_ms,
@@ -2215,6 +2215,7 @@ fn m_s_to_cm_s_i16(v_m_s: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bbwire::ImuTelemetry;
 
     /// Independent poly-division ITU-T X.25 / `CRC-16/MCRF4XX` oracle (`poly = 0x8408` reflected,
     /// `init = 0xFFFF`, `xorout = 0x0000`) — uses bit-by-bit LFSR shift rather than production's
@@ -2266,13 +2267,26 @@ mod tests {
             active_authority: ControlAuthority::CompanionTeleop,
             armed: true,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-            body_rates_rad_s: [0.02, -0.01, 0.15],
-            accel_body_m_s2: [0.1, -0.05, -9.806_65],
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: 2_500_000,
+                latest_read_ok: true,
+                body_rates_rad_s: [0.02, -0.01, 0.15],
+                accel_body_m_s2: [0.1, -0.05, -9.806_65],
+                temp_c: 30.0,
+            },
+            imu_fault_count: 0,
             loop_dt_us: 995,
             max_loop_dt_us: 1_180,
             failsafe_count: 2,
             crc_error_count: 5,
             schema_mismatch_count: 0,
+        }
+    }
+
+    fn set_fresh_uptime_us(telem: &mut McuTelemetry, uptime_us: u64) {
+        telem.uptime_us = uptime_us;
+        if let ImuTelemetry::Sample { sample_mcu_us, .. } = &mut telem.imu {
+            *sample_mcu_us = uptime_us;
         }
     }
 
@@ -3002,7 +3016,7 @@ mod tests {
         high_input.last_rtt_us = Some(90_000);
         for step in 0..1_000u64 {
             let now_us = step * 10_000;
-            high_input.telemetry.uptime_us = now_us;
+            set_fresh_uptime_us(&mut high_input.telemetry, now_us);
             high_input.telemetry_rx_us = now_us;
             high_input.attitude = AttitudeObservation::Valid {
                 observed_us: now_us,
@@ -3049,7 +3063,7 @@ mod tests {
         lora_input.telemetry.domain = VehicleDomain::Rover;
         for step in 0..1_000u64 {
             let now_us = step * 10_000;
-            lora_input.telemetry.uptime_us = now_us;
+            set_fresh_uptime_us(&mut lora_input.telemetry, now_us);
             lora_input.telemetry_rx_us = now_us;
             lora_input.attitude = AttitudeObservation::Valid {
                 observed_us: now_us,
@@ -3132,14 +3146,26 @@ mod tests {
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         };
         unfixed.telemetry_rx_us = 260_000 - COMPANION_TIMEOUT_US;
-        unfixed.telemetry.body_rates_rad_s = [0.0, f32::NAN, 0.0];
+        unfixed.telemetry.imu = ImuTelemetry::Sample {
+            sample_mcu_us: unfixed.telemetry.uptime_us,
+            latest_read_ok: true,
+            body_rates_rad_s: [0.0, f32::NAN, 0.0],
+            accel_body_m_s2: [0.1, -0.05, -9.806_65],
+            temp_c: 30.0,
+        };
         assert!(
             bench
                 .poll_outbound(260_000, &unfixed)
                 .iter()
                 .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
         );
-        unfixed.telemetry.body_rates_rad_s = [0.02, -0.01, 0.15];
+        unfixed.telemetry.imu = ImuTelemetry::Sample {
+            sample_mcu_us: unfixed.telemetry.uptime_us,
+            latest_read_ok: true,
+            body_rates_rad_s: [0.02, -0.01, 0.15],
+            accel_body_m_s2: [0.1, -0.05, -9.806_65],
+            temp_c: 30.0,
+        };
         assert!(
             bench
                 .poll_outbound(260_000, &unfixed)
@@ -3852,7 +3878,7 @@ mod tests {
         assert_eq!(att0.time_boot_ms, 2_500);
 
         // Saturate uptime_us -> u32::MAX at next 50 ms attitude tick:
-        inp.telemetry.uptime_us = u64::MAX;
+        set_fresh_uptime_us(&mut inp.telemetry, u64::MAX);
         let frames_sat = adapter.poll_outbound(51_000, &inp);
         let att_sat = frames_sat
             .iter()
@@ -4599,7 +4625,7 @@ mod tests {
 
         let s = std::f32::consts::FRAC_1_SQRT_2;
         let mut state = sample_edge_input(LinkTier::SitlLocal);
-        state.telemetry.uptime_us = 100;
+        set_fresh_uptime_us(&mut state.telemetry, 100);
         state.telemetry.quat_wxyz = [s, 0.0, 0.0, s]; // +90 deg East
         state.telemetry_rx_us = 100;
         state.attitude = AttitudeObservation::Valid {
@@ -4851,7 +4877,7 @@ mod tests {
         .expect("bench adapter");
         let mut bench_state = sample_edge_input(LinkTier::DirectBench);
         bench_state.telemetry.domain = VehicleDomain::Quadcopter;
-        bench_state.telemetry.uptime_us = 500_000;
+        set_fresh_uptime_us(&mut bench_state.telemetry, 500_000);
         // Exact pre-EKF placeholder emitted by `firmware/bbpilot/src/main.rs:147`:
         bench_state.telemetry.quat_wxyz = [1.0, 0.0, 0.0, 0.0];
         bench_state.telemetry_rx_us = 500_000;
@@ -5076,7 +5102,7 @@ mod tests {
 
         let mut state = sample_edge_input(LinkTier::SitlLocal);
         state.telemetry.domain = VehicleDomain::Quadcopter;
-        state.telemetry.uptime_us = 560_000;
+        set_fresh_uptime_us(&mut state.telemetry, 560_000);
         state.telemetry.armed = true;
         state.telemetry.active_authority = ControlAuthority::DirectCrsfOverride;
         state.telemetry_rx_us = 560_000;
@@ -5625,7 +5651,7 @@ mod tests {
             ),
         ] {
             state.telemetry.loop_dt_us = period_us;
-            state.telemetry.uptime_us = now_us;
+            set_fresh_uptime_us(&mut state.telemetry, now_us);
             state.telemetry_rx_us = now_us;
             state.mainloop_load = load;
             let frames = adapter.poll_outbound(now_us, &state);
@@ -5731,6 +5757,86 @@ mod tests {
                 Err(MavlinkError::SysStatusLoadOutOfRange(1_001)),
                 Ok(hb_frame),
             ]
+        );
+    }
+
+    // spec: wire-link / Explicit IMU measurement availability, sample age, and fault count in McuTelemetry
+    #[test]
+    fn attitude_quaternion_withheld_when_imu_unavailable_or_stale_past_50ms() {
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+        )
+        .expect("valid adapter");
+
+        let mut input = sample_edge_input(LinkTier::DirectBench);
+        input.telemetry.uptime_us = 500_000;
+        input.telemetry_rx_us = 100_000;
+        input.attitude = AttitudeObservation::Valid {
+            observed_us: 100_000,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        };
+
+        // 1. Pre-boot Unavailable IMU withholds #31 even when attitude and trunk receipt are fresh.
+        input.telemetry.imu = ImuTelemetry::Unavailable;
+        let out_unavail = adapter.poll_outbound(100_000, &input);
+        assert!(
+            out_unavail
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
+        );
+
+        // 2. Disconnected IMU cached sample at 50_001 us age (> MAX_IMU_SAMPLE_AGE_US) withholds #31.
+        input.telemetry.imu = ImuTelemetry::Sample {
+            sample_mcu_us: 500_000 - MAX_IMU_SAMPLE_AGE_US - 1,
+            latest_read_ok: false,
+            body_rates_rad_s: [0.11, -0.22, 0.33],
+            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 29.0,
+        };
+        input.telemetry.imu_fault_count = 51;
+        let out_stale = adapter.poll_outbound(100_000, &input);
+        assert!(
+            out_stale
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
+        );
+
+        // 3. Exact 50_000 us boundary (`== MAX_IMU_SAMPLE_AGE_US`) emits #31 with exact rates.
+        input.telemetry.imu = ImuTelemetry::Sample {
+            sample_mcu_us: 500_000 - MAX_IMU_SAMPLE_AGE_US,
+            latest_read_ok: false,
+            body_rates_rad_s: [0.11, -0.22, 0.33],
+            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 29.0,
+        };
+        let out_exact = adapter.poll_outbound(100_000, &input);
+        let att = out_exact
+            .iter()
+            .find_map(|f| match &f.message {
+                MavlinkMessage::AttitudeQuaternion(msg) => Some(*msg),
+                _ => None,
+            })
+            .expect("expected #31 at exact 50 ms IMU sample age cutoff");
+        assert_eq!(
+            [att.rollspeed, att.pitchspeed, att.yawspeed],
+            [0.11, -0.22, 0.33]
+        );
+
+        // 4. Subsequent disconnect advancing uptime_us past 50 ms again withholds #31 at next kinematic tick.
+        input.telemetry.uptime_us = 600_000;
+        input.telemetry_rx_us = 200_000;
+        input.attitude = AttitudeObservation::Valid {
+            observed_us: 200_000,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        };
+        let out_post_disconnect = adapter.poll_outbound(200_000, &input);
+        assert!(
+            out_post_disconnect
+                .iter()
+                .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION)
         );
     }
 }

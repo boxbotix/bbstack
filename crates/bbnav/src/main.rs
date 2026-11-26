@@ -33,10 +33,14 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
 
         let outcome = drive_trunk_until_exit(handle, cfg.duration_ms).await;
         let snap = outcome.snapshot;
+        let imu_age_str = snap
+            .mcu_imu_sample_age_us
+            .map_or_else(|| "none".to_string(), |v| v.to_string());
         println!(
-            "bbnav trunk: port={} baud={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={}",
+            "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={}",
             cfg.serial_port,
             cfg.baud_rate,
+            cfg.bench_hold,
             snap.state,
             snap.transport_closed,
             snap.clock_locked,
@@ -52,6 +56,10 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
             snap.mcu_crc_error_count,
             snap.mcu_schema_mismatch_count,
             snap.mcu_failsafe_count,
+            snap.mcu_imu_available,
+            snap.mcu_imu_latest_ok,
+            imu_age_str,
+            snap.mcu_imu_fault_count,
         );
         if outcome.healthy {
             ExitCode::SUCCESS

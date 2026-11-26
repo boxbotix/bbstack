@@ -615,8 +615,8 @@ mod tests {
         encode_raw_payload_with_header,
     };
     use crate::{
-        CompanionMode, ControlAuthority, VehicleDomain, WIRE_BUILD_ID, WIRE_PROTOCOL_VERSION,
-        WIRE_SCHEMA_HASH, WireDirection,
+        CompanionMode, ControlAuthority, ImuTelemetry, VehicleDomain, WIRE_BUILD_ID,
+        WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
     };
 
     fn sample_telemetry(
@@ -630,8 +630,14 @@ mod tests {
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-            body_rates_rad_s: [0.01, -0.02, 0.03],
-            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: uptime_us,
+                latest_read_ok: true,
+                body_rates_rad_s: [0.01, -0.02, 0.03],
+                accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                temp_c: 26.0,
+            },
+            imu_fault_count: 0,
             loop_dt_us: 1_000,
             max_loop_dt_us: 1_050,
             failsafe_count: 0,
