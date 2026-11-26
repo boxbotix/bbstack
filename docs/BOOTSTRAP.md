@@ -14,6 +14,8 @@ cargo install probe-rs-tools --locked
 
 ## 2. ARK FPV (`STM32H743IIK6`) & ARK Just A Pi (`CM5`) Reference
 
+> For complete bench power isolation rules, zero-squint tactile connector maps, stock 64-bit Raspberry Pi OS Lite `/boot/firmware/config.txt` carrier setup, and CM5 eMMC `rpiboot` flashing steps, see [`docs/hardware/bench-wiring.md`](hardware/bench-wiring.md).
+
 Use these verified pin mappings (from ARK Electronics documentation & BSD-3 `PX4/PX4-Autopilot` `boards/ark/fpv/`) in `firmware/bbpilot/src/bsp/ark_h7.rs`:
 * **Clocks:** `16 MHz` HSE crystal (`PH0`/`PH1`), `32.768 kHz` LSE -> `480 MHz` SYSCLK (`VOS0`), `240 MHz` HCLK.
 * **`TELEM` (`UART7` -> `ARK Just A Pi` `UART3` `/dev/ttyAMA3` Companion Trunk):** `PE8` (`TX`), `PF6` (`RX`), `PF8` (`RTS`), `PE10` (`CTS`).
@@ -31,7 +33,7 @@ Use these verified pin mappings (from ARK Electronics documentation & BSD-3 `PX4
   * Arming & RGB status GPIOs: `PE6` (`nARMED`, high-Z input when disarmed via external pull-up, driven LOW when armed); `PE3` (`nLED_RED`), `PE4` (`nLED_GREEN`), `PE5` (`nLED_BLUE`).
 * **`CAN` (`FDCAN1` 1 Mbps DroneCAN):** `PD0` (`RX`), `PD1` (`TX`).
 * **`GPS` (`USART1` + `I2C1`):** `PB6` (`TX`), `PB7` (`RX`), `PB8` (`SCL`), `PB9` (`SDA`).
-* **`DEBUG` (6-pin JST-SH -> `ARK Pixhawk Debug Adapter`):** `PA13` (`SWDIO`), `PA14` (`SWCLK`), `PD8` (`USART3_TX`), `PD9` (`USART3_RX`).
+* **`DEBUG` (6-pin JST-SH -> `ARK Pixhawk Debug Adapter`):** `PA13` (`SWDIO`), `PA14` (`SWCLK`), `PD8` (`USART3_TX`), `PD9` (`USART3_RX`), `Pin 1` (`3V3_FMU` -> high-impedance `VTref` sense input on `STLINK-V3MINIE` / J-Link; keep all 6 wires intact and power `ARK FPV` via `USB-C` or `VBAT`).
 
 ## 3. Core Verification Commands
 
