@@ -178,7 +178,7 @@ pub struct ImuSample {
 impl ImuSample {
     /// Returns `true` iff all gyroscope, accelerometer, and die-temperature fields are finite.
     #[must_use]
-    pub fn is_finite(&self) -> bool {
+    fn is_finite(&self) -> bool {
         self.gyro_rad_s.iter().all(|v| v.is_finite())
             && self.accel_m_s2.iter().all(|v| v.is_finite())
             && self.temp_c.is_finite()
