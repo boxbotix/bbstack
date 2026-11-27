@@ -89,7 +89,7 @@ omitting an interface for a capability the vehicle has, p.8); `O` optional. **Ro
 | T2 | `GLOBAL_POSITION_INT` 5–10 Hz (p.60) | R | 5 Hz on high-rate tiers; 1 Hz on `MeshSupervisory` | Below minimum on LoRa, by design | bbstack | T-TEL-2 |
 | T3 | `ALTITUDE` 5–10 Hz when `GLOBAL_POSITION_INT` is unavailable (p.60) | C | None | Gap (bench and no-GNSS cases) | bbstack | T-TEL-1 |
 | T4 | `BATTERY_STATUS` 1 Hz (p.60) | R | None | Gap: needs an MCU battery source (DroneCAN BMS, M2.2) | bbstack | T-TEL-1 |
-| T5 | `SMART_BATTERY_STATUS` one-shot (p.60) | R | None | Gap. Not present in our pinned `common.xml` (only `SMART_BATTERY_INFO` #370); source dialect unverified | bbstack | T-TEL-1 |
+| T5 | `SMART_BATTERY_STATUS` one-shot (p.60) | R | None | Gap. Not present in our pinned `common.xml` (only `SMART_BATTERY_INFO` #370); source dialect unverified | bbstack | Deferred: needs a one-shot `MAV_CMD_REQUEST_MESSAGE` scenario once the source dialect is identified. Passive T-TEL-1 cannot detect a one-shot message |
 | T6 | `EXTENDED_SYS_STATE` 1 Hz, landed state (p.60) | R | None (internal `GroundContact` exists) | Gap | bbstack | T-TEL-1 |
 | T7 | `GPS_RAW_INT` 5 Hz (p.60) | R | None | Gap | bbstack | T-TEL-1 |
 | T8 | `HEARTBEAT` 1 Hz (p.61) | R | 1 Hz plus edge bursts | Bursts exceed the stated max | bbstack | T-TEL-2 |
@@ -208,7 +208,9 @@ it can produce an observation.
 | T-TEL-1 | Scripted (today's behaviour); RAS-A GCS (pending) | 60 s of telemetry on `SitlLocal` | Option B: each required message in §3.2 appears within its min–max rate, or is listed as an explicit exception in the scope decision |
 | T-TEL-2 | Scripted (today's behaviour); RAS-A GCS (pending) | 60 s on `MeshSupervisory` | The tier step-down holds. Rates below the RAS-A minimum are expected and documented: the profile is not claimed on that tier |
 
-Coverage. Every `R` row in §3 maps to at least one test. Some rows are mapped only to today's rejection or absence,
+Coverage. Every `R` row in §3 except T5 maps to at least one test. T5 (`SMART_BATTERY_STATUS`, one-shot) is deferred
+until its source dialect is identified. A one-shot message is only sent on request (p.60), so it needs a
+request/response scenario like T-CAP-1, and passive listening cannot verify it. Some rows are mapped only to today's rejection or absence,
 and their positive coverage is deferred under option A: C9 (mission transfer and execution), C10 (parameter
 exposure), C8 (positive command execution) and the §3.2 messages not emitted today. N2 is an aggregate row; its
 coverage is the component rows. The rows with no test are optional, or conditional on a capability the vehicle
