@@ -4,17 +4,25 @@
 // `mavlink/mavlink` XML schema definitions (`message_definitions/v1.0/{minimal,standard,common}.xml`
 // @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`; Copyright (c) 2009-2026 Lorenz Meier and MAVLink
 // Contributors; see `THIRD_PARTY_NOTICES`). Zero `ardupilotmega` or GPLv3 sources.
+//
+// MAVLink v2 message signing (#95) follows the MAVLink Developer Guide `en/guide/message_signing.md`
+// @ `mavlink/mavlink-devguide` `398db5d74ca5b8750bacbe1e8b5adb343866f99e` (CC BY 4.0, Dronecode
+// Project; see `THIRD_PARTY_NOTICES`). SHA-256 comes from the RustCrypto `sha2` crate.
 
 //! Deterministic, sans-I/O MAVLink v2 (`0xFD`) `0xB1` edge codec, `LinkTier`-aware outbound
 //! telemetry scheduler, and bounded inbound command translator (`M1.5a`).
 
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use bbcore::{
     BodyFeedback, COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US, mode_is_finite, quat_to_euler_rad,
 };
 use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, McuTelemetry, VehicleDomain};
+use sha2::{Digest, Sha256};
 
 /// Maximum MCU-domain IMU sample age (`50_000 us` = `50 ms`) permitted when emitting MAVLink `#31`
 /// `ATTITUDE_QUATERNION` body rates.
@@ -26,8 +34,21 @@ pub const MAVLINK_V2_MAGIC: u8 = 0xFD;
 pub const MAVLINK_V2_HEADER_LEN: usize = 10;
 /// Fixed unsigned MAVLink v2 minimum packet byte length (`10B header + 2B X.25 CRC`).
 pub const MAVLINK_V2_MIN_FRAME_LEN: usize = 12;
-/// Maximum unsigned MAVLink v2 packet byte length (`10B header + 255B payload + 2B CRC`).
-pub const MAVLINK_V2_MAX_FRAME_LEN: usize = 267;
+/// Maximum MAVLink v2 packet byte length (`10B header + 255B payload + 2B CRC + 13B signature`).
+pub const MAVLINK_V2_MAX_FRAME_LEN: usize = 280;
+/// `incompat_flags` bit marking a signed MAVLink v2 packet (`MAVLINK_IFLAG_SIGNED`).
+pub const MAVLINK_IFLAG_SIGNED: u8 = 0x01;
+/// Signature trailer length: `link_id` (1) + timestamp (6) + signature (6).
+pub const MAVLINK_SIGNATURE_LEN: usize = 13;
+/// Replay streams tracked per signed edge (`OPEN-Q-3`); a further new stream is refused.
+pub const SIGNING_REPLAY_STREAMS: usize = 64;
+/// A new stream's first frame may be at most this far behind local signing time (60 s in 10 µs).
+pub const SIGNING_NEW_STREAM_MAX_LAG: u64 = 6_000_000;
+/// Start commands must be within this of local signing time (5 s in 10 µs, `OPEN-Q-4`).
+pub const SIGNING_START_COMMAND_MAX_OFFSET: u64 = 500_000;
+/// Seconds from the Unix epoch to the MAVLink signing epoch, 2015-01-01 00:00:00 UTC.
+const SIGNING_EPOCH_UNIX_S: u64 = 1_420_070_400;
+const SIGNING_TIMESTAMP_MAX: u64 = (1 << 48) - 1;
 /// `HEARTBEAT.mavlink_version` reported by MAVLink v2 (`minimal.xml` version `3`).
 pub const MAVLINK_VERSION_V2: u8 = 3;
 
@@ -126,8 +147,6 @@ pub const HIGH_RATE_KINEMATICS_INTERVAL_US: u64 = 50_000;
 pub const LORA_KINEMATICS_INTERVAL_US: u64 = 1_000_000;
 pub const HIGH_RATE_GLOBAL_POS_INTERVAL_US: u64 = 200_000;
 pub const LORA_GLOBAL_POS_INTERVAL_US: u64 = 1_000_000;
-
-// shortcut: unsigned MAVLink v2 framing (incompat_flags == 0); per the #41 ruling a network bind is telemetry-only, lift when MAVLink v2 message signing lands (#95)
 
 /// Transport tier encoded in `HEARTBEAT.custom_mode[23:20]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,6 +668,30 @@ pub struct MavlinkFrame {
     pub message: MavlinkMessage,
 }
 
+/// The 13-byte MAVLink v2 signature trailer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignatureTrailer {
+    pub link_id: u8,
+    /// 48-bit timestamp, 10 µs units since 2015-01-01 00:00:00 UTC.
+    pub timestamp: u64,
+    pub signature: [u8; 6],
+}
+
+/// The signed part of a received frame: its trailer and the exact received bytes it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPart {
+    pub trailer: SignatureTrailer,
+    /// Header, payload and CRC as received; the signature covers these bytes, not a re-encoding.
+    covered: Vec<u8>,
+}
+
+/// A decoded frame with its signature trailer, if it was signed. Not yet verified.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedFrame {
+    pub frame: MavlinkFrame,
+    pub signed: Option<SignedPart>,
+}
+
 /// Errors produced when encoding or decoding MAVLink v2 (`0xFD`) frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MavlinkError {
@@ -688,6 +731,8 @@ pub enum MavlinkError {
         len: usize,
         max: usize,
     },
+    /// [`EdgeIngress::NetworkSigned`] needs a key: use [`MavlinkEdgeAdapter::new_signed`].
+    SigningKeyRequired,
 }
 
 impl fmt::Display for MavlinkError {
@@ -759,6 +804,10 @@ impl fmt::Display for MavlinkError {
                     "MAVLink stream batch of {len} bytes exceeds {max}-byte limit"
                 )
             }
+            Self::SigningKeyRequired => write!(
+                f,
+                "EdgeIngress::NetworkSigned requires a signing key (MavlinkEdgeAdapter::new_signed)"
+            ),
         }
     }
 }
@@ -807,6 +856,23 @@ fn trim_v2_payload(full: &[u8]) -> &[u8] {
 
 /// Encodes [`MavlinkFrame`] into a zero-trimmed unsigned MAVLink v2 (`0xFD`) packet.
 pub fn encode_frame(frame: &MavlinkFrame) -> Result<Vec<u8>, MavlinkError> {
+    encode_frame_with(frame, None)
+}
+
+/// Encodes `frame` signed with `key`, `link_id` and the 48-bit `timestamp` (clamped to 48 bits).
+fn encode_signed_frame(
+    frame: &MavlinkFrame,
+    key: &MavlinkSigningKey,
+    link_id: u8,
+    timestamp: u64,
+) -> Result<Vec<u8>, MavlinkError> {
+    encode_frame_with(frame, Some((key, link_id, timestamp)))
+}
+
+fn encode_frame_with(
+    frame: &MavlinkFrame,
+    signing: Option<(&MavlinkSigningKey, u8, u64)>,
+) -> Result<Vec<u8>, MavlinkError> {
     if frame.system_id == 0 || frame.component_id == 0 {
         return Err(MavlinkError::InvalidEndpointIds {
             system_id: frame.system_id,
@@ -960,10 +1026,15 @@ pub fn encode_frame(frame: &MavlinkFrame) -> Result<Vec<u8>, MavlinkError> {
 
     let trimmed = trim_v2_payload(&full_payload[..full_len]);
     let msg_id_le = msg_id.to_le_bytes();
-    let mut out = Vec::with_capacity(MAVLINK_V2_HEADER_LEN + trimmed.len() + 2);
+    let mut out =
+        Vec::with_capacity(MAVLINK_V2_HEADER_LEN + trimmed.len() + 2 + MAVLINK_SIGNATURE_LEN);
     out.push(MAVLINK_V2_MAGIC);
     out.push(trimmed.len() as u8);
-    out.push(0); // incompat_flags
+    out.push(if signing.is_some() {
+        MAVLINK_IFLAG_SIGNED
+    } else {
+        0
+    }); // incompat_flags
     out.push(0); // compat_flags
     out.push(frame.sequence);
     out.push(frame.system_id);
@@ -972,7 +1043,38 @@ pub fn encode_frame(frame: &MavlinkFrame) -> Result<Vec<u8>, MavlinkError> {
     out.extend_from_slice(trimmed);
     let crc = crc16_mcrf4xx(&out[1..], crc_extra);
     out.extend_from_slice(&crc.to_le_bytes());
+    if let Some((key, link_id, timestamp)) = signing {
+        let timestamp = timestamp.min(SIGNING_TIMESTAMP_MAX);
+        let signature = signature48(key, &out, link_id, timestamp);
+        out.push(link_id);
+        out.extend_from_slice(&timestamp.to_le_bytes()[..6]);
+        out.extend_from_slice(&signature);
+    }
     Ok(out)
+}
+
+/// First 48 bits of `SHA-256(key || covered || link_id || timestamp[48-bit LE])`.
+fn signature48(key: &MavlinkSigningKey, covered: &[u8], link_id: u8, timestamp: u64) -> [u8; 6] {
+    let mut hasher = Sha256::new();
+    hasher.update(key.0);
+    hasher.update(covered);
+    hasher.update([link_id]);
+    hasher.update(&timestamp.to_le_bytes()[..6]);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 6];
+    out.copy_from_slice(&digest[..6]);
+    out
+}
+
+/// Whether `part` carries a correct signature under `key` (equal-time comparison).
+fn signature_verifies(key: &MavlinkSigningKey, part: &SignedPart) -> bool {
+    let t = &part.trailer;
+    let expected = signature48(key, &part.covered, t.link_id, t.timestamp);
+    expected
+        .iter()
+        .zip(t.signature)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 fn validate_v2_header(hdr: &[u8]) -> Result<(u8, usize, u32), MavlinkError> {
@@ -1002,8 +1104,23 @@ fn validate_v2_header(hdr: &[u8]) -> Result<(u8, usize, u32), MavlinkError> {
     Ok((crc_extra, payload_len, msg_id))
 }
 
-/// Decodes a single exact-length MAVLink v2 (`0xFD`) packet from `bytes`.
+/// Decodes a single exact-length unsigned MAVLink v2 (`0xFD`) packet from `bytes`.
+///
+/// A signed packet is refused with `UnsupportedIncompatFlags(MAVLINK_IFLAG_SIGNED)` so a caller
+/// of this unsigned API can never treat it as trusted; use [`decode_received`] for signed input.
 pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
+    let rx = decode_received(bytes)?;
+    if rx.signed.is_some() {
+        return Err(MavlinkError::UnsupportedIncompatFlags(MAVLINK_IFLAG_SIGNED));
+    }
+    Ok(rx.frame)
+}
+
+/// Decodes a single exact-length MAVLink v2 packet, unsigned or signed (`MAVLINK_IFLAG_SIGNED`).
+///
+/// The signature is parsed, not verified; [`MavlinkEdgeAdapter::handle_inbound_received`]
+/// verifies it.
+pub fn decode_received(bytes: &[u8]) -> Result<ReceivedFrame, MavlinkError> {
     if bytes.is_empty() {
         return Err(MavlinkError::EmptyFrame);
     }
@@ -1018,10 +1135,12 @@ pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
     }
     let raw_payload_len = bytes[1] as usize;
     let incompat_flags = bytes[2];
-    if incompat_flags != 0 {
+    if incompat_flags & !MAVLINK_IFLAG_SIGNED != 0 {
         return Err(MavlinkError::UnsupportedIncompatFlags(incompat_flags));
     }
-    let expected_frame_len = MAVLINK_V2_HEADER_LEN + raw_payload_len + 2;
+    let signed = incompat_flags == MAVLINK_IFLAG_SIGNED;
+    let crc_end = MAVLINK_V2_HEADER_LEN + raw_payload_len + 2;
+    let expected_frame_len = crc_end + if signed { MAVLINK_SIGNATURE_LEN } else { 0 };
     if bytes.len() < expected_frame_len {
         return Err(MavlinkError::TruncatedFrame {
             len: bytes.len(),
@@ -1052,11 +1171,29 @@ pub fn decode_frame(bytes: &[u8]) -> Result<MavlinkFrame, MavlinkError> {
     padded[..payload_len]
         .copy_from_slice(&bytes[MAVLINK_V2_HEADER_LEN..MAVLINK_V2_HEADER_LEN + payload_len]);
     let message = decode_padded_payload(msg_id, &padded)?;
-    Ok(MavlinkFrame {
-        sequence: bytes[4],
-        system_id: bytes[5],
-        component_id: bytes[6],
-        message,
+    let signed = signed.then(|| {
+        let t = &bytes[crc_end..];
+        let mut ts = [0u8; 8];
+        ts[..6].copy_from_slice(&t[1..7]);
+        let mut signature = [0u8; 6];
+        signature.copy_from_slice(&t[7..13]);
+        SignedPart {
+            trailer: SignatureTrailer {
+                link_id: t[0],
+                timestamp: u64::from_le_bytes(ts),
+                signature,
+            },
+            covered: bytes[..crc_end].to_vec(),
+        }
+    });
+    Ok(ReceivedFrame {
+        frame: MavlinkFrame {
+            sequence: bytes[4],
+            system_id: bytes[5],
+            component_id: bytes[6],
+            message,
+        },
+        signed,
     })
 }
 
@@ -1254,8 +1391,24 @@ impl MavlinkStreamParser {
     }
 
     /// Feeds up to [`MAVLINK_STREAM_MAX_BATCH_BYTES`] wire bytes into the parser and drains all
-    /// completed frame or error outcomes.
+    /// completed unsigned frame or error outcomes.
+    ///
+    /// A signed frame is consumed whole and reported as
+    /// `UnsupportedIncompatFlags(MAVLINK_IFLAG_SIGNED)`; use [`Self::push_received`] for signed input.
     pub fn push_bytes(&mut self, data: &[u8]) -> Vec<Result<MavlinkFrame, MavlinkError>> {
+        self.push_received(data)
+            .into_iter()
+            .map(|outcome| {
+                outcome.and_then(|rx| match rx.signed {
+                    None => Ok(rx.frame),
+                    Some(_) => Err(MavlinkError::UnsupportedIncompatFlags(MAVLINK_IFLAG_SIGNED)),
+                })
+            })
+            .collect()
+    }
+
+    /// Like [`Self::push_bytes`], but yields signed frames with their unverified trailer.
+    pub fn push_received(&mut self, data: &[u8]) -> Vec<Result<ReceivedFrame, MavlinkError>> {
         if data.len() > MAVLINK_STREAM_MAX_BATCH_BYTES {
             return vec![Err(MavlinkError::BatchTooLarge {
                 len: data.len(),
@@ -1274,7 +1427,7 @@ impl MavlinkStreamParser {
                 let Some(&incompat_flags) = rest.get(2) else {
                     break;
                 };
-                if incompat_flags != 0 {
+                if incompat_flags & !MAVLINK_IFLAG_SIGNED != 0 {
                     Some(MavlinkError::UnsupportedIncompatFlags(incompat_flags))
                 } else if rest.len() < MAVLINK_V2_HEADER_LEN {
                     break;
@@ -1282,11 +1435,16 @@ impl MavlinkStreamParser {
                     match validate_v2_header(&rest[..MAVLINK_V2_HEADER_LEN]) {
                         Err(hdr_err) => Some(hdr_err),
                         Ok((_, payload_len, _)) => {
-                            let frame_len = MAVLINK_V2_HEADER_LEN + payload_len + 2;
+                            let trailer_len = if incompat_flags == MAVLINK_IFLAG_SIGNED {
+                                MAVLINK_SIGNATURE_LEN
+                            } else {
+                                0
+                            };
+                            let frame_len = MAVLINK_V2_HEADER_LEN + payload_len + 2 + trailer_len;
                             if rest.len() < frame_len {
                                 break;
                             }
-                            match decode_frame(&rest[..frame_len]) {
+                            match decode_received(&rest[..frame_len]) {
                                 Ok(frame) => {
                                     cursor += frame_len;
                                     outcomes.push(Ok(frame));
@@ -1350,11 +1508,156 @@ pub enum EdgeIngress {
     /// Local loopback (`127.0.0.1`) or authenticated `bblink` loopback delivery: inbound commands
     /// and velocity setpoints are evaluated under normal `LinkTier` rules.
     LoopbackTrusted,
-    /// Unsigned non-loopback network UDP bind (`#41`): outbound telemetry only; every inbound
-    /// `#76 COMMAND_LONG` is denied (`MAV_RESULT_DENIED`), `#84` setpoints are dropped, and
-    /// unsigned `#0` GCS liveness updates are ignored until MAVLink v2 message signing lands.
-    // shortcut: unsigned non-loopback binds reject all inbound commands/setpoints, lift when MAVLink v2 message signing (MAVLINK_IFLAG_SIGNED) lands (#95)
+    /// Non-loopback network UDP bind without a signing key (`#41`): outbound telemetry only;
+    /// every inbound `#76 COMMAND_LONG` is denied (`MAV_RESULT_DENIED`), `#84` setpoints are
+    /// dropped, and `#0` GCS liveness updates are ignored.
     UntrustedNetworkTelemetryOnly,
+    /// Non-loopback network UDP bind with a signing key (#95): a frame whose signature, replay
+    /// and clock checks pass is evaluated under [`Self::LoopbackTrusted`] rules; every other
+    /// inbound frame is dropped with no reply. Built only by [`MavlinkEdgeAdapter::new_signed`].
+    NetworkSigned,
+}
+
+/// Converts Unix-epoch microseconds to a MAVLink signing timestamp (10 µs units since
+/// 2015-01-01 00:00:00 UTC); a clock before 2015 yields `0`, so every start command is refused.
+#[must_use]
+pub const fn signing_timestamp_from_unix_us(unix_us: u64) -> u64 {
+    unix_us.saturating_sub(SIGNING_EPOCH_UNIX_S * 1_000_000) / 10
+}
+
+/// The 32-byte MAVLink v2 signing secret, loadable only from a local file (#95, #31).
+///
+/// It has no `Clone`, `Display` or serialization, and its `Debug` output is redacted.
+// shortcut: key bytes are not zeroized on drop, add zeroize if the companion ever runs untrusted code in-process
+pub struct MavlinkSigningKey([u8; 32]);
+
+impl fmt::Debug for MavlinkSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MavlinkSigningKey(<redacted>)")
+    }
+}
+
+/// Why a signing key file was refused. Messages never contain key bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SigningKeyError {
+    Io(std::io::ErrorKind),
+    NotAFile,
+    WrongLength(u64),
+    /// The file grants group or other access (`mode & 0o077 != 0`).
+    PermissionsTooOpen(u32),
+}
+
+impl fmt::Display for SigningKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "cannot read MAVLink signing key file: {kind}"),
+            Self::NotAFile => write!(f, "MAVLink signing key path is not a regular file"),
+            Self::WrongLength(len) => {
+                write!(
+                    f,
+                    "MAVLink signing key file is {len} bytes; it must be exactly 32"
+                )
+            }
+            Self::PermissionsTooOpen(mode) => write!(
+                f,
+                "MAVLink signing key file mode {mode:o} grants group or other access; use chmod 600"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SigningKeyError {}
+
+impl MavlinkSigningKey {
+    /// Loads exactly 32 raw bytes from `path`, refusing any other length and any file readable,
+    /// writable or executable by group or other. Checks run on the opened file, not the path.
+    pub fn load(path: &Path) -> Result<Self, SigningKeyError> {
+        let mut file = std::fs::File::open(path).map_err(|e| SigningKeyError::Io(e.kind()))?;
+        let meta = file.metadata().map_err(|e| SigningKeyError::Io(e.kind()))?;
+        if !meta.is_file() {
+            return Err(SigningKeyError::NotAFile);
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(SigningKeyError::PermissionsTooOpen(mode));
+        }
+        if meta.len() != 32 {
+            return Err(SigningKeyError::WrongLength(meta.len()));
+        }
+        let mut key = [0u8; 32];
+        file.read_exact(&mut key)
+            .map_err(|e| SigningKeyError::Io(e.kind()))?;
+        Ok(Self(key))
+    }
+
+    #[cfg(test)]
+    const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// Signing state of an [`EdgeIngress::NetworkSigned`] adapter.
+#[derive(Debug)]
+struct EdgeSigning {
+    key: MavlinkSigningKey,
+    link_id: u8,
+    replay: ReplayTable,
+    last_tx_timestamp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReplayStream {
+    system_id: u8,
+    component_id: u8,
+    link_id: u8,
+    last_timestamp: u64,
+}
+
+/// Fixed-size `(sysid, compid, link_id)` replay table (`OPEN-Q-3` Option A).
+// shortcut: the table and outbound timestamps are not persisted, so a stop captured in the last 60 s is replayable once per stream after a companion restart; persist a high-water timestamp if that matters
+#[derive(Debug)]
+struct ReplayTable {
+    streams: Vec<ReplayStream>,
+}
+
+impl ReplayTable {
+    fn new() -> Self {
+        Self {
+            streams: Vec::with_capacity(SIGNING_REPLAY_STREAMS),
+        }
+    }
+
+    /// Accepts and records `timestamp` for an already verified frame, or refuses it unchanged.
+    fn accept(
+        &mut self,
+        system_id: u8,
+        component_id: u8,
+        link_id: u8,
+        timestamp: u64,
+        now: u64,
+    ) -> bool {
+        if let Some(stream) = self.streams.iter_mut().find(|s| {
+            s.system_id == system_id && s.component_id == component_id && s.link_id == link_id
+        }) {
+            if timestamp <= stream.last_timestamp {
+                return false;
+            }
+            stream.last_timestamp = timestamp;
+            return true;
+        }
+        if timestamp.saturating_add(SIGNING_NEW_STREAM_MAX_LAG) < now
+            || self.streams.len() >= SIGNING_REPLAY_STREAMS
+        {
+            return false;
+        }
+        self.streams.push(ReplayStream {
+            system_id,
+            component_id,
+            link_id,
+            last_timestamp: timestamp,
+        });
+        true
+    }
 }
 
 /// Default MAVLink UDP edge bind address (`#41`): companion loopback only.
@@ -1415,6 +1718,16 @@ impl MavlinkUdpBind {
         Ok(Self { addr, ingress })
     }
 
+    /// Like [`Self::resolve`] for an operator who supplied a signing key: an allowed network bind
+    /// resolves to [`EdgeIngress::NetworkSigned`]; loopback stays [`EdgeIngress::LoopbackTrusted`].
+    pub fn resolve_signed(addr: &str, allow_network: bool) -> Result<Self, BindPolicyError> {
+        let mut bind = Self::resolve(addr, allow_network)?;
+        if bind.ingress == EdgeIngress::UntrustedNetworkTelemetryOnly {
+            bind.ingress = EdgeIngress::NetworkSigned;
+        }
+        Ok(bind)
+    }
+
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {
         self.addr
@@ -1432,6 +1745,10 @@ impl MavlinkUdpBind {
             EdgeIngress::LoopbackTrusted => None,
             EdgeIngress::UntrustedNetworkTelemetryOnly => Some(format!(
                 "MAVLINK EDGE ON NETWORK ADDRESS {}: UNSIGNED, TELEMETRY ONLY, ALL INBOUND COMMANDS DENIED",
+                self.addr
+            )),
+            EdgeIngress::NetworkSigned => Some(format!(
+                "MAVLINK EDGE ON NETWORK ADDRESS {}: SIGNED, UNSIGNED OR BADLY SIGNED FRAMES ARE DROPPED",
                 self.addr
             )),
         }
@@ -1463,17 +1780,17 @@ pub async fn bind_mavlink_udp(
 ) -> std::io::Result<(tokio::net::UdpSocket, EdgeIngress)> {
     let socket = tokio::net::UdpSocket::bind(bind.addr).await?;
     let bound = socket.local_addr()?;
-    let bound_ingress = ingress_for_bound_ip(bound.ip());
-    if bound_ingress != bind.ingress {
+    let bound_loopback = ingress_for_bound_ip(bound.ip()) == EdgeIngress::LoopbackTrusted;
+    if bound_loopback != (bind.ingress == EdgeIngress::LoopbackTrusted) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "MAVLink UDP bind {} resolved as {:?} but the socket bound {bound} ({bound_ingress:?})",
+                "MAVLink UDP bind {} resolved as {:?} but the socket bound {bound} (loopback: {bound_loopback})",
                 bind.addr, bind.ingress
             ),
         ));
     }
-    Ok((socket, bound_ingress))
+    Ok((socket, bind.ingress))
 }
 
 /// Explicit attitude quaternion observation state with companion monotonic receipt timestamp.
@@ -1615,6 +1932,17 @@ pub struct InboundOutcome {
     pub sitl_fault: Option<SitlFaultDirective>,
 }
 
+impl InboundOutcome {
+    /// No command, no reply, no fault directive.
+    const fn none() -> Self {
+        Self {
+            command: None,
+            outbound_frames: Vec::new(),
+            sitl_fault: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EmittedHeartbeatState {
     armed: bool,
@@ -1643,6 +1971,7 @@ pub struct MavlinkEdgeAdapter {
     last_attitude_tx_us: Option<u64>,
     last_local_pos_tx_us: Option<u64>,
     last_global_pos_tx_us: Option<u64>,
+    signing: Option<EdgeSigning>,
 }
 
 impl MavlinkEdgeAdapter {
@@ -1662,6 +1991,9 @@ impl MavlinkEdgeAdapter {
                 system_id,
                 component_id,
             });
+        }
+        if matches!(ingress, EdgeIngress::NetworkSigned) {
+            return Err(MavlinkError::SigningKeyRequired);
         }
         Ok(Self {
             system_id,
@@ -1683,7 +2015,54 @@ impl MavlinkEdgeAdapter {
             last_attitude_tx_us: None,
             last_local_pos_tx_us: None,
             last_global_pos_tx_us: None,
+            signing: None,
         })
+    }
+
+    /// Creates an [`EdgeIngress::NetworkSigned`] adapter for a network bind resolved with
+    /// [`MavlinkUdpBind::resolve_signed`]; `link_id` is this socket's signing link ID.
+    pub fn new_signed(
+        system_id: u8,
+        component_id: u8,
+        domain: VehicleDomain,
+        link_tier: LinkTier,
+        key: MavlinkSigningKey,
+        link_id: u8,
+    ) -> Result<Self, MavlinkError> {
+        let mut adapter = Self::new(
+            system_id,
+            component_id,
+            domain,
+            link_tier,
+            EdgeIngress::LoopbackTrusted,
+        )?;
+        adapter.ingress = EdgeIngress::NetworkSigned;
+        adapter.signing = Some(EdgeSigning {
+            key,
+            link_id,
+            replay: ReplayTable::new(),
+            last_tx_timestamp: None,
+        });
+        Ok(adapter)
+    }
+
+    /// Encodes an outbound frame from this adapter for the wire. On
+    /// [`EdgeIngress::NetworkSigned`] it is signed with this socket's link ID and a timestamp of
+    /// at least `now_signing_ts` and above the previous one; on other ingress it is unsigned.
+    pub fn encode_outbound(
+        &mut self,
+        frame: &MavlinkFrame,
+        now_signing_ts: u64,
+    ) -> Result<Vec<u8>, MavlinkError> {
+        let Some(signing) = self.signing.as_mut() else {
+            return encode_frame(frame);
+        };
+        let timestamp = signing.last_tx_timestamp.map_or(now_signing_ts, |last| {
+            now_signing_ts.max(last.saturating_add(1))
+        });
+        let wire = encode_signed_frame(frame, &signing.key, signing.link_id, timestamp)?;
+        signing.last_tx_timestamp = Some(timestamp);
+        Ok(wire)
     }
 
     #[must_use]
@@ -2005,8 +2384,13 @@ impl MavlinkEdgeAdapter {
         out
     }
 
-    /// Processes a decoded inbound [`MavlinkFrame`] at monotonic `now_us`.
+    /// Processes a decoded, unsigned inbound [`MavlinkFrame`] at monotonic `now_us`.
+    ///
+    /// On [`EdgeIngress::NetworkSigned`] an unsigned frame has no effect and gets no reply.
     pub fn handle_inbound_frame(&mut self, now_us: u64, frame: &MavlinkFrame) -> InboundOutcome {
+        if self.ingress == EdgeIngress::NetworkSigned {
+            return InboundOutcome::none();
+        }
         self.expire_teleop_deadman(now_us);
         if self.ingress == EdgeIngress::UntrustedNetworkTelemetryOnly {
             if let MavlinkMessage::CommandLong(cmd) = &frame.message
@@ -2026,13 +2410,73 @@ impl MavlinkEdgeAdapter {
                     sitl_fault: None,
                 };
             }
-            return InboundOutcome {
-                command: None,
-                outbound_frames: Vec::new(),
-                sitl_fault: None,
-            };
+            return InboundOutcome::none();
         }
+        self.evaluate_trusted(now_us, frame)
+    }
 
+    /// Processes a received frame, signed or not, at monotonic `now_us` and local signing time
+    /// `now_signing_ts` (see [`signing_timestamp_from_unix_us`]).
+    ///
+    /// An unsigned frame takes the [`Self::handle_inbound_frame`] path. A signed frame is dropped
+    /// with no reply unless this adapter holds a key, its signature verifies, the replay table
+    /// accepts it and, for a start command, its timestamp is within
+    /// [`SIGNING_START_COMMAND_MAX_OFFSET`] of `now_signing_ts`; it is then evaluated under
+    /// [`EdgeIngress::LoopbackTrusted`] rules. Replay state changes only for a verified frame.
+    pub fn handle_inbound_received(
+        &mut self,
+        now_us: u64,
+        now_signing_ts: u64,
+        rx: &ReceivedFrame,
+    ) -> InboundOutcome {
+        let Some(part) = &rx.signed else {
+            return self.handle_inbound_frame(now_us, &rx.frame);
+        };
+        let Some(signing) = self.signing.as_mut() else {
+            return InboundOutcome::none();
+        };
+        if !signature_verifies(&signing.key, part) {
+            return InboundOutcome::none();
+        }
+        let t = &part.trailer;
+        if !signing.replay.accept(
+            rx.frame.system_id,
+            rx.frame.component_id,
+            t.link_id,
+            t.timestamp,
+            now_signing_ts,
+        ) {
+            return InboundOutcome::none();
+        }
+        if !self.exempt_from_start_clock_bound(&rx.frame.message)
+            && t.timestamp.abs_diff(now_signing_ts) > SIGNING_START_COMMAND_MAX_OFFSET
+        {
+            return InboundOutcome::none();
+        }
+        self.expire_teleop_deadman(now_us);
+        self.evaluate_trusted(now_us, &rx.frame)
+    }
+
+    /// Stop commands and heartbeats skip the start-command clock bound (`OPEN-Q-4`). Every other
+    /// frame, including commands this adapter does not translate, is held to it (fail closed).
+    fn exempt_from_start_clock_bound(&self, message: &MavlinkMessage) -> bool {
+        match message {
+            MavlinkMessage::Heartbeat(_) => true,
+            MavlinkMessage::CommandLong(cmd) => match cmd.command {
+                MAV_CMD_NAV_LOITER_UNLIM => true,
+                MAV_CMD_COMPONENT_ARM_DISARM => cmd.param1 == 0.0,
+                MAV_CMD_DO_SET_MODE => {
+                    decode_set_mode_param2(cmd.param2, self.domain)
+                        == Some(CompanionModeKind::HoldPosition)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The `LoopbackTrusted` rules, shared by loopback frames and verified signed frames.
+    fn evaluate_trusted(&mut self, now_us: u64, frame: &MavlinkFrame) -> InboundOutcome {
         match &frame.message {
             MavlinkMessage::Heartbeat(hb) => {
                 if hb.mav_type == MAV_TYPE_GCS {
@@ -3009,10 +3453,13 @@ mod tests {
             Err(MavlinkError::TrailingBytes { extra: 1 })
         );
         let mut signed_v2 = got_hb_wire.clone();
-        signed_v2[2] = 0x01; // MAVLINK_IFLAG_SIGNED
+        signed_v2[2] = 0x01; // MAVLINK_IFLAG_SIGNED: the frame now needs its 13-byte trailer (#95)
         assert_eq!(
             decode_frame(&signed_v2),
-            Err(MavlinkError::UnsupportedIncompatFlags(0x01))
+            Err(MavlinkError::TruncatedFrame {
+                len: 21,
+                expected: 34
+            })
         );
         let zero_sysid_pkt = build_raw_v2_packet(1, 0, 1, 0, &want_hb_payload, 50);
         assert_eq!(
@@ -3061,7 +3508,7 @@ mod tests {
         // Streaming parser resynchronizes cleanly across v1 bytes, false 0xFD + bad CRC, banned #70 RC_CHANNELS_OVERRIDE, and split chunks:
         let mut stream = Vec::new();
         stream.extend_from_slice(&[0xFE, 0x09, 0x01]); // v1 garbage
-        stream.extend_from_slice(&[0xFD, 0x02, 0x01, 0x00]); // unsupported signed header
+        stream.extend_from_slice(&[0xFD, 0x02, 0x02, 0x00]); // unsupported incompat flag 0x02 (0x01 is signing, #95)
         stream.extend_from_slice(&got_hb_wire); // valid frame #1
         stream.extend_from_slice(&[0xFD, 0x03, 0x00, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00]); // false 0xFD with valid frame nested right after!
         stream.extend_from_slice(&got_hb_wire); // valid frame #2 (starts inside the false frame's payload window!)
@@ -3080,7 +3527,7 @@ mod tests {
                 match item {
                     Ok(f) => decoded_ok.push(f),
                     Err(MavlinkError::NonV2Magic(0xFE)) => saw_non_v2 = true,
-                    Err(MavlinkError::UnsupportedIncompatFlags(0x01)) => saw_incompat = true,
+                    Err(MavlinkError::UnsupportedIncompatFlags(0x02)) => saw_incompat = true,
                     Err(MavlinkError::BadChecksum { .. }) => saw_bad_crc = true,
                     Err(MavlinkError::UnsupportedMessageId(70)) => saw_rc_override = true,
                     Err(_) => {}
@@ -3966,7 +4413,9 @@ mod tests {
         assert_eq!(parser.push_bytes(&hb_wire[2..]), vec![Ok(hb_frame.clone())]);
 
         let mut noisy = vec![0xFE, 0x11, 0x22, 0x33];
-        // Signed v2 header (incompat_flags = 0x01) followed by non-STX bytes:
+        // Signed v2 header (incompat_flags = 0x01) followed by non-STX bytes; since #95 the header
+        // is validated, and its message ID bytes (`0x00 0x00 0x01`, read from the next frame's
+        // first bytes) are unsupported:
         noisy.extend_from_slice(&[0xFD, 0x02, 0x01, 0x44, 0x55]);
         // Corrupt-CRC v2 frame followed by non-STX bytes:
         noisy.extend_from_slice(&[
@@ -3979,7 +4428,7 @@ mod tests {
         assert_eq!(outcomes[0], Err(MavlinkError::NonV2Magic(0xFE)));
         assert_eq!(
             outcomes[1],
-            Err(MavlinkError::UnsupportedIncompatFlags(0x01))
+            Err(MavlinkError::UnsupportedMessageId(0x01_0000))
         );
         assert!(matches!(outcomes[2], Err(MavlinkError::BadChecksum { .. })));
         assert_eq!(outcomes[3], Ok(hb_frame));
@@ -6300,6 +6749,29 @@ mod tests {
                     ),
                     "{addr}"
                 ),
+                EdgeIngress::NetworkSigned => panic!("resolve never yields NetworkSigned"),
+            }
+            // A keyed operator: loopback stays trusted, every network bind becomes NetworkSigned
+            // with its own warning, and the override is still required.
+            let signed = MavlinkUdpBind::resolve_signed(addr, true).expect(addr);
+            assert_eq!(signed.addr(), parsed, "{addr}");
+            if with_override == Trusted {
+                assert_eq!(signed.ingress(), Trusted, "{addr}");
+                assert_eq!(signed.startup_warning(), None, "{addr}");
+            } else {
+                assert!(
+                    MavlinkUdpBind::resolve_signed(addr, false).is_err(),
+                    "{addr}"
+                );
+                assert_eq!(signed.ingress(), EdgeIngress::NetworkSigned, "{addr}");
+                assert_eq!(
+                    signed.startup_warning(),
+                    Some(format!(
+                        "MAVLINK EDGE ON NETWORK ADDRESS {parsed}: SIGNED, UNSIGNED OR BADLY \
+                         SIGNED FRAMES ARE DROPPED"
+                    )),
+                    "{addr}"
+                );
             }
         }
 
@@ -6557,5 +7029,654 @@ mod tests {
                 ),
             }
         }
+    }
+
+    // ---- MAVLink v2 message signing (#95) ----
+
+    /// Signed `#0 HEARTBEAT` (seq 5, sysid 1, compid 1, custom_mode 0x01020304, type 2,
+    /// autopilot 0, base_mode 0x81, status 4, version 3), key `01..=20`, link 7, timestamp
+    /// `0x1234_5678_9ABC`. Every byte, the CRC and the signature were computed outside this crate
+    /// by Python's `hashlib` and a hand-written CRC-16/MCRF4XX (`CRC_EXTRA` 50):
+    /// `sha256(key + covered + bytes([7]) + ts.to_bytes(6, "little")).digest()[:6]`.
+    const GOLDEN_SIGNED_HEARTBEAT: [u8; 34] = [
+        0xFD, 0x09, 0x01, 0x00, 0x05, 0x01, 0x01, 0x00, 0x00, 0x00, 0x04, 0x03, 0x02, 0x01, 0x02,
+        0x00, 0x81, 0x04, 0x03, 0xE7, 0x57, 0x07, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12, 0x1B, 0x58,
+        0xA1, 0xF7, 0x98, 0xB6,
+    ];
+
+    fn golden_key() -> MavlinkSigningKey {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        MavlinkSigningKey::from_bytes(key)
+    }
+
+    fn test_key() -> MavlinkSigningKey {
+        MavlinkSigningKey::from_bytes([0xA5; 32])
+    }
+
+    /// Local signing time used by the signed-ingress tests (an arbitrary 2026-era value).
+    const NOW_TS: u64 = 37_000_000_000_000;
+
+    fn gcs_cmd(command: u16, p1: f32, p2: f32) -> MavlinkFrame {
+        MavlinkFrame {
+            sequence: 3,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                target_system: 1,
+                target_component: 1,
+                command,
+                confirmation: 0,
+                param1: p1,
+                param2: p2,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+            }),
+        }
+    }
+
+    /// `DO_SET_MODE` with an f32-exact `0xB1` word for a quadcopter in `kind`.
+    fn set_mode(kind: CompanionModeKind) -> MavlinkFrame {
+        let word = 0xB100_0000u32 | (u32::from(kind as u8) << 8);
+        gcs_cmd(MAV_CMD_DO_SET_MODE, 1.0, word as f32)
+    }
+
+    fn local_ned_setpoint() -> MavlinkFrame {
+        MavlinkFrame {
+            sequence: 4,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                time_boot_ms: 0,
+                target_system: 1,
+                target_component: 1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.0,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            }),
+        }
+    }
+
+    fn signed_rx(
+        frame: &MavlinkFrame,
+        key: &MavlinkSigningKey,
+        link_id: u8,
+        ts: u64,
+    ) -> ReceivedFrame {
+        decode_received(&encode_signed_frame(frame, key, link_id, ts).unwrap()).unwrap()
+    }
+
+    fn signed_adapter() -> MavlinkEdgeAdapter {
+        MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            test_key(),
+            9,
+        )
+        .expect("signed adapter")
+    }
+
+    fn loopback_adapter() -> MavlinkEdgeAdapter {
+        MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .expect("loopback adapter")
+    }
+
+    fn only_ack(out: &InboundOutcome) -> u8 {
+        assert_eq!(out.outbound_frames.len(), 1, "{out:?}");
+        match &out.outbound_frames[0].message {
+            MavlinkMessage::CommandAck(ack) => ack.result,
+            other => panic!("expected COMMAND_ACK, got {other:?}"),
+        }
+    }
+
+    fn assert_no_effect(out: &InboundOutcome) {
+        assert_eq!(out, &InboundOutcome::none());
+    }
+
+    // spec: mavlink-edge / Signed MAVLink v2 frame verification
+    #[test]
+    fn signed_heartbeat_matches_hashlib_golden_vector_and_any_tamper_fails() {
+        let hb = MavlinkFrame {
+            sequence: 5,
+            system_id: 1,
+            component_id: 1,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0x0102_0304,
+                mav_type: 2,
+                autopilot: 0,
+                base_mode: 0x81,
+                system_status: 4,
+                mavlink_version: 3,
+            }),
+        };
+        let key = golden_key();
+        assert_eq!(
+            encode_signed_frame(&hb, &key, 7, 0x1234_5678_9ABC).unwrap(),
+            GOLDEN_SIGNED_HEARTBEAT
+        );
+        let rx = decode_received(&GOLDEN_SIGNED_HEARTBEAT).unwrap();
+        assert_eq!(rx.frame, hb);
+        let part = rx.signed.expect("signed");
+        assert_eq!(
+            part.trailer,
+            SignatureTrailer {
+                link_id: 7,
+                timestamp: 0x1234_5678_9ABC,
+                signature: [0x1B, 0x58, 0xA1, 0xF7, 0x98, 0xB6],
+            }
+        );
+        assert!(signature_verifies(&key, &part));
+
+        // The unsigned APIs never hand out a signed frame.
+        assert_eq!(
+            decode_frame(&GOLDEN_SIGNED_HEARTBEAT),
+            Err(MavlinkError::UnsupportedIncompatFlags(MAVLINK_IFLAG_SIGNED))
+        );
+
+        // Any single covered bit, the link ID, the timestamp, the signature or the key changes
+        // the outcome.
+        for i in 0..part.covered.len() {
+            for bit in 0..8 {
+                let mut t = part.clone();
+                t.covered[i] ^= 1 << bit;
+                assert!(!signature_verifies(&key, &t), "covered byte {i} bit {bit}");
+            }
+        }
+        let mut t = part.clone();
+        t.trailer.link_id ^= 1;
+        assert!(!signature_verifies(&key, &t));
+        for bit in 0..48 {
+            let mut t = part.clone();
+            t.trailer.timestamp ^= 1 << bit;
+            assert!(!signature_verifies(&key, &t), "timestamp bit {bit}");
+        }
+        for i in 0..6 {
+            let mut t = part.clone();
+            t.trailer.signature[i] ^= 0x80;
+            assert!(!signature_verifies(&key, &t), "signature byte {i}");
+        }
+        let mut other = [0u8; 32];
+        for (i, b) in other.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        other[31] ^= 1;
+        assert!(!signature_verifies(
+            &MavlinkSigningKey::from_bytes(other),
+            &part
+        ));
+
+        // Only the signed bit is understood; any other incompat flag still fails.
+        for flags in [0x02u8, 0x03, 0x80] {
+            let mut bytes = GOLDEN_SIGNED_HEARTBEAT;
+            bytes[2] = flags;
+            assert_eq!(
+                decode_received(&bytes),
+                Err(MavlinkError::UnsupportedIncompatFlags(flags))
+            );
+        }
+        // A signed frame missing one trailer byte is truncated, not decoded.
+        assert_eq!(
+            decode_received(&GOLDEN_SIGNED_HEARTBEAT[..33]),
+            Err(MavlinkError::TruncatedFrame {
+                len: 33,
+                expected: 34
+            })
+        );
+    }
+
+    // spec: mavlink-edge / Bounded MavlinkStreamParser input, retained buffer, outcomes, and resynchronization work
+    #[test]
+    fn signed_heartbeat_decodes_at_every_chunking_within_280_byte_bound() {
+        assert_eq!(MAVLINK_V2_MAX_FRAME_LEN, 280);
+        let unsigned = encode_frame(&MavlinkFrame {
+            sequence: 6,
+            system_id: 1,
+            component_id: 1,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0,
+                mav_type: 2,
+                autopilot: 0,
+                base_mode: 0,
+                system_status: 4,
+                mavlink_version: 3,
+            }),
+        })
+        .unwrap();
+        let mut stream = vec![0x00, 0x55];
+        stream.extend_from_slice(&GOLDEN_SIGNED_HEARTBEAT);
+        stream.extend_from_slice(&unsigned);
+        let golden = decode_received(&GOLDEN_SIGNED_HEARTBEAT).unwrap();
+        let plain = decode_frame(&unsigned).unwrap();
+        for chunk_size in [1usize, 2, 7, 13, 33, 34, 35, MAVLINK_STREAM_MAX_BATCH_BYTES] {
+            let mut received = MavlinkStreamParser::new();
+            let mut unsigned_only = MavlinkStreamParser::new();
+            let mut got_rx = Vec::new();
+            let mut got_plain = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                got_rx.extend(received.push_received(chunk));
+                got_plain.extend(unsigned_only.push_bytes(chunk));
+                assert!(received.buf.len() < 280);
+                assert!(unsigned_only.buf.len() < 280);
+            }
+            // Noise error counts may differ by chunking; the decoded frames may not.
+            let noise = |e: &MavlinkError| matches!(e, MavlinkError::NonV2Magic(_));
+            assert!(got_rx.iter().filter_map(|r| r.as_ref().err()).all(noise));
+            assert_eq!(
+                got_rx
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>(),
+                vec![
+                    golden.clone(),
+                    ReceivedFrame {
+                        frame: plain.clone(),
+                        signed: None
+                    },
+                ],
+                "chunk_size={chunk_size}"
+            );
+            // The unsigned API consumes the signed frame whole and refuses it once.
+            let (oks, errs): (Vec<_>, Vec<_>) = got_plain.into_iter().partition(Result::is_ok);
+            assert_eq!(oks, vec![Ok(plain.clone())], "chunk_size={chunk_size}");
+            let refused: Vec<_> = errs
+                .into_iter()
+                .filter_map(Result::err)
+                .filter(|e| !noise(e))
+                .collect();
+            assert_eq!(
+                refused,
+                vec![MavlinkError::UnsupportedIncompatFlags(MAVLINK_IFLAG_SIGNED)],
+                "chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    // spec: mavlink-edge / Signed-frame replay stream table
+    #[test]
+    fn replays_are_dropped_and_forgeries_never_advance_replay_state() {
+        let key = test_key();
+        let hold = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        let mut a = signed_adapter();
+
+        let first = signed_rx(&hold, &key, 1, NOW_TS);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(1_000, NOW_TS, &first)),
+            MAV_RESULT_ACCEPTED
+        );
+        // The identical frame again is a replay.
+        assert_no_effect(&a.handle_inbound_received(2_000, NOW_TS, &first));
+
+        // A wrong-key frame far in the future is dropped and must not raise the stream's high
+        // water mark: a genuine frame timestamped below the forgery is still accepted.
+        let forged = signed_rx(&hold, &golden_key(), 1, NOW_TS + 1_000_000);
+        assert_no_effect(&a.handle_inbound_received(3_000, NOW_TS, &forged));
+        let genuine = signed_rx(&hold, &key, 1, NOW_TS + 500);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(4_000, NOW_TS, &genuine)),
+            MAV_RESULT_ACCEPTED
+        );
+
+        // A new stream may start at most 60 s behind local signing time.
+        let stale = signed_rx(&hold, &key, 2, NOW_TS - 6_100_000);
+        assert_no_effect(&a.handle_inbound_received(5_000, NOW_TS, &stale));
+        let lagging = signed_rx(&hold, &key, 3, NOW_TS - 5_900_000);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(6_000, NOW_TS, &lagging)),
+            MAV_RESULT_ACCEPTED
+        );
+    }
+
+    // spec: mavlink-edge / Signed-frame replay stream table
+    #[test]
+    fn a_full_replay_table_refuses_new_streams_and_keeps_existing_ones() {
+        let key = test_key();
+        let hold = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        let mut a = signed_adapter();
+        for link in 0..64u8 {
+            let rx = signed_rx(&hold, &key, link, NOW_TS);
+            assert_eq!(
+                only_ack(&a.handle_inbound_received(1_000, NOW_TS, &rx)),
+                MAV_RESULT_ACCEPTED,
+                "link {link}"
+            );
+        }
+        let sixty_fifth = signed_rx(&hold, &key, 64, NOW_TS);
+        assert_no_effect(&a.handle_inbound_received(2_000, NOW_TS, &sixty_fifth));
+        let first_again = signed_rx(&hold, &key, 0, NOW_TS + 1);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(3_000, NOW_TS, &first_again)),
+            MAV_RESULT_ACCEPTED
+        );
+    }
+
+    // spec: mavlink-edge / Signed network ingress
+    #[test]
+    fn network_signed_drops_unsigned_and_forged_commands_and_matches_loopback_when_signed() {
+        assert_eq!(
+            MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                EdgeIngress::NetworkSigned,
+            )
+            .unwrap_err(),
+            MavlinkError::SigningKeyRequired
+        );
+        let key = test_key();
+        let commands = [
+            gcs_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0),
+            gcs_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+            set_mode(CompanionModeKind::HoldPosition),
+        ];
+        let mut a = signed_adapter();
+        assert_eq!(a.ingress(), EdgeIngress::NetworkSigned);
+        for (i, cmd) in commands.iter().enumerate() {
+            let now = 1_000 + i as u64;
+            assert_no_effect(&a.handle_inbound_frame(now, cmd));
+            let unsigned_rx = decode_received(&encode_frame(cmd).unwrap()).unwrap();
+            assert_no_effect(&a.handle_inbound_received(now, NOW_TS, &unsigned_rx));
+            let forged = signed_rx(cmd, &golden_key(), 1, NOW_TS + i as u64);
+            assert_no_effect(&a.handle_inbound_received(now, NOW_TS, &forged));
+        }
+        let gcs_hb = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0,
+                mav_type: MAV_TYPE_GCS,
+                autopilot: 0,
+                base_mode: 0,
+                system_status: 4,
+                mavlink_version: 3,
+            }),
+        };
+        assert_no_effect(&a.handle_inbound_frame(1_500, &gcs_hb));
+        assert_eq!(a.current_companion_mode(2_000), None);
+        assert_eq!(a.last_gcs_heartbeat_us(), None);
+
+        // Correctly signed: the same result a loopback adapter gives for the unsigned command.
+        let mut lo = loopback_adapter();
+        for (i, cmd) in commands.iter().enumerate() {
+            let now = 10_000 + i as u64;
+            let signed = a.handle_inbound_received(
+                now,
+                NOW_TS,
+                &signed_rx(cmd, &key, 1, NOW_TS + 10 + i as u64),
+            );
+            let loopback = lo.handle_inbound_frame(now, cmd);
+            assert_eq!(only_ack(&signed), only_ack(&loopback), "command {i}");
+            assert_eq!(signed.command, loopback.command, "command {i}");
+            assert_eq!(
+                a.current_companion_mode(now),
+                lo.current_companion_mode(now),
+                "command {i}"
+            );
+        }
+        assert_eq!(
+            only_ack(&lo.handle_inbound_frame(20_000, &commands[0])),
+            MAV_RESULT_DENIED
+        );
+        assert_eq!(
+            a.current_companion_mode(20_000),
+            Some(CompanionMode::HoldPosition)
+        );
+        let hb =
+            a.handle_inbound_received(30_000, NOW_TS, &signed_rx(&gcs_hb, &key, 1, NOW_TS + 100));
+        assert_no_effect(&hb);
+        assert_eq!(a.last_gcs_heartbeat_us(), Some(30_000));
+
+        // A network bind without a key keeps the #41 behaviour: signed frames are dropped.
+        let mut untrusted = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+        )
+        .unwrap();
+        assert_no_effect(&untrusted.handle_inbound_received(
+            1_000,
+            NOW_TS,
+            &signed_rx(&commands[2], &key, 1, NOW_TS),
+        ));
+        assert_eq!(untrusted.current_companion_mode(1_000), None);
+    }
+
+    // spec: mavlink-edge / Signed start-command clock bound
+    #[test]
+    fn signed_start_commands_need_clocks_within_5s_and_stops_do_not() {
+        let key = test_key();
+        let six_s = 600_000;
+        let four_s = 400_000;
+        let mut a = signed_adapter();
+
+        let teleop = set_mode(CompanionModeKind::TeleopVelocity);
+        assert_no_effect(&a.handle_inbound_received(
+            1_000,
+            NOW_TS,
+            &signed_rx(&teleop, &key, 1, NOW_TS + six_s),
+        ));
+        assert_no_effect(&a.handle_inbound_received(
+            1_000,
+            NOW_TS,
+            &signed_rx(&local_ned_setpoint(), &key, 2, NOW_TS - six_s),
+        ));
+        let arm = gcs_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0);
+        assert_no_effect(&a.handle_inbound_received(
+            1_000,
+            NOW_TS,
+            &signed_rx(&arm, &key, 3, NOW_TS + six_s),
+        ));
+        assert_eq!(a.current_companion_mode(1_000), None);
+
+        // Stops are honoured at the same offset.
+        let hold = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(
+                2_000,
+                NOW_TS,
+                &signed_rx(&hold, &key, 4, NOW_TS - six_s)
+            )),
+            MAV_RESULT_ACCEPTED
+        );
+        assert_eq!(
+            a.current_companion_mode(2_000),
+            Some(CompanionMode::HoldPosition)
+        );
+        let hold_mode = set_mode(CompanionModeKind::HoldPosition);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(
+                2_500,
+                NOW_TS,
+                &signed_rx(&hold_mode, &key, 5, NOW_TS + six_s)
+            )),
+            MAV_RESULT_ACCEPTED
+        );
+        let disarm = gcs_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(
+                2_600,
+                NOW_TS,
+                &signed_rx(&disarm, &key, 6, NOW_TS + six_s)
+            )),
+            MAV_RESULT_DENIED
+        );
+
+        // Inside 5 s, start commands are accepted.
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(
+                3_000,
+                NOW_TS,
+                &signed_rx(&teleop, &key, 7, NOW_TS + four_s)
+            )),
+            MAV_RESULT_ACCEPTED
+        );
+        let sp = a.handle_inbound_received(
+            3_100,
+            NOW_TS,
+            &signed_rx(&local_ned_setpoint(), &key, 8, NOW_TS - four_s),
+        );
+        assert!(sp.command.is_some(), "{sp:?}");
+    }
+
+    // spec: mavlink-edge / Signed start-command clock bound
+    #[test]
+    fn signing_timestamp_counts_10us_ticks_since_2015() {
+        assert_eq!(signing_timestamp_from_unix_us(1_420_070_400_000_000), 0);
+        assert_eq!(
+            signing_timestamp_from_unix_us(1_420_070_401_000_000),
+            100_000
+        );
+        assert_eq!(signing_timestamp_from_unix_us(1_420_070_400_000_019), 1);
+        assert_eq!(signing_timestamp_from_unix_us(0), 0);
+    }
+
+    // spec: mavlink-edge / Signed outbound frames on NetworkSigned
+    #[test]
+    fn network_signed_outbound_frames_verify_with_strictly_increasing_timestamps() {
+        let verify_key = test_key();
+        let mut a = signed_adapter();
+        let mut state = sample_edge_input(LinkTier::SitlLocal);
+        let mut last = None;
+        let mut count = 0;
+        for step in 0..30u64 {
+            let now_us = step * 50_000;
+            state.telemetry_rx_us = now_us;
+            let mut frames = a.poll_outbound(now_us, &state);
+            let hold = signed_rx(
+                &gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0),
+                &verify_key,
+                1,
+                NOW_TS + step,
+            );
+            frames.extend(
+                a.handle_inbound_received(now_us, NOW_TS, &hold)
+                    .outbound_frames,
+            );
+            for frame in &frames {
+                let rx = decode_received(&a.encode_outbound(frame, NOW_TS).unwrap()).unwrap();
+                assert_eq!(&rx.frame, frame);
+                let part = rx.signed.expect("signed outbound");
+                assert!(signature_verifies(&verify_key, &part));
+                assert_eq!(part.trailer.link_id, 9);
+                assert!(part.trailer.timestamp >= NOW_TS);
+                if let Some(prev) = last {
+                    assert!(part.trailer.timestamp > prev);
+                }
+                last = Some(part.trailer.timestamp);
+                count += 1;
+            }
+        }
+        assert!(count > 30, "telemetry and acks were emitted: {count}");
+
+        // Loopback and keyless network adapters stay unsigned.
+        let frame = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        let mut lo = loopback_adapter();
+        assert_eq!(
+            lo.encode_outbound(&frame, NOW_TS).unwrap(),
+            encode_frame(&frame).unwrap()
+        );
+        let mut untrusted = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+        )
+        .unwrap();
+        assert_eq!(
+            untrusted.encode_outbound(&frame, NOW_TS).unwrap(),
+            encode_frame(&frame).unwrap()
+        );
+    }
+
+    // spec: mavlink-edge / Local-only signing key provisioning
+    #[test]
+    fn signing_key_file_loads_only_32_byte_owner_only_files_and_stays_redacted() {
+        let dir = std::env::temp_dir().join(format!("bbnav-signing-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let write = |name: &str, len: usize, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![0xA5; len]).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let ok = MavlinkSigningKey::load(&write("ok", 32, 0o600)).expect("32-byte 0600 key");
+        assert_eq!(ok.0, [0xA5; 32]);
+        assert_eq!(
+            MavlinkSigningKey::load(&write("short", 31, 0o600)).unwrap_err(),
+            SigningKeyError::WrongLength(31)
+        );
+        assert_eq!(
+            MavlinkSigningKey::load(&write("long", 33, 0o600)).unwrap_err(),
+            SigningKeyError::WrongLength(33)
+        );
+        assert_eq!(
+            MavlinkSigningKey::load(&write("open", 32, 0o644)).unwrap_err(),
+            SigningKeyError::PermissionsTooOpen(0o644)
+        );
+        assert_eq!(
+            MavlinkSigningKey::load(&write("group", 32, 0o640)).unwrap_err(),
+            SigningKeyError::PermissionsTooOpen(0o640)
+        );
+        assert_eq!(
+            MavlinkSigningKey::load(&dir.join("missing")).unwrap_err(),
+            SigningKeyError::Io(std::io::ErrorKind::NotFound)
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            MavlinkSigningKey::load(&dir).unwrap_err(),
+            SigningKeyError::NotAFile
+        );
+
+        // Neither the key nor a signed adapter's Debug output carries key bytes.
+        assert_eq!(format!("{ok:?}"), "MavlinkSigningKey(<redacted>)");
+        let adapter = MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            ok,
+            0,
+        )
+        .unwrap();
+        let debug = format!("{adapter:?}");
+        assert!(debug.contains("MavlinkSigningKey(<redacted>)"));
+        assert!(!debug.contains("165"), "key byte 0xA5 leaked: {debug}");
+
+        // SETUP_SIGNING (#256) is outside the allowlist and is never decoded.
+        let mut setup = vec![0xFD, 42, 0, 0, 0, 255, 190, 0x00, 0x01, 0x00];
+        setup.extend_from_slice(&[0u8; 44]);
+        assert_eq!(
+            MavlinkStreamParser::new().push_received(&setup),
+            vec![Err(MavlinkError::UnsupportedMessageId(256))]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -12,6 +12,7 @@
 | **QUICKSILVER** | `BossHobby/QUICKSILVER` | MIT | 1-4 kHz gyro biquad/PT1/PT2 DSP, Sliding DFT dynamic notch, Rate PID w/ TDA, Bidirectional DShot GCR, CRSF parser |
 | **OpenCyphal / DroneCAN** | `OpenCyphal/libcanard`, `DroneCAN/DSDL` | MIT | CAN bus transport framing and DSDL message schemas |
 | **MAVLink** | `mavlink/mavlink` | MIT | XML dialect definitions for GCS boundary adapters (`bbnav`) |
+| **MAVLink Developer Guide** | `mavlink/mavlink-devguide` | CC BY 4.0 (documentation) | MAVLink v2 message signing wire rules (`en/guide/message_signing.md` @ `398db5d74ca5b8750bacbe1e8b5adb343866f99e`) for the `bbnav` edge; prose specification only, no code (#95) |
 
 ### Tier 2: Contamination Watchlist (Audit `git blame` Before Porting)
 * **`BossHobby/QUICKSILVER`:** Inspect commit history on non-trivial lookup tables; if a community PR cites Betaflight or INAV, derive from first principles instead.

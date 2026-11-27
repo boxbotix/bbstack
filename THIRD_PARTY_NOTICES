@@ -79,3 +79,17 @@ Portions of `bbcore`, `bbcrsf`, and `bbnav` incorporate mathematical derivations
    OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
    ARISING FROM, OUT OF OR IN CONNECTION WITH THE GENERATED SOFTWARE OR THE USE
    OR OTHER DEALINGS IN THE GENERATED SOFTWARE.
+
+5. MAVLink Developer Guide (`mavlink/mavlink-devguide`) — Creative Commons
+   Attribution 4.0 International (CC BY 4.0),
+   https://creativecommons.org/licenses/by/4.0/legalcode
+   Copyright (c) Dronecode Project and MAVLink Developer Guide contributors.
+   - MAVLink v2 message signing (`crates/bbnav/src/mavlink.rs`, #95) implements
+     the signed-packet format, signature, timestamp and replay rules described
+     in `en/guide/message_signing.md`
+     @ `398db5d74ca5b8750bacbe1e8b5adb343866f99e`. No text or code from the
+     guide is reproduced; the implementation is written from its description.
+     `SETUP_SIGNING` (#256) field layout was read from `mavlink/mavlink`
+     `message_definitions/v1.0/common.xml`
+     @ `ecb6b2cb2e3cd6b257731709a6f7f643a847bde5` (MIT, item 4) and is not
+     implemented.
