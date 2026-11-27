@@ -196,8 +196,12 @@ async fn arm_on_hold(gcs: &mut Gcs, runner: &SitlRunner, index: usize) {
 const STOP_LIMIT_US: u64 = 304_000;
 const FAILSAFE_LIMIT_US: u64 = 204_000;
 const OVERRIDE_LIMIT_US: u64 = 6_000;
-/// `bbcore::TELEOP_DEADMAN_US`: a stop before this would be early.
+/// `bbcore::TELEOP_DEADMAN_US`: a stop well before this would be early.
 const TELEOP_DEADMAN_US: u64 = 300_000;
+/// The companion clamps teleop to zero after its own 300 ms on the companion clock, and the
+/// anchor is that receipt mapped onto the MCU clock by `ClockSync`, so the zero command can
+/// land a clock-sync error (measured up to ~240 us under load) before the MCU's deadman.
+const CLOCK_SYNC_TOLERANCE_US: u64 = 2_000;
 
 /// `event` happened at or after `anchor_us` and no more than `limit_us` after it, judged on
 /// the event's own stamp, whatever the tick or sample before it.
@@ -205,9 +209,10 @@ fn within(anchor_us: u64, event: &Transition, limit_us: u64) -> bool {
     event.at_mcu_us >= anchor_us && event.at_mcu_us - anchor_us <= limit_us
 }
 
-/// Rover stop: after the 300 ms deadman and no later than 304 ms after the setpoint's receipt.
+/// Rover stop: not before the 300 ms deadman (less the clock-sync tolerance) and no later than
+/// 304 ms after the setpoint's receipt.
 fn teleop_stop_ok(stop: &Transition, setpoint_rx_us: u64) -> bool {
-    stop.at_mcu_us > setpoint_rx_us + TELEOP_DEADMAN_US
+    stop.at_mcu_us > setpoint_rx_us + TELEOP_DEADMAN_US - CLOCK_SYNC_TOLERANCE_US
         && within(setpoint_rx_us, stop, STOP_LIMIT_US)
 }
 
@@ -241,7 +246,11 @@ fn teleop_stop_limit_is_inclusive_and_judged_on_the_stop_itself() {
     assert!(!teleop_stop_ok(&at(rx + 299_000, rx + 313_000), rx));
     assert!(!teleop_stop_ok(&at(rx + 303_999, rx + 304_001), rx));
     assert!(
-        !teleop_stop_ok(&at(rx + 299_000, rx + 300_000), rx),
+        teleop_stop_ok(&at(rx + 297_801, rx + 298_001), rx),
+        "within clock-sync error"
+    );
+    assert!(
+        !teleop_stop_ok(&at(rx + 297_000, rx + 298_000), rx),
         "before the deadman"
     );
 }

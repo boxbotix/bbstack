@@ -23,6 +23,7 @@ use bbcrsf::{
 };
 use bbsim::{SitlConfig, SitlVehicle, VehicleState, VirtualReflexNode, Wgs84Pose, crsf_rc_frame};
 use bbwire::{CompanionMode, ControlAuthority, McuTelemetry, VehicleDomain};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -342,17 +343,117 @@ impl Transitions {
     }
 }
 
-/// Most fixed 1 ms ticks one wake runs to catch up after the host scheduled the node late.
-pub const SITL_MAX_CATCH_UP_TICKS: u64 = 100;
+/// Most fixed 1 ms ticks one batch runs before the node yields to the executor.
+pub const SITL_MAX_TICKS_PER_BATCH: u64 = 100;
 
-/// The MCU times to step when the last tick ran at `last_us` and the clock now reads `now_us`:
-/// every 1 ms tick due, so the 1 kHz loop passes each deadline tick by tick even after a late
-/// wake. Past `max` ticks the clock jumps and the last `max` are stepped.
-fn catch_up_ticks(last_us: u64, now_us: u64, max: u64) -> Vec<u64> {
-    let due = now_us.saturating_sub(last_us) / 1_000;
-    // shortcut: a host stall longer than SITL_MAX_CATCH_UP_TICKS ms skips simulated time, replace with a virtual clock if long stalls matter
-    let first = last_us + (due.saturating_sub(max) + 1) * 1_000;
-    (0..due.min(max)).map(|i| first + i * 1_000).collect()
+/// One simulated MCU on a fixed 1 kHz timeline: every tick is stepped in order, and external
+/// input (companion bytes, lab directives) waits in arrival order for the tick its arrival falls
+/// in, so a host that wakes the node late delays the work, never the simulated timeline.
+struct SimMcu {
+    domain: VehicleDomain,
+    node: VirtualReflexNode,
+    faults: FaultState,
+    transitions: Transitions,
+    next_rc_us: u64,
+    last_tick_us: u64,
+    directives: VecDeque<(u64, SitlFaultDirective)>,
+    chunks: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl SimMcu {
+    fn new(domain: VehicleDomain, start_us: u64) -> Self {
+        let node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
+        let transitions = Transitions::new(start_us, node.mux().active_authority());
+        Self {
+            domain,
+            node,
+            faults: FaultState::default(),
+            transitions,
+            next_rc_us: 0,
+            last_tick_us: start_us,
+            directives: VecDeque::new(),
+            chunks: VecDeque::new(),
+        }
+    }
+
+    /// Queues companion bytes that arrived at MCU time `arrive_us`.
+    fn queue_bytes(&mut self, arrive_us: u64, bytes: Vec<u8>) {
+        self.chunks.push_back((arrive_us, bytes));
+    }
+
+    /// Queues a lab directive that arrived at MCU time `arrive_us`.
+    fn queue_directive(&mut self, arrive_us: u64, directive: SitlFaultDirective) {
+        self.directives.push_back((arrive_us, directive));
+    }
+
+    /// Steps the due 1 ms ticks up to `now_us` in order, at most `max` of them, and returns how
+    /// many ran; the rest stay due for the next call.
+    fn run_due(&mut self, now_us: u64, max: u64) -> u64 {
+        let due = now_us.saturating_sub(self.last_tick_us) / 1_000;
+        let ran = due.min(max);
+        for _ in 0..ran {
+            self.tick(self.last_tick_us + 1_000);
+        }
+        ran
+    }
+
+    /// One tick at `t`: input that arrived before `t + 1 ms` (so on this tick's slot or earlier)
+    /// is delivered
+    /// (directives, then bytes unless a blackout is active), the synthetic receiver sends on its
+    /// own 2 ms schedule, and the reflex loop steps.
+    fn tick(&mut self, t: u64) {
+        let arrived = |arrive_us: u64| arrive_us < t + 1_000;
+        while let Some(&(arrive_us, directive)) = self.directives.front() {
+            if !arrived(arrive_us) {
+                break;
+            }
+            self.directives.pop_front();
+            self.faults.apply(t, &directive);
+            if let Some(physics) = self.node.physics_mut() {
+                apply_drift(self.domain, physics, directive.drift_ned_m_s);
+            }
+        }
+        let blackout = self.faults.blackout_active(t);
+        while self
+            .chunks
+            .front()
+            .is_some_and(|(arrive_us, _)| arrived(*arrive_us))
+        {
+            let (_, chunk) = self.chunks.pop_front().expect("front checked");
+            if !blackout {
+                self.node.feed_companion_bytes(t, &chunk);
+            }
+        }
+        if t >= self.next_rc_us {
+            self.node.feed_rc_bytes(
+                t,
+                &synthetic_rc_burst(self.faults.arm_high, self.faults.override_high),
+            );
+            self.next_rc_us = t + SITL_RC_PERIOD_US;
+        }
+        let (_, env) = self.node.step_1khz(t);
+        if let Some(sample) = self.node.pending_telemetry()
+            && sample.uptime_us == t
+        {
+            self.transitions.record_report(t, sample.active_authority);
+        }
+        self.transitions.record(
+            t,
+            self.node.mux().active_authority(),
+            env.is_zero_motion(),
+            command_source_mcu_us(&self.node),
+        );
+        self.last_tick_us = t;
+    }
+
+    fn observe(&self) -> SimObservation {
+        observe(
+            &self.node,
+            self.last_tick_us,
+            &self.transitions,
+            self.faults,
+        )
+    }
 }
 
 /// The simulated MCU of one vehicle: a 1 ms loop over its end of the trunk duplex.
@@ -366,8 +467,7 @@ async fn run_vehicle_node(
     mut stop: watch::Receiver<bool>,
 ) {
     let mcu_now = || mcu_offset_us + u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let mut node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
-    let mut faults = FaultState::default();
+    let mut mcu = SimMcu::new(domain, mcu_now());
     let (mut rd, mut wr) = tokio::io::split(mcu_io);
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let reader = tokio::spawn(async move {
@@ -381,61 +481,33 @@ async fn run_vehicle_node(
 
     let mut tick = tokio::time::interval(Duration::from_millis(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut next_rc_us = 0u64;
-    let mut last_tick_us = mcu_now();
-    let mut transitions = Transitions::new(last_tick_us, node.mux().active_authority());
     let mut tx = Vec::new();
-    loop {
+    'wakes: loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {}
         }
-        let ticks = catch_up_ticks(last_tick_us, mcu_now(), SITL_MAX_CATCH_UP_TICKS);
-        let Some(&now) = ticks.last() else { continue };
-        for &t in &ticks {
-            // Companion bytes and lab directives arrived by this wake: they land on its last
-            // tick. The synthetic receiver is part of the simulation and keeps its schedule.
-            if t == now {
-                while let Ok(directive) = faults_rx.try_recv() {
-                    faults.apply(t, &directive);
-                    if let Some(physics) = node.physics_mut() {
-                        apply_drift(domain, physics, directive.drift_ned_m_s);
-                    }
-                }
-                let blackout = faults.blackout_active(t);
-                while let Ok(chunk) = chunk_rx.try_recv() {
-                    if !blackout {
-                        node.feed_companion_bytes(t, &chunk);
-                    }
-                }
-            }
-            if t >= next_rc_us {
-                node.feed_rc_bytes(
-                    t,
-                    &synthetic_rc_burst(faults.arm_high, faults.override_high),
-                );
-                next_rc_us = t + SITL_RC_PERIOD_US;
-            }
-            let (_, env) = node.step_1khz(t);
-            if let Some(sample) = node.pending_telemetry()
-                && sample.uptime_us == t
-            {
-                transitions.record_report(t, sample.active_authority);
-            }
-            transitions.record(
-                t,
-                node.mux().active_authority(),
-                env.is_zero_motion(),
-                command_source_mcu_us(&node),
-            );
+        let now = mcu_now();
+        while let Ok(directive) = faults_rx.try_recv() {
+            mcu.queue_directive(now, directive);
         }
-        last_tick_us = now;
+        while let Ok(chunk) = chunk_rx.try_recv() {
+            mcu.queue_bytes(now, chunk);
+        }
+        // Catch up in bounded batches, yielding between them, until every due tick has run.
+        while mcu.run_due(now, SITL_MAX_TICKS_PER_BATCH) == SITL_MAX_TICKS_PER_BATCH {
+            tokio::task::yield_now().await;
+            if *stop.borrow() {
+                break 'wakes;
+            }
+        }
+        let last = mcu.last_tick_us;
         tx.clear();
-        node.poll_companion_tx(now, &mut tx);
-        if !faults.blackout_active(now) && !tx.is_empty() && wr.write_all(&tx).await.is_err() {
+        mcu.node.poll_companion_tx(last, &mut tx);
+        if !mcu.faults.blackout_active(last) && !tx.is_empty() && wr.write_all(&tx).await.is_err() {
             break;
         }
-        let _ = obs_tx.send(observe(&node, now, &transitions, faults));
+        let _ = obs_tx.send(mcu.observe());
     }
     reader.abort();
 }
@@ -891,20 +963,89 @@ mod tests {
         );
     }
 
+    fn hold_bytes(seq: u32, producer_mcu_us: u64) -> Vec<u8> {
+        let mut buf = [0u8; bbwire::MAX_WIRE_FRAME_LEN];
+        let frame = bbwire::CompanionFrame::Command(bbwire::CompanionCommand {
+            seq,
+            producer_mcu_us,
+            source_age_us: 0,
+            mode: CompanionMode::HoldPosition,
+        });
+        bbwire::encode_companion_frame(&frame, &mut buf)
+            .unwrap()
+            .to_vec()
+    }
+
+    fn last_rx(mcu: &SimMcu) -> Option<u64> {
+        mcu.node.last_command().map(|(rx, _)| rx)
+    }
+
     // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
     #[test]
-    fn a_late_wake_steps_every_missed_1_ms_tick_up_to_the_catch_up_cap() {
-        // On time: one tick; early wake: none.
-        assert_eq!(catch_up_ticks(10_000, 11_000, 100), [11_000]);
-        assert_eq!(catch_up_ticks(10_000, 10_999, 100), Vec::<u64>::new());
-        // A 13.4 ms late wake steps all 13 due ticks at 1 ms spacing, never one 13 ms step.
-        let late = catch_up_ticks(10_000, 23_400, 100);
-        assert_eq!(late.len(), 13);
-        assert_eq!(late.first(), Some(&11_000));
-        assert_eq!(late.last(), Some(&23_000));
-        assert!(late.windows(2).all(|w| w[1] - w[0] == 1_000));
-        // Past the cap the clock jumps, then steps the last `max` ticks.
-        assert_eq!(catch_up_ticks(10_000, 15_000, 3), [13_000, 14_000, 15_000]);
+    fn a_late_wake_runs_every_due_tick_in_order_across_bounded_batches() {
+        let mut mcu = SimMcu::new(VehicleDomain::Rover, 10_000);
+        assert_eq!(mcu.run_due(10_999, 100), 0, "early wake");
+        assert_eq!(mcu.run_due(11_000, 100), 1);
+        // 13.4 ms late: all 13 due ticks.
+        assert_eq!(mcu.run_due(24_400, 100), 13);
+        assert_eq!(mcu.last_tick_us, 24_000);
+        // 115 due with a 100-tick batch: 100 now, the other 15 next, none dropped.
+        assert_eq!(mcu.run_due(139_000, 100), 100);
+        assert_eq!(mcu.last_tick_us, 124_000);
+        assert_eq!(mcu.run_due(139_000, 100), 15);
+        assert_eq!(mcu.last_tick_us, 139_000);
+        assert_eq!(mcu.run_due(139_000, 100), 0);
+        // The reflex loop itself never saw a step longer than 1 ms.
+        assert_eq!(mcu.node.max_loop_dt_us(), 1_000);
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[test]
+    fn a_115_tick_late_wake_still_reports_failsafe_within_204_ms_of_the_last_command() {
+        let mut mcu = SimMcu::new(VehicleDomain::Quadcopter, 0);
+        // Arm cleanly: a hold command and the receiver's arm switch low, then the switch high.
+        mcu.queue_bytes(1_000, hold_bytes(1, 1_000));
+        mcu.queue_directive(3_000, directive(0, None, Some(true)));
+        mcu.queue_bytes(10_000, hold_bytes(2, 10_000));
+        for t in (1_000..=209_000).step_by(1_000) {
+            assert_eq!(mcu.run_due(t, 100), 1);
+        }
+        let before = mcu.observe();
+        assert!(before.armed, "{before:?}");
+        assert_eq!(before.authority, ControlAuthority::CompanionAutonomous);
+        assert_eq!(last_rx(&mcu), Some(10_000));
+
+        // The host wakes the node 115 ticks late; it catches up in two batches.
+        assert_eq!(mcu.run_due(324_000, 100), 100);
+        assert_eq!(mcu.run_due(324_000, 100), 15);
+        let after = mcu.observe();
+        assert_eq!(after.reported_authority, ControlAuthority::McuFailsafe);
+        let elapsed_us = after.reported_authority_since.at_mcu_us - 10_000;
+        assert!(
+            elapsed_us > 200_000 && elapsed_us <= 204_000,
+            "failsafe reported {elapsed_us} us after the last command"
+        );
+    }
+
+    // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner
+    #[test]
+    fn queued_input_lands_on_the_tick_its_arrival_falls_in() {
+        let mut mcu = SimMcu::new(VehicleDomain::Rover, 10_000);
+        // One tick due: the input that arrived by it is delivered on it.
+        mcu.queue_bytes(11_000, hold_bytes(1, 11_000));
+        assert_eq!(mcu.run_due(11_000, 100), 1);
+        assert_eq!(last_rx(&mcu), Some(11_000));
+
+        // During a catch-up, input waits for its own tick, not the batch's first or last.
+        mcu.queue_bytes(15_000, hold_bytes(2, 15_000));
+        mcu.queue_bytes(17_400, hold_bytes(3, 17_400));
+        assert_eq!(mcu.run_due(14_000, 100), 3);
+        assert_eq!(last_rx(&mcu), Some(11_000), "not before its arrival");
+        assert_eq!(mcu.run_due(16_000, 100), 2);
+        assert_eq!(last_rx(&mcu), Some(15_000));
+        assert_eq!(mcu.run_due(20_000, 100), 4);
+        assert_eq!(last_rx(&mcu), Some(17_000));
+        assert!(mcu.chunks.is_empty());
     }
 
     // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
