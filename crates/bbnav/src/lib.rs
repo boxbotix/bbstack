@@ -13,10 +13,11 @@ pub use mavlink::{
     MAV_FRAME_BODY_NED, MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
     MAV_MODE_FLAG_SAFETY_ARMED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_UNSUPPORTED,
     MAV_TYPE_GCS, MAV_TYPE_GROUND_ROVER, MAV_TYPE_QUADROTOR, MAV_TYPE_SURFACE_BOAT,
-    MAVLINK_V2_MAGIC, MAX_IMU_SAMPLE_AGE_US, MAX_SYS_STATUS_LOAD_DPERCENT, MainloopLoad,
-    MavlinkEdgeAdapter, MavlinkError, MavlinkFrame, MavlinkMessage, MavlinkStreamParser,
-    POSITION_TARGET_VELOCITY_YAW_RATE_MASK, SitlFaultDirective, decode_custom_mode, decode_frame,
-    decode_vehicle_heartbeat, encode_custom_mode, encode_frame, encode_vehicle_heartbeat,
+    MAVLINK_STREAM_MAX_BATCH_BYTES, MAVLINK_V2_MAGIC, MAX_IMU_SAMPLE_AGE_US,
+    MAX_SYS_STATUS_LOAD_DPERCENT, MainloopLoad, MavlinkEdgeAdapter, MavlinkError, MavlinkFrame,
+    MavlinkMessage, MavlinkStreamParser, POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+    SitlFaultDirective, decode_custom_mode, decode_frame, decode_vehicle_heartbeat,
+    encode_custom_mode, encode_frame, encode_vehicle_heartbeat,
 };
 pub use soak::{
     SimulatedMcuEndpoint, SoakConfig, SoakRxChunk, SoakSummary, SoakTransport, parse_soak_args,
