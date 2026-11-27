@@ -1,7 +1,6 @@
 ## 1. Approval
 
-- [ ] Hold: OPEN-Q proposal awaits owner approval
-- [ ] 1.1 Owner fills `Approved-by:` (rulings recorded: `OPEN-Q-1` A, `OPEN-Q-2` A, `OPEN-Q-3` A, `OPEN-Q-4` → #95) — Premise: `openspec/changes/mavlink-bind-policy-41/design.md` § Open Questions. Check: `task spec:check` passes with the digest printed by `ateam state spec-queue`.
+- [x] 1.1 Owner fills `Approved-by:` (rulings recorded: `OPEN-Q-1` A, `OPEN-Q-2` A, `OPEN-Q-3` A, `OPEN-Q-4` → #95) — Premise: `openspec/changes/mavlink-bind-policy-41/design.md` § Open Questions. Check: `task spec:check` passes with the digest printed by `ateam state spec-queue`.
 
 ## 2. Bind resolver and helper (Decisions 1, 3)
 

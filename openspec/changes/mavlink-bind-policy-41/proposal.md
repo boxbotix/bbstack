@@ -3,7 +3,7 @@
 Track: `design` (`area:safety-path`: decides which network peers can command the vehicle; adds exported `bbnav` bind surface that #24's runner consumes)
 Addresses: #41 (blocks #24), audit #81 F12 (trusted-by-default constructor) and F18 (`mavlink.rs:2009` marker)
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:3d63f699265f
 
 ## Decisions you are making by approving
 
