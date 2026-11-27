@@ -3,7 +3,7 @@
 Track: `design` (`area:safety-path`: decides which network peers can command the vehicle; adds exported `bbnav` signing surface that #24's runner consumes; changes a parser bound in the `mavlink-edge` spec)
 Addresses: #95 (the #41 upgrade; markers `crates/bbnav/src/mavlink.rs:130,1356`)
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:c9804342aaeb
 
 ## Decisions you are making by approving
 

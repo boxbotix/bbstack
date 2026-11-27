@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [ ] Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/mavlink-v2-signing-95/proposal.md:6` (`Approved-by:` empty) and `design.md` Decisions 1–6. Check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` with rulings on `OPEN-Q-1`..`OPEN-Q-6` and removes this hold in the same edit; `ateam state spec-check` passes.
+- [x] 1.1 Owner approval recorded: `Approved-by: coby (2026-11-27) sha256:c9804342aaeb`, Option A on `OPEN-Q-1`..`OPEN-Q-6` (relay https://github.com/boxbotix/bbstack/pull/104#issuecomment-7226465347).
 
 ## 2. Signed framing and verifier (Decisions 3, 4, 6)
 
