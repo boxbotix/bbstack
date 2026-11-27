@@ -2,11 +2,14 @@
 
 use std::process::ExitCode;
 
+#[cfg(unix)]
 use bbwire::VehicleDomain;
 
+#[cfg(unix)]
 const MCU_USAGE: &str = "usage: bbsim mcu --pty [--domain rover|quad|boat]";
 
 /// Parses `mcu` arguments after the subcommand; `--pty` is required.
+#[cfg(unix)]
 fn parse_mcu_args(args: &[String]) -> Result<VehicleDomain, String> {
     let mut pty = false;
     let mut domain = VehicleDomain::Rover;
@@ -44,6 +47,7 @@ fn main() -> ExitCode {
             eprintln!("bbsim: `fault-soak` moved to `bbnav fault-soak` (#47)");
             ExitCode::from(2)
         }
+        #[cfg(unix)]
         Some("mcu") => match parse_mcu_args(&args[1..]) {
             Ok(domain) => match bbsim::pty_mcu::run_pty_mcu(domain, &mut std::io::stdout()) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -57,6 +61,12 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        // The physics and reflex library builds everywhere; only the pty runner needs Unix.
+        #[cfg(not(unix))]
+        Some("mcu") => {
+            eprintln!("bbsim mcu: pseudo-terminals need a Unix host");
+            ExitCode::from(2)
+        }
         Some(other) => {
             eprintln!("bbsim: unknown command `{other}`");
             ExitCode::from(2)
@@ -64,7 +74,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

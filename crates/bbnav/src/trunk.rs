@@ -8686,6 +8686,77 @@ mod tests {
         drop(slave);
     }
 
+    /// A symlink this test created; dropping it removes only that link, never anything it found.
+    #[cfg(unix)]
+    struct SymlinkFixture(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for SymlinkFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Creates a symlink to `target` at the first free `<dir>/<stem>-<pid>-<n>`; an existing
+    /// entry at a candidate path is left untouched and the next candidate is tried.
+    #[cfg(unix)]
+    fn create_unique_symlink(dir: &std::path::Path, stem: &str, target: &str) -> SymlinkFixture {
+        for n in 0..1_000u32 {
+            let candidate = dir.join(format!("{stem}-{}-{n}", std::process::id()));
+            match std::os::unix::fs::symlink(target, &candidate) {
+                Ok(()) => return SymlinkFixture(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("symlink {}: {e}", candidate.display()),
+            }
+        }
+        panic!("no free fixture path for {stem} in {}", dir.display());
+    }
+
+    // spec: wire-link / Companion trunk opens Linux and macOS pseudo-terminals
+    #[cfg(unix)]
+    #[test]
+    fn symlink_fixture_skips_an_existing_path_and_removes_only_its_own_link() {
+        let dir = std::env::temp_dir();
+        let stem = format!(
+            "bbnav-fixture-collision-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // Occupy the first candidate path with a file this test owns.
+        let occupied = dir.join(format!("{stem}-{}-0", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&occupied)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"keep"))
+            .unwrap();
+
+        let fixture = create_unique_symlink(&dir, &stem, "/dev/null");
+        let link = fixture.0.clone();
+        assert_ne!(link, occupied);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"keep");
+
+        drop(fixture);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "fixture link must be removed"
+        );
+        assert_eq!(
+            std::fs::read(&occupied).unwrap(),
+            b"keep",
+            "existing entry must survive"
+        );
+        std::fs::remove_file(&occupied).unwrap();
+    }
+
     // spec: wire-link / Companion trunk opens Linux and macOS pseudo-terminals
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -8694,16 +8765,17 @@ mod tests {
         // retry must not fire: only `/dev/ttys<digits>` opens without a line speed.
         let (_master, slave) = SerialStream::pair().unwrap();
         let target = SerialPort::name(&slave).expect("pty slave path");
-        let dir = std::env::temp_dir().join(format!("bbnav-pty-link-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let link = dir.join("tty.link");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link = create_unique_symlink(&std::env::temp_dir(), "bbnav-pty-link", &target);
+        let link_path = link.0.to_string_lossy().into_owned();
+        assert!(!is_macos_pty_speed_failure(
+            &link_path,
+            &tokio_serial::Error::new(tokio_serial::ErrorKind::Unknown, "Not a typewriter")
+        ));
         let opened = open_serial_trunk(&TrunkConfig {
-            serial_port: link.to_string_lossy().into_owned(),
+            serial_port: link_path,
             ..TrunkConfig::default()
         });
-        let _ = std::fs::remove_dir_all(&dir);
+        // The ENOTTY from the speed ioctl comes back unretried.
         assert!(matches!(
             opened,
             Err(TrunkError::SerialOpen(ref e)) if e.description == "Not a typewriter"

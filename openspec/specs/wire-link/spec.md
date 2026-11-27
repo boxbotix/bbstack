@@ -104,4 +104,3 @@ The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 #### Scenario: The macOS retry is limited to pseudo-terminal paths
 - **WHEN** the retry predicate is evaluated for `/dev/ttys005`, `/dev/ttys`, `/dev/ttysa1`, `/dev/tty.usbserial-A1`, `/dev/cu.usbserial-A1` and `/dev/ttyAMA3`, each with an `ENOTTY` error, and for `/dev/ttys005` with a non-`ENOTTY` error
 - **THEN** only `/dev/ttys005` with `ENOTTY` retries
-

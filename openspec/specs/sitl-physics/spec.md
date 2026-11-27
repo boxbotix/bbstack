@@ -65,4 +65,3 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 #### Scenario: Manual smoke against the unchanged companion binary
 - **WHEN** `bbsim mcu --pty` runs and `bbnav trunk --serial-port <printed path> --duration-ms 3000` is started against it on macOS or Linux
 - **THEN** the final `bbnav trunk` status line reports `clock_locked=true` and `transport_closed=false`
-

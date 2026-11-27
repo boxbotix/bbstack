@@ -106,30 +106,35 @@ mod tests {
     // spec: sitl-physics / Pseudo-terminal simulated MCU for the unchanged companion trunk binary
     #[test]
     fn pty_tick_drops_tx_instead_of_waiting_when_nobody_reads_the_slave() {
-        let (mut master, _slave) = SerialStream::pair().unwrap();
-        let mut node = VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
-        let mut rx_buf = [0u8; 512];
-        let mut tx_buf = Vec::new();
-        let (mut written, mut dropped) = (0usize, 0usize);
-        // 2 s of simulated ticks: 500 telemetry frames, far more than any pty input queue holds.
-        for tick in 1..=2_000u64 {
-            let started = Instant::now();
-            let io_counts = pty_tick(
-                &mut node,
-                &mut master,
-                tick * TICK_US,
-                &mut rx_buf,
-                &mut tx_buf,
-            )
-            .unwrap();
-            // A blocking write would never return; 100 ms is only a bound for a slow CI host.
-            assert!(
-                started.elapsed() < Duration::from_millis(100),
-                "tick {tick} waited"
-            );
-            written += io_counts.tx_written;
-            dropped += io_counts.tx_dropped;
-        }
+        // The ticks run on a worker so a regression to waiting I/O fails at the deadline below
+        // instead of hanging the test.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut master, _slave) = SerialStream::pair().unwrap();
+            let mut node =
+                VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
+            let mut rx_buf = [0u8; 512];
+            let mut tx_buf = Vec::new();
+            let (mut written, mut dropped) = (0usize, 0usize);
+            // 2 s of simulated ticks: 500 telemetry frames, far more than any pty input queue holds.
+            for tick in 1..=2_000u64 {
+                let io_counts = pty_tick(
+                    &mut node,
+                    &mut master,
+                    tick * TICK_US,
+                    &mut rx_buf,
+                    &mut tx_buf,
+                )
+                .unwrap();
+                written += io_counts.tx_written;
+                dropped += io_counts.tx_dropped;
+            }
+            let _ = done_tx.send((written, dropped));
+        });
+        // 2,000 non-waiting ticks take well under a second; 10 s only absorbs a slow CI host.
+        let (written, dropped) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pty_tick waited on a full pty: 2,000 ticks did not finish within 10 s");
         assert!(written > 0, "nothing reached the pty");
         assert!(
             dropped > 0,
