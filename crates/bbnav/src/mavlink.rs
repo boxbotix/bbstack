@@ -2213,12 +2213,12 @@ impl MavlinkEdgeAdapter {
     }
 }
 
-/// Decodes `MAV_CMD_DO_SET_MODE (176)` `param2` under `OPEN-Q-2` Option A:
-/// 1. Bare active `CompanionModeKind` index `1.0, 2.0, 3.0` (`Disarmed = 0` is rejected so mode
-///    selection cannot bypass the `ARM_DISARM` disarm guard)
-/// 2. `f32`-exact `0xB1` custom-mode word (`[31:24] == 0xB1`, matching `expected_domain`, and
-///    `companion_mode != CompanionModeKind::Disarmed`; every IEEE-754 `f32` in `[2^31, 2^32)`
-///    already has `ULP = 256`, so `[7:0] == 0x00` automatically).
+/// Decodes `MAV_CMD_DO_SET_MODE (176)` `param2` (#101): only an `f32`-exact `0xB1` custom-mode
+/// word (`[31:24] == 0xB1`, matching `expected_domain`, and `companion_mode != Disarmed`, so mode
+/// selection cannot bypass the `ARM_DISARM` disarm guard). Every value below `2^31` lacks the
+/// magic, so a PX4-convention `main_mode` (`MANUAL = 1`, `ALTCTL = 2`, `POSCTL = 3`) never
+/// aliases a `CompanionModeKind`. Every IEEE-754 `f32` in `[2^31, 2^32)` has `ULP = 256`, so
+/// `[7:0] == 0x00` automatically; a sender must zero that byte itself or it rounds into another mode.
 fn decode_set_mode_param2(
     param2: f32,
     expected_domain: VehicleDomain,
@@ -2226,11 +2226,7 @@ fn decode_set_mode_param2(
     if !(1.0..4_294_967_296.0).contains(&param2) || param2.fract() != 0.0 {
         return None;
     }
-    let word = param2 as u32;
-    if word <= 3 {
-        return CompanionModeKind::from_nibble(word as u8);
-    }
-    let cm = decode_custom_mode(word).ok()?;
+    let cm = decode_custom_mode(param2 as u32).ok()?;
     (cm.domain == expected_domain && cm.companion_mode != CompanionModeKind::Disarmed)
         .then_some(cm.companion_mode)
 }
@@ -3656,7 +3652,7 @@ mod tests {
             "#84 continuous velocity teleop must be rejected on MeshSupervisory LoRa"
         );
 
-        // 4. #76 COMMAND_LONG -> #77 COMMAND_ACK (ARM_DISARM, NAV_LOITER_UNLIM, DO_SET_MODE bare & f32-exact 0xB1xx_xx00, and SitlLocal-only MAV_CMD_USER_1):
+        // 4. #76 COMMAND_LONG -> #77 COMMAND_ACK (ARM_DISARM, NAV_LOITER_UNLIM, DO_SET_MODE f32-exact 0xB1xx_xx00, and SitlLocal-only MAV_CMD_USER_1):
         let make_cmd = |command: u16, p1: f32, p2: f32, p3: f32, p4: f32| MavlinkFrame {
             sequence: 20,
             system_id: 255,
@@ -3792,10 +3788,10 @@ mod tests {
         );
         assert!(bad_arm.command.is_none());
 
-        // DO_SET_MODE (176) with bare CompanionMode index (2 = AutonomousVelocity) and f32-exact 0xB100_2300 (SurfaceBoat HoldPosition):
+        // DO_SET_MODE (176) with f32-exact 0xB100_2200 (SurfaceBoat AutonomousVelocity) and 0xB100_2300 (SurfaceBoat HoldPosition):
         let auto_out = adapter.handle_inbound_frame(
             1_530_000,
-            &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 2.0, 0.0, 0.0),
+            &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_2200u32 as f32, 0.0, 0.0),
         );
         assert_eq!(
             auto_out.command.unwrap().mode,
@@ -3814,7 +3810,7 @@ mod tests {
         );
         assert_eq!(hold_out.command.unwrap().mode, CompanionMode::HoldPosition);
 
-        // Wrong domain in 0xB1 word (Quadcopter 0 instead of SurfaceBoat 2) or missing CUSTOM_MODE_ENABLED flag or out-of-range bare index 4.0 is DENIED:
+        // Wrong domain in 0xB1 word (Quadcopter 0 instead of SurfaceBoat 2) or missing CUSTOM_MODE_ENABLED flag or a small-integer param2 4.0 is DENIED:
         let wrong_domain_word = 0xB100_0300u32 as f32;
         assert!(
             adapter
@@ -3829,7 +3825,7 @@ mod tests {
             adapter
                 .handle_inbound_frame(
                     1_537_000,
-                    &make_cmd(MAV_CMD_DO_SET_MODE, 0.0, 1.0, 0.0, 0.0)
+                    &make_cmd(MAV_CMD_DO_SET_MODE, 0.0, 0xB100_2100u32 as f32, 0.0, 0.0)
                 )
                 .command
                 .is_none()
@@ -4101,9 +4097,11 @@ mod tests {
         inp.telemetry.active_authority = ControlAuthority::CompanionAutonomous;
         let _ = adapter.poll_outbound(60_000, &inp); // authority edge
 
-        // Mode edge: HoldPosition -> AutonomousVelocity (param2 = 2.0):
-        let auto_res =
-            adapter.handle_inbound_frame(70_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 2.0));
+        // Mode edge: HoldPosition -> AutonomousVelocity (Rover word 0xB100_1200):
+        let auto_res = adapter.handle_inbound_frame(
+            70_000,
+            &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_1200u32 as f32),
+        );
         assert!(auto_res.command.is_some());
         let mode_edge_frames = adapter.poll_outbound(71_000, &inp);
         assert!(mode_edge_frames.iter().any(|f| matches!(
@@ -4130,13 +4128,16 @@ mod tests {
             MavlinkMessage::StatusText(s) if s.text.starts_with("bbnav: health flags ")
         )));
 
-        // DO_SET_MODE(TeleopVelocity = 1.0) DOES arm the 300 ms teleop deadman, and subsequent #84
+        // DO_SET_MODE(Rover TeleopVelocity word 0xB100_1100) DOES arm the 300 ms teleop deadman, and subsequent #84
         // clears deadman without re-emitting the "deadman clamped" warning:
         inp.telemetry.active_authority = ControlAuthority::CompanionTeleop;
         let _ = adapter.poll_outbound(430_000, &inp);
         assert!(
             adapter
-                .handle_inbound_frame(440_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
+                .handle_inbound_frame(
+                    440_000,
+                    &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_1100u32 as f32),
+                )
                 .command
                 .is_some()
         );
@@ -4234,10 +4235,13 @@ mod tests {
         inp.link_tier = LinkTier::SitlLocal;
         let _ = adapter.poll_outbound(760_000, &inp);
         for (p1, p2) in [
-            (-1.0, 1.0),
-            (1.5, 1.0),
-            (256.0, 1.0),
-            (257.0, 1.0),
+            (-1.0, 0xB100_1300u32 as f32),
+            (1.5, 0xB100_1300u32 as f32),
+            (256.0, 0xB100_1300u32 as f32),
+            (257.0, 0xB100_1300u32 as f32),
+            (1.0, 1.0),
+            (1.0, 2.0),
+            (1.0, 3.0),
             (1.0, -1.0),
             (1.0, 0.0),
             (1.0, 0xB100_1000u32 as f32),
@@ -4252,8 +4256,10 @@ mod tests {
                 "expected DENIED for DO_SET_MODE({p1}, {p2})"
             );
         }
-        let hold_res =
-            adapter.handle_inbound_frame(762_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 3.0));
+        let hold_res = adapter.handle_inbound_frame(
+            762_000,
+            &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_1300u32 as f32),
+        );
         assert_eq!(hold_res.command.unwrap().mode, CompanionMode::HoldPosition);
         for bad_blackout in [-1.0, 1.5, 20_000_000.0] {
             let res =
@@ -4325,6 +4331,116 @@ mod tests {
             cursor = end;
         }
         assert_eq!(decoded_stream, expected_frames);
+    }
+
+    // spec: mavlink-edge / DO_SET_MODE accepts only the bbstack 0xB1 custom-mode word
+    #[test]
+    fn do_set_mode_denies_px4_main_modes_and_accepts_only_own_domain_0xb1_words() {
+        // Oracle (#101): the 0xB1 magic sits in bits [31:24], so no `param2` below 2^31 can carry
+        // it. RAS-A IOP v1.2 p.192 PX4 `main_mode` literals are MANUAL = 1, ALTCTL = 2, POSCTL = 3,
+        // AUTO = 4, and its `sub_mode` values are small integers, so the 0..=255 grid covers every
+        // p.192 pair. The largest f32 below 2^31 is 2^31 - 128 (ULP 128 in [2^30, 2^31)).
+        const PX4_MAIN_MODES: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+        const LARGEST_F32_BELOW_2_31: f32 = 2_147_483_520.0;
+        assert_eq!(LARGEST_F32_BELOW_2_31 as u32, 0x7FFF_FF80);
+
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            1,
+            VehicleDomain::SurfaceBoat,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+        let cmd = |command: u16, p2: f32, p3: f32| MavlinkFrame {
+            sequence: 0,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                target_system: 1,
+                target_component: 1,
+                command,
+                confirmation: 0,
+                param1: 1.0,
+                param2: p2,
+                param3: p3,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+            }),
+        };
+        let ack_result = |out: &InboundOutcome| -> u8 {
+            let acks: Vec<u8> = out
+                .outbound_frames
+                .iter()
+                .filter_map(|f| match &f.message {
+                    MavlinkMessage::CommandAck(a) if a.command == MAV_CMD_DO_SET_MODE => {
+                        Some(a.result)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(acks.len(), 1, "exactly one DO_SET_MODE ACK expected");
+            acks[0]
+        };
+
+        // Sentinel: HoldPosition staged through NAV_LOITER_UNLIM, not through DO_SET_MODE.
+        let mut now_us = 1_000u64;
+        assert!(
+            adapter
+                .handle_inbound_frame(now_us, &cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0))
+                .command
+                .is_some()
+        );
+        assert_eq!(
+            adapter.current_companion_mode(now_us),
+            Some(CompanionMode::HoldPosition)
+        );
+
+        let mut denied_probes: Vec<(f32, f32)> = Vec::with_capacity(256 * 256 + 8);
+        for p2 in 0u16..=255 {
+            for p3 in 0u16..=255 {
+                denied_probes.push((f32::from(p2), f32::from(p3)));
+            }
+        }
+        denied_probes.extend(PX4_MAIN_MODES.iter().map(|&m| (m, 0.0)));
+        denied_probes.push((LARGEST_F32_BELOW_2_31, 0.0));
+        // Own-domain words with the wrong domain (Quadcopter 0) or the Disarmed nibble:
+        denied_probes.push((0xB100_0300u32 as f32, 0.0));
+        denied_probes.push((0xB100_2000u32 as f32, 0.0));
+        for (p2, p3) in denied_probes {
+            now_us += 1;
+            let out = adapter.handle_inbound_frame(now_us, &cmd(MAV_CMD_DO_SET_MODE, p2, p3));
+            assert_eq!(
+                ack_result(&out),
+                MAV_RESULT_DENIED,
+                "DO_SET_MODE(1, {p2}, {p3}) must be DENIED"
+            );
+            assert!(out.command.is_none(), "DO_SET_MODE(1, {p2}, {p3}) staged");
+            assert_eq!(
+                adapter.current_companion_mode(now_us),
+                Some(CompanionMode::HoldPosition),
+                "DO_SET_MODE(1, {p2}, {p3}) changed the staged mode"
+            );
+        }
+
+        // SurfaceBoat (domain 2) words: [31:24] 0xB1, tier/flags 0x00, domain|mode, authority 0x00.
+        for (word, want) in [
+            (0xB100_2100u32, CompanionModeKind::TeleopVelocity),
+            (0xB100_2200u32, CompanionModeKind::AutonomousVelocity),
+            (0xB100_2300u32, CompanionModeKind::HoldPosition),
+        ] {
+            now_us += 1;
+            let out =
+                adapter.handle_inbound_frame(now_us, &cmd(MAV_CMD_DO_SET_MODE, word as f32, 0.0));
+            assert_eq!(ack_result(&out), MAV_RESULT_ACCEPTED, "word 0x{word:08X}");
+            assert_eq!(out.command.unwrap().mode, want.into_zeroed_mode());
+            assert_eq!(
+                adapter.current_companion_mode(now_us),
+                Some(want.into_zeroed_mode())
+            );
+        }
     }
 
     // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
@@ -5585,7 +5701,10 @@ mod tests {
         // keep staged_mode at zeroed TeleopVelocity (never CompanionMode::Disarmed) and keep mux armed:
         assert!(
             adapter
-                .handle_inbound_frame(630_000, &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0))
+                .handle_inbound_frame(
+                    630_000,
+                    &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0100u32 as f32),
+                )
                 .command
                 .is_some()
         );
@@ -5716,7 +5835,7 @@ mod tests {
         // MAV_RESULT_DENIED with exact sender addressing and zero state mutation:
         for (cmd_id, p1, p2, tgt_sys, tgt_comp) in [
             (MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0, 1u8, 1u8),
-            (MAV_CMD_DO_SET_MODE, 1.0, 3.0, 0, 0),
+            (MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0300u32 as f32, 0, 0),
             (MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0, 1, 1),
             (MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0, 1, 1),
             (MAV_CMD_USER_1, 250.0, 1.0, 1, 1),
@@ -6468,7 +6587,7 @@ mod tests {
             make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0),
             make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
             make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0),
-            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0),
+            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_0100u32 as f32),
         ];
 
         // Network bind with override: every command DENIED, nothing staged, setpoint dropped.
