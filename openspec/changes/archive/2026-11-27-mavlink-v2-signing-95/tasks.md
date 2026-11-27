@@ -17,7 +17,7 @@
 - [x] 4.1 Add the developer-guide row to `PROVENANCE.md` and the attribution to `THIRD_PARTY_NOTICES` — Premise: `PROVENANCE.md:14`, `THIRD_PARTY_NOTICES:60-63`. Check: review.
 - [x] 4.2 Replace the `:130` and `:1356` shortcuts; add `// shortcut:` for the unpersisted replay table and timestamps — Premise: `crates/bbnav/src/mavlink.rs:130,1356`. Check: `ateam state debt` lists the new text and no #95 marker that signing resolved.
 - [x] 4.3 `cargo mutants -p bbnav -f crates/bbnav/src/mavlink.rs` scoped to the verifier, trailer parsing and ingress gate; report detection / survivor — Check: no unexplained survivor.
-- [ ] 4.4 Archive into `openspec/specs/mavlink-edge/spec.md` and run full verification — Check: `task verify` exits `0` with pinned `ateam v0.4.6`.
+- [x] 4.4 Archive into `openspec/specs/mavlink-edge/spec.md` and run full verification — Check: `task verify` exits `0` with pinned `ateam v0.4.6`.
 
 ## 5. Review round 1 fixes (Findings 1–6 and the spec note)
 
