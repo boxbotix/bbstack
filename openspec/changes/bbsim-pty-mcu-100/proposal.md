@@ -3,7 +3,7 @@
 Track: `design` (edits `crates/bbnav/src/trunk.rs`, a safety-path file; adds a `wire-link` and a `sitl-physics` requirement; adds `bbsim` CLI surface)
 Addresses: #100 (follow-up of #47 `OPEN-Q-3`; epic #21)
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:2f350cb5754e
 
 ## Decisions you are making by approving
 

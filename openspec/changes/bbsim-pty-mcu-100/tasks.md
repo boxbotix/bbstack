@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [ ] 1.1 Owner rules `OPEN-Q-1` (D1 pty dependency) and `OPEN-Q-2` (D2 macOS line-speed handling) and approves `proposal.md` + `design.md` — Hold: OPEN-Q proposal awaits owner approval — Premise: `design.md` Decisions D1, D2 and Open Questions. Check: `Approved-by:` carries the `ateam state spec-queue` digest and `ateam state spec-check` is clean with this hold removed; if a ruling picks a non-recommended option, tasks 2-3 are rewritten before implementation.
+- [x] 1.1 Owner ruled `OPEN-Q-1` A (`mio-serial` direct, `default-features = false`) and `OPEN-Q-2` A (macOS-only `/dev/ttys<digits>` `ENOTTY` single retry with baud `0`) and approved `proposal.md` + `design.md` at `sha256:2f350cb5754e` (2026-11-27, coordinator relay on PR #105 comment 7226465636); `Approved-by` stamped and the hold removed — Premise: `design.md` Decisions D1, D2 and Open Questions. Check: `ateam state spec-check` clean; rulings match the recommended options, so tasks 2-4 stand unchanged.
 
 ## 2. `bbsim mcu --pty` (`sitl-physics`)
 
