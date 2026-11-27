@@ -447,7 +447,7 @@ impl CompanionTrunkCore {
             }
             return;
         }
-        // shortcut: a CTS-only stall (RX alive, our TX blocked) is bounded only by this lock lapse, which stops command encoding after 1 s; the queued OS TX backlog (<= ~4 KB, ~44 ms at 921,600 baud) is not purged and bursts out on release, safe because the MCU mux ages every command by its producer stamp (#35); upgrade to a purge here if the MCU ever acts on a frame without a producer-age check
+        // shortcut: a CTS-only stall (RX alive, our TX blocked) is bounded here only by the sync-age lock lapse, which stops new command encoding 1 s after the last accepted Pong and requests no TX purge; frames already handed to the OS stay queued until a bounded 50 ms write timeout calls on_tx_discard (clearing the OS output queue on a serial port), and bbnav enforces no queue-size cap (if ~4 KiB were queued, it would drain in ~44 ms at 921,600 baud with CTS held asserted); on release the MCU mux accepts a queued command still within its 200 ms producer age (companion authority resumes on that setpoint) and drops older ones, staying in P4 until a fresh command after re-lock (#35); upgrade to a purge on lock lapse if resuming on a pre-lapse command is not acceptable, or if the MCU ever acts on a frame without a producer-age check
         if let Some(last_t4_us) = self.clock_sync.last_accepted_t4_us()
             && now_companion_us.saturating_sub(last_t4_us) > DEFAULT_MAX_SYNC_AGE_US
         {
@@ -1942,6 +1942,7 @@ mod tests {
         core.ingest_rx_bytes(1_000_200, pong0);
         assert_eq!(core.snapshot(1_000_200).state, LinkHealthState::Healthy);
 
+        let mut queued_cmd: Vec<u8> = Vec::new();
         let mut now_us = 1_000_200_u64;
         while now_us < 2_100_000 {
             now_us += 4_000;
@@ -1955,16 +1956,43 @@ mod tests {
 
             if now_us == 2_000_200 {
                 assert_eq!(core.snapshot(now_us).state, LinkHealthState::Healthy);
-                assert!(
-                    core.encode_command(now_us, CompanionMode::HoldPosition, &mut wire_buf)
-                        .unwrap()
-                        .is_some(),
-                    "exactly 1 s since the last Pong must still encode"
-                );
+                let last = core
+                    .encode_command(now_us, CompanionMode::HoldPosition, &mut wire_buf)
+                    .unwrap()
+                    .expect("exactly 1 s since the last Pong must still encode");
+                // This frame is stuck behind CTS; keep it to release later.
+                queued_cmd.extend_from_slice(last);
                 assert_lapsed(&mut core, 2_000_201, &mut wire_buf);
             }
         }
         assert_lapsed(&mut core, now_us, &mut wire_buf);
+
+        // Release the last queued command when CTS clears, with no Pong in between. Oracle: the
+        // mux keeps a command for 200_000 us of producer age; its producer stamp is at most the
+        // 2_000_200 staging instant. Released 10 ms later it is still fresh and takes companion
+        // authority; released 249_800+ us later it has expired and the mux stays in failsafe.
+        for (release_mcu_us, expected) in [
+            (2_010_200_u64, ControlAuthority::CompanionAutonomous),
+            (2_250_000_u64, ControlAuthority::McuFailsafe),
+        ] {
+            let mut mcu = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            assert_eq!(
+                mux.step(release_mcu_us - 1).authority(),
+                ControlAuthority::McuFailsafe
+            );
+            let (rx_us, cmd) = mcu
+                .ingest_rx_bytes(release_mcu_us, &queued_cmd)
+                .latest_command
+                .expect("queued command must decode on release");
+            assert!(cmd.producer_mcu_us <= 2_000_200);
+            mux.update_companion_command(rx_us, cmd);
+            assert_eq!(
+                mux.step(release_mcu_us).authority(),
+                expected,
+                "release at {release_mcu_us}"
+            );
+        }
 
         fn assert_lapsed(core: &mut CompanionTrunkCore, probe_us: u64, buf: &mut [u8]) {
             let snap = core.snapshot(probe_us);

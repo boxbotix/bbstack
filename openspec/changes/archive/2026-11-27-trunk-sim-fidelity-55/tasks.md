@@ -24,4 +24,3 @@
 - 2.1: Option B `// shortcut:` in `expire_if_stale`; test `cts_only_stall_with_rx_alive_stops_command_encoding_after_sync_age`. `cargo mutants -p bbnav -f crates/bbnav/src/trunk.rs --re expire_if_stale -- cts_only_stall` caught all three sync-age boundary mutants (`>` to `==`, `<`, `>=`) and the whole-function stub. The four RX-stale-branch mutants it missed are outside this test's scope.
 - 3.1 / 4.1: `cargo mutants -p bbsim -f crates/bbsim/src/physics.rs --re 'SitlVehicle::(step|step_rover|dropped_time_us)\b'`: 97 mutants, 96 caught, 1 unviable, 0 missed.
 - 3.2: filed #98 (`bug`, `area:safety-path`, unmilestoned).
-

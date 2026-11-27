@@ -44,4 +44,3 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 #### Scenario: Over-cap step is counted, in-cap steps are not
 - **WHEN** a fresh `SitlVehicle` steps `1_000 us` repeatedly, then once with `250_000 us`, then once with `u64::MAX`
 - **THEN** `dropped_time_us()` reads `0` after the in-cap steps, `150_000` after the `250_000 us` step, saturates at `u64::MAX` after the last, and the over-cap step leaves the same state as a `100_000 us` step
-
