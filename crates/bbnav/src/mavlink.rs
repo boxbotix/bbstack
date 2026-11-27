@@ -7347,6 +7347,12 @@ mod tests {
             only_ack(&a.handle_inbound_received(6_000, NOW_TS, &lagging)),
             MAV_RESULT_ACCEPTED
         );
+        // Exactly 60 s behind is "not more than 60 s behind", so it is accepted.
+        let boundary = signed_rx(&hold, &key, 4, NOW_TS - 6_000_000);
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(7_000, NOW_TS, &boundary)),
+            MAV_RESULT_ACCEPTED
+        );
     }
 
     // spec: mavlink-edge / Signed-frame replay stream table
@@ -7525,6 +7531,37 @@ mod tests {
                 &signed_rx(&disarm, &key, 6, NOW_TS + six_s)
             )),
             MAV_RESULT_DENIED
+        );
+
+        // A signed GCS heartbeat counts as liveness however far the clocks disagree.
+        let gcs_hb = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0,
+                mav_type: MAV_TYPE_GCS,
+                autopilot: 0,
+                base_mode: 0,
+                system_status: 4,
+                mavlink_version: 3,
+            }),
+        };
+        assert_no_effect(&a.handle_inbound_received(
+            2_700,
+            NOW_TS,
+            &signed_rx(&gcs_hb, &key, 10, NOW_TS + six_s),
+        ));
+        assert_eq!(a.last_gcs_heartbeat_us(), Some(2_700));
+
+        // Exactly 5 s off is within the bound.
+        assert_eq!(
+            only_ack(&a.handle_inbound_received(
+                2_800,
+                NOW_TS,
+                &signed_rx(&teleop, &key, 11, NOW_TS + 500_000)
+            )),
+            MAV_RESULT_ACCEPTED
         );
 
         // Inside 5 s, start commands are accepted.
