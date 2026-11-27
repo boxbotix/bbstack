@@ -2,7 +2,8 @@
 
 Tracking: boxbotix/bbstack#64 (vehicle side, shared matrix) and boxbotix/bbops#47 (GCS side).
 Status: **research only**. This document does not adopt the profile, claim conformance, or change any delivery
-milestone, code, OpenSpec spec, or safety policy. The adoption scope is the owner's decision (§7).
+milestone, code, OpenSpec spec, or safety policy. **Owner decision: option A, no adoption** (§7). The document is
+kept as the reference assessment and gap matrix.
 
 ## 1. Source baseline and method
 
@@ -211,7 +212,13 @@ Peers:
 authority path or the #41 posture. Option C is not reachable without reversing safety rulings the owner has already
 made (flight termination, forced in-air disarm, failsafe selection over MAVLink).
 
-- [ ] Owner scope decision (A / B with named subset / C), recorded on #64 and mirrored on bbops#47.
+- [x] Owner scope decision, 2026-11-27: **option A, no adoption**. The `common.xml` `0xB1` contract stays as it is,
+  and this document stays as the reference assessment and gap matrix. Recorded on PR #99
+  ([comment 7223025778](https://github.com/boxbotix/bbstack/pull/99#issuecomment-7223025778)), which closes #64.
+  The decision authorizes no code, spec or safety-policy change. Adopting any row later needs a new owner decision
+  and the applicable OpenSpec approval.
+- Follow-up: the C7 aliasing finding is tracked as #101 (`bug`, `area:safety-path`). The owner places its milestone,
+  and fixing it takes the design track.
 
 ## 8. Not checked
 
