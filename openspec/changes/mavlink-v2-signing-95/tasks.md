@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [x] 1.1 Owner approval recorded: `Approved-by: coby (2026-11-27) sha256:c9804342aaeb`, Option A on `OPEN-Q-1`..`OPEN-Q-6` (relay https://github.com/boxbotix/bbstack/pull/104#issuecomment-7226465347).
+- [ ] Hold: OPEN-Q proposal awaits owner approval — re-approval after PR #104 review round 1 (https://github.com/boxbotix/bbstack/pull/104#issuecomment-7226943433). Premise: `proposal.md:6` (`Approved-by:` cleared; the earlier `sha256:c9804342aaeb` ruled `OPEN-Q-1`..`OPEN-Q-6` A, relay https://github.com/boxbotix/bbstack/pull/104#issuecomment-7226465347) and `design.md` Decision 7. Check: owner rules `OPEN-Q-7`, fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` with the digest `ateam state spec-queue` prints and removes this hold in the same edit; `ateam state spec-check` passes.
 
 ## 2. Signed framing and verifier (Decisions 3, 4, 6)
 
@@ -17,4 +17,14 @@
 - [x] 4.1 Add the developer-guide row to `PROVENANCE.md` and the attribution to `THIRD_PARTY_NOTICES` — Premise: `PROVENANCE.md:14`, `THIRD_PARTY_NOTICES:60-63`. Check: review.
 - [x] 4.2 Replace the `:130` and `:1356` shortcuts; add `// shortcut:` for the unpersisted replay table and timestamps — Premise: `crates/bbnav/src/mavlink.rs:130,1356`. Check: `ateam state debt` lists the new text and no #95 marker that signing resolved.
 - [x] 4.3 `cargo mutants -p bbnav -f crates/bbnav/src/mavlink.rs` scoped to the verifier, trailer parsing and ingress gate; report detection / survivor — Check: no unexplained survivor.
-- [x] 4.4 Archive into `openspec/specs/mavlink-edge/spec.md` and run full verification — Check: `task verify` exits `0` with pinned `ateam v0.4.6`.
+- [ ] 4.4 Archive into `openspec/specs/mavlink-edge/spec.md` and run full verification — Check: `task verify` exits `0` with pinned `ateam v0.4.6`.
+
+## 5. Review round 1 fixes (Findings 1–6 and the spec note)
+
+- [x] 5.1 Decoder-built, read-only `ReceivedFrame` / `SignedPart` / `SignatureTrailer` — Premise: `crates/bbnav/src/mavlink.rs` (`ReceivedFrame`). Check: `compile_fail` doctests on field writes; golden test reads the 48-bit trailer through accessors.
+- [x] 5.2 `SIGNING_CLOCK_UNSET` refuses signed starts; replay `check` before the clock gate, `commit` after; `MAV_CMD_USER_1` needs `LoopbackTrusted`; `new_keyed_loopback`; `SigningTimestampExhausted` — Check: unset-clock, refused-start-replay-state, fault-gate, keyed-loopback and exhaustion tests, citing their requirements.
+- [x] 5.3 Qualify the bind scenarios as keyless/keyed and name `push_received` in the parser scenario — Check: `ateam state spec-check`.
+
+## 6. Restart replay (`OPEN-Q-7`, after the ruling)
+
+- [ ] 6.1 Implement the ruled option and a restart-boundary test (a fresh adapter given a signed start and a signed hold captured before the restart), update the `ReplayTable` `// shortcut:` — Premise: `design.md` Decision 7. Check: the test, citing `// spec: mavlink-edge / Signed-frame replay stream table`; scoped `cargo mutants`.

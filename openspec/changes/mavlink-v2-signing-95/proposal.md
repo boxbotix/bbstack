@@ -3,7 +3,7 @@
 Track: `design` (`area:safety-path`: decides which network peers can command the vehicle; adds exported `bbnav` signing surface that #24's runner consumes; changes a parser bound in the `mavlink-edge` spec)
 Addresses: #95 (the #41 upgrade; markers `crates/bbnav/src/mavlink.rs:130,1356`)
 Author: `claude` (`opus`, `high`)
-Approved-by: coby (2026-11-27) sha256:c9804342aaeb
+Approved-by:
 
 ## Decisions you are making by approving
 
@@ -13,6 +13,8 @@ Approved-by: coby (2026-11-27) sha256:c9804342aaeb
 - **Starting motion needs agreeing clocks; stopping does not:** a signed command that starts or changes motion (teleop or autonomous mode, a velocity setpoint) is ignored if the sender's clock and the companion's clock differ by more than 5 seconds. A signed "hold" is still honoured when the clocks disagree, as long as it is not a replay and the sender's clock is not more than a minute behind the companion's. On a companion whose clock has not been set, remote ground stations can hold the vehicle but not drive it.
 - **A fixed number of senders:** the companion tracks up to 64 signed senders. When all 64 places are used, a further new sender is ignored and the existing ones keep working. Only frames signed with the key can take a place, so a stranger cannot fill the table.
 - **The vehicle's own telemetry is signed on a keyed network port:** ground stations that require signing can trust the vehicle's position and status. Loopback telemetry stays unsigned.
+- **A companion restart can let one recent motion command be replayed (new, review round 1):** the companion forgets which signed frames it has seen when it restarts. Someone who recorded a signed command just before the restart can send it again once. For a hold the worst effect is that the vehicle holds. For a command that starts motion, sent within 5 seconds of the original, the vehicle switches back to that mode or follows that velocity for up to 300 ms before the deadman stops it. You choose between accepting and documenting this (A), refusing any signed motion command dated before the companion started, with holds still honoured at once (B, recommended), or saving the replay record to disk across restarts (C).
+- **Loopback can check signatures too:** software on the companion may be given the key. Its unsigned traffic is treated as today, and its signed frames count only if they verify. A signed fault-injection command from the network is always refused.
 - **A documentation source is added to the provenance record:** the signing algorithm is taken from the MAVLink developer guide (CC BY 4.0), and SHA-256 comes from the `sha2` crate (MIT or Apache-2.0) that is already built into the workspace.
 
 Arming and disarming over MAVLink stay refused on every port, signed or not, until the companion arm request (#90) lands. That is unchanged.
@@ -27,12 +29,13 @@ The #41 ruling makes a network-bound edge telemetry-only until signing exists (`
 - Add a sans-I/O signing verifier: SHA-256-48 check, per-`(sysid, compid, link_id)` replay table, clock windows; replay state changes only on a verified frame.
 - Add `EdgeIngress::NetworkSigned`, chosen at construction when a network bind has a key; sign outbound frames on it.
 - Add a key-file loader with permission checks and a redacted `Debug`. `#24` wires the CLI flag; none lands here.
+- Review round 1: read-only received frames, unset-clock and refused-start replay fixes, keyed loopback, 48-bit exhaustion, and the `OPEN-Q-7` restart decision.
 - Add `PROVENANCE.md` and `THIRD_PARTY_NOTICES` entries; add `sha2` as a direct `bbnav` dependency.
 
 ## Capabilities
 
 ### Modified Capabilities
-- `mavlink-edge`: adds "Signed MAVLink v2 frame verification", "Signed-frame replay stream table", "Signed network ingress", "Signed start-command clock bound", "Signed outbound frames on NetworkSigned" and "Local-only signing key provisioning"; modifies "Bounded MavlinkStreamParser input, retained buffer, outcomes, and resynchronization work".
+- `mavlink-edge`: adds "Signed MAVLink v2 frame verification", "Signed-frame replay stream table", "Signed network ingress", "Signed start-command clock bound", "Signed outbound frames on NetworkSigned" "Keyed loopback verification" and "Local-only signing key provisioning"; modifies "Bounded MavlinkStreamParser input, retained buffer, outcomes, and resynchronization work", "Loopback-default MAVLink UDP bind policy" and "Bind-derived EdgeIngress fixed at construction".
 
 ## Impact
 
