@@ -2,8 +2,8 @@
 
 use bbnav::mcap_log::{McapRecorder, spawn_mcap_recorder, start_foxglove_live};
 use bbnav::{
-    SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit_or, parse_soak_args,
-    parse_trunk_args, run_soak, spawn_serial_trunk,
+    CompanionTrunkHandle, SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit_or,
+    parse_soak_args, parse_trunk_args, run_soak, spawn_serial_trunk,
 };
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
@@ -52,22 +52,6 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
         }
     };
 
-    // Open the recording before the trunk so a bad path fails before any link traffic.
-    let mcap_file = match cfg.mcap_out.as_deref().map(create_recording).transpose() {
-        Ok(f) => f.map(BufWriter::new),
-        Err(err) => {
-            eprintln!("bbnav trunk --mcap-out error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // Remove the file this run created if startup fails before recording begins.
-    let created_path = cfg.mcap_out.clone();
-    let discard_recording = move || {
-        if let Some(path) = &created_path {
-            let _ = std::fs::remove_file(path);
-        }
-    };
-
     runtime.block_on(async move {
         let handle = match spawn_serial_trunk(cfg.clone()) {
             Ok(h) => h,
@@ -76,115 +60,136 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
                     "bbnav trunk open error ({} @ {} baud): {err}",
                     cfg.serial_port, cfg.baud_rate
                 );
-                drop(mcap_file);
-                discard_recording();
                 return ExitCode::FAILURE;
             }
         };
-
-        let recorder_task = match mcap_file {
-            None => None,
-            Some(file) => {
-                let wall_clock_unix_ns = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-                let recorder = match McapRecorder::new(
-                    file,
-                    cfg.sysid,
-                    wall_clock_unix_ns,
-                    handle.now_companion_us(),
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        eprintln!("bbnav trunk --mcap-out error: {err}");
-                        discard_recording();
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let rx = handle
-                    .tap_receiver()
-                    .expect("--mcap-out enables the trunk tap");
-                Some(spawn_mcap_recorder(rx, recorder, |err| {
-                    eprintln!("bbnav mcap recorder error: {err}; recording stopped, trunk continues");
-                }))
-            }
-        };
-        let live = match cfg.foxglove_listen {
-            None => None,
-            Some(addr) => {
-                let rx = handle
-                    .tap_receiver()
-                    .expect("--foxglove-listen enables the trunk tap");
-                match start_foxglove_live(addr, rx).await {
-                    Ok(live) => Some(live),
-                    Err(err) => {
-                        eprintln!("bbnav trunk --foxglove-listen {addr} error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-        };
-
-        let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, shutdown_signal()).await;
-        let mut recording_ok = true;
-        if let Some(thread) = recorder_task {
-            match tokio::task::spawn_blocking(move || thread.join()).await {
-                Ok(Ok(Ok((_, summary)))) => println!(
-                    "bbnav mcap: path={} messages={} dropped={}",
-                    cfg.mcap_out.as_ref().map_or_else(String::new, |p| p.display().to_string()),
-                    summary.messages,
-                    summary.dropped
-                ),
-                // Already reported when it happened.
-                Ok(Ok(Err(_))) => recording_ok = false,
-                Ok(Err(_)) | Err(_) => {
-                    eprintln!("bbnav mcap recorder thread panicked");
-                    recording_ok = false;
-                }
-            }
-        }
-        if let Some(live) = live {
-            let summary = live.stop().await;
-            println!(
-                "bbnav foxglove: messages={} dropped={}",
-                summary.messages, summary.dropped
-            );
-        }
-        let snap = outcome.snapshot;
-        let imu_age_str = snap
-            .mcu_imu_sample_age_us
-            .map_or_else(|| "none".to_string(), |v| v.to_string());
-        println!(
-            "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={}",
-            cfg.serial_port,
-            cfg.baud_rate,
-            cfg.bench_hold,
-            snap.state,
-            snap.transport_closed,
-            snap.clock_locked,
-            snap.offset_us.unwrap_or(0),
-            snap.last_rtt_us.unwrap_or(0),
-            snap.rx_frames_ok,
-            snap.rx_telemetry_frames,
-            snap.rx_decode_errors,
-            snap.rx_schema_mismatches,
-            snap.tx_pings_sent,
-            snap.tx_hellos_sent,
-            snap.tx_commands_sent,
-            snap.mcu_crc_error_count,
-            snap.mcu_schema_mismatch_count,
-            snap.mcu_failsafe_count,
-            snap.mcu_imu_available,
-            snap.mcu_imu_latest_ok,
-            imu_age_str,
-            snap.mcu_imu_fault_count,
-        );
-        if outcome.healthy && recording_ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        }
+        run_trunk_session(&cfg, handle, shutdown_signal()).await
     })
+}
+
+/// Runs a spawned trunk with its optional recorder and live server until `stop`, the duration,
+/// or transport closure. Every fallible setup step (live listener, recording file, recording
+/// header) runs before the recorder thread starts, so a failed start leaves no partial file and
+/// the same path can be retried.
+async fn run_trunk_session<S>(cfg: &TrunkConfig, handle: CompanionTrunkHandle, stop: S) -> ExitCode
+where
+    S: std::future::Future<Output = ()>,
+{
+    // Take the recorder's receiver first: the first one sees every tap event since spawn.
+    let recorder_rx = cfg.mcap_out.as_ref().map(|_| {
+        handle
+            .tap_receiver()
+            .expect("--mcap-out enables the trunk tap")
+    });
+    let live = match cfg.foxglove_listen {
+        None => None,
+        Some(addr) => {
+            let rx = handle
+                .tap_receiver()
+                .expect("--foxglove-listen enables the trunk tap");
+            match start_foxglove_live(addr, rx).await {
+                Ok(live) => Some(live),
+                Err(err) => {
+                    eprintln!("bbnav trunk --foxglove-listen {addr} error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let recorder_task = match (&cfg.mcap_out, recorder_rx) {
+        (Some(path), Some(rx)) => {
+            let file = match create_recording(path) {
+                Ok(f) => BufWriter::new(f),
+                Err(err) => {
+                    eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let wall_clock_unix_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            let recorder = match McapRecorder::new(
+                file,
+                cfg.sysid,
+                wall_clock_unix_ns,
+                handle.now_companion_us(),
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
+                    // This run created the file; remove it so the path can be retried.
+                    let _ = std::fs::remove_file(path);
+                    return ExitCode::FAILURE;
+                }
+            };
+            Some(spawn_mcap_recorder(rx, recorder, |err| {
+                eprintln!("bbnav mcap recorder error: {err}; recording stopped, trunk continues");
+            }))
+        }
+        _ => None,
+    };
+
+    let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, stop).await;
+    let mut recording_ok = true;
+    if let Some(thread) = recorder_task {
+        match tokio::task::spawn_blocking(move || thread.join()).await {
+            Ok(Ok(Ok((_, summary)))) => println!(
+                "bbnav mcap: path={} messages={} dropped={}",
+                cfg.mcap_out
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                summary.messages,
+                summary.dropped
+            ),
+            // Already reported when it happened.
+            Ok(Ok(Err(_))) => recording_ok = false,
+            Ok(Err(_)) | Err(_) => {
+                eprintln!("bbnav mcap recorder thread panicked");
+                recording_ok = false;
+            }
+        }
+    }
+    if let Some(live) = live {
+        let summary = live.stop().await;
+        println!(
+            "bbnav foxglove: messages={} dropped={}",
+            summary.messages, summary.dropped
+        );
+    }
+    let snap = outcome.snapshot;
+    let imu_age_str = snap
+        .mcu_imu_sample_age_us
+        .map_or_else(|| "none".to_string(), |v| v.to_string());
+    println!(
+        "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={}",
+        cfg.serial_port,
+        cfg.baud_rate,
+        cfg.bench_hold,
+        snap.state,
+        snap.transport_closed,
+        snap.clock_locked,
+        snap.offset_us.unwrap_or(0),
+        snap.last_rtt_us.unwrap_or(0),
+        snap.rx_frames_ok,
+        snap.rx_telemetry_frames,
+        snap.rx_decode_errors,
+        snap.rx_schema_mismatches,
+        snap.tx_pings_sent,
+        snap.tx_hellos_sent,
+        snap.tx_commands_sent,
+        snap.mcu_crc_error_count,
+        snap.mcu_schema_mismatch_count,
+        snap.mcu_failsafe_count,
+        snap.mcu_imu_available,
+        snap.mcu_imu_latest_ok,
+        imu_age_str,
+        snap.mcu_imu_fault_count,
+    );
+    if outcome.healthy && recording_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn main() -> ExitCode {
@@ -264,6 +269,65 @@ mod tests {
         }
         assert_eq!(std::fs::read(&existing).unwrap(), b"earlier flight bytes");
         assert!(!fresh.exists(), "failed start left {}", fresh.display());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn duplex_trunk(cfg: &TrunkConfig) -> (CompanionTrunkHandle, tokio::io::DuplexStream) {
+        let (comp, mcu) = tokio::io::duplex(8192);
+        let (rx, tx) = tokio::io::split(comp);
+        (
+            bbnav::spawn_companion_trunk_io(rx, tx, cfg.clone()).unwrap(),
+            mcu,
+        )
+    }
+
+    // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+    // spec: telemetry-mcap / Read-only Foxglove WebSocket live telemetry server
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn occupied_live_port_fails_before_recording_and_the_path_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("bbnav-mcap-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flight.mcap");
+        let _ = std::fs::remove_file(&path);
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let mut cfg = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            foxglove_listen: Some(occupied.local_addr().unwrap()),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        assert_eq!(
+            run_trunk_session(&cfg, handle, std::future::pending()).await,
+            ExitCode::FAILURE
+        );
+        assert!(!path.exists(), "failed start left {}", path.display());
+
+        // Retry at the same path once the listener problem is gone: the recording is finalized.
+        cfg.foxglove_listen = Some("127.0.0.1:0".parse().unwrap());
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        // No MCU answers, so the run is unhealthy and exits non-zero even though the recording
+        // succeeded; the recording must still be complete.
+        assert_eq!(
+            run_trunk_session(&cfg, handle, std::future::pending()).await,
+            ExitCode::FAILURE
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\x89MCAP0\r\n"));
+        assert!(bytes.ends_with(b"\x89MCAP0\r\n"), "recording not finalized");
+
+        // An existing recording at the path is refused, never truncated.
+        let before = std::fs::read(&path).unwrap();
+        cfg.foxglove_listen = None;
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        assert_eq!(
+            run_trunk_session(&cfg, handle, std::future::pending()).await,
+            ExitCode::FAILURE
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(occupied);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

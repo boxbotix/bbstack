@@ -380,6 +380,7 @@ pub struct CompanionTrunkCore {
     tx_write_timeouts: u64,
     tap: Option<broadcast::Sender<TrunkTapEvent>>,
     pending_tap_command: Option<(u64, CompanionCommand)>,
+    last_tap_health_us: u64,
 }
 
 impl CompanionTrunkCore {
@@ -433,6 +434,7 @@ impl CompanionTrunkCore {
             tx_write_timeouts: 0,
             tap: None,
             pending_tap_command: None,
+            last_tap_health_us: 0,
         }
     }
 
@@ -538,8 +540,12 @@ impl CompanionTrunkCore {
         }
     }
 
-    /// Publishes `snapshot` on the tap as [`TrunkTapEvent::Health`].
-    pub fn publish_tap_health(&self, companion_us: u64, health: TrunkHealthSnapshot) {
+    /// Publishes `snapshot` on the tap as [`TrunkTapEvent::Health`]. Health has two producers
+    /// (reader on EOF, writer every tick); callers sample `companion_us` while holding the core
+    /// lock, and the stamp never moves backwards, so `/trunk/health` stays monotonic.
+    pub fn publish_tap_health(&mut self, companion_us: u64, health: TrunkHealthSnapshot) {
+        let companion_us = companion_us.max(self.last_tap_health_us);
+        self.last_tap_health_us = companion_us;
         self.publish_tap(TrunkTapEvent::Health {
             companion_us,
             health,
@@ -1310,9 +1316,11 @@ where
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.note_stream_closed();
-                                // The terminal snapshot reaches the tap before shutdown is signalled.
-                                let snapshot = guard.snapshot(now_us);
-                                guard.publish_tap_health(now_us, snapshot);
+                                // The terminal snapshot reaches the tap before shutdown is
+                                // signalled, stamped under the lock it is published under.
+                                let closed_us = elapsed_us(boot);
+                                let snapshot = guard.snapshot(closed_us);
+                                guard.publish_tap_health(closed_us, snapshot);
                                 let _ = reader_health_tx.send(snapshot);
                             }
                             let _ = reader_stop_tx.send(true);
@@ -1672,10 +1680,12 @@ where
             }
 
             {
-                let now_post_us = elapsed_us(boot);
-                let guard = writer_core
+                let mut guard = writer_core
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Sampled under the lock so a concurrent reader-EOF publication cannot land
+                // between this stamp and its publication.
+                let now_post_us = elapsed_us(boot);
                 let snapshot = guard.snapshot(now_post_us);
                 guard.publish_tap_health(now_post_us, snapshot);
                 let _ = health_tx.send(snapshot);
@@ -1704,11 +1714,11 @@ fn fail_writer_transport(
     health_tx: &watch::Sender<TrunkHealthSnapshot>,
     stop_tx: &watch::Sender<bool>,
 ) {
-    let now_err_us = elapsed_us(boot);
     {
         let mut guard = core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_err_us = elapsed_us(boot);
         guard.note_stream_closed();
         // The terminal snapshot reaches the tap before shutdown is signalled.
         let snapshot = guard.snapshot(now_err_us);
@@ -2094,6 +2104,27 @@ mod tests {
         let comp_us = elapsed_us(boot);
         let shifted = i128::from(comp_us) + i128::from(offset_us);
         u64::try_from(shifted.max(0)).unwrap_or(u64::MAX)
+    }
+
+    // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+    #[test]
+    fn tap_health_stamps_never_move_backwards_across_producers() {
+        // The review-reported interleaving: the reader publishes closed health stamped 1_620 us,
+        // then a writer tick that sampled its clock earlier publishes 1_455 us.
+        let mut core = CompanionTrunkCore::new(200_000, 20_000, 500);
+        let (tx, mut rx) = broadcast::channel(8);
+        core.set_tap(tx);
+        let snap = core.snapshot(0);
+        core.publish_tap_health(1_620, snap);
+        core.publish_tap_health(1_455, snap);
+        core.publish_tap_health(1_700, snap);
+        let stamps: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| match e {
+                TrunkTapEvent::Health { companion_us, .. } => companion_us,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(stamps, [1_620, 1_620, 1_700]);
     }
 
     // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels

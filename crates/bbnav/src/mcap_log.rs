@@ -29,7 +29,6 @@ use mcap::{McapError, WriteOptions, Writer};
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::task::JoinHandle;
 
 use crate::trunk::{LinkHealthState, TrunkHealthSnapshot, TrunkTapEvent};
 
@@ -691,10 +690,10 @@ where
     })
 }
 
-/// A running read-only Foxglove WebSocket server and the task forwarding the tap into it.
+/// A running read-only Foxglove WebSocket server and the thread forwarding the tap into it.
 pub struct FoxgloveLive {
     server: WebSocketServerHandle,
-    forwarder: JoinHandle<RecorderSummary>,
+    forwarder: std::thread::JoinHandle<RecorderSummary>,
 }
 
 impl FoxgloveLive {
@@ -707,24 +706,28 @@ impl FoxgloveLive {
     /// Stops the server and returns what the forwarder sent and lost. The forwarder ends when
     /// every tap sender is dropped, so shut the trunk down first.
     pub async fn stop(self) -> RecorderSummary {
-        let summary = self.forwarder.await.unwrap_or_default();
+        let forwarder = self.forwarder;
+        let summary = tokio::task::spawn_blocking(move || forwarder.join())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         self.server.stop().wait().await;
         summary
     }
 }
 
-/// Starts a Foxglove WebSocket server on `addr` advertising the four recorded channels with
-/// their `jsonschema` schemas and no client capabilities (no publish, parameters or services),
-/// and forwards `rx` into it. A slow client loses its oldest queued messages inside the server;
-/// a lagging forwarder writes its loss to `/bbnav/recorder_drops`.
+/// Registers the four recorded channels on `ctx` and forwards `rx` into them from a dedicated OS
+/// thread. Logging to a sink happens on that thread only, so even a sink that blocks outright
+/// stalls just the forwarder: the tap keeps its never-waiting send, the forwarder lags, and the
+/// loss is written to `/bbnav/recorder_drops` once it catches up.
 ///
 /// # Errors
-/// Returns [`FoxgloveError`] if a channel cannot be created or the listener cannot bind.
-pub async fn start_foxglove_live(
-    addr: SocketAddr,
+/// Returns [`FoxgloveError`] if a channel cannot be created.
+pub fn spawn_live_forwarder(
+    ctx: &Arc<Context>,
     mut rx: broadcast::Receiver<TrunkTapEvent>,
-) -> Result<FoxgloveLive, FoxgloveError> {
-    let ctx = Context::new();
+) -> Result<std::thread::JoinHandle<RecorderSummary>, FoxgloveError> {
     let mut channels: Vec<Arc<RawChannel>> = Vec::with_capacity(4);
     for spec in channel_specs() {
         channels.push(
@@ -738,15 +741,10 @@ pub async fn start_foxglove_live(
                 .build_raw()?,
         );
     }
-    let server = WebSocketServer::new()
-        .name("bbnav")
-        .context(&ctx)
-        .bind(addr.ip().to_string(), addr.port())
-        .start()
-        .await?;
-    let forwarder = tokio::spawn(async move {
+    let ctx = Arc::clone(ctx);
+    Ok(std::thread::spawn(move || {
         let mut state = LiveForwardState::default();
-        while let Some(msg) = state.next(rx.recv().await) {
+        while let Some(msg) = state.next(rx.blocking_recv()) {
             channels[msg.channel].log_with_meta(
                 &msg.data,
                 PartialMetadata {
@@ -757,7 +755,28 @@ pub async fn start_foxglove_live(
         // Keep the context (and its channels) alive until the tap closes.
         drop(ctx);
         state.summary
-    });
+    }))
+}
+
+/// Starts a Foxglove WebSocket server on `addr` advertising the four recorded channels with
+/// their `jsonschema` schemas and no client capabilities (no publish, parameters or services),
+/// and forwards `rx` into it ([`spawn_live_forwarder`]). The server queues a bounded backlog per
+/// client and drops a slow client's oldest messages rather than wait.
+///
+/// # Errors
+/// Returns [`FoxgloveError`] if the listener cannot bind or a channel cannot be created.
+pub async fn start_foxglove_live(
+    addr: SocketAddr,
+    rx: broadcast::Receiver<TrunkTapEvent>,
+) -> Result<FoxgloveLive, FoxgloveError> {
+    let ctx = Context::new();
+    let server = WebSocketServer::new()
+        .name("bbnav")
+        .context(&ctx)
+        .bind(addr.ip().to_string(), addr.port())
+        .start()
+        .await?;
+    let forwarder = spawn_live_forwarder(&ctx, rx)?;
     Ok(FoxgloveLive { server, forwarder })
 }
 

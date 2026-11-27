@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bbnav::mcap_log::{
     McapRecorder, RecorderSummary, TOPIC_COMMAND, TOPIC_DROPS, TOPIC_HEALTH, TOPIC_TELEMETRY,
-    run_mcap_recorder, spawn_mcap_recorder, start_foxglove_live,
+    run_mcap_recorder, spawn_live_forwarder, spawn_mcap_recorder, start_foxglove_live,
 };
 use bbnav::{CompanionTrunkHandle, TrunkConfig, TrunkHealthSnapshot, spawn_companion_trunk_io};
 use bbwire::{
@@ -373,9 +373,60 @@ async fn multi_domain_blackout_run_reads_back_from_embedded_schemas() {
     }
 }
 
+/// A live-output sink that blocks inside its first `log` call until released: the worst case of
+/// a congested client, made observable (`calls` stays at 1 while blocked).
+struct GateSink {
+    id: foxglove::SinkId,
+    state: std::sync::Mutex<GateState>,
+    opened: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    open: bool,
+    calls: u64,
+    logged_events: u64,
+}
+
+impl GateSink {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            id: foxglove::SinkId::next(),
+            state: std::sync::Mutex::default(),
+            opened: std::sync::Condvar::new(),
+        })
+    }
+    fn open(&self) {
+        self.state.lock().unwrap().open = true;
+        self.opened.notify_all();
+    }
+}
+
+impl foxglove::Sink for GateSink {
+    fn id(&self) -> foxglove::SinkId {
+        self.id
+    }
+    fn log(
+        &self,
+        channel: &foxglove::RawChannel,
+        _msg: &[u8],
+        _metadata: &foxglove::Metadata,
+    ) -> Result<(), foxglove::FoxgloveError> {
+        let mut st = self.state.lock().unwrap();
+        st.calls += 1;
+        if channel.topic() != TOPIC_DROPS {
+            st.logged_events += 1;
+        }
+        while !st.open {
+            st = self.opened.wait(st).unwrap();
+        }
+        Ok(())
+    }
+}
+
 // spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
 #[tokio::test(start_paused = true)]
-async fn stalled_recorder_changes_nothing_on_the_wire_and_counts_every_drop() {
+async fn stalled_recorder_and_blocked_live_output_change_nothing_on_the_wire() {
     let plan = || PeerPlan {
         domain: VehicleDomain::Rover,
         ticks: 250,
@@ -389,10 +440,15 @@ async fn stalled_recorder_changes_nothing_on_the_wire_and_counts_every_drop() {
     let peer = spawn_peer(mcu_side, plan(), stop_rx);
     let (base_snap, base_report) = run_session(handle, peer, stop_tx, 250).await;
 
-    // Same run with an 8-slot tap whose recorder never reads until the trunk has shut down, and
-    // a second consumer that reads promptly to count what was published.
+    // Same run with an 8-slot tap whose recorder never reads until the trunk has shut down, a
+    // live forwarder whose output blocks outright for the whole run, and a third consumer that
+    // reads promptly to count what was published.
     let (handle, mcu_side) = spawn_trunk(Some(8));
     let stalled = handle.tap_receiver().unwrap();
+    let gate = GateSink::new();
+    let live_ctx = foxglove::Context::new();
+    live_ctx.add_sink(gate.clone());
+    let forwarder = spawn_live_forwarder(&live_ctx, handle.tap_receiver().unwrap()).unwrap();
     let mut prompt = handle.tap_receiver().unwrap();
     let tally = tokio::spawn(async move {
         let mut published = 0u64;
@@ -410,6 +466,8 @@ async fn stalled_recorder_changes_nothing_on_the_wire_and_counts_every_drop() {
     let peer = spawn_peer(mcu_side, plan(), stop_rx);
     let (tap_snap, tap_report) = run_session(handle, peer, stop_tx, 250).await;
     let published = tally.await.unwrap();
+    // The live output was congested the whole time: blocked inside its first message.
+    assert_eq!(gate.state.lock().unwrap().calls, 1);
 
     // Tick deadlines at the MCU: with the recorder stalled for the whole run, every Ping arrives
     // within its 25 ms interval and every command within its 20 ms interval, on exactly the
@@ -459,19 +517,22 @@ async fn stalled_recorder_changes_nothing_on_the_wire_and_counts_every_drop() {
             dropped: published - 8
         }
     );
+
+    // Once the output unblocks, the forwarder drains and accounts for every item: what reached
+    // the output plus what it counted as dropped is exactly what was published.
+    gate.open();
+    let live = forwarder.join().unwrap();
+    assert!(live.dropped > 0);
+    assert_eq!(
+        gate.state.lock().unwrap().logged_events + live.dropped,
+        published
+    );
 }
 
-/// Opens a Foxglove client; `recv_buffer` shrinks the socket's receive buffer so an unread client
-/// backs the server up quickly.
-async fn foxglove_client(
-    port: u16,
-    recv_buffer: Option<u32>,
-) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    if let Some(bytes) = recv_buffer {
-        socket.set_recv_buffer_size(bytes).unwrap();
-    }
-    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+async fn foxglove_client(port: u16) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let mut request = format!("ws://127.0.0.1:{port}")
         .into_client_request()
         .unwrap();
@@ -495,21 +556,16 @@ fn subscribe_msg(channel_id: u64) -> Message {
 }
 
 // spec: telemetry-mcap / Read-only Foxglove WebSocket live telemetry server
-// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
-    // A 64-slot tap: a forwarder held up by a backlogged client for more than ~0.1 s would lag
-    // and count drops.
-    let (handle, mcu_side) = spawn_trunk(Some(64));
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
     let live = start_foxglove_live(
         "127.0.0.1:0".parse().unwrap(),
         handle.tap_receiver().unwrap(),
     )
     .await
     .unwrap();
-    let mut ws = foxglove_client(live.port(), None).await;
-    // A second client with a 4 KiB receive buffer subscribes and then never reads.
-    let mut slow = foxglove_client(live.port(), Some(4096)).await;
+    let mut ws = foxglove_client(live.port()).await;
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let peer = spawn_peer(
@@ -527,7 +583,7 @@ async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
     let mut subscribed_at: Option<Instant> = None;
     let mut stage = tokio::time::interval(Duration::from_millis(20));
     let started = Instant::now();
-    // Run 1.5 s past subscription with commands in flight and the slow client unread.
+    // Run 1.5 s past subscription with commands in flight.
     while subscribed_at.is_none_or(|t| t.elapsed() < Duration::from_millis(1_500)) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -564,7 +620,6 @@ async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
                                 if ch["topic"] == TOPIC_TELEMETRY && subscribed_at.is_none() {
                                     let id = ch["id"].as_u64().unwrap();
                                     ws.send(subscribe_msg(id)).await.unwrap();
-                                    slow.send(subscribe_msg(id)).await.unwrap();
                                     // A publish attempt the server must not act on.
                                     ws.send(Message::text(
                                         serde_json::json!({
@@ -603,12 +658,10 @@ async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
     let _ = stop_tx.send(true);
     let report = peer.await.unwrap();
     let summary = live.stop().await;
-    // The forwarder never fell behind the tap, so the backlogged client never held it up.
-    assert_eq!(summary.dropped, 0);
     assert!(summary.messages > 0);
-    // Commands kept flowing on schedule (real-time guard: within 3 intervals, while the exact
-    // deadline oracle is the paused-clock stalled-recorder test), and every command is the one
-    // this test staged: the client's publish attempt produced none.
+    // Every command the MCU received is the one this test staged: the client's publish attempt
+    // produced none. (Deadline behaviour under a congested live output is the paused-clock
+    // `stalled_recorder_and_blocked_live_output_change_nothing_on_the_wire` test.)
     assert!(snapshot.tx_commands_sent > 20);
     assert!(
         report
@@ -616,24 +669,6 @@ async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
             .iter()
             .all(|c| c.mode == CompanionMode::HoldPosition)
     );
-    let after_subscribe = |arrivals: &[Instant]| -> Vec<Instant> {
-        let t = subscribed_at.unwrap();
-        arrivals.iter().copied().filter(|a| *a >= t).collect()
-    };
-    let pings = after_subscribe(&report.ping_arrivals);
-    let commands = after_subscribe(&report.command_arrivals);
-    assert!(pings.len() > 30 && commands.len() > 30);
-    assert!(
-        max_gap(&pings) <= Duration::from_millis(75),
-        "{:?}",
-        max_gap(&pings)
-    );
-    assert!(
-        max_gap(&commands) <= Duration::from_millis(60),
-        "{:?}",
-        max_gap(&commands)
-    );
-    drop(slow);
 }
 
 /// An `AsyncWrite` that accepts `ok_writes` writes and then fails every write, like a serial
@@ -668,8 +703,15 @@ impl tokio::io::AsyncWrite for FailingWriter {
     }
 }
 
+/// The last `/trunk/health` record, after checking the channel's `log_time` never decreases
+/// through closure (health has two producers: reader on EOF, writer every tick).
 fn last_health(rb: &ReadBack) -> &serde_json::Value {
-    &rb.by_topic[TOPIC_HEALTH].last().unwrap().2
+    let health = &rb.by_topic[TOPIC_HEALTH];
+    assert!(
+        health.windows(2).all(|w| w[0].0 <= w[1].0),
+        "health log_time decreases"
+    );
+    &health.last().unwrap().2
 }
 
 // spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
