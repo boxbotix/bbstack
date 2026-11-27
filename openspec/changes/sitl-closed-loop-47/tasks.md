@@ -1,8 +1,7 @@
 ## 1. Design Approval Gate
 
-- [ ] Hold: OPEN-Q proposal awaits owner approval
 - [x] 1.1 Owner ruled `OPEN-Q-1` A, `OPEN-Q-2` A, `OPEN-Q-3` A (2026-11-27, conversation; recorded on #47) — Premise: `design.md` Decisions D1, D2, D5 and Open Questions. Check: rulings match the recommended options, so tasks 2-6 stand unchanged.
-- [ ] 1.2 Owner fills `Approved-by:` with the digest `ateam state spec-queue` prints and removes the hold — Check: `ateam state spec-check` clean with the hold removed.
+- [x] 1.2 Owner approved `OPEN-Q-1..3` Option A at `sha256:783fa1d5df9b` (2026-11-27, conversation decision); `Approved-by` stamped at the owner's direction and the hold removed — Check: `ateam state spec-check` clean with the hold removed.
 
 ## 2. Shared per-tick input step (`crsf-mux`)
 

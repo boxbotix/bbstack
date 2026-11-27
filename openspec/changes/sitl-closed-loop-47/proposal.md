@@ -3,7 +3,7 @@
 Track: `design` (touches `firmware/bbpilot/src/main.rs` and `rc.rs`, safety-path files; adds exported `bbsim` surface that #24 adopts; touches `crsf-mux`, `sitl-physics` and `fault-soak`)
 Addresses: #47 (epic #43); coordinates with #24 (M1.5b SITL runner)
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:783fa1d5df9b
 
 ## Decisions you are making by approving
 
