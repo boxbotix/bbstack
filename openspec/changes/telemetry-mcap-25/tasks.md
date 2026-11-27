@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/telemetry-mcap-25/proposal.md:6` and `openspec/changes/telemetry-mcap-25/design.md` Decisions 1-6. Check: owner stamps `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` in `proposal.md`, records the chosen option per `OPEN-Q-1`..`OPEN-Q-6`, and removes this hold.
+- [x] 1.1 Owner approved `OPEN-Q-1` Option A (JSON + JSON Schema), `OPEN-Q-2` Option A (`foxglove` SDK, default features off), `OPEN-Q-3` Option A (never-awaiting `broadcast` tap), `OPEN-Q-4` Option A, `OPEN-Q-5` Option A, `OPEN-Q-6` Option A, and the `250 Hz` telemetry rate (`sha256:938a13acbe8a`, 2026-11-27, owner instruction in the Enjoy developer conversation for #25) — Premise: `openspec/changes/telemetry-mcap-25/proposal.md:6` and `design.md` Decisions 1-6. Check: `task spec:check` passes with the stamp.
 
 ## 2. Non-Blocking Trunk Tap (`OPEN-Q-3`, safety path)
 

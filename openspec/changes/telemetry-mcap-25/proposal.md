@@ -3,7 +3,7 @@
 Track: `design` (adds a new capability `telemetry-mcap`, new `bbnav` CLI and library surface, and a telemetry tap inside the safety-path file `crates/bbnav/src/trunk.rs`)
 Addresses: #25 (Parent epic: #21; consumer request: boxbotix/bbops#59)
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:938a13acbe8a
 
 ## Decisions you are making by approving
 
