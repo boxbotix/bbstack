@@ -1700,6 +1700,29 @@ struct EdgeSigning {
     link_id: u8,
     replay: ReplayTable,
     last_tx_timestamp: Option<u64>,
+    /// First set local signing time this adapter observed (`OPEN-Q-7` Option B). A signed
+    /// start timestamped at or before it was sent before this process could have seen it, so
+    /// it is refused: that closes replay of starts captured before a companion restart.
+    start_watermark: Option<u64>,
+}
+
+impl EdgeSigning {
+    fn new(key: MavlinkSigningKey, link_id: u8) -> Self {
+        Self {
+            key,
+            link_id,
+            replay: ReplayTable::new(),
+            last_tx_timestamp: None,
+            start_watermark: None,
+        }
+    }
+
+    /// Records `now_signing_ts` as the start watermark the first time the clock is set.
+    const fn observe_clock(&mut self, now_signing_ts: u64) {
+        if self.start_watermark.is_none() && now_signing_ts != SIGNING_CLOCK_UNSET {
+            self.start_watermark = Some(now_signing_ts);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1714,7 +1737,7 @@ struct ReplayStream {
 ///
 /// Checking and recording are separate so a verified frame that a later gate refuses (the
 /// start-command clock bound) neither advances its stream nor takes a slot.
-// shortcut: the table is not persisted, so after a companion restart a signed frame accepted shortly before it is replayable once per stream: a stop within 60 s, and a start (mode switch or velocity setpoint) within the 5 s start window, which resumes that motion command; owner decision OPEN-Q-7 (#95) picks the upgrade
+// shortcut: the table is not persisted, so after a companion restart a signed stop accepted in the last 60 s is replayable once per stream (worst effect a hold; starts are closed by the start watermark, OPEN-Q-7 Option B); persist per-stream high-water timestamps (OPEN-Q-7 Option C) if stop replay matters
 #[derive(Debug)]
 struct ReplayTable {
     streams: Vec<ReplayStream>,
@@ -2150,12 +2173,7 @@ impl MavlinkEdgeAdapter {
             EdgeIngress::LoopbackTrusted,
         )?;
         adapter.ingress = EdgeIngress::NetworkSigned;
-        adapter.signing = Some(EdgeSigning {
-            key,
-            link_id,
-            replay: ReplayTable::new(),
-            last_tx_timestamp: None,
-        });
+        adapter.signing = Some(EdgeSigning::new(key, link_id));
         Ok(adapter)
     }
 
@@ -2176,12 +2194,7 @@ impl MavlinkEdgeAdapter {
             link_tier,
             EdgeIngress::LoopbackTrusted,
         )?;
-        adapter.signing = Some(EdgeSigning {
-            key,
-            link_id: 0,
-            replay: ReplayTable::new(),
-            last_tx_timestamp: None,
-        });
+        adapter.signing = Some(EdgeSigning::new(key, 0));
         Ok(adapter)
     }
 
@@ -2203,6 +2216,7 @@ impl MavlinkEdgeAdapter {
         else {
             return encode_frame(frame);
         };
+        signing.observe_clock(now_signing_ts);
         let timestamp = signing
             .last_tx_timestamp
             .map_or(now_signing_ts, |last| now_signing_ts.max(last + 1));
@@ -2566,9 +2580,11 @@ impl MavlinkEdgeAdapter {
     ///
     /// An unsigned frame takes the [`Self::handle_inbound_frame`] path. A signed frame is dropped
     /// with no reply unless this adapter holds a key, its signature verifies, the replay table
-    /// accepts it and, for a start command, its timestamp is within
-    /// [`SIGNING_START_COMMAND_MAX_OFFSET`] of `now_signing_ts`; it is then evaluated under
-    /// [`EdgeIngress::LoopbackTrusted`] rules. Replay state changes only for a verified frame.
+    /// accepts it and, for a start command on [`EdgeIngress::NetworkSigned`], local signing time
+    /// is set, its timestamp is within [`SIGNING_START_COMMAND_MAX_OFFSET`] of `now_signing_ts`
+    /// and later than the adapter's start watermark (the first set local signing time it
+    /// observed); it is then evaluated under [`EdgeIngress::LoopbackTrusted`] rules. Replay state
+    /// changes only for a frame that passes every check.
     pub fn handle_inbound_received(
         &mut self,
         now_us: u64,
@@ -2584,6 +2600,8 @@ impl MavlinkEdgeAdapter {
         if !signature_verifies(&signing.key, part) {
             return InboundOutcome::none();
         }
+        signing.observe_clock(now_signing_ts);
+        let watermark = signing.start_watermark;
         let t = part.trailer;
         let (system_id, component_id) = (rx.frame.system_id, rx.frame.component_id);
         let Some(slot) = signing.replay.check(
@@ -2595,12 +2613,13 @@ impl MavlinkEdgeAdapter {
         ) else {
             return InboundOutcome::none();
         };
-        // The clock bound runs before the replay table records the frame, so a refused start
-        // neither advances its stream nor takes a slot.
+        // The clock bound and the start watermark run before the replay table records the
+        // frame, so a refused start neither advances its stream nor takes a slot.
         let start_refused = self.ingress == EdgeIngress::NetworkSigned
             && !self.exempt_from_start_clock_bound(&rx.frame.message)
             && (now_signing_ts == SIGNING_CLOCK_UNSET
-                || t.timestamp.abs_diff(now_signing_ts) > SIGNING_START_COMMAND_MAX_OFFSET);
+                || t.timestamp.abs_diff(now_signing_ts) > SIGNING_START_COMMAND_MAX_OFFSET
+                || watermark.is_some_and(|w| t.timestamp <= w));
         if start_refused {
             return InboundOutcome::none();
         }
@@ -7740,10 +7759,13 @@ mod tests {
             )),
             MAV_RESULT_ACCEPTED
         );
+        // A sender 4 s behind is accepted once its timestamps pass the start watermark (the
+        // first local signing time this adapter saw, NOW_TS).
+        let later = NOW_TS + 500_000;
         let sp = a.handle_inbound_received(
             3_100,
-            NOW_TS,
-            &signed_rx(&local_ned_setpoint(), &key, 8, NOW_TS - four_s),
+            later,
+            &signed_rx(&local_ned_setpoint(), &key, 8, later - four_s),
         );
         assert!(sp.command.is_some(), "{sp:?}");
     }
@@ -7979,7 +8001,8 @@ mod tests {
         let mut network = signed_adapter();
         assert_eq!(network.link_tier(), LinkTier::SitlLocal);
         let out =
-            network.handle_inbound_received(1_000, NOW_TS, &signed_rx(&fault, &key, 1, NOW_TS));
+            // Timestamped after the start watermark so only the fault gate can refuse it.
+            network.handle_inbound_received(1_000, NOW_TS, &signed_rx(&fault, &key, 1, NOW_TS + 1));
         assert_eq!(only_ack(&out), MAV_RESULT_DENIED);
         assert_eq!(out.sitl_fault, None);
 
@@ -8080,5 +8103,80 @@ mod tests {
         assert_eq!(b.signing.as_ref().unwrap().last_tx_timestamp, None);
         let first = decode_received(&b.encode_outbound(&frame, NOW_TS).unwrap()).unwrap();
         assert_eq!(first.signed().unwrap().trailer().timestamp(), NOW_TS);
+    }
+
+    // spec: mavlink-edge / Signed start watermark across companion restarts
+    #[test]
+    fn after_a_restart_starts_captured_before_it_are_dropped_and_holds_work_at_once() {
+        let key = test_key();
+        let teleop = set_mode(CompanionModeKind::TeleopVelocity);
+        let hold = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        let t0 = NOW_TS;
+
+        // Before the restart: a start and a hold are accepted and could be captured.
+        let captured_start = signed_rx(&teleop, &key, 1, t0 + 1);
+        let captured_setpoint = signed_rx(&local_ned_setpoint(), &key, 2, t0 + 2);
+        let captured_hold = signed_rx(&hold, &key, 3, t0 + 3);
+        let mut before = signed_adapter();
+        before.handle_inbound_received(1_000, t0, &signed_rx(&hold, &key, 9, t0));
+        assert_eq!(
+            only_ack(&before.handle_inbound_received(1_100, t0 + 10, &captured_start)),
+            MAV_RESULT_ACCEPTED
+        );
+        assert!(
+            before
+                .handle_inbound_received(1_200, t0 + 10, &captured_setpoint)
+                .command
+                .is_some()
+        );
+
+        // The companion restarts 2 s later: a fresh adapter, empty replay table, and the
+        // captures are still inside the 5 s start window.
+        let restart = t0 + 200_000;
+        let mut after = signed_adapter();
+        assert_no_effect(&after.handle_inbound_received(10, restart, &captured_start));
+        assert_no_effect(&after.handle_inbound_received(20, restart + 10, &captured_setpoint));
+        assert_eq!(after.current_companion_mode(20), None);
+        // A replayed hold is honoured at once: its worst effect is a hold.
+        assert_eq!(
+            only_ack(&after.handle_inbound_received(30, restart + 20, &captured_hold)),
+            MAV_RESULT_ACCEPTED
+        );
+        // A start stamped exactly at the watermark is refused; one tick later is accepted.
+        assert_no_effect(&after.handle_inbound_received(
+            40,
+            restart + 30,
+            &signed_rx(&teleop, &key, 4, restart),
+        ));
+        assert_eq!(
+            only_ack(&after.handle_inbound_received(
+                50,
+                restart + 40,
+                &signed_rx(&teleop, &key, 4, restart + 1)
+            )),
+            MAV_RESULT_ACCEPTED
+        );
+
+        // Outbound telemetry at startup also fixes the watermark; an unset clock does not.
+        let frame = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        let mut c = signed_adapter();
+        c.encode_outbound(&frame, SIGNING_CLOCK_UNSET).unwrap();
+        assert_eq!(c.signing.as_ref().unwrap().start_watermark, None);
+        c.encode_outbound(&frame, restart).unwrap();
+        c.encode_outbound(&frame, restart + 50).unwrap();
+        assert_eq!(c.signing.as_ref().unwrap().start_watermark, Some(restart));
+        assert_no_effect(&c.handle_inbound_received(
+            10,
+            restart + 100,
+            &signed_rx(&teleop, &key, 1, restart),
+        ));
+        assert_eq!(
+            only_ack(&c.handle_inbound_received(
+                20,
+                restart + 100,
+                &signed_rx(&teleop, &key, 1, restart + 1)
+            )),
+            MAV_RESULT_ACCEPTED
+        );
     }
 }

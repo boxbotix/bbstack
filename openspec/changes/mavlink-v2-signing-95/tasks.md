@@ -27,4 +27,4 @@
 
 ## 6. Restart replay (`OPEN-Q-7`, after the ruling)
 
-- [ ] 6.1 Implement the ruled option and a restart-boundary test (a fresh adapter given a signed start and a signed hold captured before the restart), update the `ReplayTable` `// shortcut:` — Premise: `design.md` Decision 7. Check: the test, citing `// spec: mavlink-edge / Signed-frame replay stream table`; scoped `cargo mutants`.
+- [x] 6.1 Implement the ruled option (Option B: in-memory start watermark, `EdgeSigning::observe_clock`) and a restart-boundary test (a fresh adapter given a signed start and a signed hold captured before the restart), update the `ReplayTable` `// shortcut:` — Premise: `design.md` Decision 7. Check: the test, citing `// spec: mavlink-edge / Signed start watermark across companion restarts`; scoped `cargo mutants`.
