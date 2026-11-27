@@ -3679,7 +3679,18 @@ mod tests {
 
             // 2. Hold a `telemetry_rx.borrow()` read guard on a dedicated OS thread so `reader_task`
             //    blocks inside `telemetry_tx.send(Some(telem))` right after ingesting telemetry #2.
-            let telem_rx_holder = handle.telemetry_receiver();
+            //    `Healthy` can be published from a Pong alone, before `reader_task` has sent
+            //    telemetry #1 into the watch channel; borrowing then would park the reader on
+            //    its *first* send and `rx_telemetry_frames` could never reach 2. Wait for
+            //    telemetry #1 to land first (the returned guard drops at the end of the statement).
+            let mut telem_rx_holder = handle.telemetry_receiver();
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                telem_rx_holder.wait_for(Option::is_some),
+            )
+            .await
+            .expect("telemetry #1 must reach the watch channel before the read guard is taken")
+            .unwrap();
             let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
             let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
             let holder_thread = std::thread::spawn(move || {
