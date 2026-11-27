@@ -3619,109 +3619,135 @@ mod tests {
     }
 
     // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_telemetry_borrow_and_fatal_write_preserve_terminal_closure_and_failure() {
-        let boot = Instant::now();
-        let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
-        let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
-
-        let cfg = TrunkConfig {
-            ping_interval_us: 2_000,
-            command_interval_us: 2_000,
-            ..TrunkConfig::default()
-        };
-        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, cfg).unwrap();
-
-        // 1. Bring link to `Healthy` (`clock_locked == true`, 1 telemetry frame received).
-        let mut ep = McuTrunkEndpoint::<8>::new();
-        let mut rx_buf = [0u8; 256];
-        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
-        let n = tokio::time::timeout(Duration::from_millis(200), mcu_rx.read(&mut rx_buf))
-            .await
-            .unwrap()
+    #[test]
+    fn concurrent_telemetry_borrow_and_fatal_write_preserve_terminal_closure_and_failure() {
+        // `reader_task` parks a worker thread synchronously inside `telemetry_tx.send` (step 2).
+        // A worker that periodically polls the global queue first can pick `reader_task` while
+        // `writer_task` sits in that same worker's LIFO slot, which other workers cannot steal,
+        // stranding the writer past the 200 ms windows below (#80). With the global-queue-first
+        // poll pushed out of reach, a worker always runs its LIFO slot before taking the reader.
+        // `Builder::disable_lifo_slot()` would close this outright but needs `--cfg tokio_unstable`.
+        // shortcut: leans on Tokio scheduler internals, switch to disable_lifo_slot() when stable (tokio#4941) or on a CI recurrence
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .global_queue_interval(u32::MAX)
+            .enable_all()
+            .build()
             .unwrap();
-        let now_us = elapsed_us(boot);
-        let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
-        while ep.has_pending_pong() {
-            let len = ep
-                .encode_next_pong(now_us, &mut wire_buf)
-                .unwrap()
-                .unwrap()
-                .len();
-            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
-        }
-        let telem1 = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
-        let len1 = ep.encode_telemetry(telem1, &mut wire_buf).unwrap().len();
-        mcu_tx.write_all(&wire_buf[..len1]).await.unwrap();
+        rt.block_on(async {
+            let boot = Instant::now();
+            let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
 
-        let mut health_rx = handle.health_receiver();
-        tokio::time::timeout(Duration::from_millis(200), async {
-            while health_rx.borrow_and_update().state != LinkHealthState::Healthy {
-                health_rx.changed().await.unwrap();
+            let cfg = TrunkConfig {
+                ping_interval_us: 2_000,
+                command_interval_us: 2_000,
+                ..TrunkConfig::default()
+            };
+            let handle = spawn_companion_trunk_io(comp_rx, comp_tx, cfg).unwrap();
+
+            // 1. Bring link to `Healthy` (`clock_locked == true`, 1 telemetry frame received).
+            let mut ep = McuTrunkEndpoint::<8>::new();
+            let mut rx_buf = [0u8; 256];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let n = tokio::time::timeout(Duration::from_millis(200), mcu_rx.read(&mut rx_buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let now_us = elapsed_us(boot);
+            let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+            while ep.has_pending_pong() {
+                let len = ep
+                    .encode_next_pong(now_us, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                    .len();
+                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
             }
-        })
-        .await
-        .expect("link must reach Healthy before interleaving probe");
+            let telem1 = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
+            let len1 = ep.encode_telemetry(telem1, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..len1]).await.unwrap();
 
-        // 2. Hold a `telemetry_rx.borrow()` read guard on a dedicated OS thread so `reader_task`
-        //    blocks inside `telemetry_tx.send(Some(telem))` right after ingesting telemetry #2.
-        let telem_rx_holder = handle.telemetry_receiver();
-        let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        let holder_thread = std::thread::spawn(move || {
-            let _held_telem_ref = telem_rx_holder.borrow();
-            acquired_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            let mut health_rx = handle.health_receiver();
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while health_rx.borrow_and_update().state != LinkHealthState::Healthy {
+                    health_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("link must reach Healthy before interleaving probe");
+
+            // 2. Hold a `telemetry_rx.borrow()` read guard on a dedicated OS thread so `reader_task`
+            //    blocks inside `telemetry_tx.send(Some(telem))` right after ingesting telemetry #2.
+            //    `Healthy` can be published from a Pong alone, before `reader_task` has sent
+            //    telemetry #1 into the watch channel; borrowing then would park the reader on
+            //    its *first* send and `rx_telemetry_frames` could never reach 2. Wait for
+            //    telemetry #1 to land first (the returned guard drops at the end of the statement).
+            let mut telem_rx_holder = handle.telemetry_receiver();
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                telem_rx_holder.wait_for(Option::is_some),
+            )
+            .await
+            .expect("telemetry #1 must reach the watch channel before the read guard is taken")
+            .unwrap();
+            let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let holder_thread = std::thread::spawn(move || {
+                let _held_telem_ref = telem_rx_holder.borrow();
+                acquired_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            acquired_rx.recv().unwrap();
+
+            // 3. Emit telemetry #2 on the healthy link and wait until `writer_task`'s periodic health
+            //    update confirms `rx_telemetry_frames >= 2` (proving `reader_task` finished `ingest_rx_bytes`
+            //    and is parked in `telemetry_tx.send` ahead of its own health publication!).
+            let now2_us = elapsed_us(boot);
+            let telem2 = sample_mcu_telemetry(now2_us, ControlAuthority::McuFailsafe, 0, 0);
+            let len2 = ep.encode_telemetry(telem2, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..len2]).await.unwrap();
+
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while health_rx.borrow_and_update().rx_telemetry_frames < 2 {
+                    health_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("writer health tick must confirm reader ingested telemetry #2");
+
+            // 4. Start `drive_trunk_until_exit`, then drop `mcu_rx` so `writer_task` hits `BrokenPipe`
+            //    (`FatalIo`) and publishes `Stale` + `transport_closed = true` while reader is still parked.
+            let driver = tokio::spawn(drive_trunk_until_exit(handle, None));
+            drop(mcu_rx);
+
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while !health_rx.borrow_and_update().transport_closed {
+                    health_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("writer FatalIo must publish transport_closed = true");
+            assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
+
+            // 5. Release `telemetry_rx.borrow()` so `reader_task` finishes `telemetry_tx.send` and runs
+            //    its post-telemetry health publication: it MUST NOT overwrite terminal closure!
+            release_tx.send(()).unwrap();
+            holder_thread.join().unwrap();
+
+            let outcome = tokio::time::timeout(Duration::from_millis(200), driver)
+                .await
+                .expect("drive_trunk_until_exit must finish promptly once reader unblocks")
+                .unwrap();
+            drop(mcu_tx);
+
+            assert!(!outcome.healthy);
+            assert!(outcome.snapshot.transport_closed);
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
+            assert!(!outcome.snapshot.clock_locked);
+            assert!(health_rx.borrow().transport_closed);
+            assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
         });
-        acquired_rx.recv().unwrap();
-
-        // 3. Emit telemetry #2 on the healthy link and wait until `writer_task`'s periodic health
-        //    update confirms `rx_telemetry_frames >= 2` (proving `reader_task` finished `ingest_rx_bytes`
-        //    and is parked in `telemetry_tx.send` ahead of its own health publication!).
-        let now2_us = elapsed_us(boot);
-        let telem2 = sample_mcu_telemetry(now2_us, ControlAuthority::McuFailsafe, 0, 0);
-        let len2 = ep.encode_telemetry(telem2, &mut wire_buf).unwrap().len();
-        mcu_tx.write_all(&wire_buf[..len2]).await.unwrap();
-
-        tokio::time::timeout(Duration::from_millis(200), async {
-            while health_rx.borrow_and_update().rx_telemetry_frames < 2 {
-                health_rx.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("writer health tick must confirm reader ingested telemetry #2");
-
-        // 4. Start `drive_trunk_until_exit`, then drop `mcu_rx` so `writer_task` hits `BrokenPipe`
-        //    (`FatalIo`) and publishes `Stale` + `transport_closed = true` while reader is still parked.
-        let driver = tokio::spawn(drive_trunk_until_exit(handle, None));
-        drop(mcu_rx);
-
-        tokio::time::timeout(Duration::from_millis(200), async {
-            while !health_rx.borrow_and_update().transport_closed {
-                health_rx.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("writer FatalIo must publish transport_closed = true");
-        assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
-
-        // 5. Release `telemetry_rx.borrow()` so `reader_task` finishes `telemetry_tx.send` and runs
-        //    its post-telemetry health publication: it MUST NOT overwrite terminal closure!
-        release_tx.send(()).unwrap();
-        holder_thread.join().unwrap();
-
-        let outcome = tokio::time::timeout(Duration::from_millis(200), driver)
-            .await
-            .expect("drive_trunk_until_exit must finish promptly once reader unblocks")
-            .unwrap();
-        drop(mcu_tx);
-
-        assert!(!outcome.healthy);
-        assert!(outcome.snapshot.transport_closed);
-        assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
-        assert!(!outcome.snapshot.clock_locked);
-        assert!(health_rx.borrow().transport_closed);
-        assert_eq!(health_rx.borrow().state, LinkHealthState::Stale);
     }
 
     // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
