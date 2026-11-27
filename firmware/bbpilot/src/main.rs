@@ -109,17 +109,22 @@ fn step_mux_with_inputs(
     >,
     now_mcu_us: u64,
 ) -> bbcore::MuxOutput {
-    // Drain lossless RC continuity + channel updates (`USART6` `GHST`/`CRSF`, `< 2 ms` override)
-    // in causal order (any intermediate `lq == 0` disconnect BEFORE recovered channels).
-    let _ = rc::drain_and_apply_rc_to_mux(mux);
-
-    // Refresh `CommandMux` `200 ms` companion liveness exclusively on fresh advancing
-    // `CompanionCommand` frames (`Ping`/`Hello` maintain `ClockSync` and link diagnostics only).
-    if let Some(stamped) = cmd_rx.try_changed() {
-        mux.update_companion_command(stamped.rx_mcu_us, stamped.command);
-    }
-
-    mux.step(now_mcu_us)
+    // RC in arrival order (any intermediate `lq == 0` disconnect BEFORE recovered channels), then
+    // the newest `CompanionCommand` since the last step (`Ping`/`Hello` maintain `ClockSync` only),
+    // then one mux step: the ordering `bbsim` runs too.
+    let drain = rc::drain_rc();
+    let latest_cmd = cmd_rx
+        .try_changed()
+        .map(|stamped| (stamped.rx_mcu_us, stamped.command));
+    bbcore::reflex::step_inputs(
+        mux,
+        drain
+            .snapshots()
+            .iter()
+            .map(bbcrsf::RcMuxSnapshot::to_crsf_input),
+        latest_cmd,
+        now_mcu_us,
+    )
 }
 
 #[embassy_executor::main]

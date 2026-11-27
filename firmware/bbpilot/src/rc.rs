@@ -17,7 +17,7 @@
 
 use core::cell::RefCell;
 
-use bbcore::{CommandMux, CrsfInput, RcReceiverMode};
+use bbcore::RcReceiverMode;
 use bbcrsf::{
     McuRcEndpoint, RcMuxSnapshot, RcPendingBridge, RcPendingDrain, RcPhysicalBus, RcRxStep,
 };
@@ -56,43 +56,17 @@ impl RcSharedState {
 static RC_STATE: Mutex<CriticalSectionRawMutex, RefCell<RcSharedState>> =
     Mutex::new(RefCell::new(RcSharedState::new()));
 
-/// Maps [`RcMuxSnapshot`] onto [`bbcore::CrsfInput`] for `CommandMux::update_crsf`.
-#[inline]
-#[must_use]
-pub const fn snapshot_to_crsf_input(snap: &RcMuxSnapshot) -> CrsfInput {
-    CrsfInput {
-        last_frame_us: snap.last_frame_us,
-        link_quality: snap.link_quality,
-        arm_switch_active: snap.arm_switch_active,
-        override_switch_active: snap.override_switch_active,
-        roll_norm: snap.roll_norm,
-        pitch_norm: snap.pitch_norm,
-        yaw_norm: snap.yaw_norm,
-        throttle_norm: snap.throttle_norm,
-    }
-}
-
-/// Applies an [`RcPendingDrain`] to `mux` in strict wire and publication order (including any
-/// intermediate disconnect or fail-closed overflow reset).
-pub fn apply_drain_to_mux(mux: &mut CommandMux, drain: &RcPendingDrain) -> bool {
-    for snap in drain.snapshots() {
-        mux.update_crsf(snapshot_to_crsf_input(snap));
-    }
-    !drain.is_empty()
-}
-
-/// Atomically drains pending RC updates from [`RC_STATE`] (invalidating cached endpoint channel
-/// state under the same critical section if bounded storage overflowed) and feeds them into `mux`.
-pub fn drain_and_apply_rc_to_mux(mux: &mut CommandMux) -> bool {
-    let drain = RC_STATE.lock(|cell| {
+/// Atomically drains pending RC updates from [`RC_STATE`] in arrival order (invalidating cached
+/// endpoint channel state under the same critical section if bounded storage overflowed).
+pub fn drain_rc() -> RcPendingDrain {
+    RC_STATE.lock(|cell| {
         let state = &mut *cell.borrow_mut();
         let drain = state.bridge.drain(&mut state.endpoint);
         if drain.overflowed {
             state.ever_published_healthy = false;
         }
         drain
-    });
-    apply_drain_to_mux(mux, &drain)
+    })
 }
 
 /// Configures [`RC_STATE`] from the persisted [`RcReceiverMode`] parameter at boot and returns

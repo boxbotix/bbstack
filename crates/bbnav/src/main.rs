@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use bbnav::{
-    SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit, parse_soak_args, parse_trunk_args,
-    run_soak, spawn_serial_trunk,
+    SimulatedLink, TrunkConfig, drive_trunk_until_exit, parse_soak_args, parse_trunk_args,
+    run_fault_campaign, run_soak, spawn_serial_trunk,
 };
 use std::process::ExitCode;
 
@@ -72,6 +72,25 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("fault-soak") => {
+            let report = run_fault_campaign(0xB07B_071C_5EED_0001, 100_000);
+            println!(
+                "bbnav fault-soak: ticks={} max_blackout_us={} max_deadman_us={} failsafes={} crc_errs={} schema_errs={} max_dt_us={} ok={}",
+                report.ticks_executed,
+                report.max_blackout_to_failsafe_us,
+                report.max_stale_teleop_to_zero_us,
+                report.failsafe_transitions,
+                report.crc_error_count,
+                report.schema_mismatch_count,
+                report.max_loop_dt_us,
+                report.invariants_hold()
+            );
+            if report.invariants_hold() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("soak") => {
             let cfg = match parse_soak_args(&args[1..]) {
                 Ok(cfg) => cfg,
@@ -80,7 +99,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let mut endpoint = SimulatedMcuEndpoint::new(420_000, 180);
+            let mut endpoint = SimulatedLink::new(420_000, 180);
             let mut summary = run_soak(&cfg, &mut endpoint);
             summary.envelope_violations += endpoint.envelope_violations();
 

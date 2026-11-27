@@ -8,6 +8,8 @@ homepage.workspace = true
 
 [dependencies]
 bbcore = { path = "../bbcore" }
+bbcrsf = { path = "../bbcrsf" }
+bbsim = { path = "../bbsim" }
 bbwire = { path = "../bbwire" }
 tokio.workspace = true
 tokio-serial.workspace = true
