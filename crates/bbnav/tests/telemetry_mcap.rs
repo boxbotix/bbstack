@@ -396,6 +396,16 @@ impl GateSink {
             opened: std::sync::Condvar::new(),
         })
     }
+    /// Blocks (bounded, in real time) until a forwarder call is held inside `log`.
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let st = self.state.lock().unwrap();
+        let (st, _) = self
+            .opened
+            .wait_timeout_while(st, timeout, |st| st.calls == 0)
+            .unwrap();
+        st.calls > 0
+    }
+
     fn open(&self) {
         self.state.lock().unwrap().open = true;
         self.opened.notify_all();
@@ -414,6 +424,7 @@ impl foxglove::Sink for GateSink {
     ) -> Result<(), foxglove::FoxgloveError> {
         let mut st = self.state.lock().unwrap();
         st.calls += 1;
+        self.opened.notify_all(); // wakes `wait_entered`
         if channel.topic() != TOPIC_DROPS {
             st.logged_events += 1;
         }
@@ -436,14 +447,18 @@ async fn stalled_recorder_and_blocked_live_output_change_nothing_on_the_wire() {
     // Reference run: no tap.
     let (handle, mcu_side) = spawn_trunk(None);
     assert!(handle.tap_receiver().is_none());
+    let mut first_tick = handle.health_receiver();
     let (stop_tx, stop_rx) = watch::channel(false);
     let peer = spawn_peer(mcu_side, plan(), stop_rx);
+    // Same start as the tap run below.
+    first_tick.changed().await.unwrap();
     let (base_snap, base_report) = run_session(handle, peer, stop_tx, 250).await;
 
     // Same run with an 8-slot tap whose recorder never reads until the trunk has shut down, a
     // live forwarder whose output blocks outright for the whole run, and a third consumer that
     // reads promptly to count what was published.
     let (handle, mcu_side) = spawn_trunk(Some(8));
+    let health_rx = handle.health_receiver();
     let stalled = handle.tap_receiver().unwrap();
     let gate = GateSink::new();
     let live_ctx = foxglove::Context::new();
@@ -464,10 +479,32 @@ async fn stalled_recorder_and_blocked_live_output_change_nothing_on_the_wire() {
     });
     let (stop_tx, stop_rx) = watch::channel(false);
     let peer = spawn_peer(mcu_side, plan(), stop_rx);
+    // Establish the congestion before the run's clock moves. The writer's first tick publishes
+    // health at t = 0 (awaiting it advances no virtual time); then block this thread, briefly and
+    // in real time, until the forwarder is held inside the sink with that item. A forwarder that
+    // never dispatches fails here.
+    let mut first_tick = health_rx;
+    first_tick.changed().await.unwrap();
+    assert!(
+        gate.wait_entered(Duration::from_secs(5)),
+        "live output never entered"
+    );
+    let held_from = Instant::now();
     let (tap_snap, tap_report) = run_session(handle, peer, stop_tx, 250).await;
     let published = tally.await.unwrap();
-    // The live output was congested the whole time: blocked inside its first message.
+    // Still held in that same first call: the output was blocked for the whole run, and every
+    // MCU arrival below happened while it was.
     assert_eq!(gate.state.lock().unwrap().calls, 1);
+    assert!(!gate.state.lock().unwrap().open);
+    let during_hold = |arrivals: &[Instant]| arrivals.iter().filter(|t| **t >= held_from).count();
+    assert_eq!(
+        during_hold(&tap_report.command_arrivals),
+        tap_report.command_arrivals.len()
+    );
+    assert_eq!(
+        during_hold(&tap_report.ping_arrivals),
+        tap_report.ping_arrivals.len()
+    );
 
     // Tick deadlines at the MCU: with the recorder stalled for the whole run, every Ping arrives
     // within its 25 ms interval and every command within its 20 ms interval, on exactly the
