@@ -106,8 +106,8 @@ mod tests {
     // spec: sitl-physics / Pseudo-terminal simulated MCU for the unchanged companion trunk binary
     #[test]
     fn pty_tick_drops_tx_instead_of_waiting_when_nobody_reads_the_slave() {
-        // The ticks run on a worker so a regression to waiting I/O fails at the deadline below
-        // instead of hanging the test.
+        // The ticks run on a worker: each unread tick must return within 100 ms, and the outer
+        // deadline turns a tick that never returns into a failure instead of a hung test.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut master, _slave) = SerialStream::pair().unwrap();
@@ -118,6 +118,7 @@ mod tests {
             let (mut written, mut dropped) = (0usize, 0usize);
             // 2 s of simulated ticks: 500 telemetry frames, far more than any pty input queue holds.
             for tick in 1..=2_000u64 {
+                let started = Instant::now();
                 let io_counts = pty_tick(
                     &mut node,
                     &mut master,
@@ -126,15 +127,22 @@ mod tests {
                     &mut tx_buf,
                 )
                 .unwrap();
+                // A finite stall on one unread tick fails here; 100 ms only absorbs a slow CI host.
+                let elapsed = started.elapsed();
+                if elapsed >= Duration::from_millis(100) {
+                    let _ = done_tx.send(Err(format!("tick {tick} waited {elapsed:?}")));
+                    return;
+                }
                 written += io_counts.tx_written;
                 dropped += io_counts.tx_dropped;
             }
-            let _ = done_tx.send((written, dropped));
+            let _ = done_tx.send(Ok((written, dropped)));
         });
-        // 2,000 non-waiting ticks take well under a second; 10 s only absorbs a slow CI host.
+        // A tick that never returns fails here instead of hanging the test.
         let (written, dropped) = done_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("pty_tick waited on a full pty: 2,000 ticks did not finish within 10 s");
+            .expect("pty_tick waited on a full pty: 2,000 ticks did not finish within 10 s")
+            .unwrap_or_else(|stall| panic!("{stall}"));
         assert!(written > 0, "nothing reached the pty");
         assert!(
             dropped > 0,
