@@ -214,12 +214,19 @@ pub struct SimObservation {
     pub authority: ControlAuthority,
     /// First tick under the current `authority`, and the tick before it.
     pub authority_since: Transition,
+    /// Authority in the newest `McuTelemetry` sample the simulated MCU generated.
+    pub reported_authority: ControlAuthority,
+    /// `uptime_us` of the first sample reporting `reported_authority`, and of the sample before.
+    /// Stamped at generation, so neither observer lag nor a wire blackout moves it.
+    pub reported_authority_since: Transition,
     pub armed: bool,
     pub has_launched: bool,
     /// The tick's safe envelope commands no motion.
     pub zero_motion: bool,
     /// First tick with the current `zero_motion`, and the tick before it.
     pub zero_motion_since: Transition,
+    /// Source time of the command in force on the `zero_motion_since` tick.
+    pub zero_motion_command_source_mcu_us: Option<u64>,
     pub state: VehicleState,
     pub pose: Wgs84Pose,
     pub last_command_rx_mcu_us: Option<u64>,
@@ -230,28 +237,24 @@ pub struct SimObservation {
     pub faults: FaultState,
 }
 
-/// MCU times of the tick on which a value changed and of the tick before it, so an observer
-/// that wakes late can still tell on which side of a deadline the change happened.
+/// MCU times of the tick (or telemetry sample) on which a value changed and of the one before
+/// it, recorded when it happened so an observer that wakes late still reads the real time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Transition {
     pub at_mcu_us: u64,
     pub prev_tick_mcu_us: u64,
 }
 
-impl Transition {
-    /// The change happened on the first tick after `deadline_us`: the tick before it was at or
-    /// before the deadline and the change tick after it.
-    #[must_use]
-    pub const fn first_tick_after(&self, deadline_us: u64) -> bool {
-        self.prev_tick_mcu_us <= deadline_us && self.at_mcu_us > deadline_us
-    }
+/// Source time (`producer_mcu_us - source_age_us`) of the newest command the node was fed.
+fn command_source_mcu_us(node: &VirtualReflexNode) -> Option<u64> {
+    node.last_command()
+        .map(|(_, c)| c.producer_mcu_us.saturating_sub(c.source_age_us))
 }
 
 fn observe(
     node: &VirtualReflexNode,
     mcu_us: u64,
-    authority_since: Transition,
-    zero_motion: (bool, Transition),
+    transitions: &Transitions,
     faults: FaultState,
 ) -> SimObservation {
     let mux = node.mux();
@@ -259,17 +262,18 @@ fn observe(
     SimObservation {
         mcu_us,
         authority: mux.active_authority(),
-        authority_since,
+        authority_since: transitions.authority.1,
+        reported_authority: transitions.reported.0,
+        reported_authority_since: transitions.reported.1,
         armed: mux.is_armed(),
         has_launched: mux.has_launched(),
-        zero_motion: zero_motion.0,
-        zero_motion_since: zero_motion.1,
+        zero_motion: transitions.motion.0,
+        zero_motion_since: transitions.motion.1,
+        zero_motion_command_source_mcu_us: transitions.motion_command_source_mcu_us,
         state: *physics.state(),
         pose: physics.wgs84_pose(),
         last_command_rx_mcu_us: node.last_command().map(|(rx, _)| rx),
-        last_command_source_mcu_us: node
-            .last_command()
-            .map(|(_, c)| c.producer_mcu_us.saturating_sub(c.source_age_us)),
+        last_command_source_mcu_us: command_source_mcu_us(node),
         last_command_producer_mcu_us: node.last_command().map(|(_, c)| c.producer_mcu_us),
         faults,
     }
@@ -281,6 +285,9 @@ struct Transitions {
     prev_tick_mcu_us: u64,
     authority: (ControlAuthority, Transition),
     motion: (bool, Transition),
+    motion_command_source_mcu_us: Option<u64>,
+    prev_report_mcu_us: u64,
+    reported: (ControlAuthority, Transition),
 }
 
 impl Transitions {
@@ -293,10 +300,33 @@ impl Transitions {
             prev_tick_mcu_us: start_mcu_us,
             authority: (authority, initial),
             motion: (true, initial),
+            motion_command_source_mcu_us: None,
+            prev_report_mcu_us: start_mcu_us,
+            reported: (authority, initial),
         }
     }
 
-    fn record(&mut self, now_mcu_us: u64, authority: ControlAuthority, zero_motion: bool) {
+    /// Records a telemetry sample at its generation time `uptime_us`.
+    fn record_report(&mut self, uptime_us: u64, authority: ControlAuthority) {
+        if authority != self.reported.0 {
+            self.reported = (
+                authority,
+                Transition {
+                    at_mcu_us: uptime_us,
+                    prev_tick_mcu_us: self.prev_report_mcu_us,
+                },
+            );
+        }
+        self.prev_report_mcu_us = uptime_us;
+    }
+
+    fn record(
+        &mut self,
+        now_mcu_us: u64,
+        authority: ControlAuthority,
+        zero_motion: bool,
+        command_source_mcu_us: Option<u64>,
+    ) {
         let changed = Transition {
             at_mcu_us: now_mcu_us,
             prev_tick_mcu_us: self.prev_tick_mcu_us,
@@ -306,9 +336,23 @@ impl Transitions {
         }
         if zero_motion != self.motion.0 {
             self.motion = (zero_motion, changed);
+            self.motion_command_source_mcu_us = command_source_mcu_us;
         }
         self.prev_tick_mcu_us = now_mcu_us;
     }
+}
+
+/// Most fixed 1 ms ticks one wake runs to catch up after the host scheduled the node late.
+pub const SITL_MAX_CATCH_UP_TICKS: u64 = 100;
+
+/// The MCU times to step when the last tick ran at `last_us` and the clock now reads `now_us`:
+/// every 1 ms tick due, so the 1 kHz loop passes each deadline tick by tick even after a late
+/// wake. Past `max` ticks the clock jumps and the last `max` are stepped.
+fn catch_up_ticks(last_us: u64, now_us: u64, max: u64) -> Vec<u64> {
+    let due = now_us.saturating_sub(last_us) / 1_000;
+    // shortcut: a host stall longer than SITL_MAX_CATCH_UP_TICKS ms skips simulated time, replace with a virtual clock if long stalls matter
+    let first = last_us + (due.saturating_sub(max) + 1) * 1_000;
+    (0..due.min(max)).map(|i| first + i * 1_000).collect()
 }
 
 /// The simulated MCU of one vehicle: a 1 ms loop over its end of the trunk duplex.
@@ -338,47 +382,60 @@ async fn run_vehicle_node(
     let mut tick = tokio::time::interval(Duration::from_millis(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_rc_us = 0u64;
-    let mut transitions = Transitions::new(mcu_now(), node.mux().active_authority());
+    let mut last_tick_us = mcu_now();
+    let mut transitions = Transitions::new(last_tick_us, node.mux().active_authority());
     let mut tx = Vec::new();
     loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {}
         }
-        let now = mcu_now();
-        while let Ok(directive) = faults_rx.try_recv() {
-            faults.apply(now, &directive);
-            if let Some(physics) = node.physics_mut() {
-                apply_drift(domain, physics, directive.drift_ned_m_s);
+        let ticks = catch_up_ticks(last_tick_us, mcu_now(), SITL_MAX_CATCH_UP_TICKS);
+        let Some(&now) = ticks.last() else { continue };
+        for &t in &ticks {
+            // Companion bytes and lab directives arrived by this wake: they land on its last
+            // tick. The synthetic receiver is part of the simulation and keeps its schedule.
+            if t == now {
+                while let Ok(directive) = faults_rx.try_recv() {
+                    faults.apply(t, &directive);
+                    if let Some(physics) = node.physics_mut() {
+                        apply_drift(domain, physics, directive.drift_ned_m_s);
+                    }
+                }
+                let blackout = faults.blackout_active(t);
+                while let Ok(chunk) = chunk_rx.try_recv() {
+                    if !blackout {
+                        node.feed_companion_bytes(t, &chunk);
+                    }
+                }
             }
-        }
-        let blackout = faults.blackout_active(now);
-        while let Ok(chunk) = chunk_rx.try_recv() {
-            if !blackout {
-                node.feed_companion_bytes(now, &chunk);
+            if t >= next_rc_us {
+                node.feed_rc_bytes(
+                    t,
+                    &synthetic_rc_burst(faults.arm_high, faults.override_high),
+                );
+                next_rc_us = t + SITL_RC_PERIOD_US;
             }
-        }
-        if now >= next_rc_us {
-            node.feed_rc_bytes(
-                now,
-                &synthetic_rc_burst(faults.arm_high, faults.override_high),
+            let (_, env) = node.step_1khz(t);
+            if let Some(sample) = node.pending_telemetry()
+                && sample.uptime_us == t
+            {
+                transitions.record_report(t, sample.active_authority);
+            }
+            transitions.record(
+                t,
+                node.mux().active_authority(),
+                env.is_zero_motion(),
+                command_source_mcu_us(&node),
             );
-            next_rc_us = now + SITL_RC_PERIOD_US;
         }
-        let (_, env) = node.step_1khz(now);
+        last_tick_us = now;
         tx.clear();
         node.poll_companion_tx(now, &mut tx);
-        if !blackout && !tx.is_empty() && wr.write_all(&tx).await.is_err() {
+        if !faults.blackout_active(now) && !tx.is_empty() && wr.write_all(&tx).await.is_err() {
             break;
         }
-        transitions.record(now, node.mux().active_authority(), env.is_zero_motion());
-        let _ = obs_tx.send(observe(
-            &node,
-            now,
-            transitions.authority.1,
-            transitions.motion,
-            faults,
-        ));
+        let _ = obs_tx.send(observe(&node, now, &transitions, faults));
     }
     reader.abort();
 }
@@ -688,8 +745,7 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         let initial = observe(
             &probe,
             mcu_offset_us,
-            Transition::default(),
-            (true, Transition::default()),
+            &Transitions::new(mcu_offset_us, probe.mux().active_authority()),
             FaultState::default(),
         );
         let (obs_tx, obs_rx) = watch::channel(initial);
@@ -794,10 +850,10 @@ mod tests {
     #[test]
     fn transitions_record_the_change_tick_and_the_tick_before_it() {
         let mut t = Transitions::new(1_000, ControlAuthority::McuFailsafe);
-        t.record(2_000, ControlAuthority::McuFailsafe, true);
-        t.record(3_500, ControlAuthority::McuFailsafe, false);
-        t.record(4_000, ControlAuthority::CompanionTeleop, false);
-        t.record(9_000, ControlAuthority::CompanionTeleop, false);
+        t.record(2_000, ControlAuthority::McuFailsafe, true, None);
+        t.record(3_500, ControlAuthority::McuFailsafe, false, Some(3_400));
+        t.record(4_000, ControlAuthority::CompanionTeleop, false, Some(3_900));
+        t.record(9_000, ControlAuthority::CompanionTeleop, false, Some(8_900));
         assert_eq!(
             t.authority,
             (
@@ -818,11 +874,37 @@ mod tests {
                 }
             )
         );
-        // The deadline sits between the two ticks of a change, never after the change tick.
-        assert!(t.authority.1.first_tick_after(3_500));
-        assert!(t.authority.1.first_tick_after(3_999));
-        assert!(!t.authority.1.first_tick_after(4_000));
-        assert!(!t.authority.1.first_tick_after(3_499));
+        // The command source is the one in force on the change tick, not a later one.
+        assert_eq!(t.motion_command_source_mcu_us, Some(3_400));
+        t.record_report(4_000, ControlAuthority::McuFailsafe);
+        t.record_report(8_000, ControlAuthority::CompanionTeleop);
+        t.record_report(12_000, ControlAuthority::CompanionTeleop);
+        assert_eq!(
+            t.reported,
+            (
+                ControlAuthority::CompanionTeleop,
+                Transition {
+                    at_mcu_us: 8_000,
+                    prev_tick_mcu_us: 4_000
+                }
+            )
+        );
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[test]
+    fn a_late_wake_steps_every_missed_1_ms_tick_up_to_the_catch_up_cap() {
+        // On time: one tick; early wake: none.
+        assert_eq!(catch_up_ticks(10_000, 11_000, 100), [11_000]);
+        assert_eq!(catch_up_ticks(10_000, 10_999, 100), Vec::<u64>::new());
+        // A 13.4 ms late wake steps all 13 due ticks at 1 ms spacing, never one 13 ms step.
+        let late = catch_up_ticks(10_000, 23_400, 100);
+        assert_eq!(late.len(), 13);
+        assert_eq!(late.first(), Some(&11_000));
+        assert_eq!(late.last(), Some(&23_000));
+        assert!(late.windows(2).all(|w| w[1] - w[0] == 1_000));
+        // Past the cap the clock jumps, then steps the last `max` ticks.
+        assert_eq!(catch_up_ticks(10_000, 15_000, 3), [13_000, 14_000, 15_000]);
     }
 
     // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
@@ -863,8 +945,7 @@ mod tests {
         observe(
             &node,
             0,
-            Transition::default(),
-            (true, Transition::default()),
+            &Transitions::new(0, node.mux().active_authority()),
             FaultState::default(),
         )
     }

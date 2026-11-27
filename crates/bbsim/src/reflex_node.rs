@@ -147,6 +147,11 @@ impl VirtualReflexNode {
         self.max_loop_dt_us
     }
 
+    /// The newest telemetry sample queued for the companion and not yet sent, if any.
+    pub const fn pending_telemetry(&self) -> Option<McuTelemetry> {
+        self.pending_telemetry
+    }
+
     /// The newest companion command fed so far, with its MCU receive time, if any.
     pub const fn last_command(&self) -> Option<(u64, CompanionCommand)> {
         self.last_command

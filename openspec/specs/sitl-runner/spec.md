@@ -25,4 +25,3 @@ The runner SHALL apply each accepted `SitlFaultDirective` to the addressed vehic
 #### Scenario: Synthetic safety-pilot override preempts companion teleop
 - **WHEN** a vehicle under active `#84` teleop receives `MAV_CMD_USER_1` with `param2 = 1`, and later `param2 = 0`
 - **THEN** its MCU telemetry reports `DirectCrsfOverride` no later than `6_000 us` of MCU time after the directive is applied, and companion authority returns after the override is released while setpoints stay fresh
-
