@@ -9,6 +9,8 @@
 //! (e.g. `/dev/ttyTHS0` on `ARK Just A Jetson`) and `--baud` (`921_600..=3_000_000`).
 
 use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +26,7 @@ use bbwire::{
     encode_companion_frame, is_valid_trunk_baud, scale_interval_upper_bound_us,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_serial::{
@@ -60,6 +62,13 @@ pub const DEFAULT_COMMAND_INTERVAL_US: u64 = 20_000;
 /// Default bounded async TX write timeout (`50_000 us` = `50 ms`) so a stalled `CTS` line cannot
 /// wedge graceful task shutdown or health transitions.
 pub const DEFAULT_WRITE_TIMEOUT_US: u64 = 50_000;
+
+/// Default telemetry tap ring capacity (`4096` events = `~16 s` of `250 Hz` telemetry) used when
+/// `--mcap-out` or `--foxglove-listen` is given.
+pub const DEFAULT_TAP_CAPACITY: usize = 4096;
+
+/// Default MAVLink system id recorded in `.mcap` vehicle metadata (`--sysid`).
+pub const DEFAULT_SYSID: u8 = 1;
 
 /// Bounded ring capacity of in-flight `(ping_seq, t1_companion_tx_us)` observations awaiting `Pong`.
 pub const MAX_INFLIGHT_PINGS: usize = 16;
@@ -98,6 +107,14 @@ pub struct TrunkConfig {
     /// Opt-in Gate-3 bench mode: stages `50 Hz` [`CompanionMode::HoldPosition`] commands once
     /// `ClockSync` locks while keeping default `bbnav trunk` startup strictly passive.
     pub bench_hold: bool,
+    /// Ring capacity of the opt-in [`TrunkTapEvent`] tap; `None` publishes nothing.
+    pub tap_capacity: Option<usize>,
+    /// `--mcap-out`: record the tap to this `.mcap` file.
+    pub mcap_out: Option<PathBuf>,
+    /// `--foxglove-listen`: serve the tap read-only over the Foxglove WebSocket protocol.
+    pub foxglove_listen: Option<SocketAddr>,
+    /// `--sysid`: MAVLink system id (`1..=255`) recorded as vehicle identity.
+    pub sysid: u8,
 }
 
 impl Default for TrunkConfig {
@@ -113,6 +130,10 @@ impl Default for TrunkConfig {
             write_timeout_us: DEFAULT_WRITE_TIMEOUT_US,
             duration_ms: None,
             bench_hold: false,
+            tap_capacity: None,
+            mcap_out: None,
+            foxglove_listen: None,
+            sysid: DEFAULT_SYSID,
         }
     }
 }
@@ -147,12 +168,19 @@ impl TrunkConfig {
         if self.duration_ms == Some(0) {
             return Err("duration_ms must be > 0 when specified".to_string());
         }
+        if self.tap_capacity == Some(0) {
+            return Err("tap_capacity must be > 0 when specified".to_string());
+        }
+        if self.sysid == 0 {
+            return Err("sysid must be in 1..=255".to_string());
+        }
         Ok(())
     }
 }
 
 /// Parses CLI arguments for
-/// `bbnav trunk [--serial-port <path>] [--baud <bps>] [--duration-ms <N>] [--bench-hold]`.
+/// `bbnav trunk [--serial-port <path>] [--baud <bps>] [--duration-ms <N>] [--bench-hold]
+/// [--mcap-out <path>] [--foxglove-listen <ip:port>] [--sysid <1..=255>]`.
 pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
     let mut cfg = TrunkConfig::default();
     let mut iter = args.iter();
@@ -184,10 +212,36 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
             "--bench-hold" => {
                 cfg.bench_hold = true;
             }
+            "--mcap-out" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --mcap-out".to_string());
+                };
+                cfg.mcap_out = Some(PathBuf::from(val));
+            }
+            "--foxglove-listen" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --foxglove-listen".to_string());
+                };
+                cfg.foxglove_listen = Some(
+                    val.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --foxglove-listen '{val}': {e}"))?,
+                );
+            }
+            "--sysid" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --sysid".to_string());
+                };
+                cfg.sysid = val
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --sysid '{val}': {e}"))?;
+            }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
             }
         }
+    }
+    if cfg.mcap_out.is_some() || cfg.foxglove_listen.is_some() {
+        cfg.tap_capacity = Some(DEFAULT_TAP_CAPACITY);
     }
     cfg.validate()?;
     Ok(cfg)
@@ -262,6 +316,31 @@ struct StagedCommand {
 }
 
 /// Deterministic companion-side wire protocol & `ClockSync` state machine.
+/// One item published on the opt-in trunk tap (`telemetry-mcap`). Publishing never awaits a
+/// consumer: a lagging receiver loses its oldest items and learns how many from
+/// [`broadcast::error::RecvError::Lagged`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrunkTapEvent {
+    /// A decoded [`McuTelemetry`] frame, stamped with its companion receive time and the
+    /// `ClockSync` offset (`mcu_us - companion_us`) in force when it was decoded, if locked.
+    Telemetry {
+        rx_companion_us: u64,
+        clock_offset_us: Option<i64>,
+        telemetry: McuTelemetry,
+    },
+    /// A [`CompanionCommand`] whose wire write completed.
+    CommandSent {
+        tx_companion_us: u64,
+        clock_offset_us: Option<i64>,
+        command: CompanionCommand,
+    },
+    /// A [`TrunkHealthSnapshot`] published by the writer task after each tick.
+    Health {
+        companion_us: u64,
+        health: TrunkHealthSnapshot,
+    },
+}
+
 #[derive(Debug)]
 pub struct CompanionTrunkCore {
     decoder: McuFrameDecoder<MAX_COBS_BODY_LEN>,
@@ -299,6 +378,9 @@ pub struct CompanionTrunkCore {
     tx_hellos_sent: u64,
     tx_commands_sent: u64,
     tx_write_timeouts: u64,
+    tap: Option<broadcast::Sender<TrunkTapEvent>>,
+    pending_tap_command: Option<(u64, CompanionCommand)>,
+    last_tap_health_us: u64,
 }
 
 impl CompanionTrunkCore {
@@ -350,6 +432,9 @@ impl CompanionTrunkCore {
             tx_hellos_sent: 0,
             tx_commands_sent: 0,
             tx_write_timeouts: 0,
+            tap: None,
+            pending_tap_command: None,
+            last_tap_health_us: 0,
         }
     }
 
@@ -434,6 +519,39 @@ impl CompanionTrunkCore {
     /// session crosses `stale_timeout_us` (`> 200_000 us`), and expires `ClockSync` lock back to
     /// `Syncing` if no valid `Pong` has been accepted within `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us`)
     /// even while `McuTelemetry` or over-RTT `Pong` frames keep transport RX alive.
+    /// Attaches the opt-in tap that decoded telemetry, sent commands and writer-tick health are
+    /// published to.
+    pub fn set_tap(&mut self, tap: broadcast::Sender<TrunkTapEvent>) {
+        self.tap = Some(tap);
+    }
+
+    fn publish_tap(&self, event: TrunkTapEvent) {
+        if let Some(tap) = &self.tap {
+            // `broadcast::Sender::send` never waits; `Err` only means no receiver is attached.
+            let _ = tap.send(event);
+        }
+    }
+
+    fn locked_clock_offset_us(&self) -> Option<i64> {
+        if self.clock_sync.is_locked() {
+            self.clock_sync.offset_us()
+        } else {
+            None
+        }
+    }
+
+    /// Publishes `snapshot` on the tap as [`TrunkTapEvent::Health`]. Health has two producers
+    /// (reader on EOF, writer every tick); callers sample `companion_us` while holding the core
+    /// lock, and the stamp never moves backwards, so `/trunk/health` stays monotonic.
+    pub fn publish_tap_health(&mut self, companion_us: u64, health: TrunkHealthSnapshot) {
+        let companion_us = companion_us.max(self.last_tap_health_us);
+        self.last_tap_health_us = companion_us;
+        self.publish_tap(TrunkTapEvent::Health {
+            companion_us,
+            health,
+        });
+    }
+
     pub fn expire_if_stale(&mut self, now_companion_us: u64) {
         if !self.stale_invalidated
             && let Some(last_rx_us) = self.last_rx_companion_us
@@ -623,12 +741,20 @@ impl CompanionTrunkCore {
         };
         let wire = encode_companion_frame(&CompanionFrame::Command(cmd), out)?;
         self.next_cmd_seq = cmd_seq;
+        self.pending_tap_command = self.tap.is_some().then_some((now_companion_us, cmd));
         Ok(Some(wire))
     }
 
     /// Records completion of an outbound `CompanionCommand` wire write.
     pub fn note_command_sent(&mut self) {
         self.tx_commands_sent = self.tx_commands_sent.saturating_add(1);
+        if let Some((tx_companion_us, command)) = self.pending_tap_command.take() {
+            self.publish_tap(TrunkTapEvent::CommandSent {
+                tx_companion_us,
+                clock_offset_us: self.locked_clock_offset_us(),
+                command,
+            });
+        }
     }
 
     /// Ingests an arbitrary COBS byte slice stamped with companion monotonic receive timestamp
@@ -708,6 +834,11 @@ impl CompanionTrunkCore {
                             self.last_mcu_telem_uptime_us = Some(telem.uptime_us);
                             self.latest_telemetry = Some(telem);
                             chunk_telemetry = Some(telem);
+                            self.publish_tap(TrunkTapEvent::Telemetry {
+                                rx_companion_us,
+                                clock_offset_us: self.locked_clock_offset_us(),
+                                telemetry: telem,
+                            });
                         }
                         McuFrame::Hello(hello) => {
                             self.rx_hello_frames = self.rx_hello_frames.saturating_add(1);
@@ -916,6 +1047,13 @@ pub fn open_serial_trunk(cfg: &TrunkConfig) -> Result<SerialStream, TrunkError> 
 /// [`CompanionTrunkHandle::shutdown`]).
 struct ShutdownOnDrop(watch::Sender<bool>);
 
+/// The opt-in tap's sender plus the receiver created with it, which alone sees every event since
+/// spawn; it goes to the first [`CompanionTrunkHandle::tap_receiver`] caller.
+struct TrunkTap {
+    tx: broadcast::Sender<TrunkTapEvent>,
+    first_rx: Mutex<Option<broadcast::Receiver<TrunkTapEvent>>>,
+}
+
 impl Drop for ShutdownOnDrop {
     fn drop(&mut self) {
         let _ = self.0.send(true);
@@ -935,6 +1073,7 @@ pub struct CompanionTrunkHandle {
     mode_tx: watch::Sender<Option<StagedCommand>>,
     telemetry_rx: watch::Receiver<Option<McuTelemetry>>,
     health_rx: watch::Receiver<TrunkHealthSnapshot>,
+    tap: Option<TrunkTap>,
     shutdown_guard: ShutdownOnDrop,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
@@ -1016,6 +1155,20 @@ impl CompanionTrunkHandle {
         self.telemetry_rx.clone()
     }
 
+    /// Returns a receiver on the opt-in [`TrunkTapEvent`] tap, or `None` when the trunk was spawned
+    /// with `tap_capacity: None`. The first call gets every event since spawn; later calls see
+    /// events from the moment they subscribe.
+    #[must_use]
+    pub fn tap_receiver(&self) -> Option<broadcast::Receiver<TrunkTapEvent>> {
+        let tap = self.tap.as_ref()?;
+        let first = tap
+            .first_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Some(first.unwrap_or_else(|| tap.tx.subscribe()))
+    }
+
     /// Subscribes to [`TrunkHealthSnapshot`] updates.
     #[must_use]
     pub fn health_receiver(&self) -> watch::Receiver<TrunkHealthSnapshot> {
@@ -1052,6 +1205,7 @@ impl CompanionTrunkHandle {
             mode_tx: _,
             telemetry_rx: _,
             health_rx,
+            tap: _,
             shutdown_guard,
             reader_task,
             writer_task,
@@ -1116,6 +1270,16 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .snapshot(0);
+    let tap = cfg.tap_capacity.map(|capacity| {
+        let (tx, first_rx) = broadcast::channel(capacity);
+        core.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_tap(tx.clone());
+        TrunkTap {
+            tx,
+            first_rx: Mutex::new(Some(first_rx)),
+        }
+    });
 
     let (mode_tx, mode_rx) = watch::channel::<Option<StagedCommand>>(None);
     let (telemetry_tx, telemetry_rx) = watch::channel(None);
@@ -1152,7 +1316,12 @@ where
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.note_stream_closed();
-                                let _ = reader_health_tx.send(guard.snapshot(now_us));
+                                // The terminal snapshot reaches the tap before shutdown is
+                                // signalled, stamped under the lock it is published under.
+                                let closed_us = elapsed_us(boot);
+                                let snapshot = guard.snapshot(closed_us);
+                                guard.publish_tap_health(closed_us, snapshot);
+                                let _ = reader_health_tx.send(snapshot);
                             }
                             let _ = reader_stop_tx.send(true);
                             break;
@@ -1511,11 +1680,15 @@ where
             }
 
             {
-                let now_post_us = elapsed_us(boot);
-                let guard = writer_core
+                let mut guard = writer_core
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = health_tx.send(guard.snapshot(now_post_us));
+                // Sampled under the lock so a concurrent reader-EOF publication cannot land
+                // between this stamp and its publication.
+                let now_post_us = elapsed_us(boot);
+                let snapshot = guard.snapshot(now_post_us);
+                guard.publish_tap_health(now_post_us, snapshot);
+                let _ = health_tx.send(snapshot);
             }
         }
     });
@@ -1528,6 +1701,7 @@ where
         mode_tx,
         telemetry_rx,
         health_rx,
+        tap,
         shutdown_guard: ShutdownOnDrop(shutdown_tx),
         reader_task,
         writer_task,
@@ -1540,13 +1714,16 @@ fn fail_writer_transport(
     health_tx: &watch::Sender<TrunkHealthSnapshot>,
     stop_tx: &watch::Sender<bool>,
 ) {
-    let now_err_us = elapsed_us(boot);
     {
         let mut guard = core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_err_us = elapsed_us(boot);
         guard.note_stream_closed();
-        let _ = health_tx.send(guard.snapshot(now_err_us));
+        // The terminal snapshot reaches the tap before shutdown is signalled.
+        let snapshot = guard.snapshot(now_err_us);
+        guard.publish_tap_health(now_err_us, snapshot);
+        let _ = health_tx.send(snapshot);
     }
     let _ = stop_tx.send(true);
 }
@@ -1813,6 +1990,21 @@ pub async fn drive_trunk_until_exit(
     handle: CompanionTrunkHandle,
     duration_ms: Option<u64>,
 ) -> TrunkRunOutcome {
+    drive_trunk_until_exit_or(handle, duration_ms, std::future::pending()).await
+}
+
+/// [`drive_trunk_until_exit`] that also shuts the trunk down cleanly when `stop` completes
+/// (`bbnav trunk` passes `SIGINT`/`SIGTERM`), so a recorder fed by the tap sees the tap close and
+/// finalizes its file.
+pub async fn drive_trunk_until_exit_or<S>(
+    handle: CompanionTrunkHandle,
+    duration_ms: Option<u64>,
+    stop: S,
+) -> TrunkRunOutcome
+where
+    S: std::future::Future<Output = ()>,
+{
+    let mut stop = std::pin::pin!(stop);
     let mut health_rx = handle.health_receiver();
     let bench_hold = handle.bench_hold;
     let mut hold_ticker = tokio::time::interval(Duration::from_micros(handle.command_interval_us));
@@ -1827,6 +2019,7 @@ pub async fn drive_trunk_until_exit(
         loop {
             tokio::select! {
                 biased;
+                () = &mut stop => break,
                 () = async {
                     match deadline.as_mut() {
                         Some(sleep) => sleep.await,
@@ -1911,6 +2104,76 @@ mod tests {
         let comp_us = elapsed_us(boot);
         let shifted = i128::from(comp_us) + i128::from(offset_us);
         u64::try_from(shifted.max(0)).unwrap_or(u64::MAX)
+    }
+
+    // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+    #[test]
+    fn tap_health_stamps_never_move_backwards_across_producers() {
+        // The review-reported interleaving: the reader publishes closed health stamped 1_620 us,
+        // then a writer tick that sampled its clock earlier publishes 1_455 us.
+        let mut core = CompanionTrunkCore::new(200_000, 20_000, 500);
+        let (tx, mut rx) = broadcast::channel(8);
+        core.set_tap(tx);
+        let snap = core.snapshot(0);
+        core.publish_tap_health(1_620, snap);
+        core.publish_tap_health(1_455, snap);
+        core.publish_tap_health(1_700, snap);
+        let stamps: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| match e {
+                TrunkTapEvent::Health { companion_us, .. } => companion_us,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(stamps, [1_620, 1_620, 1_700]);
+    }
+
+    // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+    // spec: telemetry-mcap / Read-only Foxglove WebSocket live telemetry server
+    #[test]
+    fn parse_trunk_args_recorder_flags_enable_tap_and_bound_sysid() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let def = parse_trunk_args(&[]).unwrap();
+        assert_eq!(def.tap_capacity, None);
+        assert_eq!(def.mcap_out, None);
+        assert_eq!(def.foxglove_listen, None);
+        assert_eq!(def.sysid, 1);
+
+        let rec =
+            parse_trunk_args(&args(&["--mcap-out", "/tmp/run.mcap", "--sysid", "255"])).unwrap();
+        assert_eq!(rec.mcap_out, Some(PathBuf::from("/tmp/run.mcap")));
+        assert_eq!(rec.sysid, 255);
+        assert_eq!(rec.tap_capacity, Some(DEFAULT_TAP_CAPACITY));
+
+        let live = parse_trunk_args(&args(&["--foxglove-listen", "127.0.0.1:8765"])).unwrap();
+        assert_eq!(
+            live.foxglove_listen,
+            Some(SocketAddr::from(([127, 0, 0, 1], 8765)))
+        );
+        assert_eq!(live.tap_capacity, Some(DEFAULT_TAP_CAPACITY));
+
+        // `--sysid` alone records nothing, so it does not enable the tap.
+        assert_eq!(
+            parse_trunk_args(&args(&["--sysid", "7"]))
+                .unwrap()
+                .tap_capacity,
+            None
+        );
+
+        for bad in [
+            &["--sysid", "0"][..],
+            &["--sysid", "256"],
+            &["--sysid"],
+            &["--mcap-out"],
+            &["--foxglove-listen", "localhost"],
+            &["--foxglove-listen"],
+        ] {
+            assert!(parse_trunk_args(&args(bad)).is_err(), "{bad:?} accepted");
+        }
+        let zero_tap = TrunkConfig {
+            tap_capacity: Some(0),
+            ..TrunkConfig::default()
+        };
+        assert!(zero_tap.validate().is_err());
     }
 
     // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting

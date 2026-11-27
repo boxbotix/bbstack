@@ -2,9 +2,7 @@
 
 ## Purpose
 Defines the clean-room, sans-I/O MAVLink v2 (`0xFD`, MIT `mavlink/mavlink` `minimal.xml` + `standard.xml` + `common.xml` 9-message allowlist) edge codec in `bbnav::mavlink`, the cross-repo `0xB1` `HEARTBEAT.custom_mode` bitfield contract shared with `boxbotix/bbops`, the `LinkTier`-aware outbound telemetry scheduler and instant transition edge-burst generator, and the fail-closed inbound velocity, mode-switch, non-disarming `ARM_DISARM`, `EdgeIngress`, and `SitlLocal`-only fault command translator.
-
 ## Requirements
-
 ### Requirement: Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
 The `bbnav::mavlink` module SHALL implement a pure, deterministic, sans-I/O MAVLink v2 (`0xFD` start byte, zero-trimmed little-endian payload, X.25 `CRC-16/MCRF4XX` with `CRC_EXTRA` derived strictly from MIT `mavlink/mavlink` `minimal.xml` + `standard.xml` + `common.xml` and attributed in `THIRD_PARTY_NOTICES`; zero `ardupilotmega` or GPLv3 dependencies, and zero MAVLink imports in `bbcore`, `bbwire`, `bbcrsf`, or `firmware/bbpilot`) frame encoder/decoder restricted to the 9-message `0xB1` edge contract (`#0 HEARTBEAT`, `#1 SYS_STATUS` with `load` validated in `[0..=1_000]` `d%`, `#31 ATTITUDE_QUATERNION`, `#32 LOCAL_POSITION_NED`, `#33 GLOBAL_POSITION_INT`, `#76 COMMAND_LONG`, `#77 COMMAND_ACK`, `#84 SET_POSITION_TARGET_LOCAL_NED`, `#253 STATUSTEXT` capped at `50` non-NUL ASCII/UTF-8 bytes) alongside a lossless, panic-free 32-bit `0xB1` `HEARTBEAT.custom_mode` codec (`[31:24] = 0xB1`, `[23:20] = LinkTier` `0..=3`, `[19:16] = HealthFlags` `{bit16: clock_sync_locked, bit17: teleop_deadman_clamped, bit18: crsf_link_healthy, bit19: companion_trunk_healthy}`, `[15:12] = VehicleDomain` `{0: Quadcopter, 1: Rover, 2: SurfaceBoat}`, `[11:8] = CompanionMode` `{0: Disarmed, 1: TeleopVelocity, 2: AutonomousVelocity, 3: HoldPosition}`, `[7:0] = ControlAuthority` `{0: DirectCrsfOverride, 1: CompanionTeleop, 2: CompanionAutonomous, 3: McuFailsafe}`) with `MAV_AUTOPILOT_GENERIC (0)`, `MAV_COMP_ID_AUTOPILOT1 (1)`, `MAV_MODE_FLAG_CUSTOM_MODE_ENABLED (1)`, `MAV_MODE_FLAG_SAFETY_ARMED (128)` reflecting `armed`, and `HEARTBEAT.type` mapped `1:1` from `VehicleDomain` (`2 = QUADROTOR`, `10 = GROUND_ROVER`, `11 = SURFACE_BOAT`).
 
@@ -38,3 +36,18 @@ The `bbnav::mavlink` inbound translator SHALL represent "no companion command st
 #### Scenario: Magic-byte runs, fragmented frames, and oversized batches stay bounded and resynchronize
 - **WHEN** a run of `N` `0xFD` bytes followed by a valid `#0 HEARTBEAT` is pushed in chunks of 1 to `4096` bytes, a full `4096`-byte batch is pushed alone, a `4097`-byte batch arrives between the halves of a split heartbeat, an exactly `4096`-byte zero-filled batch is pushed, and `[0x00, 0x00]` is pushed in one call vs two 1-byte calls
 - **THEN** outcomes are `N − 1` `UnsupportedIncompatFlags(0xFD)`, one `UnsupportedIncompatFlags(9)`, then `Ok(heartbeat)` at every chunking, the oversized batch yields only `BatchTooLarge { len: 4097, max: 4096 }` and the split heartbeat still decodes, the exact-limit zero-filled batch yields one `NonV2Magic(0)`, `[0x00, 0x00]` yields one `NonV2Magic(0)` in one call and two across two calls, and after every call the retained length is below `267`, capacity is unchanged, and the bytes moved by compaction are below `267`
+
+### Requirement: Loopback-default MAVLink UDP bind policy
+`bbnav::mavlink` SHALL resolve the MAVLink UDP bind from a literal IP socket address plus an explicit network override, and SHALL never resolve hostnames. Only `127.0.0.0/8` and `::1` resolve to `EdgeIngress::LoopbackTrusted`. Every other address is a network bind. A network bind SHALL fail with a typed error without the override, and SHALL resolve to `EdgeIngress::UntrustedNetworkTelemetryOnly` with a startup warning when the override is given.
+
+#### Scenario: Address classification and off-host reachability of the default bind
+- **WHEN** the resolver is given loopback, unspecified, LAN, IPv4-mapped and hostname addresses with and without the override, and a default-policy socket is sent a datagram at a non-loopback host address that a positive control shows delivering
+- **THEN** only `127.0.0.0/8` and `::1` resolve trusted without a warning, other addresses fail without the override and resolve untrusted with a warning when it is given, hostnames fail as non-literal, and the default-policy socket receives nothing
+
+### Requirement: Bind-derived EdgeIngress fixed at construction
+`MavlinkEdgeAdapter` SHALL take its `EdgeIngress` only at construction, with no implicit default and no runtime setter. The bind helper SHALL re-check the bound socket's local address against the resolved trust, so that trust follows the bound address and no peer can claim it.
+
+#### Scenario: Commands from a resolved network bind are denied end to end
+- **WHEN** an adapter built from a resolved network bind receives `MAV_CMD_COMPONENT_ARM_DISARM` with `param1` `1.0` and `0.0`, mode-switch commands and `#84` setpoints
+- **THEN** every command is answered `MAV_RESULT_DENIED`, no companion command is staged, and no setpoint is applied
+

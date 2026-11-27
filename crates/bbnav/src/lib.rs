@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod mavlink;
+pub mod mcap_log;
 pub mod soak;
 pub mod trunk;
 
 pub use mavlink::{
-    AttitudeObservation, BBSTACK_CUSTOM_MODE_MAGIC, CompanionModeKind, CustomMode, CustomModeError,
-    EdgeIngress, EdgeStateInput, GlobalPositionSample, GroundContact, HealthFlags, InboundOutcome,
-    LinkTier, LocalPositionSample, MAV_AUTOPILOT_GENERIC, MAV_CMD_COMPONENT_ARM_DISARM,
-    MAV_CMD_DO_SET_MODE, MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1,
-    MAV_FRAME_BODY_NED, MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-    MAV_MODE_FLAG_SAFETY_ARMED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_UNSUPPORTED,
-    MAV_TYPE_GCS, MAV_TYPE_GROUND_ROVER, MAV_TYPE_QUADROTOR, MAV_TYPE_SURFACE_BOAT,
+    AttitudeObservation, BBSTACK_CUSTOM_MODE_MAGIC, BindPolicyError, CompanionModeKind, CustomMode,
+    CustomModeError, DEFAULT_MAVLINK_UDP_BIND, EdgeIngress, EdgeStateInput, GlobalPositionSample,
+    GroundContact, HealthFlags, InboundOutcome, LinkTier, LocalPositionSample,
+    MAV_AUTOPILOT_GENERIC, MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MODE,
+    MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1, MAV_FRAME_BODY_NED,
+    MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_MODE_FLAG_SAFETY_ARMED,
+    MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_UNSUPPORTED, MAV_TYPE_GCS,
+    MAV_TYPE_GROUND_ROVER, MAV_TYPE_QUADROTOR, MAV_TYPE_SURFACE_BOAT, MAVLINK_NETWORK_BIND_FLAG,
     MAVLINK_STREAM_MAX_BATCH_BYTES, MAVLINK_V2_MAGIC, MAX_IMU_SAMPLE_AGE_US,
     MAX_SYS_STATUS_LOAD_DPERCENT, MainloopLoad, MavlinkEdgeAdapter, MavlinkError, MavlinkFrame,
-    MavlinkMessage, MavlinkStreamParser, POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
-    SitlFaultDirective, decode_custom_mode, decode_frame, decode_vehicle_heartbeat,
-    encode_custom_mode, encode_frame, encode_vehicle_heartbeat,
+    MavlinkMessage, MavlinkStreamParser, MavlinkUdpBind, POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+    SitlFaultDirective, bind_mavlink_udp, decode_custom_mode, decode_frame,
+    decode_vehicle_heartbeat, encode_custom_mode, encode_frame, encode_vehicle_heartbeat,
 };
 pub use soak::{
     CampaignReport, MCU_TELEMETRY_TICKS, SimulatedLink, SoakConfig, SoakRxChunk, SoakSummary,
@@ -24,9 +26,10 @@ pub use soak::{
 };
 pub use trunk::{
     CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
-    DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_WRITE_TIMEOUT_US, LinkHealthState,
-    MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError, TrunkHealthSnapshot, TrunkRunOutcome,
-    build_serial_port_builder, drive_trunk_until_exit, open_serial_trunk, parse_trunk_args,
+    DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY,
+    DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError,
+    TrunkHealthSnapshot, TrunkRunOutcome, TrunkTapEvent, build_serial_port_builder,
+    drive_trunk_until_exit, drive_trunk_until_exit_or, open_serial_trunk, parse_trunk_args,
     spawn_companion_trunk_io, spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk,
     spawn_serial_trunk_stream,
 };
