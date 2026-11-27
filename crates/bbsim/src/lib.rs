@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod physics;
+#[cfg(unix)]
+pub mod pty_mcu;
 pub mod reflex_node;
 
 pub use physics::{
