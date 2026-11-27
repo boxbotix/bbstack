@@ -1,6 +1,6 @@
 ## 1. Approval
 
-- [ ] 1.1 Owner rules `OPEN-Q-1` and `OPEN-Q-2` and fills `Approved-by:` — Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/mavlink-set-mode-101/design.md` § Open Questions. Check: `ateam state spec-check` passes with the digest printed by `ateam state spec-queue`.
+- [x] 1.1 Owner rules `OPEN-Q-1` and `OPEN-Q-2` and fills `Approved-by:` (rulings recorded: `OPEN-Q-1` A, `OPEN-Q-2` A; relay https://github.com/boxbotix/bbstack/pull/102#issuecomment-7226465110) — Premise: `openspec/changes/mavlink-set-mode-101/design.md` § Open Questions. Check: `ateam state spec-check` passes with the digest printed by `ateam state spec-queue`.
 
 ## 2. Cross-repo sender (Decision 2)
 

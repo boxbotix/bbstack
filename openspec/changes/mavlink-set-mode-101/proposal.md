@@ -3,7 +3,7 @@
 Track: `design` (`area:safety-path`: decides which ground-station mode requests change who commands the vehicle)
 Addresses: #101 (found by #64 / PR #99, assessment row C7 and test T-MODE-1); related #41, #23, bbops#47
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:88cb07068a50
 
 ## Decisions you are making by approving
 
