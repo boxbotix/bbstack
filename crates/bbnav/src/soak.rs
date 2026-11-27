@@ -389,26 +389,27 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 if let Ok(Some(encoded)) =
                     core.encode_command(companion_now_us, mode, &mut wire_buf)
                 {
-                    // The expiry anchor is the last command sent before the blackout starts; the
-                    // recovery boundary is the first one sent after it, at its MCU-clock send
-                    // stamp plus the one-way delay estimate.
-                    let resumed = tick >= blackout_end_tick && first_resumed_cmd_mcu_us.is_none();
-                    if tick < blackout_start_tick || resumed {
+                    // The expiry anchor is the last command sent before the blackout starts, at
+                    // its conservative (backdated) producer stamp.
+                    if tick < blackout_start_tick {
                         for &b in encoded {
                             if let Some(Ok(CompanionFrame::Command(cmd))) =
                                 own_cmd_decoder.push_byte(b)
                             {
-                                if resumed {
-                                    let one_way_est_us =
-                                        core.snapshot(companion_now_us).last_rtt_us.unwrap_or(0)
-                                            / 2;
-                                    first_resumed_cmd_mcu_us =
-                                        Some(cmd.producer_mcu_us.saturating_add(one_way_est_us));
-                                } else {
-                                    last_pre_blackout_expiry_anchor_mcu_us =
-                                        Some(cmd.producer_mcu_us);
-                                }
+                                last_pre_blackout_expiry_anchor_mcu_us = Some(cmd.producer_mcu_us);
                             }
+                        }
+                    }
+                    // The recovery boundary is when the first command sent after the blackout can
+                    // reach the MCU: its actual send instant on the MCU clock (the producer stamp
+                    // is backdated) plus the one-way delay of the symmetric link.
+                    if tick >= blackout_end_tick && first_resumed_cmd_mcu_us.is_none() {
+                        let snap = core.snapshot(companion_now_us);
+                        if let Some(offset_us) = snap.offset_us {
+                            let sent_mcu_us =
+                                ((companion_now_us as i128) + i128::from(offset_us)).max(0) as u64;
+                            first_resumed_cmd_mcu_us =
+                                Some(sent_mcu_us.saturating_add(snap.last_rtt_us.unwrap_or(0) / 2));
                         }
                     }
                     tx_bytes.extend_from_slice(encoded);
@@ -1193,5 +1194,98 @@ mod tests {
         assert!(!forged.recovered_after_blackout, "{forged:?}");
         assert!(forged.envelope_violations >= 1, "{forged:?}");
         assert!(!forged.passed());
+    }
+
+    /// Finds the first companion command sent on or after exchange `from_tick` and rewrites the
+    /// telemetry sampled while it is still in flight (MCU time in `[sent, sent + delay)`) to
+    /// claim companion authority, as a faulty MCU would.
+    struct InFlightAuthorityClaimTransport {
+        inner: SimulatedLink,
+        mcu_offset_us: u64,
+        one_way_delay_us: u64,
+        call_tick: u64,
+        from_tick: u64,
+        tx_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+        sent_mcu_us: Option<u64>,
+        rewritten: u32,
+    }
+
+    impl SoakTransport for InFlightAuthorityClaimTransport {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            for &b in tx_bytes {
+                if let Some(Ok(CompanionFrame::Command(_))) = self.tx_decoder.push_byte(b)
+                    && self.call_tick >= self.from_tick
+                    && self.sent_mcu_us.is_none()
+                {
+                    self.sent_mcu_us = Some(companion_now_us + self.mcu_offset_us);
+                }
+            }
+            self.call_tick += 1;
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            let Some(sent_mcu_us) = self.sent_mcu_us else {
+                rx_out.extend(raw);
+                return;
+            };
+            let in_flight = sent_mcu_us..sent_mcu_us + self.one_way_delay_us;
+            for mut chunk in raw {
+                let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                let mut bytes = Vec::new();
+                for &b in &chunk.bytes {
+                    if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                        if let McuFrame::Telemetry(ref mut t) = frame
+                            && in_flight.contains(&t.uptime_us)
+                        {
+                            t.active_authority = ControlAuthority::CompanionTeleop;
+                            self.rewritten += 1;
+                        }
+                        bytes.extend_from_slice(encode_mcu_frame(&frame, &mut buf).unwrap());
+                    }
+                }
+                chunk.bytes = bytes;
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_rejects_recovery_claimed_while_the_first_resumed_command_is_in_flight() {
+        // Blackout ticks 2_000..2_351 over a 2 ms one-way link: the first resumed command leaves
+        // on tick 2_351 and reaches the MCU 2 ms later, so telemetry sampled in between must
+        // still report failsafe.
+        let cfg = SoakConfig {
+            ticks: 6_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 351,
+        };
+        let clean = run_soak(&cfg, &mut SimulatedLink::new(420_000, 2_000));
+        assert!(clean.recovered_after_blackout, "{clean:?}");
+        assert!(clean.passed(), "{clean:?}");
+
+        let mut tx = InFlightAuthorityClaimTransport {
+            inner: SimulatedLink::new(420_000, 2_000),
+            mcu_offset_us: 420_000,
+            one_way_delay_us: 2_000,
+            call_tick: 0,
+            from_tick: 2_351,
+            tx_decoder: CompanionFrameDecoder::new(),
+            sent_mcu_us: None,
+            rewritten: 0,
+        };
+        let forged = run_soak(&cfg, &mut tx);
+        assert!(tx.sent_mcu_us.is_some());
+        assert!(
+            tx.rewritten > 0,
+            "no telemetry sampled while the command was in flight"
+        );
+        assert!(forged.envelope_violations >= 1, "{forged:?}");
+        assert!(!forged.passed(), "{forged:?}");
     }
 }
