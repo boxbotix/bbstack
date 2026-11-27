@@ -68,6 +68,7 @@ dependencies = [
 name = "bbcrsf"
 version = "0.1.0"
 dependencies = [
+ "bbcore",
  "crc",
 ]
 

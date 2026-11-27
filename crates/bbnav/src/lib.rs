@@ -21,8 +21,8 @@ pub use mavlink::{
     decode_vehicle_heartbeat, encode_custom_mode, encode_frame, encode_vehicle_heartbeat,
 };
 pub use soak::{
-    SimulatedMcuEndpoint, SoakConfig, SoakRxChunk, SoakSummary, SoakTransport, parse_soak_args,
-    run_soak,
+    CampaignReport, MCU_TELEMETRY_TICKS, SimulatedLink, SoakConfig, SoakRxChunk, SoakSummary,
+    SoakTransport, parse_soak_args, run_fault_campaign, run_soak,
 };
 pub use trunk::{
     CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,

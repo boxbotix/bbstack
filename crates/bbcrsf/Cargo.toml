@@ -7,8 +7,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+bbcore = { path = "../bbcore" }
 crc.workspace = true
 
 [dev-dependencies]
-bbcore = { path = "../bbcore" }
 bbwire = { path = "../bbwire" }

@@ -115,6 +115,8 @@ name = "bbnav"
 version = "0.1.0"
 dependencies = [
  "bbcore",
+ "bbcrsf",
+ "bbsim",
  "bbwire",
  "foxglove",
  "futures-util",

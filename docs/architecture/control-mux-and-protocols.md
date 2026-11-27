@@ -10,7 +10,7 @@ To keep the STM32H743 firmware small, deterministic, and completely decoupled fr
 * **`firmware/bbpilot` (`#![no_std]`, `embassy-stm32`):** Bare-metal MCU flight/helm binary on the ARK FPV (`STM32H743IIK6`, `bsp-ark-h7`; alternate `bsp-lucid-h7`). Houses `SPI1` DMA IMU sampling, `UART7` DMA companion trunk, `USART6` DMA RC ingest, `TIM5`/`TIM8`/`TIM4` actuator timers, Bank 2 Flash parameter storage, and `FDCAN1` (`M2.2`). *(Watchdog/fault-handler hardening tracked in `#36`.)*
 * **`crates/bbnav` (`std`, `tokio` on CM5 8GB/32GB):** Companion mission & trajectory orchestrator, async `/dev/ttyAMA3` `bbwire` trunk, `.mcap` flight logger + Foxglove WebSocket server (`M0.4`), and clean-room zero-dependency **MAVLink v2 (`0xB1`)** edge codec (`bbnav::mavlink`).
 * **`crates/bblink` (`std`, `tokio` on CM5):** **Reticulum** mesh transport daemon (`Phase 4`) managing adaptive `TeleopVelocity` rate-limiting (`300 ms` deadman) and supervisory fallback across Wi-Fi, 900 MHz HaLow, and US915 LoRa.
-* **`crates/bbsim` (`std` on host):** Deterministic 6-DOF Quad/Rover/USV SITL physics engine (`SitlVehicle`) and `1 kHz` virtual reflex harness (`VirtualReflexNode`).
+* **`crates/bbsim` (`std` on host):** Deterministic 6-DOF Quad/Rover/USV SITL physics engine (`SitlVehicle`) and the workspace's one simulated MCU (`VirtualReflexNode`): the firmware's `McuTrunkEndpoint`, `McuRcEndpoint` and shared `bbcore::reflex::step_inputs` tick behind raw byte streams. `bbnav` depends on it: `bbnav soak` and `bbnav fault-soak` drive `CompanionTrunkCore` against it (#47).
 
 ---
 
