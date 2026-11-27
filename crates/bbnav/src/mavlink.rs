@@ -9,6 +9,7 @@
 //! telemetry scheduler, and bounded inbound command translator (`M1.5a`).
 
 use std::fmt;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use bbcore::{
     BodyFeedback, COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US, mode_is_finite, quat_to_euler_rad,
@@ -126,7 +127,7 @@ pub const LORA_KINEMATICS_INTERVAL_US: u64 = 1_000_000;
 pub const HIGH_RATE_GLOBAL_POS_INTERVAL_US: u64 = 200_000;
 pub const LORA_GLOBAL_POS_INTERVAL_US: u64 = 1_000_000;
 
-// shortcut: unsigned MAVLink v2 framing (incompat_flags == 0) for local/mesh edge transport, add MAVLink v2 link-signing only if untrusted UDP exposure outside Reticulum/localhost is introduced
+// shortcut: unsigned MAVLink v2 framing (incompat_flags == 0); per the #41 ruling a network bind is telemetry-only, lift when MAVLink v2 message signing lands (#95)
 
 /// Transport tier encoded in `HEARTBEAT.custom_mode[23:20]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1352,8 +1353,127 @@ pub enum EdgeIngress {
     /// Unsigned non-loopback network UDP bind (`#41`): outbound telemetry only; every inbound
     /// `#76 COMMAND_LONG` is denied (`MAV_RESULT_DENIED`), `#84` setpoints are dropped, and
     /// unsigned `#0` GCS liveness updates are ignored until MAVLink v2 message signing lands.
-    // shortcut: unsigned non-loopback binds reject all inbound commands/setpoints, lift when MAVLink v2 packet signing (MAVLINK_IFLAG_SIGNED) lands
+    // shortcut: unsigned non-loopback binds reject all inbound commands/setpoints, lift when MAVLink v2 message signing (MAVLINK_IFLAG_SIGNED) lands (#95)
     UntrustedNetworkTelemetryOnly,
+}
+
+/// Default MAVLink UDP edge bind address (`#41`): companion loopback only.
+pub const DEFAULT_MAVLINK_UDP_BIND: &str = "127.0.0.1:14550";
+
+/// Operator flag that permits a non-loopback MAVLink UDP bind (wired by `#24`'s runner).
+pub const MAVLINK_NETWORK_BIND_FLAG: &str = "--mavlink-allow-network-bind";
+
+/// Why a MAVLink UDP bind request was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindPolicyError {
+    /// The address is not a literal `IP:port`; hostnames are never resolved (`#41` `OPEN-Q-3`).
+    NotALiteralAddress(String),
+    /// A non-loopback address was requested without [`MAVLINK_NETWORK_BIND_FLAG`].
+    NetworkBindRequiresOverride(SocketAddr),
+}
+
+impl fmt::Display for BindPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotALiteralAddress(addr) => write!(
+                f,
+                "MAVLink UDP bind '{addr}' is not a literal IP:port (hostnames are not resolved); \
+                 use {DEFAULT_MAVLINK_UDP_BIND} for the companion-local edge"
+            ),
+            Self::NetworkBindRequiresOverride(addr) => write!(
+                f,
+                "MAVLink UDP bind {addr} is not loopback; pass {MAVLINK_NETWORK_BIND_FLAG} to \
+                 serve telemetry only on a network address (all inbound commands are denied)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BindPolicyError {}
+
+/// A MAVLink UDP bind address that passed the `#41` bind policy, with the trust it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MavlinkUdpBind {
+    addr: SocketAddr,
+    ingress: EdgeIngress,
+}
+
+impl MavlinkUdpBind {
+    /// Resolves `addr` (a literal `IP:port`) under the `#41` bind policy.
+    ///
+    /// Only `127.0.0.0/8` and `::1` are loopback. Every other address, including `0.0.0.0`, `::`
+    /// and IPv4-mapped IPv6, is a network bind: refused unless `allow_network` is set, and then
+    /// [`EdgeIngress::UntrustedNetworkTelemetryOnly`].
+    pub fn resolve(addr: &str, allow_network: bool) -> Result<Self, BindPolicyError> {
+        let addr: SocketAddr = addr
+            .parse()
+            .map_err(|_| BindPolicyError::NotALiteralAddress(addr.to_string()))?;
+        let ingress = ingress_for_bound_ip(addr.ip());
+        if ingress == EdgeIngress::UntrustedNetworkTelemetryOnly && !allow_network {
+            return Err(BindPolicyError::NetworkBindRequiresOverride(addr));
+        }
+        Ok(Self { addr, ingress })
+    }
+
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    #[must_use]
+    pub const fn ingress(&self) -> EdgeIngress {
+        self.ingress
+    }
+
+    /// The line the runner prints to stderr at startup for a network bind; `None` on loopback.
+    #[must_use]
+    pub fn startup_warning(&self) -> Option<String> {
+        match self.ingress {
+            EdgeIngress::LoopbackTrusted => None,
+            EdgeIngress::UntrustedNetworkTelemetryOnly => Some(format!(
+                "MAVLINK EDGE ON NETWORK ADDRESS {}: UNSIGNED, TELEMETRY ONLY, ALL INBOUND COMMANDS DENIED",
+                self.addr
+            )),
+        }
+    }
+}
+
+/// Trust for a socket bound to `ip`: loopback only for `127.0.0.0/8` and exactly `::1`.
+const fn ingress_for_bound_ip(ip: IpAddr) -> EdgeIngress {
+    let loopback = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        // Exact `::1` match: IPv4-mapped `::ffff:127.0.0.1` is deliberately a network bind.
+        IpAddr::V6(v6) => v6.to_bits() == Ipv6Addr::LOCALHOST.to_bits(),
+    };
+    if loopback {
+        EdgeIngress::LoopbackTrusted
+    } else {
+        EdgeIngress::UntrustedNetworkTelemetryOnly
+    }
+}
+
+/// Binds the MAVLink UDP edge socket for a resolved `bind` and returns it with its
+/// [`EdgeIngress`], which the caller passes to [`MavlinkEdgeAdapter::new`].
+///
+/// The trust class of the address the OS actually bound must equal `bind.ingress()`; on a
+/// mismatch the socket is dropped and an [`std::io::ErrorKind::InvalidData`] error returned, so
+/// the startup warning and the adapter's trust can never disagree.
+pub async fn bind_mavlink_udp(
+    bind: &MavlinkUdpBind,
+) -> std::io::Result<(tokio::net::UdpSocket, EdgeIngress)> {
+    let socket = tokio::net::UdpSocket::bind(bind.addr).await?;
+    let bound = socket.local_addr()?;
+    let bound_ingress = ingress_for_bound_ip(bound.ip());
+    if bound_ingress != bind.ingress {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "MAVLink UDP bind {} resolved as {:?} but the socket bound {bound} ({bound_ingress:?})",
+                bind.addr, bind.ingress
+            ),
+        ));
+    }
+    Ok((socket, bound_ingress))
 }
 
 /// Explicit attitude quaternion observation state with companion monotonic receipt timestamp.
@@ -1526,25 +1646,11 @@ pub struct MavlinkEdgeAdapter {
 }
 
 impl MavlinkEdgeAdapter {
-    /// Creates a new loopback-trusted sans-I/O `0xB1` edge adapter (`system_id` in `1..=254`,
-    /// `component_id != 0`). Use [`Self::new_with_ingress`] for explicit network-bind policies.
+    /// Creates a new sans-I/O `0xB1` edge adapter (`system_id` in `1..=254`, `component_id != 0`).
+    ///
+    /// `ingress` is fixed for the adapter's lifetime: derive it from the bound socket with
+    /// [`MavlinkUdpBind::resolve`] / [`bind_mavlink_udp`], never from anything a peer sends.
     pub const fn new(
-        system_id: u8,
-        component_id: u8,
-        domain: VehicleDomain,
-        link_tier: LinkTier,
-    ) -> Result<Self, MavlinkError> {
-        Self::new_with_ingress(
-            system_id,
-            component_id,
-            domain,
-            link_tier,
-            EdgeIngress::LoopbackTrusted,
-        )
-    }
-
-    /// Creates a new sans-I/O `0xB1` edge adapter with explicit [`EdgeIngress`] bind trust.
-    pub const fn new_with_ingress(
         system_id: u8,
         component_id: u8,
         domain: VehicleDomain,
@@ -1602,10 +1708,6 @@ impl MavlinkEdgeAdapter {
     #[must_use]
     pub const fn ingress(&self) -> EdgeIngress {
         self.ingress
-    }
-
-    pub const fn set_ingress(&mut self, ingress: EdgeIngress) {
-        self.ingress = ingress;
     }
 
     #[must_use]
@@ -2055,7 +2157,7 @@ impl MavlinkEdgeAdapter {
         }
         match cmd.command {
             MAV_CMD_COMPONENT_ARM_DISARM => {
-                // shortcut: deny both companion ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink until Epic #30 (#31-#34) adds one-shot bbwire ArmRequest and MCU execution-time ground disarm / airborne P4 descent enforcement
+                // shortcut: deny both companion ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink until the companion arm request frame and its MCU-side checks land (#90)
                 (MAV_RESULT_DENIED, None, None)
             }
             MAV_CMD_NAV_LOITER_UNLIM => {
@@ -3036,14 +3138,34 @@ mod tests {
     #[test]
     fn outbound_scheduler_high_rate_vs_lora_stepdown_pose_gating_and_instant_edge_bursts() {
         assert!(
-            MavlinkEdgeAdapter::new(0, 1, VehicleDomain::Quadcopter, LinkTier::SitlLocal).is_err()
+            MavlinkEdgeAdapter::new(
+                0,
+                1,
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted
+            )
+            .is_err()
         );
         assert!(
-            MavlinkEdgeAdapter::new(255, 1, VehicleDomain::Quadcopter, LinkTier::SitlLocal)
-                .is_err()
+            MavlinkEdgeAdapter::new(
+                255,
+                1,
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted
+            )
+            .is_err()
         );
         assert!(
-            MavlinkEdgeAdapter::new(1, 0, VehicleDomain::Quadcopter, LinkTier::SitlLocal).is_err()
+            MavlinkEdgeAdapter::new(
+                1,
+                0,
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted
+            )
+            .is_err()
         );
 
         // 1. High-rate 10.0s timeline (ticks 0..10_000_000 in 10ms = 10_000us increments):
@@ -3059,6 +3181,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::SurfaceBoat,
             LinkTier::MeshHighRate,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("valid adapter");
         assert_eq!(high.system_id(), 1);
@@ -3112,6 +3235,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Rover,
             LinkTier::MeshSupervisory,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("valid lora adapter");
         let mut lora_counts = [0usize; 256];
@@ -3145,6 +3269,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("bench adapter");
         let mut unfixed = sample_edge_input(LinkTier::DirectBench);
@@ -3236,6 +3361,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::SurfaceBoat,
             LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("edge node");
         let t0 = edge_node.poll_outbound(100_000, &edge_input);
@@ -3298,6 +3424,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::SurfaceBoat,
             LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("adapter");
 
@@ -3626,7 +3753,7 @@ mod tests {
                 .is_none()
         );
 
-        // ARM_DISARM (400): OPEN-Q-4 Option A denies both param1 = 0 and param1 = 1 until Epic #30 (#31-#34):
+        // ARM_DISARM (400): OPEN-Q-4 Option A denies both param1 = 0 and param1 = 1 until the companion arm request lands (#90):
         let disarm_out = adapter.handle_inbound_frame(
             1_520_000,
             &make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0, 0.0, 0.0),
@@ -3866,8 +3993,14 @@ mod tests {
         assert!(!quat_is_usable([0.0, 0.0, 0.0, 0.0]));
         assert!(quat_is_usable([1.0, 0.0, 0.0, 0.0]));
 
-        let mut adapter =
-            MavlinkEdgeAdapter::new(7, 2, VehicleDomain::Rover, LinkTier::SitlLocal).unwrap();
+        let mut adapter = MavlinkEdgeAdapter::new(
+            7,
+            2,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
         assert_eq!(adapter.system_id(), 7);
         assert_eq!(adapter.component_id(), 2);
 
@@ -4710,6 +4843,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::SurfaceBoat,
             LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("adapter");
 
@@ -5050,6 +5184,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("bench adapter");
         let mut bench_state = sample_edge_input(LinkTier::DirectBench);
@@ -5257,6 +5392,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("adapter");
         assert_eq!(adapter.current_companion_mode(550_000), None);
@@ -5485,9 +5621,9 @@ mod tests {
     // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
     #[test]
     fn untrusted_network_telemetry_only_blocks_all_inbound_mutations_while_streaming_telemetry() {
-        // Endpoint ID validation also applies to new_with_ingress:
+        // Endpoint ID validation applies regardless of ingress:
         assert_eq!(
-            MavlinkEdgeAdapter::new_with_ingress(
+            MavlinkEdgeAdapter::new(
                 0,
                 1,
                 VehicleDomain::Quadcopter,
@@ -5501,7 +5637,7 @@ mod tests {
             }
         );
 
-        let mut adapter = MavlinkEdgeAdapter::new_with_ingress(
+        let mut adapter = MavlinkEdgeAdapter::new(
             1,
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
@@ -5648,45 +5784,18 @@ mod tests {
             assert!(out.outbound_frames.is_empty());
         }
 
-        // 5. Switching to LoopbackTrusted restores normal acceptance, and switching back to
-        // UntrustedNetworkTelemetryOnly still advances teleop deadman expiry on inbound frames:
-        adapter.set_ingress(EdgeIngress::LoopbackTrusted);
-        assert_eq!(adapter.ingress(), EdgeIngress::LoopbackTrusted);
-        let _ = adapter.handle_inbound_frame(30_000, &gcs_hb);
-        assert_eq!(adapter.last_gcs_heartbeat_us(), Some(30_000));
-
-        let teleop_mode = MavlinkFrame {
-            sequence: 11,
-            system_id: 250,
-            component_id: 190,
-            message: MavlinkMessage::CommandLong(CommandLongMsg {
-                param1: 1.0,
-                param2: 1.0,
-                param3: 0.0,
-                param4: 0.0,
-                param5: 0.0,
-                param6: 0.0,
-                param7: 0.0,
-                command: MAV_CMD_DO_SET_MODE,
-                target_system: 1,
-                target_component: 1,
-                confirmation: 0,
-            }),
-        };
-        assert!(
-            adapter
-                .handle_inbound_frame(40_000, &teleop_mode)
-                .command
-                .is_some()
-        );
-        assert!(!adapter.teleop_deadman_clamped());
-
-        adapter.set_ingress(EdgeIngress::UntrustedNetworkTelemetryOnly);
-        let _ = adapter.handle_inbound_frame(40_000 + TELEOP_DEADMAN_US + 1, &gcs_hb);
-        assert!(
-            adapter.teleop_deadman_clamped(),
-            "handle_inbound_frame must still expire teleop deadman under UntrustedNetworkTelemetryOnly"
-        );
+        // 5. Positive control: the same heartbeat on a LoopbackTrusted adapter records liveness, so
+        // the drop above is the ingress gate, not the frame. Trust cannot be changed afterwards.
+        let mut trusted = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .expect("trusted adapter");
+        let _ = trusted.handle_inbound_frame(30_000, &gcs_hb);
+        assert_eq!(trusted.last_gcs_heartbeat_us(), Some(30_000));
     }
 
     // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
@@ -5787,6 +5896,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("adapter");
         let mut state = sample_edge_input(LinkTier::DirectBench);
@@ -5945,6 +6055,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .expect("valid adapter");
 
@@ -6025,6 +6136,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .unwrap();
         assert!(
@@ -6040,6 +6152,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .unwrap();
         assert!(
@@ -6055,6 +6168,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .unwrap();
         assert!(
@@ -6092,6 +6206,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .unwrap();
         assert!(
@@ -6106,6 +6221,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .unwrap();
         assert!(
@@ -6122,6 +6238,7 @@ mod tests {
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::Quadcopter,
             LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
         )
         .unwrap();
         assert!(
@@ -6131,5 +6248,314 @@ mod tests {
                 .all(|f| f.message.message_id() != MSG_ID_ATTITUDE_QUATERNION),
             "future telemetry_rx_us > now_us must withhold #31"
         );
+    }
+
+    // spec: mavlink-edge / Loopback-default MAVLink UDP bind policy
+    #[test]
+    fn udp_bind_policy_classifies_literal_addresses_and_fails_closed() {
+        use EdgeIngress::{LoopbackTrusted as Trusted, UntrustedNetworkTelemetryOnly as Untrusted};
+        // Oracle: the #41 ruling (reconciled, sha256:83399003106f) and OPEN-Q-3 Option A, written
+        // out as literals. `None` = refused without the override.
+        let table: &[(&str, Option<EdgeIngress>, EdgeIngress)] = &[
+            ("127.0.0.1:14550", Some(Trusted), Trusted),
+            ("127.1.2.3:0", Some(Trusted), Trusted),
+            ("127.255.255.254:14550", Some(Trusted), Trusted),
+            ("[::1]:14550", Some(Trusted), Trusted),
+            ("0.0.0.0:14550", None, Untrusted),
+            ("[::]:14550", None, Untrusted),
+            ("192.168.1.10:14550", None, Untrusted),
+            ("10.0.0.2:14550", None, Untrusted),
+            ("128.0.0.1:14550", None, Untrusted),
+            ("[::ffff:127.0.0.1]:14550", None, Untrusted),
+            ("[::2]:14550", None, Untrusted),
+            ("[fe80::1]:14550", None, Untrusted),
+        ];
+        for &(addr, without_override, with_override) in table {
+            let parsed: SocketAddr = addr.parse().unwrap();
+            match (MavlinkUdpBind::resolve(addr, false), without_override) {
+                (Ok(bind), Some(expected)) => {
+                    assert_eq!(bind.ingress(), expected, "{addr}");
+                    assert_eq!(bind.addr(), parsed, "{addr}");
+                }
+                (Err(err), None) => assert_eq!(
+                    err,
+                    BindPolicyError::NetworkBindRequiresOverride(parsed),
+                    "{addr}"
+                ),
+                (got, want) => panic!("{addr}: got {got:?}, want {want:?}"),
+            }
+            let bind = MavlinkUdpBind::resolve(addr, true).expect(addr);
+            assert_eq!(bind.ingress(), with_override, "{addr}");
+            assert_eq!(bind.addr(), parsed, "{addr}");
+            match with_override {
+                Trusted => assert_eq!(bind.startup_warning(), None, "{addr}"),
+                Untrusted => assert_eq!(
+                    bind.startup_warning().as_deref(),
+                    Some(
+                        format!(
+                            "MAVLINK EDGE ON NETWORK ADDRESS {parsed}: UNSIGNED, TELEMETRY ONLY, \
+                             ALL INBOUND COMMANDS DENIED"
+                        )
+                        .as_str()
+                    ),
+                    "{addr}"
+                ),
+            }
+        }
+
+        // Hostnames and malformed strings are never resolved, with or without the override:
+        for addr in [
+            "localhost:14550",
+            "localhost",
+            "127.0.0.1",
+            "",
+            "127.0.0.1:99999",
+        ] {
+            for allow in [false, true] {
+                assert_eq!(
+                    MavlinkUdpBind::resolve(addr, allow),
+                    Err(BindPolicyError::NotALiteralAddress(addr.to_string())),
+                    "{addr} allow={allow}"
+                );
+            }
+        }
+
+        // The default constant resolves to the trusted companion-local edge:
+        let default = MavlinkUdpBind::resolve(DEFAULT_MAVLINK_UDP_BIND, false).unwrap();
+        assert_eq!(default.addr(), "127.0.0.1:14550".parse().unwrap());
+        assert_eq!(default.ingress(), Trusted);
+
+        // Operator-facing errors name the fix:
+        let msg = BindPolicyError::NetworkBindRequiresOverride("0.0.0.0:14550".parse().unwrap())
+            .to_string();
+        assert!(
+            msg.contains("0.0.0.0:14550") && msg.contains(MAVLINK_NETWORK_BIND_FLAG),
+            "{msg}"
+        );
+        let msg = BindPolicyError::NotALiteralAddress("localhost:14550".into()).to_string();
+        assert!(
+            msg.contains("localhost:14550") && msg.contains("127.0.0.1:14550"),
+            "{msg}"
+        );
+    }
+
+    /// A non-loopback IPv4 address of this host, found by routing a UDP socket toward TEST-NET-1
+    /// (`connect` on UDP sends nothing).
+    fn host_non_loopback_ipv4() -> Option<std::net::Ipv4Addr> {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        probe.connect("192.0.2.1:9").ok()?;
+        match probe.local_addr().ok()?.ip() {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+            _ => None,
+        }
+    }
+
+    // spec: mavlink-edge / Loopback-default MAVLink UDP bind policy
+    // spec: mavlink-edge / Bind-derived EdgeIngress fixed at construction
+    #[tokio::test]
+    async fn default_bind_is_unreachable_at_the_host_network_address() {
+        use std::time::Duration;
+        let Some(lan_ip) = host_non_loopback_ipv4() else {
+            eprintln!("skipped: host has no non-loopback IPv4 address to send from");
+            return;
+        };
+        let sender = std::net::UdpSocket::bind((lan_ip, 0)).expect("sender on LAN address");
+        let mut buf = [0u8; 16];
+
+        // Positive control: an all-interfaces bind (override given) receives a datagram sent to
+        // the LAN address, so the path delivers, and the bound socket reports untrusted.
+        let any = MavlinkUdpBind::resolve("0.0.0.0:0", true).unwrap();
+        let (any_sock, any_ingress) = bind_mavlink_udp(&any).await.unwrap();
+        assert_eq!(any_ingress, EdgeIngress::UntrustedNetworkTelemetryOnly);
+        let any_port = any_sock.local_addr().unwrap().port();
+        sender.send_to(b"control", (lan_ip, any_port)).unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), any_sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => assert_eq!(&buf[..n], b"control"),
+            // A host firewall (macOS application firewall) can drop self-addressed LAN datagrams;
+            // the negative check below means nothing then. CI (Linux) must deliver.
+            _ if std::env::var_os("CI").is_none() => {
+                eprintln!("skipped: {lan_ip} does not deliver to itself on this host");
+                return;
+            }
+            other => panic!(
+                "positive control: LAN datagram must reach an all-interfaces bind: {other:?}"
+            ),
+        }
+
+        // Default policy (loopback, no override). It works locally ...
+        let local = MavlinkUdpBind::resolve("127.0.0.1:0", false).unwrap();
+        let (local_sock, local_ingress) = bind_mavlink_udp(&local).await.unwrap();
+        assert_eq!(local_ingress, EdgeIngress::LoopbackTrusted);
+        let local_addr = local_sock.local_addr().unwrap();
+        assert!(local_addr.ip().is_loopback());
+        let loop_sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        loop_sender.send_to(b"local", local_addr).unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), local_sock.recv_from(&mut buf))
+            .await
+            .expect("loopback datagram must reach the default bind")
+            .unwrap();
+        assert_eq!(&buf[..n], b"local");
+
+        // ... and receives nothing sent to the same port at the LAN address.
+        let sent = sender
+            .send_to(b"remote", (lan_ip, local_addr.port()))
+            .expect("negative probe must be sent, or the timeout below proves nothing");
+        assert_eq!(sent, b"remote".len());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), local_sock.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "default loopback bind must not receive datagrams addressed to {lan_ip}"
+        );
+    }
+
+    // spec: mavlink-edge / Bind-derived EdgeIngress fixed at construction
+    #[test]
+    fn commands_from_a_resolved_network_bind_are_denied_end_to_end() {
+        let make_cmd = |command: u16, p1: f32, p2: f32| MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                param1: p1,
+                param2: p2,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+                command,
+                target_system: 1,
+                target_component: 1,
+                confirmation: 0,
+            }),
+        };
+        let setpoint = MavlinkFrame {
+            sequence: 2,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                time_boot_ms: 1,
+                target_system: 1,
+                target_component: 1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.0,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            }),
+        };
+        let build = |addr: &str, allow: bool| {
+            let bind = MavlinkUdpBind::resolve(addr, allow).unwrap();
+            MavlinkEdgeAdapter::new(
+                1,
+                1,
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                bind.ingress(),
+            )
+            .unwrap()
+        };
+        let commands = [
+            make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0),
+            make_cmd(MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0),
+            make_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0),
+            make_cmd(MAV_CMD_DO_SET_MODE, 1.0, 1.0),
+        ];
+
+        // Network bind with override: every command DENIED, nothing staged, setpoint dropped.
+        let mut net = build("192.168.1.10:14550", true);
+        for (i, cmd) in commands.iter().enumerate() {
+            let now = 10_000 + i as u64 * 1_000;
+            let out = net.handle_inbound_frame(now, cmd);
+            assert!(out.command.is_none(), "cmd {i}");
+            assert_eq!(out.outbound_frames.len(), 1, "cmd {i}");
+            match &out.outbound_frames[0].message {
+                MavlinkMessage::CommandAck(ack) => {
+                    assert_eq!(ack.result, MAV_RESULT_DENIED, "cmd {i}");
+                    assert_eq!((ack.target_system, ack.target_component), (255, 190));
+                }
+                other => panic!("cmd {i}: expected CommandAck, got {other:?}"),
+            }
+            assert_eq!(net.current_companion_mode(now), None, "cmd {i}");
+        }
+        let out = net.handle_inbound_frame(20_000, &setpoint);
+        assert!(out.command.is_none() && out.outbound_frames.is_empty());
+        assert_eq!(net.current_companion_mode(20_000), None);
+
+        // Positive control on a loopback bind: the same frames are evaluated normally (arm and
+        // disarm stay denied until #90; loiter, set-mode and the setpoint are accepted).
+        let mut lo = build(DEFAULT_MAVLINK_UDP_BIND, false);
+        let expected = [
+            MAV_RESULT_DENIED,
+            MAV_RESULT_DENIED,
+            MAV_RESULT_ACCEPTED,
+            MAV_RESULT_ACCEPTED,
+        ];
+        for (i, (cmd, want)) in commands.iter().zip(expected).enumerate() {
+            let out = lo.handle_inbound_frame(10_000 + i as u64 * 1_000, cmd);
+            match &out.outbound_frames[0].message {
+                MavlinkMessage::CommandAck(ack) => assert_eq!(ack.result, want, "cmd {i}"),
+                other => panic!("cmd {i}: expected CommandAck, got {other:?}"),
+            }
+            assert_eq!(
+                out.command.is_some(),
+                want == MAV_RESULT_ACCEPTED,
+                "cmd {i}"
+            );
+        }
+        assert!(lo.handle_inbound_frame(20_000, &setpoint).command.is_some());
+    }
+
+    // spec: mavlink-edge / Bind-derived EdgeIngress fixed at construction
+    #[tokio::test]
+    async fn bind_refuses_a_socket_whose_bound_trust_differs_from_the_resolved_trust() {
+        use EdgeIngress::{LoopbackTrusted as Trusted, UntrustedNetworkTelemetryOnly as Untrusted};
+        // Oracle: spec line "the bind helper SHALL re-check the bound socket's local address
+        // against the resolved trust". Port 0 is ephemeral, so only the trust class is compared.
+        // `MavlinkUdpBind` is built directly to forge resolved trust that `resolve` never emits.
+        let cases: [(&str, EdgeIngress, Option<EdgeIngress>); 4] = [
+            ("127.0.0.1:0", Trusted, Some(Trusted)),
+            ("0.0.0.0:0", Untrusted, Some(Untrusted)),
+            // Resolved untrusted, bound loopback:
+            ("127.0.0.1:0", Untrusted, None),
+            // Resolved trusted, bound all-interfaces:
+            ("0.0.0.0:0", Trusted, None),
+        ];
+        for (addr, resolved, want) in cases {
+            let bind = MavlinkUdpBind {
+                addr: addr.parse().unwrap(),
+                ingress: resolved,
+            };
+            match (bind_mavlink_udp(&bind).await, want) {
+                (Ok((sock, ingress)), Some(expected)) => {
+                    assert_eq!(ingress, expected, "{addr} {resolved:?}");
+                    assert_eq!(
+                        sock.local_addr().unwrap().ip(),
+                        bind.addr().ip(),
+                        "{addr} {resolved:?}"
+                    );
+                }
+                (Err(err), None) => {
+                    assert_eq!(
+                        err.kind(),
+                        std::io::ErrorKind::InvalidData,
+                        "{addr} {resolved:?}"
+                    );
+                }
+                (got, want) => panic!(
+                    "{addr} {resolved:?}: got {:?}, want {want:?}",
+                    got.map(|(_, ingress)| ingress)
+                ),
+            }
+        }
     }
 }
