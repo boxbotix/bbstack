@@ -175,7 +175,7 @@ Peers. "v1.2" names the profile, not a peer build.
 
 | Peer | Pinned identity | Availability |
 | --- | --- | --- |
-| **Scripted** | bbstack's own `bbnav::mavlink` codec and `MavlinkEdgeAdapter` at `507ed954703792187b6df20265fd68acf72c0ad5` (this PR's base on `main`), driven sans-I/O in `cargo test` | Available now |
+| **Scripted** | bbstack's own `bbnav::mavlink` codec and `MavlinkEdgeAdapter` at `507ed954703792187b6df20265fd68acf72c0ad5` (`main` when this matrix was written; `crates/bbnav/src/mavlink.rs` is unchanged through `cf9f7d4`), driven sans-I/O in `cargo test` | Available now |
 | **bbops** | `boxbotix/bbops` `main` @ `2454bd08201db67fed4042022d0092b4352a98a4` (2026-11-27, includes the ADR-111 `COMMAND_LONG` and 300 ms teleop work), speaking the `0xB1` common-only contract | Not exercised here. A run records whatever commit it actually uses |
 | **RAS-A GCS** | QGroundControl Government Edition (named on p.62) | **Pending**: no build or version was obtained, so tests that need it cannot run until one is pinned |
 
