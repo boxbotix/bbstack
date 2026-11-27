@@ -4,7 +4,7 @@
 //! MAVLink socket, driven by a test GCS. Bounds are on the simulated MCU clock.
 
 use bbnav::mavlink::{CommandAckMsg, CommandLongMsg, HeartbeatMsg, SetPositionTargetLocalNedMsg};
-use bbnav::sitl::{SimObservation, SitlRunConfig, SitlRunner, start_sitl};
+use bbnav::sitl::{FaultState, SimObservation, SitlRunConfig, SitlRunner, Transition, start_sitl};
 use bbnav::{
     LinkHealthState, MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_USER_1, MAV_FRAME_LOCAL_NED,
     MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage,
@@ -192,6 +192,60 @@ async fn arm_on_hold(gcs: &mut Gcs, runner: &SitlRunner, index: usize) {
     wait_for(&mut obs, "armed", |o| o.armed).await;
 }
 
+/// Asserts that `obs` is under `DirectCrsfOverride` and that the simulated MCU took it before
+/// `bound_us` had passed since the override switch went high: the last tick before the change
+/// came earlier than that. Both stamps are recorded by the simulated MCU at the transitions, so
+/// an observer that wakes late cannot shrink the delay, and a stalled tick cannot stretch it.
+fn assert_override_preempted_within(obs: &SimObservation, bound_us: u64) {
+    assert_eq!(obs.authority, ControlAuthority::DirectCrsfOverride);
+    assert!(obs.faults.override_high);
+    let switched_us = obs
+        .faults
+        .override_changed_us
+        .expect("override switch stamped");
+    let since = obs.authority_since;
+    assert!(
+        since.prev_tick_mcu_us < switched_us + bound_us,
+        "override still not in authority {} us after the switch (took {} us)",
+        since.prev_tick_mcu_us - switched_us,
+        since.at_mcu_us - switched_us
+    );
+}
+
+// spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+#[test]
+fn late_observer_still_sees_a_preemption_slower_than_the_bound() {
+    // The observer wakes at 1_020_000 us, after both transitions; the MCU was still not under
+    // override at its 1_006_000 us tick, 6 ms after the switch, and took it at 1_007_000 us.
+    let vehicle = bbsim::SitlVehicle::new(VehicleDomain::SurfaceBoat, bbsim::SitlConfig::default());
+    let late = SimObservation {
+        mcu_us: 1_020_000,
+        authority: ControlAuthority::DirectCrsfOverride,
+        authority_since: Transition {
+            at_mcu_us: 1_007_000,
+            prev_tick_mcu_us: 1_006_000,
+        },
+        armed: true,
+        has_launched: false,
+        zero_motion: true,
+        zero_motion_since: Transition::default(),
+        state: *vehicle.state(),
+        pose: vehicle.wgs84_pose(),
+        last_command_rx_mcu_us: None,
+        last_command_source_mcu_us: None,
+        last_command_producer_mcu_us: None,
+        faults: FaultState {
+            blackout_until_us: None,
+            override_high: true,
+            override_changed_us: Some(1_000_000),
+            arm_high: true,
+        },
+    };
+    let slow = std::panic::catch_unwind(|| assert_override_preempted_within(&late, 6_000));
+    assert!(slow.is_err(), "a 7 ms preemption passed a 6 ms bound");
+    assert_override_preempted_within(&late, 7_000);
+}
+
 async fn start(vehicles: &[VehicleDomain], bind: &str, allow_network: bool) -> SitlRunner {
     start_sitl(&SitlRunConfig {
         vehicles: vehicles.to_vec(),
@@ -264,10 +318,20 @@ async fn three_vehicle_swarm_discovery_teleop_deadman_blackout_and_override_over
     );
     assert!(east_m < 0.1, "rover drifted {east_m} m east");
     let stopped = wait_for(&mut rover_obs, "teleop deadman", |o| o.zero_motion).await;
-    let stop_after_us = stopped.mcu_us - last_send_mcu_us;
+    // The deadline is the last setpoint's source time as the simulated MCU received it: the
+    // rover must stop on the first tick after source + 300 ms.
+    let source_us = stopped.last_command_source_mcu_us.unwrap();
     assert!(
-        (298_000..=304_000).contains(&stop_after_us),
-        "teleop stopped {stop_after_us} us after the last setpoint"
+        source_us + 2_000 >= last_send_mcu_us,
+        "setpoint source {source_us} us precedes its send at {last_send_mcu_us} us"
+    );
+    assert!(
+        stopped
+            .zero_motion_since
+            .first_tick_after(source_us + 300_000),
+        "teleop stopped at {:?}, deadline {} us",
+        stopped.zero_motion_since,
+        source_us + 300_000
     );
 
     // Boat: synthetic safety-pilot override preempts teleop, and releasing it hands back.
@@ -295,16 +359,11 @@ async fn three_vehicle_swarm_discovery_teleop_deadman_blackout_and_override_over
     })
     .await;
     gcs.user_1(boat, [0.0, 1.0, 0.0, 0.0, -1.0]).await;
-    let applied = wait_for(&mut boat_obs, "override applied", |o| {
-        o.faults.override_high
-    })
-    .await;
     let preempted = wait_for(&mut boat_obs, "override preemption", |o| {
         o.authority == ControlAuthority::DirectCrsfOverride
     })
     .await;
-    let preempt_us = preempted.mcu_us - applied.mcu_us;
-    assert!(preempt_us <= 6_000, "override took {preempt_us} us");
+    assert_override_preempted_within(&preempted, 6_000);
     assert!(preempted.armed);
     gcs.user_1(boat, [0.0, 0.0, 0.0, 0.0, -1.0]).await;
     wait_for(&mut boat_obs, "teleop after override release", |o| {
@@ -332,12 +391,17 @@ async fn three_vehicle_swarm_discovery_teleop_deadman_blackout_and_override_over
         last_cmd_us <= blackout.mcu_us,
         "a command arrived during the blackout"
     );
-    // The mux times out from the command's producer stamp, a little before its receive time, so
-    // the lower bound only shows this is the 200 ms liveness timeout and nothing earlier.
-    let failsafe_after_us = failsafe.mcu_us - last_cmd_us;
+    // The 200 ms liveness timeout runs from the last delivered command's producer stamp: the
+    // failsafe must land on the first tick after it.
+    let producer_us = failsafe.last_command_producer_mcu_us.unwrap();
+    assert!(producer_us <= last_cmd_us + 2_000);
     assert!(
-        (190_000..=204_000).contains(&failsafe_after_us),
-        "failsafe {failsafe_after_us} us after the last delivered command"
+        failsafe
+            .authority_since
+            .first_tick_after(producer_us + 200_000),
+        "failsafe at {:?}, deadline {} us",
+        failsafe.authority_since,
+        producer_us + 200_000
     );
     assert!(!failsafe.has_launched);
     wait_for(&mut quad_obs, "pre-launch failsafe disarm", |o| !o.armed).await;

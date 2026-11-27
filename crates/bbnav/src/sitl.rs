@@ -11,11 +11,12 @@
 use crate::mavlink::{
     AttitudeObservation, EdgeIngress, EdgeStateInput, GlobalPositionSample, GroundContact,
     LinkTier, LocalPositionSample, MAV_COMP_ID_AUTOPILOT1, MainloopLoad, MavlinkEdgeAdapter,
-    MavlinkStreamParser, MavlinkUdpBind, SitlFaultDirective, bind_mavlink_udp, encode_frame,
+    MavlinkFrame, MavlinkStreamParser, MavlinkUdpBind, SitlFaultDirective, bind_mavlink_udp,
+    encode_frame,
 };
 use crate::trunk::{
-    CompanionTrunkHandle, LinkHealthState, TrunkConfig, TrunkHealthSnapshot,
-    spawn_companion_trunk_io,
+    CompanionTrunkHandle, DEFAULT_TAP_CAPACITY, LinkHealthState, TrunkConfig, TrunkHealthSnapshot,
+    TrunkTapEvent, spawn_companion_trunk_io,
 };
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics, encode_link_statistics,
@@ -26,7 +27,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -108,17 +109,24 @@ pub fn parse_sitl_args(args: &[String]) -> Result<SitlRunConfig, String> {
             unknown => return Err(format!("unknown argument '{unknown}'")),
         }
     }
+    validate_sitl_config(&cfg)?;
+    Ok(cfg)
+}
+
+/// Rejects an empty vehicle list and system ids outside `1..=254`; shared by the CLI parser and
+/// [`start_sitl`], which checks before binding any socket.
+pub fn validate_sitl_config(cfg: &SitlRunConfig) -> Result<(), String> {
     if cfg.vehicles.is_empty() {
         return Err("--vehicles needs at least one of quad, rover, boat".to_string());
     }
-    let last = u16::from(cfg.sysid_base) + cfg.vehicles.len() as u16 - 1;
+    let last = usize::from(cfg.sysid_base) + cfg.vehicles.len() - 1;
     if cfg.sysid_base == 0 || last > 254 {
         return Err(format!(
             "system ids {}..={last} must lie in 1..=254",
             cfg.sysid_base
         ));
     }
-    Ok(cfg)
+    Ok(())
 }
 
 /// Fault-lab switch state for one vehicle, on its MCU clock.
@@ -127,6 +135,8 @@ pub struct FaultState {
     /// Companion trunk bytes are dropped both ways while `now < blackout_until_us`.
     pub blackout_until_us: Option<u64>,
     pub override_high: bool,
+    /// MCU time the override switch last changed position.
+    pub override_changed_us: Option<u64>,
     pub arm_high: bool,
 }
 
@@ -138,8 +148,11 @@ impl FaultState {
             self.blackout_until_us =
                 Some(now_us.saturating_add(u64::from(directive.trunk_blackout_ms) * 1_000));
         }
-        if let Some(on) = directive.crsf_override_active {
+        if let Some(on) = directive.crsf_override_active
+            && on != self.override_high
+        {
             self.override_high = on;
+            self.override_changed_us = Some(now_us);
         }
         if let Some(on) = directive.arm_switch_high {
             self.arm_high = on;
@@ -199,20 +212,46 @@ fn synthetic_rc_burst(arm_high: bool, override_high: bool) -> Vec<u8> {
 pub struct SimObservation {
     pub mcu_us: u64,
     pub authority: ControlAuthority,
+    /// First tick under the current `authority`, and the tick before it.
+    pub authority_since: Transition,
     pub armed: bool,
     pub has_launched: bool,
     /// The tick's safe envelope commands no motion.
     pub zero_motion: bool,
+    /// First tick with the current `zero_motion`, and the tick before it.
+    pub zero_motion_since: Transition,
     pub state: VehicleState,
     pub pose: Wgs84Pose,
     pub last_command_rx_mcu_us: Option<u64>,
+    /// Source time (`producer_mcu_us - source_age_us`) of the newest delivered command.
+    pub last_command_source_mcu_us: Option<u64>,
+    /// Producer stamp of the newest delivered command, which the 200 ms liveness timeout uses.
+    pub last_command_producer_mcu_us: Option<u64>,
     pub faults: FaultState,
+}
+
+/// MCU times of the tick on which a value changed and of the tick before it, so an observer
+/// that wakes late can still tell on which side of a deadline the change happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Transition {
+    pub at_mcu_us: u64,
+    pub prev_tick_mcu_us: u64,
+}
+
+impl Transition {
+    /// The change happened on the first tick after `deadline_us`: the tick before it was at or
+    /// before the deadline and the change tick after it.
+    #[must_use]
+    pub const fn first_tick_after(&self, deadline_us: u64) -> bool {
+        self.prev_tick_mcu_us <= deadline_us && self.at_mcu_us > deadline_us
+    }
 }
 
 fn observe(
     node: &VirtualReflexNode,
     mcu_us: u64,
-    zero_motion: bool,
+    authority_since: Transition,
+    zero_motion: (bool, Transition),
     faults: FaultState,
 ) -> SimObservation {
     let mux = node.mux();
@@ -220,13 +259,55 @@ fn observe(
     SimObservation {
         mcu_us,
         authority: mux.active_authority(),
+        authority_since,
         armed: mux.is_armed(),
         has_launched: mux.has_launched(),
-        zero_motion,
+        zero_motion: zero_motion.0,
+        zero_motion_since: zero_motion.1,
         state: *physics.state(),
         pose: physics.wgs84_pose(),
-        last_command_rx_mcu_us: node.last_command_rx_us(),
+        last_command_rx_mcu_us: node.last_command().map(|(rx, _)| rx),
+        last_command_source_mcu_us: node
+            .last_command()
+            .map(|(_, c)| c.producer_mcu_us.saturating_sub(c.source_age_us)),
+        last_command_producer_mcu_us: node.last_command().map(|(_, c)| c.producer_mcu_us),
         faults,
+    }
+}
+
+/// Per-tick tracker of when authority and zero motion last changed.
+#[derive(Debug, Clone, Copy)]
+struct Transitions {
+    prev_tick_mcu_us: u64,
+    authority: (ControlAuthority, Transition),
+    motion: (bool, Transition),
+}
+
+impl Transitions {
+    const fn new(start_mcu_us: u64, authority: ControlAuthority) -> Self {
+        let initial = Transition {
+            at_mcu_us: start_mcu_us,
+            prev_tick_mcu_us: start_mcu_us,
+        };
+        Self {
+            prev_tick_mcu_us: start_mcu_us,
+            authority: (authority, initial),
+            motion: (true, initial),
+        }
+    }
+
+    fn record(&mut self, now_mcu_us: u64, authority: ControlAuthority, zero_motion: bool) {
+        let changed = Transition {
+            at_mcu_us: now_mcu_us,
+            prev_tick_mcu_us: self.prev_tick_mcu_us,
+        };
+        if authority != self.authority.0 {
+            self.authority = (authority, changed);
+        }
+        if zero_motion != self.motion.0 {
+            self.motion = (zero_motion, changed);
+        }
+        self.prev_tick_mcu_us = now_mcu_us;
     }
 }
 
@@ -257,6 +338,7 @@ async fn run_vehicle_node(
     let mut tick = tokio::time::interval(Duration::from_millis(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_rc_us = 0u64;
+    let mut transitions = Transitions::new(mcu_now(), node.mux().active_authority());
     let mut tx = Vec::new();
     loop {
         tokio::select! {
@@ -289,7 +371,14 @@ async fn run_vehicle_node(
         if !blackout && !tx.is_empty() && wr.write_all(&tx).await.is_err() {
             break;
         }
-        let _ = obs_tx.send(observe(&node, now, env.is_zero_motion(), faults));
+        transitions.record(now, node.mux().active_authority(), env.is_zero_motion());
+        let _ = obs_tx.send(observe(
+            &node,
+            now,
+            transitions.authority.1,
+            transitions.motion,
+            faults,
+        ));
     }
     reader.abort();
 }
@@ -313,12 +402,33 @@ struct EdgeVehicle {
     trunk: CompanionTrunkHandle,
     faults_tx: mpsc::UnboundedSender<SitlFaultDirective>,
     truth: watch::Receiver<SimObservation>,
-    telemetry: watch::Receiver<Option<McuTelemetry>>,
-    telemetry_rx_us: u64,
+    tap: broadcast::Receiver<TrunkTapEvent>,
+    /// Newest MCU telemetry with the companion time the trunk received it.
+    latest_telemetry: Option<(McuTelemetry, u64)>,
     last_teleop_rx_us: Option<u64>,
 }
 
 impl EdgeVehicle {
+    fn new(
+        adapter: MavlinkEdgeAdapter,
+        trunk: CompanionTrunkHandle,
+        faults_tx: mpsc::UnboundedSender<SitlFaultDirective>,
+        truth: watch::Receiver<SimObservation>,
+    ) -> Self {
+        let tap = trunk
+            .tap_receiver()
+            .expect("SITL trunks are spawned with a tap");
+        Self {
+            adapter,
+            trunk,
+            faults_tx,
+            truth,
+            tap,
+            latest_telemetry: None,
+            last_teleop_rx_us: None,
+        }
+    }
+
     /// Stages the adapter's current mode on the trunk; teleop carries its setpoint's receive time
     /// as source time so the simulated MCU enforces the `300 ms` deadman too.
     fn stage(&mut self, now_us: u64) {
@@ -332,51 +442,114 @@ impl EdgeVehicle {
         let _ = self.trunk.set_command_mode_at(source_us.min(now_us), mode);
     }
 
-    fn edge_input(&mut self, now_us: u64) -> Option<EdgeStateInput> {
-        // Telemetry is noted on the 20 ms edge tick it is first seen, at most one tick late.
-        if self.telemetry.has_changed().unwrap_or(false) {
-            self.telemetry_rx_us = now_us;
-        }
-        let telemetry = (*self.telemetry.borrow_and_update())?;
-        let health = self.trunk.latest_health();
-        let truth = *self.truth.borrow();
-        let s = truth.state;
-        // shortcut: SITL feeds ground-truth position to the edge, replace with trunk EKF position when it crosses bbwire
-        Some(EdgeStateInput {
-            link_tier: LinkTier::SitlLocal,
+    fn edge_input(&mut self, now_us: u64, health: &TrunkHealthSnapshot) -> Option<EdgeStateInput> {
+        drain_telemetry_tap(&mut self.tap, &mut self.latest_telemetry);
+        let (telemetry, rx_us) = self.latest_telemetry?;
+        Some(edge_state_input(
             telemetry,
-            telemetry_rx_us: self.telemetry_rx_us,
-            attitude: AttitudeObservation::Valid {
-                observed_us: self.telemetry_rx_us,
-                quat_wxyz: telemetry.quat_wxyz,
-            },
-            mainloop_load: MainloopLoad::UNAVAILABLE,
-            ground_contact: ground_contact(telemetry.domain, &s, now_us),
-            clock_sync_locked: health.clock_locked,
-            crsf_link_healthy: true,
-            companion_trunk_healthy: health.state == LinkHealthState::Healthy,
-            last_rtt_us: health.last_rtt_us,
-            local_position: Some(LocalPositionSample {
-                pos_ned_m: s.pos_ned_m,
-                vel_ned_m_s: s.vel_ned_m_s,
-            }),
-            global_position: Some(GlobalPositionSample {
-                lat_deg_e7: truth.pose.lat_deg_e7,
-                lon_deg_e7: truth.pose.lon_deg_e7,
-                alt_mm: truth.pose.alt_mm,
-                relative_alt_mm: truth.pose.relative_alt_mm,
-                vel_ned_m_s: s.vel_ned_m_s,
-                hdg_cdeg: truth.pose.hdg_cdeg,
-            }),
-        })
+            rx_us,
+            health,
+            &self.truth.borrow(),
+            now_us,
+        ))
     }
 }
 
-async fn send_frames(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    frames: &[crate::mavlink::MavlinkFrame],
+/// Keeps the newest telemetry from the trunk tap together with the trunk's own receive time, so a
+/// late consumer never makes a sample look younger than it is. A lagged tap skips ahead.
+fn drain_telemetry_tap(
+    tap: &mut broadcast::Receiver<TrunkTapEvent>,
+    latest: &mut Option<(McuTelemetry, u64)>,
 ) {
+    loop {
+        match tap.try_recv() {
+            Ok(TrunkTapEvent::Telemetry {
+                rx_companion_us,
+                telemetry,
+                ..
+            }) => *latest = Some((telemetry, rx_companion_us)),
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn edge_state_input(
+    telemetry: McuTelemetry,
+    telemetry_rx_us: u64,
+    health: &TrunkHealthSnapshot,
+    truth: &SimObservation,
+    now_us: u64,
+) -> EdgeStateInput {
+    let s = truth.state;
+    // shortcut: SITL feeds ground-truth position to the edge, replace with trunk EKF position when it crosses bbwire
+    EdgeStateInput {
+        link_tier: LinkTier::SitlLocal,
+        telemetry,
+        telemetry_rx_us,
+        attitude: AttitudeObservation::Valid {
+            observed_us: telemetry_rx_us,
+            quat_wxyz: telemetry.quat_wxyz,
+        },
+        mainloop_load: MainloopLoad::UNAVAILABLE,
+        ground_contact: ground_contact(telemetry.domain, &s, now_us),
+        clock_sync_locked: health.clock_locked,
+        crsf_link_healthy: true,
+        companion_trunk_healthy: health.state == LinkHealthState::Healthy,
+        last_rtt_us: health.last_rtt_us,
+        local_position: Some(LocalPositionSample {
+            pos_ned_m: s.pos_ned_m,
+            vel_ned_m_s: s.vel_ned_m_s,
+        }),
+        global_position: Some(GlobalPositionSample {
+            lat_deg_e7: truth.pose.lat_deg_e7,
+            lon_deg_e7: truth.pose.lon_deg_e7,
+            alt_mm: truth.pose.alt_mm,
+            relative_alt_mm: truth.pose.relative_alt_mm,
+            vel_ned_m_s: s.vel_ned_m_s,
+            hdg_cdeg: truth.pose.hdg_cdeg,
+        }),
+    }
+}
+
+/// Offers every frame of one datagram to every vehicle, stamping inbound frames and teleop source
+/// time with the datagram's arrival `rx_at`, never with dispatch time. Returns whether any frame
+/// decoded and the replies to send back to the sender.
+fn dispatch_datagram(
+    vehicles: &mut [EdgeVehicle],
+    datagram: &[u8],
+    rx_at: Instant,
+) -> (bool, Vec<MavlinkFrame>) {
+    // UDP datagrams are self-contained: a fresh parser per datagram keeps a corrupt tail from
+    // prefixing the next sender's frame.
+    let frames = MavlinkStreamParser::new().push_bytes(datagram);
+    let rx_us: Vec<u64> = vehicles
+        .iter()
+        .map(|v| v.trunk.companion_us_at(rx_at).unwrap_or(0))
+        .collect();
+    let mut decoded = false;
+    let mut replies = Vec::new();
+    for frame in frames.into_iter().flatten() {
+        decoded = true;
+        for (v, &rx_us) in vehicles.iter_mut().zip(&rx_us) {
+            let out = v.adapter.handle_inbound_frame(rx_us, &frame);
+            replies.extend(out.outbound_frames);
+            if let Some(directive) = out.sitl_fault {
+                let _ = v.faults_tx.send(directive);
+            }
+            if let Some(cmd) = out.command {
+                if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
+                    v.last_teleop_rx_us = Some(rx_us);
+                }
+                let now = v.trunk.now_companion_us();
+                v.stage(now);
+            }
+        }
+    }
+    (decoded, replies)
+}
+
+async fn send_frames(socket: &UdpSocket, peer: SocketAddr, frames: &[MavlinkFrame]) {
     for frame in frames {
         if let Ok(bytes) = encode_frame(frame) {
             let _ = socket.send_to(&bytes, peer).await;
@@ -400,32 +573,18 @@ async fn run_edge(
             _ = stop.changed() => break,
             recv = socket.recv_from(&mut buf) => {
                 let Ok((n, src)) = recv else { continue };
-                // UDP datagrams are self-contained: a fresh parser per datagram keeps a corrupt
-                // tail from prefixing the next sender's frame.
-                let frames = MavlinkStreamParser::new().push_bytes(&buf[..n]);
-                for frame in frames.into_iter().flatten() {
+                let rx_at = Instant::now();
+                let (decoded, replies) = dispatch_datagram(&mut vehicles, &buf[..n], rx_at);
+                if decoded {
                     last_peer = Some(src);
-                    for v in &mut vehicles {
-                        let now = v.trunk.now_companion_us();
-                        let out = v.adapter.handle_inbound_frame(now, &frame);
-                        send_frames(&socket, src, &out.outbound_frames).await;
-                        if let Some(directive) = out.sitl_fault {
-                            let _ = v.faults_tx.send(directive);
-                        }
-                        if let Some(cmd) = out.command {
-                            if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
-                                v.last_teleop_rx_us = Some(now);
-                            }
-                            v.stage(now);
-                        }
-                    }
                 }
+                send_frames(&socket, src, &replies).await;
             }
             _ = tick.tick() => {
                 for v in &mut vehicles {
                     let now = v.trunk.now_companion_us();
                     v.stage(now);
-                    if let Some(input) = v.edge_input(now) {
+                    if let Some(input) = v.edge_input(now, &v.trunk.latest_health()) {
                         let frames = v.adapter.poll_outbound(now, &input);
                         if let Some(peer) = last_peer {
                             send_frames(&socket, peer, &frames).await;
@@ -485,6 +644,7 @@ impl SitlRunner {
 /// Resolves and binds the MAVLink socket (`#41` policy), prints a network bind's warning to
 /// stderr, and starts every vehicle.
 pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
+    validate_sitl_config(cfg)?;
     let bind = MavlinkUdpBind::resolve(&cfg.mavlink_udp, cfg.allow_network_bind)
         .map_err(|e| e.to_string())?;
     let (socket, ingress): (UdpSocket, EdgeIngress) = bind_mavlink_udp(&bind)
@@ -517,11 +677,21 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         .map_err(|e| format!("{e:?}"))?;
         let (comp_io, mcu_io) = tokio::io::duplex(8192);
         let (comp_rd, comp_wr) = tokio::io::split(comp_io);
-        let trunk = spawn_companion_trunk_io(comp_rd, comp_wr, TrunkConfig::default())
-            .map_err(|e| e.to_string())?;
+        let trunk_cfg = TrunkConfig {
+            tap_capacity: Some(DEFAULT_TAP_CAPACITY),
+            ..TrunkConfig::default()
+        };
+        let trunk =
+            spawn_companion_trunk_io(comp_rd, comp_wr, trunk_cfg).map_err(|e| e.to_string())?;
         let mcu_offset_us = SITL_MCU_OFFSET_STEP_US * (i as u64 + 1);
         let probe = VirtualReflexNode::with_physics(domain, SitlConfig::default());
-        let initial = observe(&probe, mcu_offset_us, true, FaultState::default());
+        let initial = observe(
+            &probe,
+            mcu_offset_us,
+            Transition::default(),
+            (true, Transition::default()),
+            FaultState::default(),
+        );
         let (obs_tx, obs_rx) = watch::channel(initial);
         let (faults_tx, faults_rx) = mpsc::unbounded_channel();
         runner.tasks.push(tokio::spawn(run_vehicle_node(
@@ -536,15 +706,7 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         runner.sysids.push(sysid);
         runner.observations.push(obs_rx.clone());
         runner.health.push(trunk.health_receiver());
-        edge_vehicles.push(EdgeVehicle {
-            adapter,
-            telemetry: trunk.telemetry_receiver(),
-            trunk,
-            faults_tx,
-            truth: obs_rx,
-            telemetry_rx_us: 0,
-            last_teleop_rx_us: None,
-        });
+        edge_vehicles.push(EdgeVehicle::new(adapter, trunk, faults_tx, obs_rx));
     }
     runner
         .tasks
@@ -630,6 +792,41 @@ mod tests {
 
     // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
     #[test]
+    fn transitions_record_the_change_tick_and_the_tick_before_it() {
+        let mut t = Transitions::new(1_000, ControlAuthority::McuFailsafe);
+        t.record(2_000, ControlAuthority::McuFailsafe, true);
+        t.record(3_500, ControlAuthority::McuFailsafe, false);
+        t.record(4_000, ControlAuthority::CompanionTeleop, false);
+        t.record(9_000, ControlAuthority::CompanionTeleop, false);
+        assert_eq!(
+            t.authority,
+            (
+                ControlAuthority::CompanionTeleop,
+                Transition {
+                    at_mcu_us: 4_000,
+                    prev_tick_mcu_us: 3_500
+                }
+            )
+        );
+        assert_eq!(
+            t.motion,
+            (
+                false,
+                Transition {
+                    at_mcu_us: 3_500,
+                    prev_tick_mcu_us: 2_000
+                }
+            )
+        );
+        // The deadline sits between the two ticks of a change, never after the change tick.
+        assert!(t.authority.1.first_tick_after(3_500));
+        assert!(t.authority.1.first_tick_after(3_999));
+        assert!(!t.authority.1.first_tick_after(4_000));
+        assert!(!t.authority.1.first_tick_after(3_499));
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[test]
     fn blackout_replaces_on_positive_ms_and_zero_leaves_it_unchanged() {
         let mut f = FaultState::default();
         f.apply(1_000_000, &directive(350, None, None));
@@ -652,6 +849,216 @@ mod tests {
 
         f.apply(1_300_000, &directive(0, Some(false), Some(false)));
         assert!(!f.override_high && !f.arm_high);
+    }
+
+    use crate::mavlink::{
+        CommandLongMsg, EdgeIngress, MAV_CMD_USER_1, MAV_FRAME_LOCAL_NED, MavlinkMessage,
+        POSITION_TARGET_VELOCITY_YAW_RATE_MASK, SetPositionTargetLocalNedMsg,
+    };
+    use crate::trunk::CompanionTrunkCore;
+    use bbwire::{DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, ImuTelemetry};
+
+    fn rover_truth() -> SimObservation {
+        let node = VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
+        observe(
+            &node,
+            0,
+            Transition::default(),
+            (true, Transition::default()),
+            FaultState::default(),
+        )
+    }
+
+    fn adapter(sysid: u8) -> MavlinkEdgeAdapter {
+        MavlinkEdgeAdapter::new(
+            sysid,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap()
+    }
+
+    fn sitl_trunk() -> (CompanionTrunkHandle, DuplexStream) {
+        let (comp, mcu) = tokio::io::duplex(8192);
+        let (rd, wr) = tokio::io::split(comp);
+        let cfg = TrunkConfig {
+            tap_capacity: Some(64),
+            ..TrunkConfig::default()
+        };
+        (spawn_companion_trunk_io(rd, wr, cfg).unwrap(), mcu)
+    }
+
+    fn edge_vehicle(sysid: u8) -> (EdgeVehicle, DuplexStream) {
+        let (trunk, mcu) = sitl_trunk();
+        let (faults_tx, _) = mpsc::unbounded_channel();
+        let (_, truth) = watch::channel(rover_truth());
+        (
+            EdgeVehicle::new(adapter(sysid), trunk, faults_tx, truth),
+            mcu,
+        )
+    }
+
+    // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner
+    #[tokio::test(start_paused = true)]
+    async fn late_tap_consumption_keeps_the_trunk_receipt_time_for_attitude_freshness() {
+        // A sample whose IMU reading is 0 us old when sent, received by the trunk at 1_000 us.
+        let telemetry = McuTelemetry {
+            uptime_us: 5_000_000,
+            domain: VehicleDomain::Rover,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: 5_000_000,
+                latest_read_ok: true,
+                body_rates_rad_s: [0.1, 0.2, 0.3],
+                accel_body_m_s2: [0.0, 0.0, -9.80665],
+                temp_c: 25.0,
+            },
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        let mut health =
+            CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US).snapshot(0);
+        let (mut v, _mcu) = edge_vehicle(1);
+        let (tap_tx, tap_rx) = broadcast::channel(8);
+        v.tap = tap_rx;
+        tap_tx
+            .send(TrunkTapEvent::Telemetry {
+                rx_companion_us: 1_000,
+                clock_offset_us: None,
+                telemetry,
+            })
+            .unwrap();
+        tap_tx
+            .send(TrunkTapEvent::Health {
+                companion_us: 2_000,
+                health,
+            })
+            .unwrap();
+        health.state = LinkHealthState::Healthy;
+        health.clock_locked = true;
+
+        // The edge drains the tap long after receipt. #31 is due on a fresh adapter, and its
+        // 50 ms age limit is measured from the trunk's 1_000 us receipt, not from the drain.
+        for (now_us, sent) in [(51_000, true), (51_001, false)] {
+            v.adapter = adapter(1);
+            let input = v.edge_input(now_us, &health).unwrap();
+            assert_eq!(input.telemetry_rx_us, 1_000);
+            let has_31 = v
+                .adapter
+                .poll_outbound(now_us, &input)
+                .iter()
+                .any(|f| matches!(f.message, MavlinkMessage::AttitudeQuaternion(_)));
+            assert_eq!(has_31, sent, "now = {now_us} us");
+        }
+    }
+
+    fn frame_bytes(message: MavlinkMessage) -> Vec<u8> {
+        encode_frame(&MavlinkFrame {
+            sequence: 0,
+            system_id: 255,
+            component_id: 190,
+            message,
+        })
+        .unwrap()
+    }
+
+    // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner
+    #[tokio::test(start_paused = true)]
+    async fn setpoint_source_time_and_deadman_follow_datagram_arrival_not_dispatch() {
+        let (v1, _mcu1) = edge_vehicle(1);
+        let (v2, _mcu2) = edge_vehicle(2);
+        let mut vehicles = vec![v1, v2];
+        // One datagram: a command for vehicle 1 that is ACKed, then a setpoint for vehicle 2.
+        let mut datagram = frame_bytes(MavlinkMessage::CommandLong(CommandLongMsg {
+            target_system: 1,
+            target_component: 1,
+            command: MAV_CMD_USER_1,
+            confirmation: 0,
+            param1: 0.0,
+            param2: -1.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: -1.0,
+            param6: 0.0,
+            param7: 0.0,
+        }));
+        datagram.extend(frame_bytes(MavlinkMessage::SetPositionTargetLocalNed(
+            SetPositionTargetLocalNedMsg {
+                time_boot_ms: 0,
+                target_system: 2,
+                target_component: 1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.0,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            },
+        )));
+
+        // The datagram arrives, then dispatch is delayed by 30 ms.
+        let rx_at = Instant::now();
+        tokio::time::advance(Duration::from_millis(30)).await;
+        let (decoded, replies) = dispatch_datagram(&mut vehicles, &datagram, rx_at);
+        assert!(decoded);
+        assert_eq!(replies.len(), 1, "one COMMAND_ACK for vehicle 1");
+
+        let v = &mut vehicles[1];
+        let arrival_us = v.trunk.companion_us_at(rx_at).unwrap();
+        assert!(v.trunk.now_companion_us() >= arrival_us + 30_000);
+        assert_eq!(v.last_teleop_rx_us, Some(arrival_us));
+        let vx_at = |v: &mut EdgeVehicle, t: u64| match v.adapter.current_companion_mode(t) {
+            Some(CompanionMode::TeleopVelocity { vx_m_s, .. }) => vx_m_s,
+            other => panic!("expected teleop, got {other:?}"),
+        };
+        assert_eq!(vx_at(v, arrival_us + 300_000), 1.0);
+        assert_eq!(
+            vx_at(v, arrival_us + 300_001),
+            0.0,
+            "deadman runs from arrival"
+        );
+        assert_eq!(vehicles[0].last_teleop_rx_us, None);
+    }
+
+    // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner
+    #[tokio::test]
+    async fn start_sitl_rejects_an_invalid_config_before_binding() {
+        // An occupied port would fail a bind; validation must answer first.
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        for cfg in [
+            SitlRunConfig {
+                mavlink_udp: addr.clone(),
+                ..SitlRunConfig::default()
+            },
+            SitlRunConfig {
+                vehicles: vec![VehicleDomain::Rover; 2],
+                sysid_base: 254,
+                mavlink_udp: addr.clone(),
+                ..SitlRunConfig::default()
+            },
+        ] {
+            let err = start_sitl(&cfg)
+                .await
+                .err()
+                .expect("invalid config accepted");
+            assert!(!err.contains("bind"), "bound before validating: {err}");
+        }
     }
 
     // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner
