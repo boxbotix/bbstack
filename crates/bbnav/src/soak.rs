@@ -297,6 +297,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
     let mut blackout_start_mcu_us: Option<u64> = None;
+    let mut blackout_end_companion_us: Option<u64> = None;
     let mut blackout_end_mcu_us: Option<u64> = None;
     let mut last_pre_blackout_authority: Option<ControlAuthority> = None;
     let mut pre_blackout_failsafe_count: u32 = 0;
@@ -343,7 +344,20 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
             blackout_start_mcu_us = companion_to_mcu(core.snapshot(companion_now_us).offset_us);
         }
         if tick == blackout_end_tick {
-            blackout_end_mcu_us = companion_to_mcu(core.snapshot(companion_now_us).offset_us);
+            blackout_end_companion_us = Some(companion_now_us);
+        }
+        // A blackout longer than the clock-sync lifetime ends with the clock unlocked, so the
+        // companion-clock end instant is mapped to the MCU clock once the lock returns.
+        if blackout_end_mcu_us.is_none()
+            && let Some(end_companion_us) = blackout_end_companion_us
+        {
+            let snap = core.snapshot(companion_now_us);
+            if snap.clock_locked
+                && let Some(offset_us) = snap.offset_us
+            {
+                blackout_end_mcu_us =
+                    Some(((end_companion_us as i128) + i128::from(offset_us)).max(0) as u64);
+            }
         }
 
         if !in_blackout {
@@ -391,7 +405,8 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 if let Ok(Some(encoded)) =
                     core.encode_command(companion_now_us, mode, &mut wire_buf)
                 {
-                    if blackout_end_mcu_us.is_none() {
+                    // The expiry anchor is the last command sent before the blackout starts.
+                    if tick < blackout_start_tick {
                         for &b in encoded {
                             if let Some(Ok(CompanionFrame::Command(cmd))) =
                                 own_cmd_decoder.push_byte(b)
@@ -408,8 +423,16 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
 
         transport.exchange(companion_now_us, &tx_bytes, &mut rx_chunks);
 
-        for chunk in &rx_chunks {
-            let Some(t) = core.ingest_rx_bytes(chunk.rx_companion_us, &chunk.bytes) else {
+        // Feed the core one COBS frame at a time (a trailing partial frame stays buffered in its
+        // decoder) so every telemetry frame in a chunk is checked, not only the last.
+        let frames = rx_chunks.iter().flat_map(|chunk| {
+            chunk
+                .bytes
+                .split_inclusive(|&b| b == 0x00)
+                .map(move |frame| (chunk.rx_companion_us, frame))
+        });
+        for (rx_companion_us, frame) in frames {
+            let Some(t) = core.ingest_rx_bytes(rx_companion_us, frame) else {
                 continue;
             };
             telemetry_frames = telemetry_frames.saturating_add(1);
@@ -424,11 +447,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 envelope_violations += 1;
             }
 
-            let one_way_est_us = core
-                .snapshot(chunk.rx_companion_us)
-                .last_rtt_us
-                .unwrap_or(0)
-                / 2;
+            let one_way_est_us = core.snapshot(rx_companion_us).last_rtt_us.unwrap_or(0) / 2;
             if blackout_start_mcu_us.is_none_or(|start_mcu| t.uptime_us <= start_mcu)
                 && (tick < blackout_start_tick || blackout_start_mcu_us.is_some())
             {
@@ -1007,5 +1026,107 @@ mod tests {
         assert!(tx.injected_unavailable);
         assert!(sum.envelope_violations >= 1);
         assert!(!sum.passed());
+    }
+
+    /// Forges one valid telemetry frame reporting direct RC override (a violation) from the first
+    /// telemetry the MCU sends after `after_us`, delivered ahead of the real frame either in the
+    /// same chunk or as its own chunk at the same RX instant.
+    struct ForgedOverrideTelemetryTransport<T> {
+        inner: T,
+        after_us: u64,
+        split: bool,
+        forged: bool,
+    }
+
+    impl<T: SoakTransport> SoakTransport for ForgedOverrideTelemetryTransport<T> {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            for chunk in raw {
+                if !self.forged && chunk.rx_companion_us > self.after_us {
+                    let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let telem = chunk.bytes.iter().find_map(|&b| match dec.push_byte(b) {
+                        Some(Ok(McuFrame::Telemetry(t))) => Some(t),
+                        _ => None,
+                    });
+                    if let Some(mut t) = telem {
+                        t.active_authority = ControlAuthority::DirectCrsfOverride;
+                        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                        let forged = encode_mcu_frame(&McuFrame::Telemetry(t), &mut buf)
+                            .unwrap()
+                            .to_vec();
+                        self.forged = true;
+                        if self.split {
+                            rx_out.push(SoakRxChunk {
+                                rx_companion_us: chunk.rx_companion_us,
+                                bytes: forged,
+                            });
+                            rx_out.push(chunk);
+                        } else {
+                            let mut bytes = forged;
+                            bytes.extend_from_slice(&chunk.bytes);
+                            rx_out.push(SoakRxChunk {
+                                rx_companion_us: chunk.rx_companion_us,
+                                bytes,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_checks_every_telemetry_frame_whether_chunks_are_coalesced_or_split() {
+        let cfg = SoakConfig::default();
+        let clean = run_soak(&cfg, &mut SimulatedLink::new(420_000, 180));
+        assert!(clean.passed(), "{clean:?}");
+
+        let mut runs = [false, true].map(|split| {
+            let mut tx = ForgedOverrideTelemetryTransport {
+                inner: SimulatedLink::new(420_000, 180),
+                after_us: 10_600_000,
+                split,
+                forged: false,
+            };
+            let sum = run_soak(&cfg, &mut tx);
+            assert!(tx.forged);
+            sum
+        });
+        let [coalesced, split] = &mut runs;
+        assert_eq!(coalesced.telemetry_frames, clean.telemetry_frames + 1);
+        assert_eq!(coalesced.telemetry_frames, split.telemetry_frames);
+        for sum in [&*coalesced, &*split] {
+            assert_eq!(sum.envelope_violations, 1, "{sum:?}");
+            assert!(
+                !sum.passed(),
+                "forged override telemetry must fail the soak: {sum:?}"
+            );
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_recovers_after_a_blackout_longer_than_the_clock_sync_lifetime() {
+        // 1.2 s of silence outlives the 1 s sync age, so the blackout ends with the clock
+        // unlocked; recovery is judged once the lock and the companion's commands return.
+        let cfg = SoakConfig {
+            ticks: 6_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 1_200,
+        };
+        let sum = run_soak(&cfg, &mut SimulatedLink::new(420_000, 180));
+        assert!(sum.clock_locked);
+        assert_failsafe_seen_within_one_telemetry_period(&sum);
+        assert!(sum.recovered_after_blackout, "{sum:?}");
+        assert!(sum.passed(), "{sum:?}");
     }
 }
