@@ -3,7 +3,7 @@
 Track: `design` (adds exported `bbnav` surface: a batch-size constant, a new `MavlinkError` variant, and whole-batch rejection behavior)
 Addresses: #71 (audit #68 F3); unblocks #24
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:d3a0fb782082
 
 ## Decisions you are making by approving
 
