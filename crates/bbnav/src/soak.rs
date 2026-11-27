@@ -297,8 +297,9 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
     let mut blackout_start_mcu_us: Option<u64> = None;
-    let mut blackout_end_companion_us: Option<u64> = None;
-    let mut blackout_end_mcu_us: Option<u64> = None;
+    // MCU-clock instant the first post-blackout command can reach the MCU: until then the MCU
+    // must stay in failsafe, and without it there is no recovery to judge.
+    let mut first_resumed_cmd_mcu_us: Option<u64> = None;
     let mut last_pre_blackout_authority: Option<ControlAuthority> = None;
     let mut pre_blackout_failsafe_count: u32 = 0;
     let mut last_pre_blackout_expiry_anchor_mcu_us: Option<u64> = None;
@@ -343,23 +344,6 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
         if tick == blackout_start_tick {
             blackout_start_mcu_us = companion_to_mcu(core.snapshot(companion_now_us).offset_us);
         }
-        if tick == blackout_end_tick {
-            blackout_end_companion_us = Some(companion_now_us);
-        }
-        // A blackout longer than the clock-sync lifetime ends with the clock unlocked, so the
-        // companion-clock end instant is mapped to the MCU clock once the lock returns.
-        if blackout_end_mcu_us.is_none()
-            && let Some(end_companion_us) = blackout_end_companion_us
-        {
-            let snap = core.snapshot(companion_now_us);
-            if snap.clock_locked
-                && let Some(offset_us) = snap.offset_us
-            {
-                blackout_end_mcu_us =
-                    Some(((end_companion_us as i128) + i128::from(offset_us)).max(0) as u64);
-            }
-        }
-
         if !in_blackout {
             if tick.is_multiple_of(1_000)
                 && let Ok(encoded) = core.encode_hello(companion_now_us, &mut wire_buf)
@@ -405,13 +389,25 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 if let Ok(Some(encoded)) =
                     core.encode_command(companion_now_us, mode, &mut wire_buf)
                 {
-                    // The expiry anchor is the last command sent before the blackout starts.
-                    if tick < blackout_start_tick {
+                    // The expiry anchor is the last command sent before the blackout starts; the
+                    // recovery boundary is the first one sent after it, at its MCU-clock send
+                    // stamp plus the one-way delay estimate.
+                    let resumed = tick >= blackout_end_tick && first_resumed_cmd_mcu_us.is_none();
+                    if tick < blackout_start_tick || resumed {
                         for &b in encoded {
                             if let Some(Ok(CompanionFrame::Command(cmd))) =
                                 own_cmd_decoder.push_byte(b)
                             {
-                                last_pre_blackout_expiry_anchor_mcu_us = Some(cmd.producer_mcu_us);
+                                if resumed {
+                                    let one_way_est_us =
+                                        core.snapshot(companion_now_us).last_rtt_us.unwrap_or(0)
+                                            / 2;
+                                    first_resumed_cmd_mcu_us =
+                                        Some(cmd.producer_mcu_us.saturating_add(one_way_est_us));
+                                } else {
+                                    last_pre_blackout_expiry_anchor_mcu_us =
+                                        Some(cmd.producer_mcu_us);
+                                }
                             }
                         }
                     }
@@ -447,7 +443,6 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 envelope_violations += 1;
             }
 
-            let one_way_est_us = core.snapshot(rx_companion_us).last_rtt_us.unwrap_or(0) / 2;
             if blackout_start_mcu_us.is_none_or(|start_mcu| t.uptime_us <= start_mcu)
                 && (tick < blackout_start_tick || blackout_start_mcu_us.is_some())
             {
@@ -455,8 +450,8 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 pre_blackout_failsafe_count = t.failsafe_count;
             }
 
-            let before_legitimate_resume = blackout_end_mcu_us
-                .is_none_or(|end_mcu| t.uptime_us < end_mcu.saturating_add(one_way_est_us));
+            let before_legitimate_resume =
+                first_resumed_cmd_mcu_us.is_none_or(|resume_mcu| t.uptime_us < resume_mcu);
 
             if let Some(start_mcu) = blackout_start_mcu_us
                 && t.uptime_us > start_mcu
@@ -483,9 +478,9 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
             }
 
             if let Some(fs_mcu_us) = failsafe_transition_mcu_us
-                && let Some(end_mcu) = blackout_end_mcu_us
+                && let Some(resume_mcu) = first_resumed_cmd_mcu_us
                 && t.uptime_us > fs_mcu_us
-                && t.uptime_us >= end_mcu.saturating_add(one_way_est_us)
+                && t.uptime_us >= resume_mcu
             {
                 if matches!(
                     t.active_authority,
@@ -1128,5 +1123,75 @@ mod tests {
         assert_failsafe_seen_within_one_telemetry_period(&sum);
         assert!(sum.recovered_after_blackout, "{sum:?}");
         assert!(sum.passed(), "{sum:?}");
+    }
+
+    /// Rewrites every telemetry frame delivered on or after exchange `from_tick` to claim
+    /// companion authority, as a faulty MCU would.
+    struct LateAuthorityClaimTransport<T> {
+        inner: T,
+        call_tick: u64,
+        from_tick: u64,
+        rewritten: u32,
+    }
+
+    impl<T: SoakTransport> SoakTransport for LateAuthorityClaimTransport<T> {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            let rewrite = self.call_tick >= self.from_tick;
+            self.call_tick += 1;
+            for mut chunk in raw {
+                if rewrite {
+                    let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                    let mut bytes = Vec::new();
+                    for &b in &chunk.bytes {
+                        if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                            if let McuFrame::Telemetry(ref mut t) = frame {
+                                t.active_authority = ControlAuthority::CompanionAutonomous;
+                                self.rewritten += 1;
+                            }
+                            bytes.extend_from_slice(encode_mcu_frame(&frame, &mut buf).unwrap());
+                        }
+                    }
+                    chunk.bytes = bytes;
+                }
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_never_reports_recovery_before_a_resumed_command_reaches_the_mcu() {
+        // The blackout (ticks 2_003..6_000) ends 10 ticks before the run does, before the
+        // companion has relocked and sent a command: there is no recovery to observe.
+        let cfg = SoakConfig {
+            ticks: 6_010,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 3_997,
+        };
+        let clean = run_soak(&cfg, &mut SimulatedLink::new(420_000, 180));
+        assert!(!clean.recovered_after_blackout, "{clean:?}");
+        assert!(!clean.passed());
+
+        // A faulty MCU claiming companion authority in that gap is caught, not counted as
+        // recovery.
+        let mut tx = LateAuthorityClaimTransport {
+            inner: SimulatedLink::new(420_000, 180),
+            call_tick: 0,
+            from_tick: 6_000,
+            rewritten: 0,
+        };
+        let forged = run_soak(&cfg, &mut tx);
+        assert!(tx.rewritten > 0);
+        assert!(!forged.recovered_after_blackout, "{forged:?}");
+        assert!(forged.envelope_violations >= 1, "{forged:?}");
+        assert!(!forged.passed());
     }
 }
