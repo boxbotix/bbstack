@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! `telemetry-mcap` integration oracle: a simulated MCU peer (the real `no_std`
+//! `McuTrunkEndpoint`) drives the companion trunk over an in-memory duplex. The recording is read
+//! back with the `mcap` crate's reader and every message is validated with the `jsonschema` crate
+//! against the schema embedded in the file. Expected counts come from the peer's own tally, not
+//! from the recorder.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::time::Duration;
+
+use bbnav::mcap_log::{
+    McapRecorder, RecorderSummary, TOPIC_COMMAND, TOPIC_DROPS, TOPIC_HEALTH, TOPIC_TELEMETRY,
+    run_mcap_recorder, spawn_live_forwarder, spawn_mcap_recorder, start_foxglove_live,
+};
+use bbnav::{CompanionTrunkHandle, TrunkConfig, TrunkHealthSnapshot, spawn_companion_trunk_io};
+use bbwire::{
+    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, MAX_WIRE_FRAME_LEN,
+    McuTelemetry, McuTrunkEndpoint, VehicleDomain,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+const MCU_OFFSET_US: i64 = 420_000;
+const TELEM_PERIOD: Duration = Duration::from_millis(4);
+
+struct PeerPlan {
+    domain: VehicleDomain,
+    /// Telemetry ticks to emit (one frame per tick outside the blackout).
+    ticks: u32,
+    /// Ticks in this range send nothing and ignore companion traffic (cable pulled).
+    blackout: std::ops::Range<u32>,
+}
+
+struct PeerReport {
+    telemetry_sent: u64,
+    commands_received: Vec<CompanionCommand>,
+    /// When each companion `Ping` and accepted `CompanionCommand` arrived at the MCU.
+    ping_arrivals: Vec<Instant>,
+    command_arrivals: Vec<Instant>,
+}
+
+/// Telemetry tick whose frame carries a NaN quaternion element and an infinite body rate, as a
+/// faulty MCU estimator could send; the wire accepts it, so the recording must too.
+const NONFINITE_TICK: u32 = 10;
+
+/// Largest gap between consecutive arrivals.
+fn max_gap(arrivals: &[Instant]) -> Duration {
+    arrivals
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .max()
+        .unwrap_or_default()
+}
+
+fn mcu_us(boot: Instant) -> u64 {
+    let comp = i128::try_from(boot.elapsed().as_micros()).unwrap();
+    u64::try_from(comp + i128::from(MCU_OFFSET_US)).unwrap()
+}
+
+fn telemetry(now_mcu_us: u64, domain: VehicleDomain) -> McuTelemetry {
+    McuTelemetry {
+        uptime_us: now_mcu_us,
+        domain,
+        active_authority: ControlAuthority::McuFailsafe,
+        armed: false,
+        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        imu: ImuTelemetry::Sample {
+            sample_mcu_us: now_mcu_us,
+            latest_read_ok: true,
+            body_rates_rad_s: [0.01, -0.02, 0.03],
+            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+            temp_c: 30.0,
+        },
+        imu_fault_count: 0,
+        loop_dt_us: 1_000,
+        max_loop_dt_us: 1_100,
+        failsafe_count: 0,
+        crc_error_count: 0,
+        schema_mismatch_count: 0,
+    }
+}
+
+/// Simulated MCU: answers `Ping` with `Pong`, sends `Hello` when due and 250 Hz telemetry, and
+/// keeps answering until `stop` after its telemetry ticks are spent.
+fn spawn_peer(
+    mcu_side: DuplexStream,
+    plan: PeerPlan,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<PeerReport> {
+    tokio::spawn(async move {
+        let boot = Instant::now();
+        let (mut rx, mut tx) = tokio::io::split(mcu_side);
+        let mut ep = McuTrunkEndpoint::<8>::new();
+        let mut ticker = tokio::time::interval(TELEM_PERIOD);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut rx_buf = [0u8; 256];
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut tick = 0u32;
+        let mut report = PeerReport {
+            telemetry_sent: 0,
+            commands_received: Vec::new(),
+            ping_arrivals: Vec::new(),
+            command_arrivals: Vec::new(),
+        };
+        'run: loop {
+            let in_blackout = plan.blackout.contains(&tick);
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                res = rx.read(&mut rx_buf) => {
+                    let Ok(n) = res else { break };
+                    if n == 0 { break; }
+                    if in_blackout { continue; }
+                    let step = ep.ingest_rx_bytes(mcu_us(boot), &rx_buf[..n]);
+                    if step.pongs_queued > 0 {
+                        report.ping_arrivals.push(Instant::now());
+                    }
+                    if let Some((_, cmd)) = step.latest_command {
+                        report.commands_received.push(cmd);
+                        report.command_arrivals.push(Instant::now());
+                    }
+                    while ep.has_pending_pong() {
+                        let len = ep.encode_next_pong(mcu_us(boot), &mut wire).unwrap().unwrap().len();
+                        if tx.write_all(&wire[..len]).await.is_err() {
+                            // The companion side closed first (teardown).
+                            break 'run;
+                        }
+                    }
+                }
+                _ = ticker.tick(), if tick < plan.ticks => {
+                    tick += 1;
+                    if in_blackout { continue; }
+                    let now = mcu_us(boot);
+                    if ep.is_hello_due(now) {
+                        let len = ep.encode_hello(now, &mut wire).unwrap().len();
+                        if tx.write_all(&wire[..len]).await.is_err() {
+                            // The companion side closed first (teardown).
+                            break 'run;
+                        }
+                    }
+                    let mut frame = telemetry(now, plan.domain);
+                    if tick == NONFINITE_TICK {
+                        frame.quat_wxyz[0] = f32::NAN;
+                        if let ImuTelemetry::Sample { body_rates_rad_s, .. } = &mut frame.imu {
+                            body_rates_rad_s[1] = f32::INFINITY;
+                        }
+                    }
+                    let len = ep.encode_telemetry(frame, &mut wire).unwrap().len();
+                    if tx.write_all(&wire[..len]).await.is_err() {
+                            // The companion side closed first (teardown).
+                            break 'run;
+                        }
+                    report.telemetry_sent += 1;
+                }
+            }
+        }
+        report
+    })
+}
+
+/// Runs one trunk session against the peer, re-staging `HoldPosition` every 20 ms once the clock
+/// locks (as a live producer does), until the peer's ticks are spent and every telemetry frame it
+/// sent has been decoded.
+async fn run_session(
+    handle: CompanionTrunkHandle,
+    peer: JoinHandle<PeerReport>,
+    stop_peer: watch::Sender<bool>,
+    plan_ticks: u32,
+) -> (TrunkHealthSnapshot, PeerReport) {
+    let total = Duration::from_millis(4 * u64::from(plan_ticks) + 100);
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        if handle.latest_health().clock_locked {
+            let _ = handle.set_command_mode(CompanionMode::HoldPosition);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    handle.clear_command_mode();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snapshot = handle.shutdown().await;
+    let _ = stop_peer.send(true);
+    let report = peer.await.unwrap();
+    (snapshot, report)
+}
+
+fn spawn_trunk(tap_capacity: Option<usize>) -> (CompanionTrunkHandle, DuplexStream) {
+    let (comp_side, mcu_side) = tokio::io::duplex(8192);
+    let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+    let cfg = TrunkConfig {
+        tap_capacity,
+        ..TrunkConfig::default()
+    };
+    (
+        spawn_companion_trunk_io(comp_rx, comp_tx, cfg).unwrap(),
+        mcu_side,
+    )
+}
+
+struct ReadBack {
+    /// topic -> decoded messages `(log_time, publish_time, json)`.
+    by_topic: BTreeMap<String, Vec<(u64, u64, serde_json::Value)>>,
+    metadata: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Independent oracle: decode with the `mcap` reader and validate every message against the
+/// `jsonschema` schema embedded in its own channel.
+fn read_back(buf: &[u8]) -> ReadBack {
+    let mut by_topic: BTreeMap<String, Vec<(u64, u64, serde_json::Value)>> = BTreeMap::new();
+    let mut validators = BTreeMap::new();
+    for msg in mcap::MessageStream::new(buf).unwrap() {
+        let msg = msg.unwrap();
+        assert_eq!(msg.channel.message_encoding, "json");
+        let schema = msg
+            .channel
+            .schema
+            .as_ref()
+            .expect("every channel embeds a schema");
+        assert_eq!(schema.encoding, "jsonschema");
+        let validator = validators.entry(msg.channel.id).or_insert_with(|| {
+            let schema_json: serde_json::Value = serde_json::from_slice(&schema.data).unwrap();
+            jsonschema::validator_for(&schema_json).unwrap()
+        });
+        let value: serde_json::Value = serde_json::from_slice(&msg.data).unwrap();
+        if let Err(err) = validator.validate(&value) {
+            panic!(
+                "{} message fails its embedded schema: {err}",
+                msg.channel.topic
+            );
+        }
+        by_topic
+            .entry(msg.channel.topic.clone())
+            .or_default()
+            .push((msg.log_time, msg.publish_time, value));
+    }
+    let metadata = mcap::read::LinearReader::new(buf)
+        .unwrap()
+        .filter_map(|r| match r.unwrap() {
+            mcap::records::Record::Metadata(m) => Some((m.name, m.metadata)),
+            _ => None,
+        })
+        .collect();
+    ReadBack { by_topic, metadata }
+}
+
+fn count(rb: &ReadBack, topic: &str) -> usize {
+    rb.by_topic.get(topic).map_or(0, Vec::len)
+}
+
+// spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+// spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+#[tokio::test(start_paused = true)]
+async fn multi_domain_blackout_run_reads_back_from_embedded_schemas() {
+    for (sysid, domain) in [
+        (11u8, VehicleDomain::Quadcopter),
+        (12, VehicleDomain::Rover),
+        (13, VehicleDomain::SurfaceBoat),
+    ] {
+        let plan = PeerPlan {
+            domain,
+            ticks: 300,
+            // 300 ms with no traffic: past the 200 ms stale timeout.
+            blackout: 120..195,
+        };
+        let ticks = plan.ticks;
+        let (handle, mcu_side) = spawn_trunk(Some(4096));
+        let rx = handle.tap_receiver().unwrap();
+        let recorder =
+            McapRecorder::new(Cursor::new(Vec::new()), sysid, 1_700_000_000_000_000_000, 0)
+                .unwrap();
+        // A plain thread, not `spawn_blocking`: a running blocking task would stop the paused
+        // test clock from auto-advancing.
+        let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let peer = spawn_peer(mcu_side, plan, stop_rx);
+        let (snapshot, report) = run_session(handle, peer, stop_tx, ticks).await;
+        let (cursor, summary) = recorder.join().unwrap().unwrap();
+        let rb = read_back(&cursor.into_inner());
+
+        // 300 ticks minus the 75 blackout ticks.
+        assert_eq!(report.telemetry_sent, 225, "{domain:?}");
+        assert_eq!(snapshot.rx_telemetry_frames, 225, "{domain:?}");
+        assert_eq!(summary.dropped, 0, "{domain:?}");
+        assert_eq!(count(&rb, TOPIC_DROPS), 0, "{domain:?}");
+        assert_eq!(count(&rb, TOPIC_TELEMETRY), 225, "{domain:?}");
+        assert!(!report.commands_received.is_empty(), "{domain:?}");
+        assert_eq!(
+            u64::try_from(count(&rb, TOPIC_COMMAND)).unwrap(),
+            snapshot.tx_commands_sent,
+            "{domain:?}"
+        );
+        assert!(count(&rb, TOPIC_HEALTH) > 0, "{domain:?}");
+
+        for (topic, msgs) in &rb.by_topic {
+            assert!(
+                msgs.windows(2).all(|w| w[0].0 <= w[1].0),
+                "{domain:?} {topic}: log_time decreases"
+            );
+        }
+        let telem = &rb.by_topic[TOPIC_TELEMETRY];
+        // The wire-decoded non-finite frame validated above; its bad values are recorded as null.
+        let bad: Vec<_> = telem
+            .iter()
+            .filter(|(_, _, v)| v["quat_wxyz"][0].is_null())
+            .collect();
+        assert_eq!(bad.len(), 1, "{domain:?}");
+        assert!(bad[0].2["body_rates_rad_s"][1].is_null());
+        assert_eq!(
+            bad[0].2["body_rates_rad_s"][0].as_f64().unwrap() as f32,
+            0.01
+        );
+        assert!(
+            telem
+                .iter()
+                .all(|(_, _, v)| v["domain"] == format!("{domain:?}"))
+        );
+        // publish_time = uptime_us - clock_offset_us when locked, else log_time.
+        for (log, publish, v) in telem {
+            let uptime_us = v["uptime_us"].as_u64().unwrap();
+            match v["clock_offset_us"].as_i64() {
+                Some(offset) => assert_eq!(
+                    i128::from(*publish),
+                    (i128::from(uptime_us) - i128::from(offset)) * 1_000
+                ),
+                None => assert_eq!(publish, log),
+            }
+        }
+        assert!(
+            telem.iter().any(|(_, _, v)| v["clock_offset_us"].is_i64()),
+            "{domain:?}: clock never locked"
+        );
+        // The recorded offset is the peer's real clock offset (`MCU_OFFSET_US`); the duplex has
+        // no wire delay, so ClockSync converges to within 1 ms of it, and a frame's publish_time
+        // (when it was sampled) is at most 1 ms before its log_time (when it arrived).
+        for (log, publish, v) in telem {
+            if let Some(offset) = v["clock_offset_us"].as_i64() {
+                assert!(
+                    (offset - MCU_OFFSET_US).abs() <= 1_000,
+                    "{domain:?}: offset {offset}"
+                );
+                assert!(
+                    log.abs_diff(*publish) <= 1_000_000,
+                    "{domain:?}: {log} vs {publish}"
+                );
+            }
+        }
+        // The blackout is visible: health goes Stale and comes back Healthy.
+        let states: Vec<&str> = rb.by_topic[TOPIC_HEALTH]
+            .iter()
+            .map(|(_, _, v)| v["state"].as_str().unwrap())
+            .collect();
+        let stale_at = states
+            .iter()
+            .position(|s| *s == "Stale")
+            .expect("blackout recorded");
+        assert!(
+            states[stale_at..].contains(&"Healthy"),
+            "{domain:?}: no recovery"
+        );
+
+        let vehicle = &rb.metadata["vehicle"];
+        assert_eq!(vehicle["sysid"], sysid.to_string());
+        assert_eq!(vehicle["domain"], format!("{domain:?}"));
+        assert_eq!(
+            rb.metadata["clock"]["wall_clock_unix_ns"],
+            "1700000000000000000"
+        );
+    }
+}
+
+/// A live-output sink that blocks inside its first `log` call until released: the worst case of
+/// a congested client, made observable (`calls` stays at 1 while blocked).
+struct GateSink {
+    id: foxglove::SinkId,
+    state: std::sync::Mutex<GateState>,
+    opened: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    open: bool,
+    calls: u64,
+    logged_events: u64,
+}
+
+impl GateSink {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            id: foxglove::SinkId::next(),
+            state: std::sync::Mutex::default(),
+            opened: std::sync::Condvar::new(),
+        })
+    }
+    /// Blocks (bounded, in real time) until a forwarder call is held inside `log`.
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let st = self.state.lock().unwrap();
+        let (st, _) = self
+            .opened
+            .wait_timeout_while(st, timeout, |st| st.calls == 0)
+            .unwrap();
+        st.calls > 0
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().open = true;
+        self.opened.notify_all();
+    }
+}
+
+impl foxglove::Sink for GateSink {
+    fn id(&self) -> foxglove::SinkId {
+        self.id
+    }
+    fn log(
+        &self,
+        channel: &foxglove::RawChannel,
+        _msg: &[u8],
+        _metadata: &foxglove::Metadata,
+    ) -> Result<(), foxglove::FoxgloveError> {
+        let mut st = self.state.lock().unwrap();
+        st.calls += 1;
+        self.opened.notify_all(); // wakes `wait_entered`
+        if channel.topic() != TOPIC_DROPS {
+            st.logged_events += 1;
+        }
+        while !st.open {
+            st = self.opened.wait(st).unwrap();
+        }
+        Ok(())
+    }
+}
+
+// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
+#[tokio::test(start_paused = true)]
+async fn stalled_recorder_and_blocked_live_output_change_nothing_on_the_wire() {
+    let plan = || PeerPlan {
+        domain: VehicleDomain::Rover,
+        ticks: 250,
+        blackout: 0..0,
+    };
+
+    // Reference run: no tap.
+    let (handle, mcu_side) = spawn_trunk(None);
+    assert!(handle.tap_receiver().is_none());
+    let mut first_tick = handle.health_receiver();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(mcu_side, plan(), stop_rx);
+    // Same start as the tap run below.
+    first_tick.changed().await.unwrap();
+    let (base_snap, base_report) = run_session(handle, peer, stop_tx, 250).await;
+
+    // Same run with an 8-slot tap whose recorder never reads until the trunk has shut down, a
+    // live forwarder whose output blocks outright for the whole run, and a third consumer that
+    // reads promptly to count what was published.
+    let (handle, mcu_side) = spawn_trunk(Some(8));
+    let health_rx = handle.health_receiver();
+    let stalled = handle.tap_receiver().unwrap();
+    let gate = GateSink::new();
+    let live_ctx = foxglove::Context::new();
+    live_ctx.add_sink(gate.clone());
+    let forwarder = spawn_live_forwarder(&live_ctx, handle.tap_receiver().unwrap()).unwrap();
+    let mut prompt = handle.tap_receiver().unwrap();
+    let tally = tokio::spawn(async move {
+        let mut published = 0u64;
+        loop {
+            match prompt.recv().await {
+                Ok(_) => published += 1,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    panic!("prompt consumer lagged by {n}")
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return published,
+            }
+        }
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(mcu_side, plan(), stop_rx);
+    // Establish the congestion before the run's clock moves. The writer's first tick publishes
+    // health at t = 0 (awaiting it advances no virtual time); then block this thread, briefly and
+    // in real time, until the forwarder is held inside the sink with that item. A forwarder that
+    // never dispatches fails here.
+    let mut first_tick = health_rx;
+    first_tick.changed().await.unwrap();
+    assert!(
+        gate.wait_entered(Duration::from_secs(5)),
+        "live output never entered"
+    );
+    let held_from = Instant::now();
+    let (tap_snap, tap_report) = run_session(handle, peer, stop_tx, 250).await;
+    let published = tally.await.unwrap();
+    // Still held in that same first call: the output was blocked for the whole run, and every
+    // MCU arrival below happened while it was.
+    assert_eq!(gate.state.lock().unwrap().calls, 1);
+    assert!(!gate.state.lock().unwrap().open);
+    let during_hold = |arrivals: &[Instant]| arrivals.iter().filter(|t| **t >= held_from).count();
+    assert_eq!(
+        during_hold(&tap_report.command_arrivals),
+        tap_report.command_arrivals.len()
+    );
+    assert_eq!(
+        during_hold(&tap_report.ping_arrivals),
+        tap_report.ping_arrivals.len()
+    );
+
+    // Tick deadlines at the MCU: with the recorder stalled for the whole run, every Ping arrives
+    // within its 25 ms interval and every command within its 20 ms interval, on exactly the
+    // no-tap schedule.
+    let relative = |arrivals: &[Instant]| -> Vec<Duration> {
+        arrivals.iter().map(|t| *t - arrivals[0]).collect()
+    };
+    assert!(tap_report.command_arrivals.len() > 40);
+    assert!(max_gap(&tap_report.ping_arrivals) <= Duration::from_millis(25));
+    assert!(max_gap(&tap_report.command_arrivals) <= Duration::from_millis(20));
+    assert_eq!(
+        relative(&tap_report.ping_arrivals),
+        relative(&base_report.ping_arrivals)
+    );
+    assert_eq!(
+        relative(&tap_report.command_arrivals),
+        relative(&base_report.command_arrivals)
+    );
+    // The MCU sees the identical command stream and the companion the identical tick counts.
+    assert_eq!(tap_report.commands_received, base_report.commands_received);
+    assert!(!tap_report.commands_received.is_empty());
+    assert_eq!(tap_snap.tx_pings_sent, base_snap.tx_pings_sent);
+    assert_eq!(tap_snap.tx_commands_sent, base_snap.tx_commands_sent);
+    assert_eq!(tap_snap.rx_telemetry_frames, base_snap.rx_telemetry_frames);
+
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 0, 0).unwrap();
+    let (cursor, summary) = std::thread::spawn(move || run_mcap_recorder(stalled, recorder))
+        .join()
+        .unwrap()
+        .unwrap();
+    let rb = read_back(&cursor.into_inner());
+    // Only the newest 8 survive the stall; the rest are counted, not lost silently.
+    let kept = u64::try_from(
+        count(&rb, TOPIC_TELEMETRY) + count(&rb, TOPIC_COMMAND) + count(&rb, TOPIC_HEALTH),
+    )
+    .unwrap();
+    assert_eq!(kept, 8);
+    assert!(published > 8);
+    assert_eq!(kept + summary.dropped, published);
+    let drops = &rb.by_topic[TOPIC_DROPS];
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].2["dropped"], published - 8);
+    assert_eq!(
+        summary,
+        RecorderSummary {
+            messages: 9,
+            dropped: published - 8
+        }
+    );
+
+    // Once the output unblocks, the forwarder drains and accounts for every item: what reached
+    // the output plus what it counted as dropped is exactly what was published.
+    gate.open();
+    let live = forwarder.join().unwrap();
+    assert!(live.dropped > 0);
+    assert_eq!(
+        gate.state.lock().unwrap().logged_events + live.dropped,
+        published
+    );
+}
+
+async fn foxglove_client(port: u16) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut request = format!("ws://127.0.0.1:{port}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "foxglove.sdk.v1".parse().unwrap());
+    tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap()
+        .0
+}
+
+fn subscribe_msg(channel_id: u64) -> Message {
+    Message::text(
+        serde_json::json!({
+            "op": "subscribe",
+            "subscriptions": [{"id": 1, "channelId": channel_id}],
+        })
+        .to_string(),
+    )
+}
+
+// spec: telemetry-mcap / Read-only Foxglove WebSocket live telemetry server
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let live = start_foxglove_live(
+        "127.0.0.1:0".parse().unwrap(),
+        handle.tap_receiver().unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut ws = foxglove_client(live.port()).await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::SurfaceBoat,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+
+    let mut saw_server_info = false;
+    let mut telemetry_payloads = 0u32;
+    let mut subscribed_at: Option<Instant> = None;
+    let mut stage = tokio::time::interval(Duration::from_millis(20));
+    let started = Instant::now();
+    // Run 1.5 s past subscription with commands in flight.
+    while subscribed_at.is_none_or(|t| t.elapsed() < Duration::from_millis(1_500)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no live telemetry"
+        );
+        tokio::select! {
+            _ = stage.tick() => {
+                if handle.latest_health().clock_locked {
+                    let _ = handle.set_command_mode(CompanionMode::HoldPosition);
+                }
+            }
+            msg = ws.next() => match msg.unwrap().unwrap() {
+                Message::Text(text) => {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    match v["op"].as_str().unwrap() {
+                        "serverInfo" => {
+                            let caps: Vec<&str> = v["capabilities"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|c| c.as_str().unwrap())
+                                .collect();
+                            for forbidden in
+                                ["clientPublish", "parameters", "parametersSubscribe", "services"]
+                            {
+                                assert!(!caps.contains(&forbidden), "server offers {forbidden}");
+                            }
+                            saw_server_info = true;
+                        }
+                        "advertise" => {
+                            for ch in v["channels"].as_array().unwrap() {
+                                assert_eq!(ch["encoding"], "json");
+                                assert_eq!(ch["schemaEncoding"], "jsonschema");
+                                if ch["topic"] == TOPIC_TELEMETRY && subscribed_at.is_none() {
+                                    let id = ch["id"].as_u64().unwrap();
+                                    ws.send(subscribe_msg(id)).await.unwrap();
+                                    // A publish attempt the server must not act on.
+                                    ws.send(Message::text(
+                                        serde_json::json!({
+                                            "op": "advertise",
+                                            "channels": [{"id": 1, "topic": "/cmd", "encoding": "json", "schemaName": "x"}],
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    subscribed_at = Some(Instant::now());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // opcode 0x01 messageData: u32 subscription id, u64 timestamp, payload.
+                Message::Binary(bin) if bin.first() == Some(&0x01) => {
+                    let v: serde_json::Value = serde_json::from_slice(&bin[13..]).unwrap();
+                    assert_eq!(v["domain"], "SurfaceBoat");
+                    assert!(v["uptime_us"].is_u64());
+                    telemetry_payloads += 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    assert!(saw_server_info);
+    assert!(
+        telemetry_payloads > 100,
+        "only {telemetry_payloads} live payloads"
+    );
+
+    let snapshot = handle.shutdown().await;
+    let _ = stop_tx.send(true);
+    let report = peer.await.unwrap();
+    let summary = live.stop().await;
+    assert!(summary.messages > 0);
+    // Every command the MCU received is the one this test staged: the client's publish attempt
+    // produced none. (Deadline behaviour under a congested live output is the paused-clock
+    // `stalled_recorder_and_blocked_live_output_change_nothing_on_the_wire` test.)
+    assert!(snapshot.tx_commands_sent > 20);
+    assert!(
+        report
+            .commands_received
+            .iter()
+            .all(|c| c.mode == CompanionMode::HoldPosition)
+    );
+}
+
+/// An `AsyncWrite` that accepts `ok_writes` writes and then fails every write, like a serial
+/// adapter unplugged mid-run.
+struct FailingWriter {
+    ok_writes: u32,
+}
+
+impl tokio::io::AsyncWrite for FailingWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.ok_writes == 0 {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        self.ok_writes -= 1;
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// The last `/trunk/health` record, after checking the channel's `log_time` never decreases
+/// through closure (health has two producers: reader on EOF, writer every tick).
+fn last_health(rb: &ReadBack) -> &serde_json::Value {
+    let health = &rb.by_topic[TOPIC_HEALTH];
+    assert!(
+        health.windows(2).all(|w| w[0].0 <= w[1].0),
+        "health log_time decreases"
+    );
+    &health.last().unwrap().2
+}
+
+// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
+#[tokio::test(start_paused = true)]
+async fn recording_ends_with_the_closed_link_snapshot_on_eof_and_writer_failure() {
+    // Reader EOF: the MCU side goes away after 50 telemetry ticks.
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let rx = handle.tap_receiver().unwrap();
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 0, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Rover,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = stop_tx.send(true);
+    peer.await.unwrap();
+    let mut health = handle.health_receiver();
+    health.wait_for(|h| h.transport_closed).await.unwrap();
+    let snapshot = handle.shutdown().await;
+    assert!(snapshot.transport_closed);
+    let (cursor, _) = recorder.join().unwrap().unwrap();
+    let rb = read_back(&cursor.into_inner());
+    assert_eq!(last_health(&rb)["transport_closed"], true);
+    assert_eq!(last_health(&rb)["state"], "Stale");
+
+    // Writer failure: the companion's TX side breaks after three frames.
+    let (comp_side, mcu_side) = tokio::io::duplex(8192);
+    let (comp_rx, _comp_tx) = tokio::io::split(comp_side);
+    let cfg = TrunkConfig {
+        tap_capacity: Some(4096),
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rx, FailingWriter { ok_writes: 3 }, cfg).unwrap();
+    let rx = handle.tap_receiver().unwrap();
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 0, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+    let mut health = handle.health_receiver();
+    health.wait_for(|h| h.transport_closed).await.unwrap();
+    let snapshot = handle.shutdown().await;
+    assert!(snapshot.transport_closed);
+    drop(mcu_side);
+    let (cursor, _) = recorder.join().unwrap().unwrap();
+    let rb = read_back(&cursor.into_inner());
+    assert_eq!(last_health(&rb)["transport_closed"], true);
+}
+
+// spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+#[tokio::test(start_paused = true)]
+async fn stop_request_on_an_unlimited_run_finalizes_the_recording() {
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let rx = handle.tap_receiver().unwrap();
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 42, 0, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Quadcopter,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+    // No duration and an open transport: only the stop request (SIGINT/SIGTERM in the CLI) ends it.
+    let outcome = bbnav::drive_trunk_until_exit_or(
+        handle,
+        None,
+        tokio::time::sleep(Duration::from_millis(400)),
+    )
+    .await;
+    assert!(!outcome.snapshot.transport_closed);
+    assert!(outcome.healthy);
+    let _ = stop_tx.send(true);
+    peer.await.unwrap();
+    let (cursor, _) = recorder.join().unwrap().unwrap();
+    let buf = cursor.into_inner();
+    let summary = mcap::Summary::read(&buf)
+        .unwrap()
+        .expect("finalized file has a summary");
+    let messages = summary.stats.as_ref().unwrap().message_count;
+    assert!(messages > 0);
+    // Chunks batch many messages (64 KiB each), not one chunk per message.
+    let chunks = u64::try_from(summary.chunk_indexes.len()).unwrap();
+    assert!(
+        chunks >= 1 && chunks * 20 < messages,
+        "{chunks} chunks for {messages} messages"
+    );
+    let rb = read_back(&buf);
+    assert_eq!(rb.metadata["vehicle"]["sysid"], "42");
+    assert_eq!(rb.metadata["vehicle"]["domain"], "Quadcopter");
+    assert!(count(&rb, TOPIC_TELEMETRY) > 50);
+}
+
+/// A recording sink that accepts writes until `fail` is set, then fails every write (disk full).
+struct FailingFile {
+    inner: Cursor<Vec<u8>>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::io::Write for FailingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        std::io::Write::write(&mut self.inner, buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for FailingFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
+#[tokio::test]
+async fn disk_fault_is_reported_mid_run_while_the_trunk_keeps_pinging() {
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = FailingFile {
+        inner: Cursor::new(Vec::new()),
+        fail: fail.clone(),
+    };
+    let recorder = McapRecorder::new(sink, 1, 0, 0).unwrap();
+    // Header, schemas and clock metadata are written; the first chunk write will fail.
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recorder = spawn_mcap_recorder(handle.tap_receiver().unwrap(), recorder, move |err| {
+        let _ = err_tx.send(err.to_string());
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Rover,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+    let err = tokio::time::timeout(Duration::from_secs(10), err_rx.recv())
+        .await
+        .expect("disk fault reported during the run")
+        .unwrap();
+    assert!(err.contains("I/O error"), "{err}");
+    // Reported while the link is up and the trunk still running.
+    let at_report = handle.latest_health();
+    assert!(!at_report.transport_closed);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snapshot = handle.shutdown().await;
+    let _ = stop_tx.send(true);
+    peer.await.unwrap();
+    assert!(snapshot.tx_pings_sent > at_report.tx_pings_sent + 4);
+    assert!(recorder.join().unwrap().is_err());
+}
