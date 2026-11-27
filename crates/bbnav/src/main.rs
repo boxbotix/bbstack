@@ -1,14 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use bbnav::mcap_log::{McapRecorder, run_mcap_recorder, start_foxglove_live};
+use bbnav::mcap_log::{McapRecorder, spawn_mcap_recorder, start_foxglove_live};
 use bbnav::{
-    SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit, parse_soak_args, parse_trunk_args,
-    run_soak, spawn_serial_trunk,
+    SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit_or, parse_soak_args,
+    parse_trunk_args, run_soak, spawn_serial_trunk,
 };
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Creates the recording only if `path` does not exist yet, so a mistyped or reused path can
+/// never truncate an earlier flight log.
+fn create_recording(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Completes on `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM`, so `bbnav trunk` shuts the trunk down
+/// and the recorder finalizes its file instead of the process dying mid-chunk.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 
 fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -24,11 +53,18 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
     };
 
     // Open the recording before the trunk so a bad path fails before any link traffic.
-    let mcap_file = match cfg.mcap_out.as_ref().map(File::create).transpose() {
+    let mcap_file = match cfg.mcap_out.as_deref().map(create_recording).transpose() {
         Ok(f) => f.map(BufWriter::new),
         Err(err) => {
             eprintln!("bbnav trunk --mcap-out error: {err}");
             return ExitCode::FAILURE;
+        }
+    };
+    // Remove the file this run created if startup fails before recording begins.
+    let created_path = cfg.mcap_out.clone();
+    let discard_recording = move || {
+        if let Some(path) = &created_path {
+            let _ = std::fs::remove_file(path);
         }
     };
 
@@ -40,6 +76,8 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
                     "bbnav trunk open error ({} @ {} baud): {err}",
                     cfg.serial_port, cfg.baud_rate
                 );
+                drop(mcap_file);
+                discard_recording();
                 return ExitCode::FAILURE;
             }
         };
@@ -59,14 +97,15 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
                     Ok(r) => r,
                     Err(err) => {
                         eprintln!("bbnav trunk --mcap-out error: {err}");
+                        discard_recording();
                         return ExitCode::FAILURE;
                     }
                 };
                 let rx = handle
                     .tap_receiver()
                     .expect("--mcap-out enables the trunk tap");
-                Some(tokio::task::spawn_blocking(move || {
-                    run_mcap_recorder(rx, recorder)
+                Some(spawn_mcap_recorder(rx, recorder, |err| {
+                    eprintln!("bbnav mcap recorder error: {err}; recording stopped, trunk continues");
                 }))
             }
         };
@@ -86,22 +125,20 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
             }
         };
 
-        let outcome = drive_trunk_until_exit(handle, cfg.duration_ms).await;
+        let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, shutdown_signal()).await;
         let mut recording_ok = true;
-        if let Some(task) = recorder_task {
-            match task.await {
-                Ok(Ok((_, summary))) => println!(
+        if let Some(thread) = recorder_task {
+            match tokio::task::spawn_blocking(move || thread.join()).await {
+                Ok(Ok(Ok((_, summary)))) => println!(
                     "bbnav mcap: path={} messages={} dropped={}",
                     cfg.mcap_out.as_ref().map_or_else(String::new, |p| p.display().to_string()),
                     summary.messages,
                     summary.dropped
                 ),
-                Ok(Err(err)) => {
-                    eprintln!("bbnav mcap recorder error: {err}");
-                    recording_ok = false;
-                }
-                Err(err) => {
-                    eprintln!("bbnav mcap recorder task error: {err}");
+                // Already reported when it happened.
+                Ok(Ok(Err(_))) => recording_ok = false,
+                Ok(Err(_)) | Err(_) => {
+                    eprintln!("bbnav mcap recorder thread panicked");
                     recording_ok = false;
                 }
             }
@@ -204,6 +241,31 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+    #[test]
+    fn failed_start_never_truncates_an_existing_recording_or_leaves_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("bbnav-mcap-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("earlier-flight.mcap");
+        std::fs::write(&existing, b"earlier flight bytes").unwrap();
+        let fresh = dir.join("new-flight.mcap");
+        let _ = std::fs::remove_file(&fresh);
+
+        for path in [&existing, &fresh] {
+            let cfg = TrunkConfig {
+                serial_port: "/dev/bbstack-nonexistent-serial-port-test".to_string(),
+                duration_ms: Some(10),
+                mcap_out: Some(path.clone()),
+                tap_capacity: Some(16),
+                ..TrunkConfig::default()
+            };
+            assert_eq!(run_trunk_cli(cfg), ExitCode::FAILURE);
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"earlier flight bytes");
+        assert!(!fresh.exists(), "failed start left {}", fresh.display());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
     #[test]

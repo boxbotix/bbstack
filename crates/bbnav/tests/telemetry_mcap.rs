@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bbnav::mcap_log::{
     McapRecorder, RecorderSummary, TOPIC_COMMAND, TOPIC_DROPS, TOPIC_HEALTH, TOPIC_TELEMETRY,
-    run_mcap_recorder, start_foxglove_live,
+    run_mcap_recorder, spawn_mcap_recorder, start_foxglove_live,
 };
 use bbnav::{CompanionTrunkHandle, TrunkConfig, TrunkHealthSnapshot, spawn_companion_trunk_io};
 use bbwire::{
@@ -40,6 +40,22 @@ struct PeerPlan {
 struct PeerReport {
     telemetry_sent: u64,
     commands_received: Vec<CompanionCommand>,
+    /// When each companion `Ping` and accepted `CompanionCommand` arrived at the MCU.
+    ping_arrivals: Vec<Instant>,
+    command_arrivals: Vec<Instant>,
+}
+
+/// Telemetry tick whose frame carries a NaN quaternion element and an infinite body rate, as a
+/// faulty MCU estimator could send; the wire accepts it, so the recording must too.
+const NONFINITE_TICK: u32 = 10;
+
+/// Largest gap between consecutive arrivals.
+fn max_gap(arrivals: &[Instant]) -> Duration {
+    arrivals
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .max()
+        .unwrap_or_default()
 }
 
 fn mcu_us(boot: Instant) -> u64 {
@@ -89,8 +105,10 @@ fn spawn_peer(
         let mut report = PeerReport {
             telemetry_sent: 0,
             commands_received: Vec::new(),
+            ping_arrivals: Vec::new(),
+            command_arrivals: Vec::new(),
         };
-        loop {
+        'run: loop {
             let in_blackout = plan.blackout.contains(&tick);
             tokio::select! {
                 biased;
@@ -100,12 +118,19 @@ fn spawn_peer(
                     if n == 0 { break; }
                     if in_blackout { continue; }
                     let step = ep.ingest_rx_bytes(mcu_us(boot), &rx_buf[..n]);
+                    if step.pongs_queued > 0 {
+                        report.ping_arrivals.push(Instant::now());
+                    }
                     if let Some((_, cmd)) = step.latest_command {
                         report.commands_received.push(cmd);
+                        report.command_arrivals.push(Instant::now());
                     }
                     while ep.has_pending_pong() {
                         let len = ep.encode_next_pong(mcu_us(boot), &mut wire).unwrap().unwrap().len();
-                        tx.write_all(&wire[..len]).await.unwrap();
+                        if tx.write_all(&wire[..len]).await.is_err() {
+                            // The companion side closed first (teardown).
+                            break 'run;
+                        }
                     }
                 }
                 _ = ticker.tick(), if tick < plan.ticks => {
@@ -114,10 +139,23 @@ fn spawn_peer(
                     let now = mcu_us(boot);
                     if ep.is_hello_due(now) {
                         let len = ep.encode_hello(now, &mut wire).unwrap().len();
-                        tx.write_all(&wire[..len]).await.unwrap();
+                        if tx.write_all(&wire[..len]).await.is_err() {
+                            // The companion side closed first (teardown).
+                            break 'run;
+                        }
                     }
-                    let len = ep.encode_telemetry(telemetry(now, plan.domain), &mut wire).unwrap().len();
-                    tx.write_all(&wire[..len]).await.unwrap();
+                    let mut frame = telemetry(now, plan.domain);
+                    if tick == NONFINITE_TICK {
+                        frame.quat_wxyz[0] = f32::NAN;
+                        if let ImuTelemetry::Sample { body_rates_rad_s, .. } = &mut frame.imu {
+                            body_rates_rad_s[1] = f32::INFINITY;
+                        }
+                    }
+                    let len = ep.encode_telemetry(frame, &mut wire).unwrap().len();
+                    if tx.write_all(&wire[..len]).await.is_err() {
+                            // The companion side closed first (teardown).
+                            break 'run;
+                        }
                     report.telemetry_sent += 1;
                 }
             }
@@ -265,6 +303,17 @@ async fn multi_domain_blackout_run_reads_back_from_embedded_schemas() {
             );
         }
         let telem = &rb.by_topic[TOPIC_TELEMETRY];
+        // The wire-decoded non-finite frame validated above; its bad values are recorded as null.
+        let bad: Vec<_> = telem
+            .iter()
+            .filter(|(_, _, v)| v["quat_wxyz"][0].is_null())
+            .collect();
+        assert_eq!(bad.len(), 1, "{domain:?}");
+        assert!(bad[0].2["body_rates_rad_s"][1].is_null());
+        assert_eq!(
+            bad[0].2["body_rates_rad_s"][0].as_f64().unwrap() as f32,
+            0.01
+        );
         assert!(
             telem
                 .iter()
@@ -362,6 +411,23 @@ async fn stalled_recorder_changes_nothing_on_the_wire_and_counts_every_drop() {
     let (tap_snap, tap_report) = run_session(handle, peer, stop_tx, 250).await;
     let published = tally.await.unwrap();
 
+    // Tick deadlines at the MCU: with the recorder stalled for the whole run, every Ping arrives
+    // within its 25 ms interval and every command within its 20 ms interval, on exactly the
+    // no-tap schedule.
+    let relative = |arrivals: &[Instant]| -> Vec<Duration> {
+        arrivals.iter().map(|t| *t - arrivals[0]).collect()
+    };
+    assert!(tap_report.command_arrivals.len() > 40);
+    assert!(max_gap(&tap_report.ping_arrivals) <= Duration::from_millis(25));
+    assert!(max_gap(&tap_report.command_arrivals) <= Duration::from_millis(20));
+    assert_eq!(
+        relative(&tap_report.ping_arrivals),
+        relative(&base_report.ping_arrivals)
+    );
+    assert_eq!(
+        relative(&tap_report.command_arrivals),
+        relative(&base_report.command_arrivals)
+    );
     // The MCU sees the identical command stream and the companion the identical tick counts.
     assert_eq!(tap_report.commands_received, base_report.commands_received);
     assert!(!tap_report.commands_received.is_empty());
@@ -395,127 +461,377 @@ async fn stalled_recorder_changes_nothing_on_the_wire_and_counts_every_drop() {
     );
 }
 
+/// Opens a Foxglove client; `recv_buffer` shrinks the socket's receive buffer so an unread client
+/// backs the server up quickly.
+async fn foxglove_client(
+    port: u16,
+    recv_buffer: Option<u32>,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if let Some(bytes) = recv_buffer {
+        socket.set_recv_buffer_size(bytes).unwrap();
+    }
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut request = format!("ws://127.0.0.1:{port}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "foxglove.sdk.v1".parse().unwrap());
+    tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap()
+        .0
+}
+
+fn subscribe_msg(channel_id: u64) -> Message {
+    Message::text(
+        serde_json::json!({
+            "op": "subscribe",
+            "subscriptions": [{"id": 1, "channelId": channel_id}],
+        })
+        .to_string(),
+    )
+}
+
 // spec: telemetry-mcap / Read-only Foxglove WebSocket live telemetry server
+// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foxglove_live_server_streams_telemetry_and_offers_no_client_control() {
-    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    // A 64-slot tap: a forwarder held up by a backlogged client for more than ~0.1 s would lag
+    // and count drops.
+    let (handle, mcu_side) = spawn_trunk(Some(64));
     let live = start_foxglove_live(
         "127.0.0.1:0".parse().unwrap(),
         handle.tap_receiver().unwrap(),
     )
     .await
     .unwrap();
-    let url = format!("ws://127.0.0.1:{}", live.port());
-    let mut request = url.as_str().into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", "foxglove.sdk.v1".parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(request.clone())
-        .await
-        .unwrap();
-    // A second client subscribes and then never reads.
-    let (mut slow, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut ws = foxglove_client(live.port(), None).await;
+    // A second client with a 4 KiB receive buffer subscribes and then never reads.
+    let mut slow = foxglove_client(live.port(), Some(4096)).await;
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let peer = spawn_peer(
         mcu_side,
         PeerPlan {
             domain: VehicleDomain::SurfaceBoat,
-            ticks: 250,
+            ticks: u32::MAX,
             blackout: 0..0,
         },
         stop_rx,
     );
 
-    let mut telemetry_channel = None;
     let mut saw_server_info = false;
-    let mut telemetry_payloads = 0;
-    let mut subscribed = false;
+    let mut telemetry_payloads = 0u32;
+    let mut subscribed_at: Option<Instant> = None;
+    let mut stage = tokio::time::interval(Duration::from_millis(20));
     let started = Instant::now();
-    while telemetry_payloads < 5 {
+    // Run 1.5 s past subscription with commands in flight and the slow client unread.
+    while subscribed_at.is_none_or(|t| t.elapsed() < Duration::from_millis(1_500)) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "no live telemetry"
         );
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        match msg {
-            Message::Text(text) => {
-                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-                match v["op"].as_str().unwrap() {
-                    "serverInfo" => {
-                        let caps: Vec<&str> = v["capabilities"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|c| c.as_str().unwrap())
-                            .collect();
-                        for forbidden in [
-                            "clientPublish",
-                            "parameters",
-                            "parametersSubscribe",
-                            "services",
-                        ] {
-                            assert!(!caps.contains(&forbidden), "server offers {forbidden}");
-                        }
-                        saw_server_info = true;
-                    }
-                    "advertise" => {
-                        for ch in v["channels"].as_array().unwrap() {
-                            assert_eq!(ch["encoding"], "json");
-                            assert_eq!(ch["schemaEncoding"], "jsonschema");
-                            if ch["topic"] == TOPIC_TELEMETRY {
-                                telemetry_channel = ch["id"].as_u64();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if let (Some(id), false) = (telemetry_channel, subscribed) {
-                    let sub = serde_json::json!({
-                        "op": "subscribe",
-                        "subscriptions": [{"id": 1, "channelId": id}],
-                    })
-                    .to_string();
-                    ws.send(Message::text(sub.clone())).await.unwrap();
-                    slow.send(Message::text(sub)).await.unwrap();
-                    // A publish attempt the server must not act on.
-                    ws.send(Message::text(
-                        serde_json::json!({
-                            "op": "advertise",
-                            "channels": [{"id": 1, "topic": "/cmd", "encoding": "json", "schemaName": "x"}],
-                        })
-                        .to_string(),
-                    ))
-                    .await
-                    .unwrap();
-                    subscribed = true;
+        tokio::select! {
+            _ = stage.tick() => {
+                if handle.latest_health().clock_locked {
+                    let _ = handle.set_command_mode(CompanionMode::HoldPosition);
                 }
             }
-            Message::Binary(bin) => {
+            msg = ws.next() => match msg.unwrap().unwrap() {
+                Message::Text(text) => {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    match v["op"].as_str().unwrap() {
+                        "serverInfo" => {
+                            let caps: Vec<&str> = v["capabilities"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|c| c.as_str().unwrap())
+                                .collect();
+                            for forbidden in
+                                ["clientPublish", "parameters", "parametersSubscribe", "services"]
+                            {
+                                assert!(!caps.contains(&forbidden), "server offers {forbidden}");
+                            }
+                            saw_server_info = true;
+                        }
+                        "advertise" => {
+                            for ch in v["channels"].as_array().unwrap() {
+                                assert_eq!(ch["encoding"], "json");
+                                assert_eq!(ch["schemaEncoding"], "jsonschema");
+                                if ch["topic"] == TOPIC_TELEMETRY && subscribed_at.is_none() {
+                                    let id = ch["id"].as_u64().unwrap();
+                                    ws.send(subscribe_msg(id)).await.unwrap();
+                                    slow.send(subscribe_msg(id)).await.unwrap();
+                                    // A publish attempt the server must not act on.
+                                    ws.send(Message::text(
+                                        serde_json::json!({
+                                            "op": "advertise",
+                                            "channels": [{"id": 1, "topic": "/cmd", "encoding": "json", "schemaName": "x"}],
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    subscribed_at = Some(Instant::now());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // opcode 0x01 messageData: u32 subscription id, u64 timestamp, payload.
-                if bin.first() == Some(&0x01) {
+                Message::Binary(bin) if bin.first() == Some(&0x01) => {
                     let v: serde_json::Value = serde_json::from_slice(&bin[13..]).unwrap();
                     assert_eq!(v["domain"], "SurfaceBoat");
                     assert!(v["uptime_us"].is_u64());
                     telemetry_payloads += 1;
                 }
-            }
-            _ => {}
+                _ => {}
+            },
         }
     }
     assert!(saw_server_info);
+    assert!(
+        telemetry_payloads > 100,
+        "only {telemetry_payloads} live payloads"
+    );
 
     let snapshot = handle.shutdown().await;
     let _ = stop_tx.send(true);
     let report = peer.await.unwrap();
     let summary = live.stop().await;
-    // Nothing staged a command; a client cannot cause one.
-    assert_eq!(snapshot.tx_commands_sent, 0);
-    assert!(report.commands_received.is_empty());
+    // The forwarder never fell behind the tap, so the backlogged client never held it up.
+    assert_eq!(summary.dropped, 0);
     assert!(summary.messages > 0);
+    // Commands kept flowing on schedule (real-time guard: within 3 intervals, while the exact
+    // deadline oracle is the paused-clock stalled-recorder test), and every command is the one
+    // this test staged: the client's publish attempt produced none.
+    assert!(snapshot.tx_commands_sent > 20);
+    assert!(
+        report
+            .commands_received
+            .iter()
+            .all(|c| c.mode == CompanionMode::HoldPosition)
+    );
+    let after_subscribe = |arrivals: &[Instant]| -> Vec<Instant> {
+        let t = subscribed_at.unwrap();
+        arrivals.iter().copied().filter(|a| *a >= t).collect()
+    };
+    let pings = after_subscribe(&report.ping_arrivals);
+    let commands = after_subscribe(&report.command_arrivals);
+    assert!(pings.len() > 30 && commands.len() > 30);
+    assert!(
+        max_gap(&pings) <= Duration::from_millis(75),
+        "{:?}",
+        max_gap(&pings)
+    );
+    assert!(
+        max_gap(&commands) <= Duration::from_millis(60),
+        "{:?}",
+        max_gap(&commands)
+    );
     drop(slow);
+}
+
+/// An `AsyncWrite` that accepts `ok_writes` writes and then fails every write, like a serial
+/// adapter unplugged mid-run.
+struct FailingWriter {
+    ok_writes: u32,
+}
+
+impl tokio::io::AsyncWrite for FailingWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.ok_writes == 0 {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        self.ok_writes -= 1;
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn last_health(rb: &ReadBack) -> &serde_json::Value {
+    &rb.by_topic[TOPIC_HEALTH].last().unwrap().2
+}
+
+// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
+#[tokio::test(start_paused = true)]
+async fn recording_ends_with_the_closed_link_snapshot_on_eof_and_writer_failure() {
+    // Reader EOF: the MCU side goes away after 50 telemetry ticks.
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let rx = handle.tap_receiver().unwrap();
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 0, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Rover,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = stop_tx.send(true);
+    peer.await.unwrap();
+    let mut health = handle.health_receiver();
+    health.wait_for(|h| h.transport_closed).await.unwrap();
+    let snapshot = handle.shutdown().await;
+    assert!(snapshot.transport_closed);
+    let (cursor, _) = recorder.join().unwrap().unwrap();
+    let rb = read_back(&cursor.into_inner());
+    assert_eq!(last_health(&rb)["transport_closed"], true);
+    assert_eq!(last_health(&rb)["state"], "Stale");
+
+    // Writer failure: the companion's TX side breaks after three frames.
+    let (comp_side, mcu_side) = tokio::io::duplex(8192);
+    let (comp_rx, _comp_tx) = tokio::io::split(comp_side);
+    let cfg = TrunkConfig {
+        tap_capacity: Some(4096),
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rx, FailingWriter { ok_writes: 3 }, cfg).unwrap();
+    let rx = handle.tap_receiver().unwrap();
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 0, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+    let mut health = handle.health_receiver();
+    health.wait_for(|h| h.transport_closed).await.unwrap();
+    let snapshot = handle.shutdown().await;
+    assert!(snapshot.transport_closed);
+    drop(mcu_side);
+    let (cursor, _) = recorder.join().unwrap().unwrap();
+    let rb = read_back(&cursor.into_inner());
+    assert_eq!(last_health(&rb)["transport_closed"], true);
+}
+
+// spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+#[tokio::test(start_paused = true)]
+async fn stop_request_on_an_unlimited_run_finalizes_the_recording() {
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let rx = handle.tap_receiver().unwrap();
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 42, 0, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Quadcopter,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+    // No duration and an open transport: only the stop request (SIGINT/SIGTERM in the CLI) ends it.
+    let outcome = bbnav::drive_trunk_until_exit_or(
+        handle,
+        None,
+        tokio::time::sleep(Duration::from_millis(400)),
+    )
+    .await;
+    assert!(!outcome.snapshot.transport_closed);
+    assert!(outcome.healthy);
+    let _ = stop_tx.send(true);
+    peer.await.unwrap();
+    let (cursor, _) = recorder.join().unwrap().unwrap();
+    let buf = cursor.into_inner();
+    let summary = mcap::Summary::read(&buf)
+        .unwrap()
+        .expect("finalized file has a summary");
+    let messages = summary.stats.as_ref().unwrap().message_count;
+    assert!(messages > 0);
+    // Chunks batch many messages (64 KiB each), not one chunk per message.
+    let chunks = u64::try_from(summary.chunk_indexes.len()).unwrap();
+    assert!(
+        chunks >= 1 && chunks * 20 < messages,
+        "{chunks} chunks for {messages} messages"
+    );
+    let rb = read_back(&buf);
+    assert_eq!(rb.metadata["vehicle"]["sysid"], "42");
+    assert_eq!(rb.metadata["vehicle"]["domain"], "Quadcopter");
+    assert!(count(&rb, TOPIC_TELEMETRY) > 50);
+}
+
+/// A recording sink that accepts writes until `fail` is set, then fails every write (disk full).
+struct FailingFile {
+    inner: Cursor<Vec<u8>>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::io::Write for FailingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        std::io::Write::write(&mut self.inner, buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for FailingFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+// spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
+#[tokio::test]
+async fn disk_fault_is_reported_mid_run_while_the_trunk_keeps_pinging() {
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = FailingFile {
+        inner: Cursor::new(Vec::new()),
+        fail: fail.clone(),
+    };
+    let recorder = McapRecorder::new(sink, 1, 0, 0).unwrap();
+    // Header, schemas and clock metadata are written; the first chunk write will fail.
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recorder = spawn_mcap_recorder(handle.tap_receiver().unwrap(), recorder, move |err| {
+        let _ = err_tx.send(err.to_string());
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Rover,
+            ticks: u32::MAX,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+    let err = tokio::time::timeout(Duration::from_secs(10), err_rx.recv())
+        .await
+        .expect("disk fault reported during the run")
+        .unwrap();
+    assert!(err.contains("I/O error"), "{err}");
+    // Reported while the link is up and the trunk still running.
+    let at_report = handle.latest_health();
+    assert!(!at_report.transport_closed);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snapshot = handle.shutdown().await;
+    let _ = stop_tx.send(true);
+    peer.await.unwrap();
+    assert!(snapshot.tx_pings_sent > at_report.tx_pings_sent + 4);
+    assert!(recorder.join().unwrap().is_err());
 }

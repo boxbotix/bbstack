@@ -28,6 +28,7 @@ pub use trunk::{
     DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY,
     DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError,
     TrunkHealthSnapshot, TrunkRunOutcome, TrunkTapEvent, build_serial_port_builder,
-    drive_trunk_until_exit, open_serial_trunk, parse_trunk_args, spawn_companion_trunk_io,
-    spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk, spawn_serial_trunk_stream,
+    drive_trunk_until_exit, drive_trunk_until_exit_or, open_serial_trunk, parse_trunk_args,
+    spawn_companion_trunk_io, spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk,
+    spawn_serial_trunk_stream,
 };

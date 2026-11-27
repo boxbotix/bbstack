@@ -31,4 +31,3 @@ Each message SHALL carry `log_time` = companion monotonic time at receipt or sen
 #### Scenario: Live client receives telemetry and cannot publish
 - **WHEN** a Foxglove WebSocket client connects to `--foxglove-listen 127.0.0.1:0` during a simulated trunk run
 - **THEN** it receives the advertised channels with their `jsonschema` schemas and live `/mcu/telemetry` messages, the server advertises no client-publish, parameter or service capability, and the trunk sends no command that originated from the client
-

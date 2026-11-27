@@ -1310,7 +1310,10 @@ where
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.note_stream_closed();
-                                let _ = reader_health_tx.send(guard.snapshot(now_us));
+                                // The terminal snapshot reaches the tap before shutdown is signalled.
+                                let snapshot = guard.snapshot(now_us);
+                                guard.publish_tap_health(now_us, snapshot);
+                                let _ = reader_health_tx.send(snapshot);
                             }
                             let _ = reader_stop_tx.send(true);
                             break;
@@ -1707,7 +1710,10 @@ fn fail_writer_transport(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.note_stream_closed();
-        let _ = health_tx.send(guard.snapshot(now_err_us));
+        // The terminal snapshot reaches the tap before shutdown is signalled.
+        let snapshot = guard.snapshot(now_err_us);
+        guard.publish_tap_health(now_err_us, snapshot);
+        let _ = health_tx.send(snapshot);
     }
     let _ = stop_tx.send(true);
 }
@@ -1974,6 +1980,21 @@ pub async fn drive_trunk_until_exit(
     handle: CompanionTrunkHandle,
     duration_ms: Option<u64>,
 ) -> TrunkRunOutcome {
+    drive_trunk_until_exit_or(handle, duration_ms, std::future::pending()).await
+}
+
+/// [`drive_trunk_until_exit`] that also shuts the trunk down cleanly when `stop` completes
+/// (`bbnav trunk` passes `SIGINT`/`SIGTERM`), so a recorder fed by the tap sees the tap close and
+/// finalizes its file.
+pub async fn drive_trunk_until_exit_or<S>(
+    handle: CompanionTrunkHandle,
+    duration_ms: Option<u64>,
+    stop: S,
+) -> TrunkRunOutcome
+where
+    S: std::future::Future<Output = ()>,
+{
+    let mut stop = std::pin::pin!(stop);
     let mut health_rx = handle.health_receiver();
     let bench_hold = handle.bench_hold;
     let mut hold_ticker = tokio::time::interval(Duration::from_micros(handle.command_interval_us));
@@ -1988,6 +2009,7 @@ pub async fn drive_trunk_until_exit(
         loop {
             tokio::select! {
                 biased;
+                () = &mut stop => break,
                 () = async {
                     match deadline.as_mut() {
                         Some(sleep) => sleep.await,

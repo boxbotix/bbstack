@@ -42,6 +42,9 @@ pub const TOPIC_HEALTH: &str = "/trunk/health";
 /// Items a lagging consumer lost from the tap, counted exactly.
 pub const TOPIC_DROPS: &str = "/bbnav/recorder_drops";
 
+/// Uncompressed bytes buffered per MCAP chunk before it is compressed and written.
+pub const RECORDER_CHUNK_BYTES: u64 = 64 * 1024;
+
 /// Default Foxglove live server address documented for `--foxglove-listen`.
 pub const DEFAULT_FOXGLOVE_LISTEN: &str = "127.0.0.1:8765";
 
@@ -81,20 +84,26 @@ impl From<ControlAuthority> for AuthorityRecord {
     }
 }
 
-// shortcut: non-finite f32 fields serialize as JSON null against a `number` schema, map them to an explicit flag if a reader ever rejects such a record
+/// A wire float as JSON: JSON has no NaN or infinity, so a non-finite value is recorded as `null`
+/// and every float field's schema admits `null`.
+fn finite(v: f32) -> Option<f32> {
+    v.is_finite().then_some(v)
+}
+
 /// One `/mcu/telemetry` message: [`McuTelemetry`] flattened so Foxglove can plot each field.
+/// Float fields are `null` where the MCU sent a non-finite value.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct McuTelemetryRecord {
     pub uptime_us: u64,
     pub domain: DomainRecord,
     pub active_authority: AuthorityRecord,
     pub armed: bool,
-    pub quat_wxyz: [f32; 4],
+    pub quat_wxyz: [Option<f32>; 4],
     pub imu_available: bool,
     pub imu_sample_mcu_us: Option<u64>,
     pub imu_latest_read_ok: Option<bool>,
-    pub body_rates_rad_s: Option<[f32; 3]>,
-    pub accel_body_m_s2: Option<[f32; 3]>,
+    pub body_rates_rad_s: Option<[Option<f32>; 3]>,
+    pub accel_body_m_s2: Option<[Option<f32>; 3]>,
     pub imu_temp_c: Option<f32>,
     pub imu_fault_count: u32,
     pub loop_dt_us: u16,
@@ -133,13 +142,13 @@ impl McuTelemetryRecord {
             domain: t.domain.into(),
             active_authority: t.active_authority.into(),
             armed: t.armed,
-            quat_wxyz: t.quat_wxyz,
+            quat_wxyz: t.quat_wxyz.map(finite),
             imu_available,
             imu_sample_mcu_us: sample.map(|s| s.0),
             imu_latest_read_ok: sample.map(|s| s.1),
-            body_rates_rad_s: sample.map(|s| s.2),
-            accel_body_m_s2: sample.map(|s| s.3),
-            imu_temp_c: sample.map(|s| s.4),
+            body_rates_rad_s: sample.map(|s| s.2.map(finite)),
+            accel_body_m_s2: sample.map(|s| s.3.map(finite)),
+            imu_temp_c: sample.and_then(|s| finite(s.4)),
             imu_fault_count: t.imu_fault_count,
             loop_dt_us: t.loop_dt_us,
             max_loop_dt_us: t.max_loop_dt_us,
@@ -160,7 +169,7 @@ pub enum CommandModeRecord {
 }
 
 /// One `/companion/command` message: a sent [`CompanionCommand`] with its velocity setpoint
-/// flattened (null for modes without one).
+/// flattened (null for modes without one, or for a non-finite value).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CompanionCommandRecord {
     pub seq: u32,
@@ -204,10 +213,10 @@ impl CompanionCommandRecord {
             producer_mcu_us: c.producer_mcu_us,
             source_age_us: c.source_age_us,
             mode,
-            vx_m_s: vel.map(|v| v[0]),
-            vy_m_s: vel.map(|v| v[1]),
-            vz_m_s: vel.map(|v| v[2]),
-            yaw_rate_rad_s: vel.map(|v| v[3]),
+            vx_m_s: vel.and_then(|v| finite(v[0])),
+            vy_m_s: vel.and_then(|v| finite(v[1])),
+            vz_m_s: vel.and_then(|v| finite(v[2])),
+            yaw_rate_rad_s: vel.and_then(|v| finite(v[3])),
             clock_offset_us,
         }
     }
@@ -246,13 +255,25 @@ pub struct TrunkHealthRecord {
     pub rx_frames_ok: u64,
     pub rx_telemetry_frames: u64,
     pub rx_pong_frames: u64,
+    pub rx_hello_frames: u64,
     pub rx_decode_errors: u64,
     pub rx_schema_mismatches: u64,
+    pub rx_wrong_direction: u64,
+    pub unmatched_pongs: u64,
     pub tx_pings_sent: u64,
+    pub tx_hellos_sent: u64,
     pub tx_commands_sent: u64,
     pub tx_write_timeouts: u64,
     pub last_rx_age_us: Option<u64>,
     pub peer_build_id: Option<String>,
+    pub mcu_crc_error_count: u32,
+    pub mcu_schema_mismatch_count: u32,
+    pub mcu_failsafe_count: u32,
+    pub mcu_max_loop_dt_us: u16,
+    pub mcu_imu_available: bool,
+    pub mcu_imu_latest_ok: bool,
+    pub mcu_imu_sample_age_us: Option<u64>,
+    pub mcu_imu_fault_count: u32,
 }
 
 impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
@@ -268,13 +289,25 @@ impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
             rx_frames_ok: h.rx_frames_ok,
             rx_telemetry_frames: h.rx_telemetry_frames,
             rx_pong_frames: h.rx_pong_frames,
+            rx_hello_frames: h.rx_hello_frames,
             rx_decode_errors: h.rx_decode_errors,
             rx_schema_mismatches: h.rx_schema_mismatches,
+            rx_wrong_direction: h.rx_wrong_direction,
+            unmatched_pongs: h.unmatched_pongs,
             tx_pings_sent: h.tx_pings_sent,
+            tx_hellos_sent: h.tx_hellos_sent,
             tx_commands_sent: h.tx_commands_sent,
             tx_write_timeouts: h.tx_write_timeouts,
             last_rx_age_us: h.last_rx_age_us,
             peer_build_id: h.peer_build_id.map(|id| format!("{id:016x}")),
+            mcu_crc_error_count: h.mcu_crc_error_count,
+            mcu_schema_mismatch_count: h.mcu_schema_mismatch_count,
+            mcu_failsafe_count: h.mcu_failsafe_count,
+            mcu_max_loop_dt_us: h.mcu_max_loop_dt_us,
+            mcu_imu_available: h.mcu_imu_available,
+            mcu_imu_latest_ok: h.mcu_imu_latest_ok,
+            mcu_imu_sample_age_us: h.mcu_imu_sample_age_us,
+            mcu_imu_fault_count: h.mcu_imu_fault_count,
         }
     }
 }
@@ -469,6 +502,9 @@ impl<W: Write + Seek> McapRecorder<W> {
     ) -> Result<Self, McapError> {
         let mut writer = WriteOptions::new()
             .compression(Some(mcap::Compression::Zstd))
+            // Small chunks bound what an abrupt stop loses and how long a disk fault stays
+            // unnoticed: about 0.5 s of 250 Hz telemetry plus health per chunk.
+            .chunk_size(Some(RECORDER_CHUNK_BYTES))
             .profile("")
             .library(concat!("bbnav/", env!("CARGO_PKG_VERSION")))
             .create(w)?;
@@ -632,6 +668,27 @@ impl LiveForwardState {
         self.summary.messages += 1;
         Some(msg)
     }
+}
+
+/// Runs [`run_mcap_recorder`] on its own OS thread and calls `on_error` from that thread the
+/// moment the recording fails, while the trunk keeps running, so a disk fault is reported during
+/// the flight rather than when the trunk exits.
+pub fn spawn_mcap_recorder<W, F>(
+    rx: broadcast::Receiver<TrunkTapEvent>,
+    recorder: McapRecorder<W>,
+    on_error: F,
+) -> std::thread::JoinHandle<Result<(W, RecorderSummary), McapError>>
+where
+    W: Write + Seek + Send + 'static,
+    F: FnOnce(&McapError) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let result = run_mcap_recorder(rx, recorder);
+        if let Err(err) = &result {
+            on_error(err);
+        }
+        result
+    })
 }
 
 /// A running read-only Foxglove WebSocket server and the task forwarding the tap into it.
