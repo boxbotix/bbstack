@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [ ] Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/sitl-udp-runner-24/proposal.md:6` (`Approved-by:` empty) and `design.md` D1–D5. Check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` with rulings on OPEN-Q-1..5 and removes this hold in the same edit; `ateam state spec-check` passes. If a ruling is not A, tasks 2–5 are revised before work starts.
+- [x] 1.1 Owner approved `OPEN-Q-1..5` Option A at `sha256:bf9ff20f6468` (2026-11-27, relayed on PR #103 `issuecomment-7226464845`); `Approved-by` stamped and the hold removed — Check: `ateam state spec-check` clean.
 
 ## 2. `MAV_CMD_USER_1` arm switch (`mavlink-edge`, `OPEN-Q-3`)
 

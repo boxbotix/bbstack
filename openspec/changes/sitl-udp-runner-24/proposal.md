@@ -3,7 +3,7 @@
 Track: `design` (adds a `bbnav sitl` boot path and a spec Requirement; touches `crates/bbnav/src/main.rs` and `mavlink.rs`; decides how simulated vehicles arm, fail safe and yield to the safety pilot; touches `mavlink-edge` and a new `sitl-runner` capability)
 Addresses: #24 (epic #21); adopts #41's bind policy and #47's simulated MCU
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:bf9ff20f6468
 
 ## Decisions you are making by approving
 
