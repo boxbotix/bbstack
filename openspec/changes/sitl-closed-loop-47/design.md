@@ -71,6 +71,8 @@ One PR: shared step → firmware calls it → `VirtualReflexNode` rebuilt → so
 
 ## Open Questions
 
-- **OPEN-Q-1 (owner ruling):** D1 A, B or C?
-- **OPEN-Q-2 (owner ruling):** D2 A, B or C?
-- **OPEN-Q-3 (owner ruling):** D5: defer the pty mode to a follow-up issue (A) or deliver here (B)?
+Ruled by the owner in conversation on 2026-11-27 (recorded on #47):
+
+- **OPEN-Q-1 (ruled A):** `bbcore::reflex` step; RC mapping in `bbcrsf`, which takes a normal dependency on `bbcore`.
+- **OPEN-Q-2 (ruled A):** `bbnav` → `bbsim`; both soaks in `bbnav`; `bbsim fault-soak` becomes `bbnav fault-soak`.
+- **OPEN-Q-3 (ruled A):** pty mode deferred to a follow-up issue.

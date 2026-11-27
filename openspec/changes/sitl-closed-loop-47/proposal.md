@@ -12,7 +12,7 @@ Approved-by:
 - When the simulated board answers a clock ping, it stamps the reply when it actually sends it, as the real board does, instead of adding a fixed made-up delay. Clock-sync numbers in soak reports change slightly.
 - When anyone runs either soak, the companion side is the real companion trunk code and the board side is the real board endpoints. To allow that, the companion program depends on the simulator, both soaks live in the companion program, and the fault soak command moves from the simulator program to the companion program (`OPEN-Q-2`).
 - When RC input is converted for the authority decision, one conversion is used everywhere; the RC parser library gains a dependency on the core control library to host it (`OPEN-Q-1`).
-- Running the unchanged companion program against a simulated serial port is not delivered here; it moves to a follow-up issue unless you rule it in (`OPEN-Q-3`).
+- Running the unchanged companion program against a simulated serial port is not delivered here; it moves to a follow-up issue (`OPEN-Q-3`, ruled deferred).
 
 ## Why
 
