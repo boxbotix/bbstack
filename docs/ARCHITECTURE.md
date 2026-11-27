@@ -29,7 +29,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 | **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + RTIC). Houses board support modules (`bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`FDCAN`). |
 | **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Runs trajectory planners, Pure Pursuit / L1 surface guidance, `.mcap` flight recorder, Foxglove live server, and optional MAVLink GCS bridge. |
 | **`bblink`** | Linux `std` | Reticulum mesh transport daemon. Manages adaptive manual teleop rate-limiting and telemetry compression across Wi-Fi, 900 MHz HaLow, and LoRa. |
-| **`bbsim`** | Host `std` | Lightweight 6-DOF multi-domain SITL physics harness (Quad aerodynamics, Rover tire slip, USV hydrodynamic drag + current drift) feeding `bbcore`. |
+| **`bbsim`** | Host `std` | Lightweight rigid-body multi-domain SITL physics harness (Quad aerodynamics, kinematic-bicycle Rover with tire slip damping, USV hydrodynamic drag + current drift) feeding `bbcore`. Limits: no inertia tensor or gyroscopic coupling, no motor lag, linear drag, flat ground/water, and perfect noise-free state fed to controllers. |
 
 ---
 
