@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+pub mod fault;
+
+pub use fault::{CampaignReport, run_fault_campaign};
+
 use std::collections::VecDeque;
 
-use bbcore::{COMPANION_TIMEOUT_US, CommandMux, CrsfInput, mode_is_finite};
+use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
+use bbcrsf::{CRSF_MAX_PACKET_LEN, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics};
+use bbsim::{SitlConfig, SplitMix64, VirtualReflexNode, crsf_rc_frame};
 use bbwire::{
-    ClockSync, CompanionCommand, CompanionFrame, CompanionMode, ControlAuthority,
-    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_PENDING_PONGS, MAX_COBS_BODY_LEN,
-    MAX_WIRE_FRAME_LEN, McuFrame, McuFrameDecoder, McuTelemetry, McuTrunkEndpoint, PingFrame,
-    VehicleDomain, encode_companion_frame, encode_mcu_frame,
+    CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority,
+    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, VehicleDomain,
 };
+
+use crate::trunk::CompanionTrunkCore;
+
+/// `VirtualReflexNode` (like the firmware) queues `McuTelemetry` every fourth 1 kHz tick.
+pub const MCU_TELEMETRY_TICKS: u64 = 4;
 
 /// Timestamped byte chunk received by `bbnav` from the MCU link at monotonic companion
 /// timestamp `rx_companion_us`.
@@ -68,14 +77,17 @@ pub struct SoakSummary {
 
 impl SoakSummary {
     /// Returns `true` iff clock sync locked without RTT rejections, companion authority held
-    /// cleanly prior to blackout, blackout triggered a fresh `McuFailsafe` transition on the first
-    /// discrete tick strictly past `200_000 us` (`(200_000, 200_000 + max_loop_dt_us]`), companion
-    /// control recovered cleanly afterward, and zero wire/output safety violations occurred.
+    /// cleanly prior to blackout, blackout triggered a fresh `McuFailsafe` transition first seen in
+    /// telemetry at an age in `(200_000, 200_000 + MCU_TELEMETRY_TICKS * max_loop_dt_us]` (the
+    /// first tick past `200_000 us` plus at most one telemetry period, the resolution the companion
+    /// can see), companion control recovered cleanly afterward, and zero wire/output safety
+    /// violations occurred.
     pub const fn passed(&self) -> bool {
         let max_dt_us = self.max_loop_dt_us as u64;
         let blackout_ok = match self.observed_blackout_to_failsafe_us {
             Some(dt_us) => {
-                dt_us > COMPANION_TIMEOUT_US && dt_us <= COMPANION_TIMEOUT_US + max_dt_us
+                dt_us > COMPANION_TIMEOUT_US
+                    && dt_us <= COMPANION_TIMEOUT_US + MCU_TELEMETRY_TICKS * max_dt_us
             }
             None => false,
         };
@@ -93,64 +105,54 @@ impl SoakSummary {
     }
 }
 
-/// Deterministic in-process 1 kHz MCU reflex endpoint implementing [`SoakTransport`] with
-/// scheduled inbound and outbound link propagation delays.
+/// [`SoakTransport`] over the one simulated MCU, [`VirtualReflexNode`] (a `Rover` with physics),
+/// with a fixed MCU-minus-companion clock offset and symmetric one-way wire delay. Each exchange
+/// is one 1 kHz MCU tick: deliver arrived companion bytes, send a 50 Hz receiver burst, step,
+/// then send what the MCU's TX task would.
 #[derive(Debug)]
-pub struct SimulatedMcuEndpoint {
+pub struct SimulatedLink {
+    node: VirtualReflexNode,
     mcu_offset_us: i64,
     one_way_delay_us: u64,
     inbound_queue: VecDeque<(u64, Vec<u8>)>,
     outbound_queue: VecDeque<SoakRxChunk>,
-    trunk: McuTrunkEndpoint<DEFAULT_PENDING_PONGS>,
-    mux: CommandMux,
-    last_step_mcu_us: Option<u64>,
-    max_loop_dt_us: u16,
-    prev_authority: ControlAuthority,
-    envelope_violations: u64,
-    failsafe_delay_fault_us: u64,
+    inbound_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
     last_rx_cmd: Option<(u64, CompanionCommand)>,
+    last_rc_mcu_us: Option<u64>,
+    heartbeat_hold_us: u64,
+    envelope_violations: u64,
 }
 
-impl SimulatedMcuEndpoint {
+impl SimulatedLink {
     pub fn new(mcu_offset_us: i64, one_way_delay_us: u64) -> Self {
-        let mut mux = CommandMux::new();
-        // Complete clean RC pre-arm -> arm sequence at boot with override OFF so companion
-        // velocity tracking and safe-envelope invariants are exercised armed.
-        mux.update_crsf(CrsfInput {
-            last_frame_us: 0,
-            link_quality: 99,
-            arm_switch_active: false,
-            override_switch_active: false,
-            roll_norm: 0.0,
-            pitch_norm: 0.0,
-            yaw_norm: 0.0,
-            throttle_norm: 0.0,
-        });
         Self {
+            node: VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default()),
             mcu_offset_us,
             one_way_delay_us,
             inbound_queue: VecDeque::new(),
             outbound_queue: VecDeque::new(),
-            trunk: McuTrunkEndpoint::new(),
-            mux,
-            last_step_mcu_us: None,
-            max_loop_dt_us: 0,
-            prev_authority: ControlAuthority::McuFailsafe,
-            envelope_violations: 0,
-            failsafe_delay_fault_us: 0,
+            inbound_decoder: CompanionFrameDecoder::new(),
             last_rx_cmd: None,
+            last_rc_mcu_us: None,
+            heartbeat_hold_us: 0,
+            envelope_violations: 0,
         }
     }
 
-    /// Test-only fault knob that artificially extends companion command/heartbeat freshness by
-    /// `extra_us` to prove [`run_soak`] catches `> 200 ms` failsafe deadline regressions.
+    /// Test-only fault knob: a faulty MCU that keeps re-applying the last companion command,
+    /// re-stamped, for `extra_us` after it arrived, so [`run_soak`] must catch the overdue
+    /// failsafe. It writes the mux directly, bypassing the wire.
     pub fn with_artificial_heartbeat_hold_us(mut self, extra_us: u64) -> Self {
-        self.failsafe_delay_fault_us = extra_us;
+        self.heartbeat_hold_us = extra_us;
         self
     }
 
     pub const fn envelope_violations(&self) -> u64 {
         self.envelope_violations
+    }
+
+    pub const fn node(&self) -> &VirtualReflexNode {
+        &self.node
     }
 
     fn companion_to_mcu(&self, companion_us: u64) -> u64 {
@@ -160,98 +162,91 @@ impl SimulatedMcuEndpoint {
     fn mcu_to_companion(&self, mcu_us: u64) -> u64 {
         ((mcu_us as i128) - i128::from(self.mcu_offset_us)).max(0) as u64
     }
-
-    fn queue_outbound_frame(&mut self, tx_mcu_us: u64, frame: McuFrame) {
-        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
-        if let Ok(encoded) = encode_mcu_frame(&frame, &mut buf) {
-            let arrival_companion_us = self
-                .mcu_to_companion(tx_mcu_us)
-                .saturating_add(self.one_way_delay_us);
-            self.outbound_queue.push_back(SoakRxChunk {
-                rx_companion_us: arrival_companion_us,
-                bytes: encoded.to_vec(),
-            });
-        }
-    }
 }
 
-impl SoakTransport for SimulatedMcuEndpoint {
+/// One receiver burst: `0x14` link statistics then `0x16` channels at neutral sticks, idle
+/// throttle and override off.
+fn rc_burst(arm_high: bool) -> Vec<u8> {
+    let mut buf = [0u8; CRSF_MAX_PACKET_LEN];
+    let stats = LinkStatistics {
+        uplink_rssi_ant1: 45,
+        uplink_rssi_ant2: 47,
+        uplink_link_quality: 99,
+        uplink_snr_db: 9,
+        active_antenna: 0,
+        rf_mode: 2,
+        uplink_tx_power: 3,
+        downlink_rssi: 50,
+        downlink_link_quality: 98,
+        downlink_snr_db: 8,
+    };
+    let mut bytes = bbcrsf::encode_link_statistics(&stats, &mut buf)
+        .expect("encode link stats")
+        .to_vec();
+    bytes.extend_from_slice(crsf_rc_frame(
+        CRSF_TICKS_MID,
+        CRSF_TICKS_MID,
+        CRSF_TICKS_MIN,
+        CRSF_TICKS_MID,
+        arm_high,
+        false,
+        &mut buf,
+    ));
+    bytes
+}
+
+impl SoakTransport for SimulatedLink {
     fn exchange(&mut self, companion_now_us: u64, tx_bytes: &[u8], rx_out: &mut Vec<SoakRxChunk>) {
-        let mcu_step_us = self.companion_to_mcu(companion_now_us);
+        let mcu_now_us = self.companion_to_mcu(companion_now_us);
+        // Arming needs a fresh command already in the mux, and a tick applies RC before its
+        // command, so the switch goes up only once a command arrived on an earlier tick.
+        let arm_high = self.last_rx_cmd.is_some();
         if !tx_bytes.is_empty() {
-            let arrival_mcu_us = mcu_step_us.saturating_add(self.one_way_delay_us);
-            self.inbound_queue
-                .push_back((arrival_mcu_us, tx_bytes.to_vec()));
+            self.inbound_queue.push_back((
+                mcu_now_us.saturating_add(self.one_way_delay_us),
+                tx_bytes.to_vec(),
+            ));
         }
 
-        // Drain all companion->MCU wire chunks that have arrived at or before `mcu_step_us`
-        while let Some((arrival_mcu_us, _)) = self.inbound_queue.front() {
-            if *arrival_mcu_us > mcu_step_us {
-                break;
-            }
+        while self
+            .inbound_queue
+            .front()
+            .is_some_and(|(arrival_mcu_us, _)| *arrival_mcu_us <= mcu_now_us)
+        {
             let (rx_mcu_us, bytes) = self.inbound_queue.pop_front().expect("checked front");
             for &b in &bytes {
-                let step = self
-                    .trunk
-                    .ingest_rx_bytes(rx_mcu_us, core::slice::from_ref(&b));
-                if let Some((cmd_rx_us, cmd)) = step.latest_command {
-                    if mode_is_finite(&cmd.mode) {
-                        self.last_rx_cmd = Some((cmd_rx_us, cmd));
-                    }
-                    self.mux.update_companion_command(cmd_rx_us, cmd);
-                }
-                while self.trunk.has_pending_pong() {
-                    let pong_tx_us = rx_mcu_us.saturating_add(30);
-                    let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
-                    if let Ok(Some(encoded)) = self.trunk.encode_next_pong(pong_tx_us, &mut buf) {
-                        let arrival_companion_us = self
-                            .mcu_to_companion(pong_tx_us)
-                            .saturating_add(self.one_way_delay_us);
-                        self.outbound_queue.push_back(SoakRxChunk {
-                            rx_companion_us: arrival_companion_us,
-                            bytes: encoded.to_vec(),
-                        });
-                    } else {
-                        break;
-                    }
+                if let Some(Ok(CompanionFrame::Command(cmd))) = self.inbound_decoder.push_byte(b)
+                    && mode_is_finite(&cmd.mode)
+                {
+                    self.last_rx_cmd = Some((rx_mcu_us, cmd));
                 }
             }
+            self.node.feed_companion_bytes(rx_mcu_us, &bytes);
         }
 
-        // Keep local 2.4 GHz safety pilot RC link healthy; arm once the first active companion
-        // command has arrived so the #32 active-command-source pre-arm gate is satisfied cleanly.
-        let arm_active = self.last_rx_cmd.is_some();
-        self.mux.update_crsf(CrsfInput {
-            last_frame_us: mcu_step_us,
-            link_quality: 99,
-            arm_switch_active: arm_active,
-            override_switch_active: false,
-            roll_norm: 0.0,
-            pitch_norm: 0.0,
-            yaw_norm: 0.0,
-            throttle_norm: 0.0,
-        });
-
-        if self.failsafe_delay_fault_us > 0
-            && let Some((rx_us, mut cached_cmd)) = self.last_rx_cmd
-            && mcu_step_us > rx_us
-            && mcu_step_us.saturating_sub(rx_us) <= self.failsafe_delay_fault_us
+        // 50 Hz safety-pilot receiver (#32 active-command-source pre-arm gate, see `arm_high`).
+        if self
+            .last_rc_mcu_us
+            .is_none_or(|t| mcu_now_us.saturating_sub(t) >= 20_000)
         {
-            cached_cmd.producer_mcu_us = mcu_step_us;
-            cached_cmd.source_age_us = 0;
-            self.mux.update_companion_command(mcu_step_us, cached_cmd);
+            let burst = rc_burst(arm_high);
+            self.node.feed_rc_bytes(mcu_now_us, &burst);
+            self.last_rc_mcu_us = Some(mcu_now_us);
         }
 
-        let dt_u64 = self
-            .last_step_mcu_us
-            .and_then(|prev| mcu_step_us.checked_sub(prev))
-            .unwrap_or(1_000);
-        let dt_u16 = u16::try_from(dt_u64).unwrap_or(u16::MAX);
-        self.last_step_mcu_us = Some(mcu_step_us);
-        self.max_loop_dt_us = self.max_loop_dt_us.max(dt_u16);
+        if self.heartbeat_hold_us > 0
+            && let Some((rx_us, mut cached_cmd)) = self.last_rx_cmd
+            && mcu_now_us > rx_us
+            && mcu_now_us - rx_us <= self.heartbeat_hold_us
+        {
+            cached_cmd.producer_mcu_us = mcu_now_us;
+            cached_cmd.source_age_us = 0;
+            self.node
+                .mux_mut()
+                .update_companion_command(mcu_now_us, cached_cmd);
+        }
 
-        let out = self.mux.step(mcu_step_us);
-        let safe = out.safe_envelope();
+        let (out, safe) = self.node.step_1khz(mcu_now_us);
         if !safe.is_all_finite()
             || (!out.armed && !safe.is_zero_motion())
             || (out.authority() == ControlAuthority::McuFailsafe && !safe.is_zero_motion())
@@ -259,78 +254,52 @@ impl SoakTransport for SimulatedMcuEndpoint {
             self.envelope_violations += 1;
         }
 
-        let authority_changed = out.authority() != self.prev_authority;
-        self.prev_authority = out.authority();
-
-        // Emit McuTelemetry at 50 Hz (every 20 ms) and immediately on any authority transition
-        if authority_changed || (mcu_step_us / 1_000).is_multiple_of(20) {
-            let telem = McuTelemetry {
-                uptime_us: mcu_step_us,
-                domain: VehicleDomain::SurfaceBoat,
-                active_authority: out.authority(),
-                armed: safe.is_armed(),
-                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-                imu: bbwire::ImuTelemetry::Sample {
-                    sample_mcu_us: mcu_step_us,
-                    latest_read_ok: true,
-                    body_rates_rad_s: [0.0; 3],
-                    accel_body_m_s2: [0.0, 0.0, -9.806_65],
-                    temp_c: 25.0,
-                },
-                imu_fault_count: 0,
-                loop_dt_us: dt_u16,
-                max_loop_dt_us: self.max_loop_dt_us,
-                failsafe_count: self.mux.transitions().to_mcu_failsafe,
-                crc_error_count: self.trunk.crc_error_count(),
-                schema_mismatch_count: self.trunk.schema_mismatch_count(),
-            };
-            self.queue_outbound_frame(mcu_step_us, McuFrame::Telemetry(telem));
+        let mut bytes = Vec::new();
+        self.node.poll_companion_tx(mcu_now_us, &mut bytes);
+        if !bytes.is_empty() {
+            self.outbound_queue.push_back(SoakRxChunk {
+                rx_companion_us: self
+                    .mcu_to_companion(mcu_now_us)
+                    .saturating_add(self.one_way_delay_us),
+                bytes,
+            });
         }
 
-        // Release all MCU->companion chunks that have arrived at or before `companion_now_us`
-        let start_idx = rx_out.len();
-        let mut idx = 0usize;
-        while idx < self.outbound_queue.len() {
-            if self.outbound_queue[idx].rx_companion_us <= companion_now_us {
-                let ready = self.outbound_queue.remove(idx).expect("valid queue index");
-                rx_out.push(ready);
-            } else {
-                idx += 1;
-            }
+        while self
+            .outbound_queue
+            .front()
+            .is_some_and(|chunk| chunk.rx_companion_us <= companion_now_us)
+        {
+            rx_out.push(self.outbound_queue.pop_front().expect("checked front"));
         }
-        rx_out[start_idx..].sort_by_key(|c| c.rx_companion_us);
     }
 }
 
-/// Runs a deterministic companion soak campaign of `config.ticks` (1 kHz step resolution) over
-/// `transport`, injecting CRC corruption and a `config.blackout_ms` companion blackout, and
-/// returning [`SoakSummary`].
+/// Runs a deterministic companion soak campaign of `config.ticks` (1 kHz step resolution) with
+/// [`CompanionTrunkCore`] as the companion over `transport`, injecting CRC corruption and a
+/// `config.blackout_ms` companion blackout, and returning [`SoakSummary`].
 pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakSummary {
-    let mut clock_sync = ClockSync::new(DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
-    let mut rx_decoder = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
-
-    let mut prng_state = config.seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut next_u64 = || {
-        prng_state = prng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = prng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+    let mut core = CompanionTrunkCore::new(
+        COMPANION_TIMEOUT_US,
+        DEFAULT_MAX_RTT_US,
+        DEFAULT_MAX_SLEW_US,
+    );
+    let mut rng = SplitMix64::new(config.seed);
+    let mut own_cmd_decoder = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
 
     let blackout_start_tick = (config.ticks / 3).max(250);
     let blackout_end_tick = blackout_start_tick.saturating_add(config.blackout_ms);
 
     let mut companion_now_us: u64 = 10_000_000;
-    let mut cmd_seq: u32 = 0;
-    let mut ping_seq: u32 = 0;
 
     let mut tx_bytes = Vec::with_capacity(512);
     let mut rx_chunks = Vec::with_capacity(8);
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
     let mut blackout_start_mcu_us: Option<u64> = None;
-    let mut blackout_end_mcu_us: Option<u64> = None;
+    // MCU-clock instant the first post-blackout command can reach the MCU: until then the MCU
+    // must stay in failsafe, and without it there is no recovery to judge.
+    let mut first_resumed_cmd_mcu_us: Option<u64> = None;
     let mut last_pre_blackout_authority: Option<ControlAuthority> = None;
     let mut pre_blackout_failsafe_count: u32 = 0;
     let mut last_pre_blackout_expiry_anchor_mcu_us: Option<u64> = None;
@@ -343,7 +312,6 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut failsafe_count: u32 = 0;
     let mut crc_error_count: u32 = 0;
     let mut max_loop_dt_us: u16 = 0;
-    let mut decoder_errors_on_companion: u32 = 0;
     let mut envelope_violations: u64 = 0;
 
     let is_pre_blackout_confirmed =
@@ -369,41 +337,41 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
         tx_bytes.clear();
         rx_chunks.clear();
 
+        let companion_to_mcu = |snap_offset: Option<i64>| {
+            snap_offset.map(|o| ((companion_now_us as i128) + i128::from(o)).max(0) as u64)
+        };
         let in_blackout = (blackout_start_tick..blackout_end_tick).contains(&tick);
         if tick == blackout_start_tick {
-            blackout_start_mcu_us = clock_sync.companion_to_mcu_us(companion_now_us);
+            blackout_start_mcu_us = companion_to_mcu(core.snapshot(companion_now_us).offset_us);
         }
-        if tick == blackout_end_tick {
-            blackout_end_mcu_us = clock_sync.companion_to_mcu_us(companion_now_us);
-        }
-
         if !in_blackout {
+            if tick.is_multiple_of(1_000)
+                && let Ok(encoded) = core.encode_hello(companion_now_us, &mut wire_buf)
+            {
+                tx_bytes.extend_from_slice(encoded);
+                core.note_hello_sent(companion_now_us);
+            }
+
             // 40 Hz Ping frames for ClockSync
-            if tick.is_multiple_of(25) {
-                ping_seq = ping_seq.wrapping_add(1);
-                let ping = CompanionFrame::Ping(PingFrame {
-                    ping_seq,
-                    t1_companion_tx_us: companion_now_us,
-                });
-                if let Ok(encoded) = encode_companion_frame(&ping, &mut wire_buf) {
-                    tx_bytes.extend_from_slice(encoded);
-                }
+            if tick.is_multiple_of(25)
+                && let Ok(encoded) = core.encode_ping(companion_now_us, &mut wire_buf)
+            {
+                tx_bytes.extend_from_slice(encoded);
+                core.note_ping_sent();
             }
 
             // Deterministically inject occasional corrupted wire frames before valid commands
-            if tick > 50 && tick.is_multiple_of(211) && (next_u64() & 1) == 0 {
+            if tick > 50 && tick.is_multiple_of(211) && (rng.next_u64() & 1) == 0 {
                 tx_bytes.extend_from_slice(&[0x04, 0xDE, 0xAD, 0xBE, 0x00]);
             }
 
-            // 50 Hz CompanionCommand frames once ClockSync is locked (plus exact blackout boundaries)
-            if (tick.is_multiple_of(20)
+            // 50 Hz CompanionCommand frames (plus exact blackout boundaries); the core sends
+            // nothing until its clock is locked.
+            if tick.is_multiple_of(20)
                 || tick + 1 == blackout_start_tick
-                || tick == blackout_end_tick)
-                && let Some(stamped_mcu_us) = clock_sync.companion_to_mcu_us(companion_now_us)
+                || tick == blackout_end_tick
             {
-                cmd_seq = cmd_seq.wrapping_add(1);
-                let is_auto = tick % 400 < 200;
-                let mode = if is_auto {
+                let mode = if tick % 400 < 200 {
                     CompanionMode::AutonomousVelocity {
                         vx_m_s: 1.75,
                         vy_m_s: 0.0,
@@ -418,109 +386,110 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         yaw_rate_rad_s: -0.08,
                     }
                 };
-                if blackout_end_mcu_us.is_none() {
-                    last_pre_blackout_expiry_anchor_mcu_us = Some(stamped_mcu_us);
-                }
-                let cmd_frame = CompanionFrame::Command(CompanionCommand {
-                    seq: cmd_seq,
-                    producer_mcu_us: stamped_mcu_us,
-                    source_age_us: 0,
-                    mode,
-                });
-                if let Ok(encoded) = encode_companion_frame(&cmd_frame, &mut wire_buf) {
+                if let Ok(Some(encoded)) =
+                    core.encode_command(companion_now_us, mode, &mut wire_buf)
+                {
+                    // The expiry anchor is the last command sent before the blackout starts, at
+                    // its conservative (backdated) producer stamp.
+                    if tick < blackout_start_tick {
+                        for &b in encoded {
+                            if let Some(Ok(CompanionFrame::Command(cmd))) =
+                                own_cmd_decoder.push_byte(b)
+                            {
+                                last_pre_blackout_expiry_anchor_mcu_us = Some(cmd.producer_mcu_us);
+                            }
+                        }
+                    }
+                    // The recovery boundary is when the first command sent after the blackout can
+                    // reach the MCU: its actual send instant on the MCU clock (the producer stamp
+                    // is backdated) plus the one-way delay of the symmetric link.
+                    if tick >= blackout_end_tick && first_resumed_cmd_mcu_us.is_none() {
+                        let snap = core.snapshot(companion_now_us);
+                        if let Some(offset_us) = snap.offset_us {
+                            let sent_mcu_us =
+                                ((companion_now_us as i128) + i128::from(offset_us)).max(0) as u64;
+                            first_resumed_cmd_mcu_us =
+                                Some(sent_mcu_us.saturating_add(snap.last_rtt_us.unwrap_or(0) / 2));
+                        }
+                    }
                     tx_bytes.extend_from_slice(encoded);
+                    core.note_command_sent();
                 }
             }
         }
 
         transport.exchange(companion_now_us, &tx_bytes, &mut rx_chunks);
 
-        for chunk in &rx_chunks {
-            for &b in &chunk.bytes {
-                match rx_decoder.push_byte(b) {
-                    None => {}
-                    Some(Ok(frame)) => match frame {
-                        McuFrame::Pong(pong) => {
-                            let _ = clock_sync.observe(
-                                pong.t1_companion_tx_us,
-                                pong.t2_mcu_rx_us,
-                                pong.t3_mcu_tx_us,
-                                chunk.rx_companion_us,
-                            );
-                        }
-                        McuFrame::Telemetry(t) => {
-                            telemetry_frames = telemetry_frames.saturating_add(1);
-                            failsafe_count = t.failsafe_count;
-                            crc_error_count = t.crc_error_count;
-                            max_loop_dt_us = max_loop_dt_us.max(t.max_loop_dt_us);
+        // Feed the core one COBS frame at a time (a trailing partial frame stays buffered in its
+        // decoder) so every telemetry frame in a chunk is checked, not only the last.
+        let frames = rx_chunks.iter().flat_map(|chunk| {
+            chunk
+                .bytes
+                .split_inclusive(|&b| b == 0x00)
+                .map(move |frame| (chunk.rx_companion_us, frame))
+        });
+        for (rx_companion_us, frame) in frames {
+            let Some(t) = core.ingest_rx_bytes(rx_companion_us, frame) else {
+                continue;
+            };
+            telemetry_frames = telemetry_frames.saturating_add(1);
+            failsafe_count = t.failsafe_count;
+            crc_error_count = t.crc_error_count;
+            max_loop_dt_us = max_loop_dt_us.max(t.max_loop_dt_us);
 
-                            if t.quat_wxyz.iter().any(|v| !v.is_finite())
-                                || !t.imu.is_finite_sample()
-                                || t.active_authority == ControlAuthority::DirectCrsfOverride
-                            {
-                                envelope_violations += 1;
-                            }
+            if t.quat_wxyz.iter().any(|v| !v.is_finite())
+                || !t.imu.is_finite_sample()
+                || t.active_authority == ControlAuthority::DirectCrsfOverride
+            {
+                envelope_violations += 1;
+            }
 
-                            let one_way_est_us = clock_sync.last_rtt_us().unwrap_or(0) / 2;
-                            if blackout_start_mcu_us
-                                .is_none_or(|start_mcu| t.uptime_us <= start_mcu)
-                                && (tick < blackout_start_tick || blackout_start_mcu_us.is_some())
-                            {
-                                last_pre_blackout_authority = Some(t.active_authority);
-                                pre_blackout_failsafe_count = t.failsafe_count;
-                            }
+            if blackout_start_mcu_us.is_none_or(|start_mcu| t.uptime_us <= start_mcu)
+                && (tick < blackout_start_tick || blackout_start_mcu_us.is_some())
+            {
+                last_pre_blackout_authority = Some(t.active_authority);
+                pre_blackout_failsafe_count = t.failsafe_count;
+            }
 
-                            let before_legitimate_resume =
-                                blackout_end_mcu_us.is_none_or(|end_mcu| {
-                                    t.uptime_us < end_mcu.saturating_add(one_way_est_us)
-                                });
+            let before_legitimate_resume =
+                first_resumed_cmd_mcu_us.is_none_or(|resume_mcu| t.uptime_us < resume_mcu);
 
-                            if let Some(start_mcu) = blackout_start_mcu_us
-                                && t.uptime_us > start_mcu
-                                && before_legitimate_resume
-                            {
-                                if observed_blackout_to_failsafe_us.is_none() {
-                                    if is_pre_blackout_confirmed(
-                                        blackout_start_mcu_us,
-                                        last_pre_blackout_authority,
-                                        pre_blackout_failsafe_count,
-                                    ) && t.active_authority == ControlAuthority::McuFailsafe
-                                        && t.failsafe_count > pre_blackout_failsafe_count
-                                        && let Some(anchor_mcu_us) =
-                                            last_pre_blackout_expiry_anchor_mcu_us
-                                    {
-                                        observed_blackout_to_failsafe_us =
-                                            Some(t.uptime_us.saturating_sub(anchor_mcu_us));
-                                        failsafe_transition_mcu_us = Some(t.uptime_us);
-                                    }
-                                } else if t.active_authority != ControlAuthority::McuFailsafe {
-                                    // MCU left McuFailsafe during blackout before recovery command
-                                    // could legitimately arrive across the link.
-                                    envelope_violations += 1;
-                                }
-                            }
-
-                            if let Some(fs_mcu_us) = failsafe_transition_mcu_us
-                                && let Some(end_mcu) = blackout_end_mcu_us
-                                && t.uptime_us > fs_mcu_us
-                                && t.uptime_us >= end_mcu.saturating_add(one_way_est_us)
-                            {
-                                if matches!(
-                                    t.active_authority,
-                                    ControlAuthority::CompanionAutonomous
-                                        | ControlAuthority::CompanionTeleop
-                                ) {
-                                    recovered_after_blackout = true;
-                                } else if recovered_after_blackout {
-                                    envelope_violations += 1;
-                                }
-                            }
-                        }
-                        McuFrame::Hello(_) => {}
-                    },
-                    Some(Err(_)) => {
-                        decoder_errors_on_companion = decoder_errors_on_companion.saturating_add(1);
+            if let Some(start_mcu) = blackout_start_mcu_us
+                && t.uptime_us > start_mcu
+                && before_legitimate_resume
+            {
+                if observed_blackout_to_failsafe_us.is_none() {
+                    if is_pre_blackout_confirmed(
+                        blackout_start_mcu_us,
+                        last_pre_blackout_authority,
+                        pre_blackout_failsafe_count,
+                    ) && t.active_authority == ControlAuthority::McuFailsafe
+                        && t.failsafe_count > pre_blackout_failsafe_count
+                        && let Some(anchor_mcu_us) = last_pre_blackout_expiry_anchor_mcu_us
+                    {
+                        observed_blackout_to_failsafe_us =
+                            Some(t.uptime_us.saturating_sub(anchor_mcu_us));
+                        failsafe_transition_mcu_us = Some(t.uptime_us);
                     }
+                } else if t.active_authority != ControlAuthority::McuFailsafe {
+                    // MCU left McuFailsafe during blackout before recovery command could
+                    // legitimately arrive across the link.
+                    envelope_violations += 1;
+                }
+            }
+
+            if let Some(fs_mcu_us) = failsafe_transition_mcu_us
+                && let Some(resume_mcu) = first_resumed_cmd_mcu_us
+                && t.uptime_us > fs_mcu_us
+                && t.uptime_us >= resume_mcu
+            {
+                if matches!(
+                    t.active_authority,
+                    ControlAuthority::CompanionAutonomous | ControlAuthority::CompanionTeleop
+                ) {
+                    recovered_after_blackout = true;
+                } else if recovered_after_blackout {
+                    envelope_violations += 1;
                 }
             }
         }
@@ -531,13 +500,14 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
         last_pre_blackout_authority,
         pre_blackout_failsafe_count,
     );
+    let health = core.snapshot(companion_now_us);
 
     SoakSummary {
         ticks: config.ticks,
-        clock_locked: clock_sync.is_locked(),
-        last_rtt_us: clock_sync.last_rtt_us(),
-        estimated_offset_us: clock_sync.offset_us(),
-        clock_sync_rejected_samples: clock_sync.rejected_samples(),
+        clock_locked: health.clock_locked,
+        last_rtt_us: health.last_rtt_us,
+        estimated_offset_us: health.offset_us,
+        clock_sync_rejected_samples: health.rejected_clock_samples,
         telemetry_frames,
         pre_blackout_authority_confirmed,
         pre_blackout_failsafe_count,
@@ -546,7 +516,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
         max_loop_dt_us,
         observed_blackout_to_failsafe_us,
         recovered_after_blackout,
-        decoder_errors_on_companion,
+        decoder_errors_on_companion: u32::try_from(health.rx_decode_errors).unwrap_or(u32::MAX),
         envelope_violations,
     }
 }
@@ -594,6 +564,20 @@ fn parse_u64_arg(raw: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bbwire::{McuFrame, McuFrameDecoder, encode_mcu_frame};
+
+    /// The companion sees the failsafe in the first telemetry after the first tick past
+    /// `200_000 us`: age in `(200_000, 200_000 + MCU_TELEMETRY_TICKS * max_loop_dt_us]`.
+    fn assert_failsafe_seen_within_one_telemetry_period(sum: &SoakSummary) {
+        let age_us = sum
+            .observed_blackout_to_failsafe_us
+            .expect("blackout failsafe observed in telemetry");
+        assert!(age_us > 200_000, "failsafe before 200 ms: {age_us}");
+        assert!(
+            age_us <= 200_000 + MCU_TELEMETRY_TICKS * u64::from(sum.max_loop_dt_us),
+            "failsafe later than one telemetry period past 200 ms: {age_us}"
+        );
+    }
 
     struct PreBlackoutTxDropTransport<T> {
         inner: T,
@@ -628,27 +612,28 @@ mod tests {
         };
 
         // 1. 180 us one-way link delay -> true RTT 360 us, exact +420_000 us offset
-        let mut ep_180 = SimulatedMcuEndpoint::new(420_000, 180);
+        let mut ep_180 = SimulatedLink::new(420_000, 180);
         let sum_180 = run_soak(&cfg, &mut ep_180);
         assert!(sum_180.passed(), "180 us delay soak must pass: {sum_180:?}");
+        assert!(
+            ep_180.node().mux().transitions().to_mcu_failsafe >= 1
+                && ep_180.node().mux().is_armed(),
+            "soak vehicle must be armed under companion control after recovery"
+        );
         assert_eq!(ep_180.envelope_violations(), 0);
         assert!(sum_180.clock_locked);
         assert_eq!(sum_180.last_rtt_us, Some(360));
         assert_eq!(sum_180.estimated_offset_us, Some(420_000));
         assert!(sum_180.pre_blackout_authority_confirmed);
         assert_eq!(sum_180.pre_blackout_failsafe_count, 0);
-        let fs_dt_180 = sum_180.observed_blackout_to_failsafe_us.unwrap();
-        assert!(
-            fs_dt_180 > 200_000 && fs_dt_180 <= 200_000 + u64::from(sum_180.max_loop_dt_us),
-            "expected (200_000, 200_000 + max_dt], got {fs_dt_180}"
-        );
+        assert_failsafe_seen_within_one_telemetry_period(&sum_180);
         assert_eq!(sum_180.failsafe_count, 1);
         assert!(sum_180.crc_error_count >= 1);
         assert_eq!(sum_180.max_loop_dt_us, 1_310);
         assert!(sum_180.recovered_after_blackout);
 
         // 2. 1_000 us one-way link delay -> true RTT 2_000 us, exact +420_000 us offset
-        let mut ep_1000 = SimulatedMcuEndpoint::new(420_000, 1_000);
+        let mut ep_1000 = SimulatedLink::new(420_000, 1_000);
         let sum_1000 = run_soak(&cfg, &mut ep_1000);
         assert!(
             sum_1000.passed(),
@@ -664,7 +649,7 @@ mod tests {
             seed: 0x1234_5678_9ABC_DEF0,
             blackout_ms: 350,
         };
-        let mut ep_teleop = SimulatedMcuEndpoint::new(-310_000, 450);
+        let mut ep_teleop = SimulatedLink::new(-310_000, 450);
         let sum_teleop = run_soak(&teleop_cfg, &mut ep_teleop);
         assert!(
             sum_teleop.passed(),
@@ -674,7 +659,7 @@ mod tests {
         assert_eq!(sum_teleop.estimated_offset_us, Some(-310_000));
 
         // 4. 3_000 us one-way delay -> RTT 6_000 us > 5_000 us DEFAULT_MAX_RTT_US -> rejected!
-        let mut ep_over_rtt = SimulatedMcuEndpoint::new(420_000, 3_000);
+        let mut ep_over_rtt = SimulatedLink::new(420_000, 3_000);
         let sum_over_rtt = run_soak(&cfg, &mut ep_over_rtt);
         assert!(!sum_over_rtt.clock_locked);
         assert_eq!(sum_over_rtt.last_rtt_us, None);
@@ -747,31 +732,31 @@ mod tests {
             seed: 0x1234_5678_9ABC_DEF0,
             blackout_ms: 202,
         };
-        let mut ep_auto = SimulatedMcuEndpoint::new(420_000, 2_000);
+        let mut ep_auto = SimulatedLink::new(420_000, 2_000);
         let sum_auto = run_soak(&boundary_auto_cfg, &mut ep_auto);
         assert!(
             sum_auto.passed(),
             "202 ms blackout with 2_000 us return delay must pass: {sum_auto:?}"
         );
         assert_eq!(sum_auto.last_rtt_us, Some(4_000));
-        assert_eq!(sum_auto.observed_blackout_to_failsafe_us, Some(201_000));
+        assert_failsafe_seen_within_one_telemetry_period(&sum_auto);
         assert!(sum_auto.recovered_after_blackout);
 
         // 2. TeleopVelocity pre-blackout with blackout_ms == 203 and 2_000 us one-way delay:
-        // transition telemetry arrives strictly AFTER `blackout_end_tick`, with exact 200_950 us
-        // age due to the 950 us jitter step at tick 1_303 (`1_303 % 613 == 77`).
+        // transition telemetry arrives strictly AFTER `blackout_end_tick`, across the 950 us jitter
+        // step at tick 1_303 (`1_303 % 613 == 77`).
         let boundary_teleop_cfg = SoakConfig {
             ticks: 3_600,
             seed: 0x1234_5678_9ABC_DEF0,
             blackout_ms: 203,
         };
-        let mut ep_teleop = SimulatedMcuEndpoint::new(420_000, 2_000);
+        let mut ep_teleop = SimulatedLink::new(420_000, 2_000);
         let sum_teleop = run_soak(&boundary_teleop_cfg, &mut ep_teleop);
         assert!(
             sum_teleop.passed(),
             "203 ms TeleopVelocity blackout with 2_000 us return delay must pass: {sum_teleop:?}"
         );
-        assert_eq!(sum_teleop.observed_blackout_to_failsafe_us, Some(200_950));
+        assert_failsafe_seen_within_one_telemetry_period(&sum_teleop);
         assert!(sum_teleop.recovered_after_blackout);
     }
 
@@ -787,7 +772,7 @@ mod tests {
         // (RTT 10_360 us > 5_000 us), and Pings 11..N return to 360 us. ClockSync retains its prior
         // offset lock, while SoakSummary records the RTT rejection and fails `passed()`.
         let mut spiked_transport = NthPongDelaySpikeTransport {
-            inner: SimulatedMcuEndpoint::new(420_000, 180),
+            inner: SimulatedLink::new(420_000, 180),
             spike_pong_index: 10,
             extra_delay_us: 10_000,
             pong_count: 0,
@@ -816,7 +801,7 @@ mod tests {
         // 1. Pre-blackout TX drop (ticks 700..1_000) puts MCU into McuFailsafe BEFORE
         // blackout_start_tick (1_000) -> must fail pre_blackout_authority_confirmed & fresh count!
         let mut early_failsafe_tx = PreBlackoutTxDropTransport {
-            inner: SimulatedMcuEndpoint::new(420_000, 180),
+            inner: SimulatedLink::new(420_000, 180),
             call_tick: 0,
             drop_range: 700..1_000,
         };
@@ -833,7 +818,7 @@ mod tests {
         // tick 1_000, then trips McuFailsafe ~51 ms into blackout (<= 200_000 us from expected
         // pre-blackout command) -> must fail lower bound!
         let mut partial_drop_tx = PreBlackoutTxDropTransport {
-            inner: SimulatedMcuEndpoint::new(420_000, 180),
+            inner: SimulatedLink::new(420_000, 180),
             call_tick: 0,
             drop_range: 850..1_000,
         };
@@ -847,7 +832,7 @@ mod tests {
         // 3. Overdue MCU (+30_000 us artificial hold) enters McuFailsafe past 200_000 + max_dt
         // -> must fail upper bound!
         let mut lagging_endpoint =
-            SimulatedMcuEndpoint::new(420_000, 180).with_artificial_heartbeat_hold_us(30_000);
+            SimulatedLink::new(420_000, 180).with_artificial_heartbeat_hold_us(30_000);
         let lagging_sum = run_soak(&cfg, &mut lagging_endpoint);
         assert!(
             lagging_sum.observed_blackout_to_failsafe_us.unwrap()
@@ -922,14 +907,14 @@ mod tests {
             ControlAuthority::CompanionAutonomous,
         ] {
             let mut tampered_tx = MidBlackoutAuthorityTamperTransport {
-                inner: SimulatedMcuEndpoint::new(420_000, 180),
+                inner: SimulatedLink::new(420_000, 180),
                 injected_authority: bogus_auth,
                 saw_first_failsafe_telem: false,
                 tampered: false,
             };
             let sum = run_soak(&cfg, &mut tampered_tx);
             assert!(tampered_tx.tampered);
-            assert_eq!(sum.observed_blackout_to_failsafe_us, Some(201_000));
+            assert_failsafe_seen_within_one_telemetry_period(&sum);
             assert!(sum.recovered_after_blackout);
             assert!(sum.envelope_violations >= 1);
             assert!(
@@ -1028,7 +1013,7 @@ mod tests {
             blackout_ms: 250,
         };
         let mut tx = UnavailableImuTamperTransport {
-            inner: SimulatedMcuEndpoint::new(420_000, 80),
+            inner: SimulatedLink::new(420_000, 80),
             checked_ned_gravity: false,
             injected_unavailable: false,
         };
@@ -1037,5 +1022,270 @@ mod tests {
         assert!(tx.injected_unavailable);
         assert!(sum.envelope_violations >= 1);
         assert!(!sum.passed());
+    }
+
+    /// Forges one valid telemetry frame reporting direct RC override (a violation) from the first
+    /// telemetry the MCU sends after `after_us`, delivered ahead of the real frame either in the
+    /// same chunk or as its own chunk at the same RX instant.
+    struct ForgedOverrideTelemetryTransport<T> {
+        inner: T,
+        after_us: u64,
+        split: bool,
+        forged: bool,
+    }
+
+    impl<T: SoakTransport> SoakTransport for ForgedOverrideTelemetryTransport<T> {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            for chunk in raw {
+                if !self.forged && chunk.rx_companion_us > self.after_us {
+                    let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let telem = chunk.bytes.iter().find_map(|&b| match dec.push_byte(b) {
+                        Some(Ok(McuFrame::Telemetry(t))) => Some(t),
+                        _ => None,
+                    });
+                    if let Some(mut t) = telem {
+                        t.active_authority = ControlAuthority::DirectCrsfOverride;
+                        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                        let forged = encode_mcu_frame(&McuFrame::Telemetry(t), &mut buf)
+                            .unwrap()
+                            .to_vec();
+                        self.forged = true;
+                        if self.split {
+                            rx_out.push(SoakRxChunk {
+                                rx_companion_us: chunk.rx_companion_us,
+                                bytes: forged,
+                            });
+                            rx_out.push(chunk);
+                        } else {
+                            let mut bytes = forged;
+                            bytes.extend_from_slice(&chunk.bytes);
+                            rx_out.push(SoakRxChunk {
+                                rx_companion_us: chunk.rx_companion_us,
+                                bytes,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_checks_every_telemetry_frame_whether_chunks_are_coalesced_or_split() {
+        let cfg = SoakConfig::default();
+        let clean = run_soak(&cfg, &mut SimulatedLink::new(420_000, 180));
+        assert!(clean.passed(), "{clean:?}");
+
+        let mut runs = [false, true].map(|split| {
+            let mut tx = ForgedOverrideTelemetryTransport {
+                inner: SimulatedLink::new(420_000, 180),
+                after_us: 10_600_000,
+                split,
+                forged: false,
+            };
+            let sum = run_soak(&cfg, &mut tx);
+            assert!(tx.forged);
+            sum
+        });
+        let [coalesced, split] = &mut runs;
+        assert_eq!(coalesced.telemetry_frames, clean.telemetry_frames + 1);
+        assert_eq!(coalesced.telemetry_frames, split.telemetry_frames);
+        for sum in [&*coalesced, &*split] {
+            assert_eq!(sum.envelope_violations, 1, "{sum:?}");
+            assert!(
+                !sum.passed(),
+                "forged override telemetry must fail the soak: {sum:?}"
+            );
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_recovers_after_a_blackout_longer_than_the_clock_sync_lifetime() {
+        // 1.2 s of silence outlives the 1 s sync age, so the blackout ends with the clock
+        // unlocked; recovery is judged once the lock and the companion's commands return.
+        let cfg = SoakConfig {
+            ticks: 6_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 1_200,
+        };
+        let sum = run_soak(&cfg, &mut SimulatedLink::new(420_000, 180));
+        assert!(sum.clock_locked);
+        assert_failsafe_seen_within_one_telemetry_period(&sum);
+        assert!(sum.recovered_after_blackout, "{sum:?}");
+        assert!(sum.passed(), "{sum:?}");
+    }
+
+    /// Rewrites every telemetry frame delivered on or after exchange `from_tick` to claim
+    /// companion authority, as a faulty MCU would.
+    struct LateAuthorityClaimTransport<T> {
+        inner: T,
+        call_tick: u64,
+        from_tick: u64,
+        rewritten: u32,
+    }
+
+    impl<T: SoakTransport> SoakTransport for LateAuthorityClaimTransport<T> {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            let rewrite = self.call_tick >= self.from_tick;
+            self.call_tick += 1;
+            for mut chunk in raw {
+                if rewrite {
+                    let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                    let mut bytes = Vec::new();
+                    for &b in &chunk.bytes {
+                        if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                            if let McuFrame::Telemetry(ref mut t) = frame {
+                                t.active_authority = ControlAuthority::CompanionAutonomous;
+                                self.rewritten += 1;
+                            }
+                            bytes.extend_from_slice(encode_mcu_frame(&frame, &mut buf).unwrap());
+                        }
+                    }
+                    chunk.bytes = bytes;
+                }
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_never_reports_recovery_before_a_resumed_command_reaches_the_mcu() {
+        // The blackout (ticks 2_003..6_000) ends 10 ticks before the run does, before the
+        // companion has relocked and sent a command: there is no recovery to observe.
+        let cfg = SoakConfig {
+            ticks: 6_010,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 3_997,
+        };
+        let clean = run_soak(&cfg, &mut SimulatedLink::new(420_000, 180));
+        assert!(!clean.recovered_after_blackout, "{clean:?}");
+        assert!(!clean.passed());
+
+        // A faulty MCU claiming companion authority in that gap is caught, not counted as
+        // recovery.
+        let mut tx = LateAuthorityClaimTransport {
+            inner: SimulatedLink::new(420_000, 180),
+            call_tick: 0,
+            from_tick: 6_000,
+            rewritten: 0,
+        };
+        let forged = run_soak(&cfg, &mut tx);
+        assert!(tx.rewritten > 0);
+        assert!(!forged.recovered_after_blackout, "{forged:?}");
+        assert!(forged.envelope_violations >= 1, "{forged:?}");
+        assert!(!forged.passed());
+    }
+
+    /// Finds the first companion command sent on or after exchange `from_tick` and rewrites the
+    /// telemetry sampled while it is still in flight (MCU time in `[sent, sent + delay)`) to
+    /// claim companion authority, as a faulty MCU would.
+    struct InFlightAuthorityClaimTransport {
+        inner: SimulatedLink,
+        mcu_offset_us: u64,
+        one_way_delay_us: u64,
+        call_tick: u64,
+        from_tick: u64,
+        tx_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+        sent_mcu_us: Option<u64>,
+        rewritten: u32,
+    }
+
+    impl SoakTransport for InFlightAuthorityClaimTransport {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            for &b in tx_bytes {
+                if let Some(Ok(CompanionFrame::Command(_))) = self.tx_decoder.push_byte(b)
+                    && self.call_tick >= self.from_tick
+                    && self.sent_mcu_us.is_none()
+                {
+                    self.sent_mcu_us = Some(companion_now_us + self.mcu_offset_us);
+                }
+            }
+            self.call_tick += 1;
+            let mut raw = Vec::new();
+            self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+            let Some(sent_mcu_us) = self.sent_mcu_us else {
+                rx_out.extend(raw);
+                return;
+            };
+            let in_flight = sent_mcu_us..sent_mcu_us + self.one_way_delay_us;
+            for mut chunk in raw {
+                let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                let mut bytes = Vec::new();
+                for &b in &chunk.bytes {
+                    if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                        if let McuFrame::Telemetry(ref mut t) = frame
+                            && in_flight.contains(&t.uptime_us)
+                        {
+                            t.active_authority = ControlAuthority::CompanionTeleop;
+                            self.rewritten += 1;
+                        }
+                        bytes.extend_from_slice(encode_mcu_frame(&frame, &mut buf).unwrap());
+                    }
+                }
+                chunk.bytes = bytes;
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_rejects_recovery_claimed_while_the_first_resumed_command_is_in_flight() {
+        // Blackout ticks 2_000..2_351 over a 2 ms one-way link: the first resumed command leaves
+        // on tick 2_351 and reaches the MCU 2 ms later, so telemetry sampled in between must
+        // still report failsafe.
+        let cfg = SoakConfig {
+            ticks: 6_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 351,
+        };
+        let clean = run_soak(&cfg, &mut SimulatedLink::new(420_000, 2_000));
+        assert!(clean.recovered_after_blackout, "{clean:?}");
+        assert!(clean.passed(), "{clean:?}");
+
+        let mut tx = InFlightAuthorityClaimTransport {
+            inner: SimulatedLink::new(420_000, 2_000),
+            mcu_offset_us: 420_000,
+            one_way_delay_us: 2_000,
+            call_tick: 0,
+            from_tick: 2_351,
+            tx_decoder: CompanionFrameDecoder::new(),
+            sent_mcu_us: None,
+            rewritten: 0,
+        };
+        let forged = run_soak(&cfg, &mut tx);
+        assert!(tx.sent_mcu_us.is_some());
+        assert!(
+            tx.rewritten > 0,
+            "no telemetry sampled while the command was in flight"
+        );
+        assert!(forged.envelope_violations >= 1, "{forged:?}");
+        assert!(!forged.passed(), "{forged:?}");
     }
 }

@@ -8,6 +8,7 @@ pub mod imu;
 pub mod mixer;
 pub mod mux;
 pub mod param;
+pub mod reflex;
 
 pub use actuator::{
     ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState,

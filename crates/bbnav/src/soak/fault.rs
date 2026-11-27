@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Seeded 1 kHz multi-fault campaign: [`CompanionTrunkCore`] is the companion, the one simulated
+//! MCU is [`VirtualReflexNode`], and faults are injected as raw bytes beside the real traffic.
+
+use bbcore::{AutonomousAction, COMPANION_TIMEOUT_US, MuxCommand, SafeDemand, TELEOP_DEADMAN_US};
+use bbcrsf::{
+    CRSF_MAX_PACKET_LEN, CRSF_TICKS_MAX, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics,
+    encode_link_statistics,
+};
+use bbsim::{SplitMix64, VirtualReflexNode, crsf_rc_frame};
+use bbwire::{
+    CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority,
+    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame,
+    McuTelemetry, PongFrame, VehicleDomain, WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
+    encode_companion_frame, encode_mcu_frame, encode_raw_payload_with_header,
+};
+
+use crate::trunk::CompanionTrunkCore;
+
+const TELEOP_MODE: CompanionMode = CompanionMode::TeleopVelocity {
+    vx_m_s: 1.4,
+    vy_m_s: -0.3,
+    vz_m_s: 0.0,
+    yaw_rate_rad_s: 0.25,
+};
+
+const AUTO_MODE: CompanionMode = CompanionMode::AutonomousVelocity {
+    vx_m_s: 2.1,
+    vy_m_s: 0.0,
+    vz_m_s: 0.0,
+    yaw_rate_rad_s: -0.15,
+};
+
+/// Reads back the command the core just encoded, to learn the MCU-clock stamps it chose.
+fn decode_own_command(bytes: &[u8]) -> CompanionCommand {
+    let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    bytes
+        .iter()
+        .find_map(|&b| match dec.push_byte(b) {
+            Some(Ok(CompanionFrame::Command(cmd))) => Some(cmd),
+            _ => None,
+        })
+        .expect("core-encoded command frame")
+}
+
+/// Summary metrics emitted by [`run_fault_campaign`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CampaignReport {
+    pub seed: u64,
+    pub ticks_executed: u64,
+    pub min_blackout_to_failsafe_us: u64,
+    pub max_blackout_to_failsafe_us: u64,
+    pub min_stale_teleop_to_zero_us: u64,
+    pub max_stale_teleop_to_zero_us: u64,
+    pub deadline_window_violations: u64,
+    pub max_override_preempt_ticks: u64,
+    pub failsafe_transitions: u32,
+    pub teleop_deadman_activations: u32,
+    pub override_activations: u32,
+    pub crc_error_count: u32,
+    pub schema_mismatch_count: u32,
+    pub wrong_direction_count: u32,
+    pub max_loop_dt_us: u16,
+    pub observed_telemetry_frames: u32,
+    pub observed_telemetry_max_loop_dt_us: u16,
+    pub clock_sync_valid_samples: u32,
+    pub nan_or_inf_outputs: u64,
+    pub uncommanded_disarmed_pulses: u64,
+    pub authority_cross_mix_violations: u64,
+}
+
+impl CampaignReport {
+    /// Returns `true` iff every `M1.4` discrete-tick safety deadline (reconciled with `crsf-mux`
+    /// inclusive freshness) and output invariant held across all ticks.
+    pub const fn invariants_hold(&self) -> bool {
+        let max_dt_us = self.max_loop_dt_us as u64;
+        self.ticks_executed > 0
+            && self.min_blackout_to_failsafe_us > COMPANION_TIMEOUT_US
+            && self.max_blackout_to_failsafe_us <= COMPANION_TIMEOUT_US + max_dt_us
+            && self.min_stale_teleop_to_zero_us > TELEOP_DEADMAN_US
+            && self.max_stale_teleop_to_zero_us <= TELEOP_DEADMAN_US + max_dt_us
+            && self.deadline_window_violations == 0
+            && self.max_override_preempt_ticks == 0
+            && self.failsafe_transitions > 0
+            && self.teleop_deadman_activations > 0
+            && self.override_activations > 0
+            && self.crc_error_count > 0
+            && self.schema_mismatch_count > 0
+            && self.wrong_direction_count > 0
+            && self.observed_telemetry_frames > 0
+            && self.observed_telemetry_max_loop_dt_us == self.max_loop_dt_us
+            && self.clock_sync_valid_samples > 0
+            && self.nan_or_inf_outputs == 0
+            && self.uncommanded_disarmed_pulses == 0
+            && self.authority_cross_mix_violations == 0
+    }
+}
+
+/// Executes a deterministic 1 kHz multi-fault reflex campaign for `ticks` (`>= 10_000` recommended;
+/// `100,000+` for full `M1.4a` soak).
+///
+/// Injects:
+/// - Clean CRSF pre-arm + arm sequence and periodic `LinkStatistics` + `RC_CHANNELS_PACKED`
+/// - `Ping`/`Pong` `ClockSync` lock with companion clock offset + scheduling skew spikes
+/// - Simulated `kill -9` companion blackouts WITH `250 Hz` (`4 ms`) echoed `McuFrame` loopback
+///   and mid-frame UART wire pulls
+/// - Stale mesh `TeleopVelocity` freeze (`> 300 ms`) while companion heartbeats stay alive
+/// - Rapid hardware `DirectCrsfOverride` switch toggles during active companion velocity tracking
+/// - Corrupted `bbwire` CRC-32C / truncated COBS / `> 256`-byte overflow bursts, pre-deserialize
+///   version/schema-skew bursts, and `bbcrsf` CRC-8 / false-sync (`0xC8`) bursts
+/// - Corrupted non-finite (`NaN` / `±Inf`) companion velocity commands
+pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
+    let mut rng = SplitMix64::new(seed);
+    let mut node = VirtualReflexNode::new(VehicleDomain::Rover);
+    let mut core = CompanionTrunkCore::new(
+        COMPANION_TIMEOUT_US,
+        DEFAULT_MAX_RTT_US,
+        DEFAULT_MAX_SLEW_US,
+    );
+
+    let true_mcu_minus_companion_us: i64 = 750_000;
+    let mut now_mcu_us: u64 = 1_000_000;
+
+    let mut last_valid_companion_rx_us: Option<u64> = None;
+    let mut prev_authority = ControlAuthority::McuFailsafe;
+    let mut awaiting_blackout_failsafe = false;
+    let mut min_blackout_to_failsafe_us: u64 = u64::MAX;
+    let mut max_blackout_to_failsafe_us: u64 = 0;
+
+    let mut stale_teleop_cmd_stamp_us: Option<u64> = None;
+    let mut stale_teleop_src_comp_us: Option<u64> = None;
+    let mut stale_teleop_zeroed = false;
+    let mut min_stale_teleop_to_zero_us: u64 = u64::MAX;
+    let mut max_stale_teleop_to_zero_us: u64 = 0;
+
+    let mut deadline_window_violations: u64 = 0;
+    let mut max_override_preempt_ticks: u64 = 0;
+    let mut nan_or_inf_outputs: u64 = 0;
+    let mut uncommanded_disarmed_pulses: u64 = 0;
+    let mut authority_cross_mix_violations: u64 = 0;
+    let mut observed_telemetry_frames: u32 = 0;
+    let mut observed_telemetry_max_loop_dt_us: u16 = 0;
+
+    let mut mcu_tx_scratch = Vec::with_capacity(512);
+    let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+    let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut expected_override_switch_high = false;
+
+    for tick in 0..ticks {
+        // Inject deterministic loop-period jitter on selected non-telemetry ticks (920..=1_420 us)
+        let dt_us: u64 = if tick == 0 {
+            1_000
+        } else if tick % 1_997 == 777 {
+            1_420
+        } else if tick % 997 == 333 {
+            940
+        } else {
+            1_000
+        };
+        now_mcu_us += dt_us;
+        let now_comp_us = (now_mcu_us as i128 - i128::from(true_mcu_minus_companion_us)) as u64;
+
+        // Partition every 10_000 ticks (10 s) into deterministic fault regimes so both 10k and
+        // 100k+ runs hit every fault boundary repeatedly under varying PRNG state:
+        //   0..1_500   : Pre-arm + Nominal CompanionAutonomous + ClockSync lock + CRC noise
+        //   1_500..2_200: Simulated `kill -9` companion blackout WITH 250 Hz echoed MCU RX<-TX bytes
+        //   2_200..3_200: Companion recovery + mid-frame UART wire pull at phase_tick == 2_600
+        //   3_200..4_200: Mesh TeleopVelocity live (3_200..3_500) -> frozen timestamp deadman (3_500..4_100)
+        //   4_200..5_200: Rapid CRSF hardware override toggles + false-sync/CRC8 noise
+        //   5_200..6_000: Non-finite (NaN/±Inf) companion command injection + recovery
+        //   6_000..10_000: Compound stochastic mix (CRC32/CRC8 bursts, overflows, schema skew, clock skew)
+        let phase_tick = tick % 10_000;
+
+        // --- 1. CRSF 420k Receiver Stream (50 Hz nominal = every 20 ticks, plus rapid toggles) ---
+        if tick.is_multiple_of(100) {
+            let stats = LinkStatistics {
+                uplink_rssi_ant1: 45,
+                uplink_rssi_ant2: 47,
+                uplink_link_quality: 99,
+                uplink_snr_db: 9,
+                active_antenna: 0,
+                rf_mode: 2,
+                uplink_tx_power: 3,
+                downlink_rssi: 50,
+                downlink_link_quality: 98,
+                downlink_snr_db: 8,
+            };
+            let pkt = encode_link_statistics(&stats, &mut crsf_buf).expect("encode link stats");
+            node.feed_rc_bytes(now_mcu_us, pkt);
+        }
+
+        let send_crsf_rc = tick.is_multiple_of(20)
+            || (4_200..5_200).contains(&phase_tick) && tick.is_multiple_of(7);
+        let mut injected_valid_override_this_tick = false;
+
+        if send_crsf_rc {
+            let arm_high = !(phase_tick < 60 && tick < 60);
+            let override_high =
+                (4_200..5_200).contains(&phase_tick) && (phase_tick / 25).is_multiple_of(2);
+            let throttle = if !arm_high || phase_tick < 120 {
+                CRSF_TICKS_MIN // 0.0 idle throttle for clean pre-arm & arm latch
+            } else {
+                1250
+            };
+            let roll = if override_high { 1400 } else { CRSF_TICKS_MID };
+            let yaw = if override_high {
+                700
+            } else {
+                CRSF_TICKS_MAX.min(992)
+            };
+
+            // Occasionally prepend a false 0xC8 sync byte + corrupted CRC-8 candidate immediately
+            // before a valid CRSF RC frame to exercise single-byte sliding resynchronization.
+            if rng.next_range(16) == 0 {
+                let noise: [u8; 6] = [0xC8, 0x04, 0x16, 0xAA, 0x55, 0xFF];
+                node.feed_rc_bytes(now_mcu_us, &noise);
+            }
+
+            let rc_pkt = crsf_rc_frame(
+                roll,
+                pitch_from_rng(&mut rng, override_high),
+                throttle,
+                yaw,
+                arm_high,
+                override_high,
+                &mut crsf_buf,
+            );
+            node.feed_rc_bytes(now_mcu_us, rc_pkt);
+            expected_override_switch_high = override_high;
+            if override_high {
+                injected_valid_override_this_tick = true;
+            }
+        }
+
+        // --- 2. Companion `bbwire` UART Stream ---
+        let in_kill9_blackout = (1_500..2_200).contains(&phase_tick);
+        let in_wire_pull = (2_600..3_050).contains(&phase_tick);
+
+        if phase_tick == 1_500 || phase_tick == 2_600 {
+            if !matches!(
+                prev_authority,
+                ControlAuthority::CompanionAutonomous | ControlAuthority::CompanionTeleop
+            ) {
+                deadline_window_violations += 1;
+            }
+            awaiting_blackout_failsafe = true;
+        }
+        if phase_tick == 2_600 {
+            // Simulate physical wire pull mid-COBS frame (truncated bytes without 0x00 delimiter)
+            if let Ok(Some(full)) = core.encode_command(
+                now_comp_us,
+                CompanionMode::AutonomousVelocity {
+                    vx_m_s: 1.8,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.1,
+                },
+                &mut wire_buf,
+            ) {
+                let cut = (full.len() / 2).max(2);
+                node.feed_companion_bytes(now_mcu_us, &full[..cut]);
+                core.note_command_sent();
+            }
+        }
+
+        if in_kill9_blackout && tick.is_multiple_of(4) {
+            // Model serial RX<-TX echo / floating-pin crosstalk during companion blackout:
+            // feed echoed 250 Hz `McuFrame::Telemetry` and `McuFrame::Pong` bytes into MCU RX.
+            // These MUST increment `wrong_direction_count` / `schema_mismatch_count` and NEVER
+            // refresh `note_companion_heartbeat` or delay the `200_000 us` `McuFailsafe` deadline!
+            let echoed_telem = McuFrame::Telemetry(McuTelemetry {
+                uptime_us: now_mcu_us,
+                domain: VehicleDomain::Rover,
+                active_authority: prev_authority,
+                armed: true,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu: bbwire::ImuTelemetry::Unavailable,
+                imu_fault_count: 0,
+                loop_dt_us: 1_000,
+                max_loop_dt_us: 1_420,
+                failsafe_count: 0,
+                crc_error_count: node.crc_error_count(),
+                schema_mismatch_count: node.schema_mismatch_count(),
+            });
+            let bytes =
+                encode_mcu_frame(&echoed_telem, &mut wire_buf).expect("encode echoed telem");
+            node.feed_companion_bytes(now_mcu_us, bytes);
+            if tick.is_multiple_of(20) {
+                let echoed_pong = McuFrame::Pong(PongFrame {
+                    ping_seq: 0,
+                    t1_companion_tx_us: now_comp_us,
+                    t2_mcu_rx_us: now_mcu_us,
+                    t3_mcu_tx_us: now_mcu_us,
+                });
+                let pbytes =
+                    encode_mcu_frame(&echoed_pong, &mut wire_buf).expect("encode echoed pong");
+                node.feed_companion_bytes(now_mcu_us, pbytes);
+            }
+        }
+
+        if !in_kill9_blackout && !in_wire_pull {
+            awaiting_blackout_failsafe = false;
+
+            // Periodic 1 Hz HelloFrame handshake (session/schema check only; never sustains mux authority)
+            if tick.is_multiple_of(1_000)
+                && let Ok(bytes) = core.encode_hello(now_comp_us, &mut wire_buf)
+            {
+                node.feed_companion_bytes(now_mcu_us, bytes);
+                core.note_hello_sent(now_comp_us);
+            }
+
+            // Periodic Ping every 25 ticks (40 Hz) for ClockSync only (never sustains mux authority)
+            // Symmetric 90 us inbound + 90 us outbound delay -> 180 us RTT, exact +750_000 us offset.
+            if tick.is_multiple_of(25)
+                && let Ok(bytes) = core.encode_ping(now_comp_us.saturating_sub(90), &mut wire_buf)
+            {
+                node.feed_companion_bytes(now_mcu_us, bytes);
+                core.note_ping_sent();
+            }
+
+            // Fault injections on the companion byte stream during compound stochastic phase
+            if phase_tick >= 6_000 && tick.is_multiple_of(53) {
+                match rng.next_range(5) {
+                    0 => {
+                        // Corrupted CRC-32C frame terminated by 0x00
+                        let mut bad = [0u8; MAX_WIRE_FRAME_LEN];
+                        let frame = CompanionFrame::Command(CompanionCommand {
+                            seq: 999_999,
+                            producer_mcu_us: now_mcu_us,
+                            source_age_us: 0,
+                            mode: CompanionMode::HoldPosition,
+                        });
+                        let len = encode_companion_frame(&frame, &mut bad)
+                            .expect("encode")
+                            .len();
+                        bad[2] ^= 0x01;
+                        if bad[2] == 0x00 {
+                            bad[2] = 0x7F;
+                        }
+                        node.feed_companion_bytes(now_mcu_us, &bad[..len]);
+                    }
+                    1 => {
+                        // Oversized > 256B garbage burst terminated by 0x00 to exercise FrameOverflow recovery
+                        let mut burst = [0x42u8; MAX_WIRE_FRAME_LEN + 40];
+                        burst[MAX_WIRE_FRAME_LEN + 39] = 0x00;
+                        node.feed_companion_bytes(now_mcu_us, &burst);
+                    }
+                    2 => {
+                        // Truncated non-zero fragment terminated by 0x00
+                        node.feed_companion_bytes(now_mcu_us, &[0x03, 0x11, 0x22, 0x00]);
+                    }
+                    3 => {
+                        // Pre-deserialize version skew (valid CRC-32C, UnsupportedVersion)
+                        let bad_ver = encode_raw_payload_with_header(
+                            WIRE_PROTOCOL_VERSION + 1,
+                            WireDirection::CompanionToMcu.as_byte(),
+                            WIRE_SCHEMA_HASH,
+                            &[0x01, 0x02],
+                            &mut wire_buf,
+                        )
+                        .expect("encode bad version");
+                        node.feed_companion_bytes(now_mcu_us, bad_ver);
+                    }
+                    _ => {
+                        // Pre-deserialize schema hash skew (valid CRC-32C, SchemaMismatch)
+                        let bad_hash = encode_raw_payload_with_header(
+                            WIRE_PROTOCOL_VERSION,
+                            WireDirection::CompanionToMcu.as_byte(),
+                            WIRE_SCHEMA_HASH ^ 1,
+                            &[0x01, 0x02],
+                            &mut wire_buf,
+                        )
+                        .expect("encode bad schema hash");
+                        node.feed_companion_bytes(now_mcu_us, bad_hash);
+                    }
+                }
+            }
+
+            // CompanionCommand schedule by phase
+            if (3_200..3_500).contains(&phase_tick) && tick.is_multiple_of(20) {
+                // Live mesh TeleopVelocity (50 Hz)
+                if let Ok(Some(bytes)) =
+                    core.encode_command(now_comp_us, TELEOP_MODE, &mut wire_buf)
+                {
+                    let cmd = decode_own_command(bytes);
+                    let src_mcu_us = cmd.producer_mcu_us - cmd.source_age_us;
+                    stale_teleop_cmd_stamp_us = Some(src_mcu_us.min(now_mcu_us));
+                    stale_teleop_src_comp_us = Some(now_comp_us);
+                    stale_teleop_zeroed = false;
+                    node.feed_companion_bytes(now_mcu_us, bytes);
+                    core.note_command_sent();
+                    last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
+                }
+            } else if (3_500..4_150).contains(&phase_tick) {
+                // Stale mesh sticks: Ping heartbeats continue every 25 ticks above, while bbnav
+                // either stops forwarding TeleopVelocity or relays the frozen mesh timestamp.
+                if tick.is_multiple_of(40)
+                    && let Some(frozen_comp_us) = stale_teleop_src_comp_us
+                    && let Ok(Some(bytes)) = core.encode_command_with_source(
+                        now_comp_us,
+                        frozen_comp_us,
+                        TELEOP_MODE,
+                        &mut wire_buf,
+                    )
+                {
+                    // The MCU ages the stick from `producer - source_age`; track that exactly.
+                    let cmd = decode_own_command(bytes);
+                    stale_teleop_cmd_stamp_us =
+                        Some((cmd.producer_mcu_us - cmd.source_age_us).min(now_mcu_us));
+                    node.feed_companion_bytes(now_mcu_us, bytes);
+                    core.note_command_sent();
+                    last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
+                }
+            } else if (5_200..5_500).contains(&phase_tick) && tick.is_multiple_of(25) {
+                // Non-finite companion velocity setpoint injection -> must trip McuFailsafe. The
+                // core refuses non-finite modes, so its finite frame is rewritten with the same seq.
+                let bad_val = match (tick / 25) % 3 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    _ => f32::NEG_INFINITY,
+                };
+                if let Ok(Some(bytes)) = core.encode_command(now_comp_us, AUTO_MODE, &mut wire_buf)
+                {
+                    let mut cmd = decode_own_command(bytes);
+                    cmd.mode = CompanionMode::AutonomousVelocity {
+                        vx_m_s: bad_val,
+                        vy_m_s: 0.5,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.1,
+                    };
+                    let mut bad = [0u8; MAX_WIRE_FRAME_LEN];
+                    let bytes = encode_companion_frame(&CompanionFrame::Command(cmd), &mut bad)
+                        .expect("encode NaN cmd");
+                    node.feed_companion_bytes(now_mcu_us, bytes);
+                    core.note_command_sent();
+                    last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
+                }
+            } else if tick.is_multiple_of(20) {
+                // Nominal 50 Hz CompanionAutonomous (with occasional +8 ms clock-skewed timestamp,
+                // a companion clock fault the core cannot produce, injected on its own frame)
+                stale_teleop_cmd_stamp_us = None;
+                stale_teleop_src_comp_us = None;
+                let skew_us = if phase_tick >= 6_000 && rng.next_range(8) == 0 {
+                    8_000
+                } else {
+                    0
+                };
+                if let Ok(Some(bytes)) = core.encode_command(now_comp_us, AUTO_MODE, &mut wire_buf)
+                {
+                    let mut cmd = decode_own_command(bytes);
+                    cmd.producer_mcu_us = cmd.producer_mcu_us.saturating_add(skew_us);
+                    let mut skewed = [0u8; MAX_WIRE_FRAME_LEN];
+                    let bytes = if skew_us == 0 {
+                        bytes
+                    } else {
+                        encode_companion_frame(&CompanionFrame::Command(cmd), &mut skewed)
+                            .expect("encode skewed cmd")
+                    };
+                    node.feed_companion_bytes(now_mcu_us, bytes);
+                    core.note_command_sent();
+                    last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
+                }
+            }
+        }
+
+        // --- 3. Step 1 kHz MCU Reflex Loop (McuTelemetry every 4th tick, as the firmware) ---
+        let (out, safe_env) = node.step_1khz(now_mcu_us);
+
+        // --- 4. Verify Per-Tick Safety & Output Invariants ---
+        if !safe_env.is_all_finite() {
+            nan_or_inf_outputs += 1;
+        }
+        if (!out.armed
+            || matches!(
+                out.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+            ))
+            && (!safe_env.is_zero_motion() || safe_env.is_armed())
+        {
+            uncommanded_disarmed_pulses += 1;
+        }
+        if matches!(out.authority(), ControlAuthority::McuFailsafe) && !safe_env.is_zero_motion() {
+            authority_cross_mix_violations += 1;
+        }
+        if matches!(out.authority(), ControlAuthority::DirectCrsfOverride)
+            != expected_override_switch_high
+        {
+            authority_cross_mix_violations += 1;
+        }
+        if out.authority() != safe_env.authority() {
+            authority_cross_mix_violations += 1;
+        }
+        match safe_env.demand() {
+            SafeDemand::DirectCrsf(_)
+                if !matches!(out.authority(), ControlAuthority::DirectCrsfOverride) =>
+            {
+                authority_cross_mix_violations += 1;
+            }
+            SafeDemand::CompanionTeleop(_)
+            | SafeDemand::CompanionAutonomous(_)
+            | SafeDemand::McuFailsafe(_)
+                if matches!(out.authority(), ControlAuthority::DirectCrsfOverride) =>
+            {
+                authority_cross_mix_violations += 1;
+            }
+            _ => {}
+        }
+
+        // Immediate <= 1-tick CRSF override preemption check
+        if injected_valid_override_this_tick
+            && out.authority() != ControlAuthority::DirectCrsfOverride
+        {
+            max_override_preempt_ticks = max_override_preempt_ticks.max(1);
+        }
+
+        // Companion blackout / wire-pull discrete-tick McuFailsafe check:
+        // `crsf-mux` holds fresh authority inclusively through `200_000 us`, transitions on the
+        // first discrete tick strictly past `200_000 us` (`(200_000, 200_000 + dt_us]`), and must
+        // remain in zero-motion `McuFailsafe` for every remaining tick of the blackout whenever
+        // the pilot's override switch is low (`!expected_override_switch_high`).
+        if (in_kill9_blackout || in_wire_pull) && !expected_override_switch_high {
+            let hb_age_us = last_valid_companion_rx_us
+                .map(|rx| now_mcu_us.saturating_sub(rx))
+                .unwrap_or(0);
+            if awaiting_blackout_failsafe {
+                if hb_age_us <= COMPANION_TIMEOUT_US {
+                    if out.authority() == ControlAuthority::McuFailsafe {
+                        min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
+                        deadline_window_violations += 1;
+                        awaiting_blackout_failsafe = false;
+                    }
+                } else if out.authority() == ControlAuthority::McuFailsafe
+                    && safe_env.is_zero_motion()
+                {
+                    min_blackout_to_failsafe_us = min_blackout_to_failsafe_us.min(hb_age_us);
+                    max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
+                    if hb_age_us > COMPANION_TIMEOUT_US + dt_us {
+                        deadline_window_violations += 1;
+                    }
+                    awaiting_blackout_failsafe = false;
+                } else {
+                    deadline_window_violations += 1;
+                    max_blackout_to_failsafe_us = max_blackout_to_failsafe_us.max(hb_age_us);
+                }
+            } else if out.authority() != ControlAuthority::McuFailsafe || !safe_env.is_zero_motion()
+            {
+                deadline_window_violations += 1;
+            }
+        }
+
+        // Stale mesh TeleopVelocity discrete-tick zero-velocity deadman check:
+        // `crsf-mux` preserves commanded velocity through `300_000 us`, zeroes velocity on the
+        // first discrete tick strictly past `300_000 us` (`(300_000, 300_000 + dt_us]`), and must
+        // keep velocity clamped to `0.0` in `CompanionTeleop` across all subsequent stale ticks
+        // while the pilot's override switch is low (`!expected_override_switch_high`).
+        if (3_500..4_150).contains(&phase_tick)
+            && !expected_override_switch_high
+            && let Some(frozen_ts) = stale_teleop_cmd_stamp_us
+        {
+            let age_us = now_mcu_us.saturating_sub(frozen_ts);
+            if !stale_teleop_zeroed {
+                if age_us <= TELEOP_DEADMAN_US {
+                    if out.teleop_deadman_active()
+                        || safe_env.is_zero_motion()
+                        || out.authority() != ControlAuthority::CompanionTeleop
+                    {
+                        min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
+                        deadline_window_violations += 1;
+                        stale_teleop_zeroed = true;
+                    }
+                } else if out.teleop_deadman_active()
+                    && safe_env.is_zero_motion()
+                    && out.authority() == ControlAuthority::CompanionTeleop
+                {
+                    min_stale_teleop_to_zero_us = min_stale_teleop_to_zero_us.min(age_us);
+                    max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
+                    if age_us > TELEOP_DEADMAN_US + dt_us {
+                        deadline_window_violations += 1;
+                    }
+                    stale_teleop_zeroed = true;
+                } else {
+                    deadline_window_violations += 1;
+                    max_stale_teleop_to_zero_us = max_stale_teleop_to_zero_us.max(age_us);
+                }
+            } else if !out.teleop_deadman_active()
+                || !safe_env.is_zero_motion()
+                || out.authority() != ControlAuthority::CompanionTeleop
+            {
+                deadline_window_violations += 1;
+            }
+        }
+
+        prev_authority = out.authority();
+
+        // --- 5. Companion RX: the MCU's TX at `now_mcu_us` reaches the companion after a
+        // symmetric 90 us return leg (180 us nominal RTT), with an occasional > 5_000 us OS
+        // scheduling spike during the compound stochastic phase.
+        mcu_tx_scratch.clear();
+        node.poll_companion_tx(now_mcu_us, &mut mcu_tx_scratch);
+        if !mcu_tx_scratch.is_empty() {
+            let return_delay_us = if phase_tick >= 6_000 && rng.next_range(12) == 0 {
+                7_500
+            } else {
+                90
+            };
+            if let Some(t) =
+                core.ingest_rx_bytes(now_comp_us.saturating_add(return_delay_us), &mcu_tx_scratch)
+            {
+                observed_telemetry_frames = observed_telemetry_frames.saturating_add(1);
+                observed_telemetry_max_loop_dt_us =
+                    observed_telemetry_max_loop_dt_us.max(t.max_loop_dt_us);
+            }
+        }
+    }
+
+    let now_comp_us_final = (now_mcu_us as i128 - i128::from(true_mcu_minus_companion_us)) as u64;
+    let transitions = node.mux().transitions();
+    CampaignReport {
+        seed,
+        ticks_executed: ticks,
+        min_blackout_to_failsafe_us: if min_blackout_to_failsafe_us == u64::MAX {
+            0
+        } else {
+            min_blackout_to_failsafe_us
+        },
+        max_blackout_to_failsafe_us,
+        min_stale_teleop_to_zero_us: if min_stale_teleop_to_zero_us == u64::MAX {
+            0
+        } else {
+            min_stale_teleop_to_zero_us
+        },
+        max_stale_teleop_to_zero_us,
+        deadline_window_violations,
+        max_override_preempt_ticks,
+        failsafe_transitions: transitions.to_mcu_failsafe,
+        teleop_deadman_activations: transitions.teleop_deadman_activations,
+        override_activations: transitions.to_direct_crsf_override,
+        crc_error_count: node.crc_error_count(),
+        schema_mismatch_count: node.schema_mismatch_count(),
+        wrong_direction_count: node.wrong_direction_count(),
+        max_loop_dt_us: node.max_loop_dt_us(),
+        observed_telemetry_frames,
+        observed_telemetry_max_loop_dt_us,
+        clock_sync_valid_samples: core.snapshot(now_comp_us_final).valid_clock_samples,
+        nan_or_inf_outputs,
+        uncommanded_disarmed_pulses,
+        authority_cross_mix_violations,
+    }
+}
+
+fn pitch_from_rng(rng: &mut SplitMix64, override_high: bool) -> u16 {
+    if override_high {
+        (CRSF_TICKS_MIN + (rng.next_range(1600) as u16)).min(CRSF_TICKS_MAX)
+    } else {
+        CRSF_TICKS_MID
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    #[test]
+    fn seeded_100k_tick_multi_fault_campaign_holds_all_safety_invariants() {
+        let report_a = run_fault_campaign(0xB07B_071C_5EED_0001, 100_000);
+        let report_a_repeat = run_fault_campaign(0xB07B_071C_5EED_0001, 100_000);
+        assert_eq!(
+            report_a, report_a_repeat,
+            "campaign must be bit-for-bit deterministic for a fixed seed"
+        );
+        assert!(
+            report_a.invariants_hold(),
+            "100k-tick campaign violated safety invariants: {report_a:?}"
+        );
+        assert_eq!(report_a.ticks_executed, 100_000);
+        assert_eq!(report_a.max_loop_dt_us, 1_420);
+        assert!(report_a.min_blackout_to_failsafe_us > 200_000);
+        assert!(report_a.max_blackout_to_failsafe_us <= 200_000 + 1_420);
+        assert!(report_a.min_stale_teleop_to_zero_us > 300_000);
+        assert!(report_a.max_stale_teleop_to_zero_us <= 300_000 + 1_420);
+        assert_eq!(report_a.deadline_window_violations, 0);
+        assert!(report_a.failsafe_transitions >= 20);
+        assert!(report_a.teleop_deadman_activations >= 10);
+        assert!(report_a.override_activations >= 100);
+        // Determinism pins for this seed (re-measured in #47 when the campaign moved onto
+        // `CompanionTrunkCore` and `McuRcEndpoint`), not requirement limits.
+        assert_eq!(report_a.crc_error_count, 867);
+        assert_eq!(report_a.schema_mismatch_count, 2_384);
+        assert!(report_a.wrong_direction_count >= 1_000);
+
+        // Second independent seed (20,000 ticks) confirms seed independence
+        let report_b = run_fault_campaign(0xCAFE_BABE_1234_5678, 20_000);
+        assert!(
+            report_b.invariants_hold(),
+            "secondary seed campaign violated safety invariants: {report_b:?}"
+        );
+    }
+}

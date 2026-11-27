@@ -27,3 +27,11 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 #### Scenario: WGS84 ellipsoidal round-trip parity and live VirtualReflexNode McuTelemetry pose streaming
 - **WHEN** local-NED offsets up to `±5_000 m` North/East and `±500 m` Down are projected to `Wgs84Pose` and inverted back to local NED against an independent `f64` ellipsoidal geodesy oracle, and `VirtualReflexNode` with physics enabled executes an armed `CompanionTeleop` maneuver followed by a `> 200 ms` companion blackout into `McuFailsafe`
 - **THEN** WGS84 round-trip error stays within `<= 1 degE7` (`~1.11 cm`) horizontally and `<= 1 mm` vertically with `hdg_cdeg` normalized to `0..36_000`, `VirtualReflexNode` emits non-identity `McuTelemetry.{quat_wxyz, body_rates_rad_s, accel_body_m_s2}` reflecting physical motion and braking into `McuFailsafe`, and `run_fault_campaign` continues to pass all `CampaignReport::invariants_hold()` checks
+
+### Requirement: Firmware-faithful simulated MCU and closed companion-to-vehicle loop
+`bbsim::VirtualReflexNode` SHALL be the workspace's only simulated MCU, built from `McuTrunkEndpoint`, `McuRcEndpoint` with `RcPendingBridge`, the shared per-tick input step and `SitlVehicle`; it SHALL keep only the newest companion command between ticks, stamp outbound frames at the harness-supplied TX time, and queue telemetry every fourth tick. A deterministic test SHALL close the loop from `bbnav::CompanionTrunkCore` to `SitlVehicle` motion and back.
+
+#### Scenario: Companion teleop moves the simulated rover and a command blackout brakes it
+- **WHEN** a `Rover` `VirtualReflexNode` with physics is armed by synthetic CRSF with override off, and `CompanionTrunkCore` locks its clock, streams `TeleopVelocity` north `1.0 m/s` for `2 s`, then stops commands while `Ping`s continue
+- **THEN** decoded telemetry reports `CompanionTeleop` while commands flow, north position grows by more than `0.5 m` with east drift under `0.1 m`, authority becomes `McuFailsafe` on the first tick with command age over `200_000 us` (at most `201_000 us`), and ground speed falls below `0.05 m/s` within `3 s`
+
