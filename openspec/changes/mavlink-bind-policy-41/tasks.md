@@ -1,7 +1,7 @@
 ## 1. Approval
 
 - [ ] Hold: OPEN-Q proposal awaits owner approval
-- [ ] 1.1 Owner rules `OPEN-Q-1`..`OPEN-Q-3` and fills `Approved-by:` — Premise: `openspec/changes/mavlink-bind-policy-41/design.md` § Open Questions. Check: `task spec:check` passes with the digest printed by `ateam state spec-queue`.
+- [ ] 1.1 Owner fills `Approved-by:` (rulings recorded: `OPEN-Q-1` A, `OPEN-Q-2` A, `OPEN-Q-3` A, `OPEN-Q-4` → #95) — Premise: `openspec/changes/mavlink-bind-policy-41/design.md` § Open Questions. Check: `task spec:check` passes with the digest printed by `ateam state spec-queue`.
 
 ## 2. Bind resolver and helper (Decisions 1, 3)
 
@@ -13,5 +13,5 @@
 
 ## 4. Markers, archive, verify
 
-- [ ] 4.1 Restate the `:129` shortcut as the ruling (network binds are telemetry-only until signing) and point the `:2009` shortcut at #90 — Premise: `crates/bbnav/src/mavlink.rs:129,2009`. Check: `ateam state debt` lists both with current text.
+- [ ] 4.1 Restate the `:129` shortcut as the ruling (network binds are telemetry-only until signing) point the `:2009` shortcut at #90, and point the `:1306` signing shortcut at #95 — Premise: `crates/bbnav/src/mavlink.rs:129,1306,2009`. Check: `ateam state debt` lists both with current text.
 - [ ] 4.2 Archive into `openspec/specs/mavlink-edge/spec.md` and run full verification — Premise: `openspec/specs/mavlink-edge/spec.md:5-33`. Check: `task verify` exits `0` with pinned `ateam v0.4.6`.

@@ -72,7 +72,8 @@ Evidence for every row is `modelled`, using host tests. Nothing has been `measur
 
 ## Open Questions
 
-- **`OPEN-Q-1` (owner ruling):** Decision 1: A (helper only, #24 adds the flags) or B?
-- **`OPEN-Q-2` (owner ruling):** Decision 2: A (constructor requires ingress, `set_ingress` removed), B or C?
-- **`OPEN-Q-3` (owner ruling):** Decision 3: A (per-socket, literal-only, fail closed) or B?
-- **`OPEN-Q-4` (owner, does not block tasks):** no issue tracks MAVLink v2 signing, the upgrade that lifts telemetry-only. Should one be filed under M1.5 or Phase 4?
+Ruled by the owner (coby, 2026-11-27) in this change's Enjoy session:
+- **`OPEN-Q-1`:** A. Helper only; #24 adds the CLI flags.
+- **`OPEN-Q-2`:** A. The constructor requires `EdgeIngress`; `new_with_ingress` and `set_ingress` are removed.
+- **`OPEN-Q-3`:** A. Trust is per socket, addresses must be literal, and anything else fails closed.
+- **`OPEN-Q-4`:** filed as #95 under M1.5. The `:1306` shortcut points at #95 (task 4.1).
