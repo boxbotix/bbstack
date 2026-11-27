@@ -683,6 +683,10 @@ pub enum MavlinkError {
     StatusTextTooLong(usize),
     StatusTextEmbeddedNul,
     StatusTextInvalidUtf8,
+    BatchTooLarge {
+        len: usize,
+        max: usize,
+    },
 }
 
 impl fmt::Display for MavlinkError {
@@ -748,6 +752,12 @@ impl fmt::Display for MavlinkError {
             }
             Self::StatusTextEmbeddedNul => write!(f, "STATUSTEXT must not contain embedded NUL"),
             Self::StatusTextInvalidUtf8 => write!(f, "STATUSTEXT contains invalid UTF-8"),
+            Self::BatchTooLarge { len, max } => {
+                write!(
+                    f,
+                    "MAVLink stream batch of {len} bytes exceeds {max}-byte limit"
+                )
+            }
         }
     }
 }
@@ -1202,48 +1212,82 @@ fn decode_padded_payload(msg_id: u32, p: &[u8; 64]) -> Result<MavlinkMessage, Ma
     }
 }
 
+/// Largest input slice [`MavlinkStreamParser::push_bytes`] accepts in one call.
+///
+/// A larger slice is rejected whole with [`MavlinkError::BatchTooLarge`] and leaves the parser
+/// state untouched; stream callers split reads with `data.chunks(MAVLINK_STREAM_MAX_BATCH_BYTES)`,
+/// datagram callers drop the oversized datagram.
+pub const MAVLINK_STREAM_MAX_BATCH_BYTES: usize = 4096;
+
 /// Bounded streaming MAVLink v2 (`0xFD`) parser that resynchronizes cleanly across noise,
 /// MAVLink v1 (`0xFE`) bytes, corrupted CRCs, and unsupported message IDs.
-#[derive(Debug, Default)]
+///
+/// Bounds: between calls it retains at most `MAVLINK_V2_MAX_FRAME_LEN - 1` bytes (one incomplete
+/// frame candidate); its buffer never grows past the capacity [`MavlinkStreamParser::new`]
+/// reserves; each call scans with a cursor, compacts once, and returns at most one outcome per
+/// byte it consumes (retained plus `data`).
+#[derive(Debug)]
 pub struct MavlinkStreamParser {
     buf: Vec<u8>,
+    /// Bytes moved to the buffer front by compaction, the work that grew quadratically under #71.
+    #[cfg(test)]
+    shifted_bytes: usize,
+}
+
+impl Default for MavlinkStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MavlinkStreamParser {
+    const CAPACITY: usize = MAVLINK_V2_MAX_FRAME_LEN - 1 + MAVLINK_STREAM_MAX_BATCH_BYTES;
+
     #[must_use]
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(MAVLINK_V2_MAX_FRAME_LEN * 2),
+            buf: Vec::with_capacity(Self::CAPACITY),
+            #[cfg(test)]
+            shifted_bytes: 0,
         }
     }
 
-    /// Feeds arbitrary wire bytes into the parser and drains all completed frame or error outcomes.
+    /// Feeds up to [`MAVLINK_STREAM_MAX_BATCH_BYTES`] wire bytes into the parser and drains all
+    /// completed frame or error outcomes.
     pub fn push_bytes(&mut self, data: &[u8]) -> Vec<Result<MavlinkFrame, MavlinkError>> {
+        if data.len() > MAVLINK_STREAM_MAX_BATCH_BYTES {
+            return vec![Err(MavlinkError::BatchTooLarge {
+                len: data.len(),
+                max: MAVLINK_STREAM_MAX_BATCH_BYTES,
+            })];
+        }
         let mut outcomes = Vec::new();
         self.buf.extend_from_slice(data);
 
-        while !self.buf.is_empty() {
-            let resync_err = if self.buf[0] != MAVLINK_V2_MAGIC {
-                Some(MavlinkError::NonV2Magic(self.buf[0]))
+        let mut cursor = 0;
+        while cursor < self.buf.len() {
+            let rest = &self.buf[cursor..];
+            let resync_err = if rest[0] != MAVLINK_V2_MAGIC {
+                Some(MavlinkError::NonV2Magic(rest[0]))
             } else {
-                let Some(&incompat_flags) = self.buf.get(2) else {
+                let Some(&incompat_flags) = rest.get(2) else {
                     break;
                 };
                 if incompat_flags != 0 {
                     Some(MavlinkError::UnsupportedIncompatFlags(incompat_flags))
-                } else if self.buf.len() < MAVLINK_V2_HEADER_LEN {
+                } else if rest.len() < MAVLINK_V2_HEADER_LEN {
                     break;
                 } else {
-                    match validate_v2_header(&self.buf[..MAVLINK_V2_HEADER_LEN]) {
+                    match validate_v2_header(&rest[..MAVLINK_V2_HEADER_LEN]) {
                         Err(hdr_err) => Some(hdr_err),
                         Ok((_, payload_len, _)) => {
                             let frame_len = MAVLINK_V2_HEADER_LEN + payload_len + 2;
-                            if self.buf.len() < frame_len {
+                            if rest.len() < frame_len {
                                 break;
                             }
-                            match decode_frame(&self.buf[..frame_len]) {
+                            match decode_frame(&rest[..frame_len]) {
                                 Ok(frame) => {
-                                    self.buf.drain(..frame_len);
+                                    cursor += frame_len;
                                     outcomes.push(Ok(frame));
                                     continue;
                                 }
@@ -1251,7 +1295,7 @@ impl MavlinkStreamParser {
                                 Err(err) => {
                                     // CRC-16 + CRC_EXTRA passed, establishing the exact frame_len
                                     // boundary (e.g. StatusTextInvalidUtf8 containing 0xFD bytes).
-                                    self.buf.drain(..frame_len);
+                                    cursor += frame_len;
                                     outcomes.push(Err(err));
                                     continue;
                                 }
@@ -1262,15 +1306,20 @@ impl MavlinkStreamParser {
             };
             if let Some(err) = resync_err {
                 outcomes.push(Err(err));
-                self.buf.remove(0);
-                let next = self
-                    .buf
+                cursor += 1;
+                cursor += self.buf[cursor..]
                     .iter()
                     .position(|&b| b == MAVLINK_V2_MAGIC)
-                    .unwrap_or(self.buf.len());
-                self.buf.drain(..next);
+                    .unwrap_or(self.buf.len() - cursor);
             }
         }
+        // The loop only stops early on a `0xFD` candidate shorter than its frame, so what stays is
+        // below `MAVLINK_V2_MAX_FRAME_LEN` bytes and `buf` stays within its reserved capacity.
+        #[cfg(test)]
+        if cursor > 0 {
+            self.shifted_bytes += self.buf.len() - cursor;
+        }
+        self.buf.drain(..cursor);
         outcomes
     }
 }
@@ -2974,6 +3023,10 @@ mod tests {
             MavlinkError::StatusTextTooLong(55),
             MavlinkError::StatusTextEmbeddedNul,
             MavlinkError::StatusTextInvalidUtf8,
+            MavlinkError::BatchTooLarge {
+                len: 4097,
+                max: 4096,
+            },
         ] {
             assert!(!e.to_string().is_empty());
         }
@@ -4521,6 +4574,126 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// #71: a run of `0xFD` bytes makes every byte a candidate whose `incompat_flags` (two bytes on)
+    /// is nonzero. Expected outcomes are hand-derived: with `N` magic bytes followed by a heartbeat,
+    /// candidates `0..N-1` read flags `0xFD`, candidate `N-1` reads the heartbeat's `len = 9` byte,
+    /// then the heartbeat decodes. Work is bounded by the bytes compaction moves, which stays below
+    /// one frame per call, and the buffer never reallocates.
+    // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    // spec: mavlink-edge / Bounded MavlinkStreamParser input, retained buffer, outcomes, and resynchronization work
+    #[test]
+    fn stream_parser_bounds_work_and_memory_on_magic_runs_fragments_and_oversized_batches() {
+        let hb_frame = MavlinkFrame {
+            sequence: 3,
+            system_id: 7,
+            component_id: MAV_COMP_ID_AUTOPILOT1,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0xB10D_2302,
+                mav_type: MAV_TYPE_GROUND_ROVER,
+                autopilot: MAV_AUTOPILOT_GENERIC,
+                base_mode: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                system_status: MAV_STATE_STANDBY,
+                mavlink_version: MAVLINK_VERSION_V2,
+            }),
+        };
+        let hb_wire = encode_frame(&hb_frame).expect("encode heartbeat");
+        assert_eq!(hb_wire[1], 9);
+        let capacity = MAVLINK_V2_MAX_FRAME_LEN - 1 + MAVLINK_STREAM_MAX_BATCH_BYTES;
+
+        let expected_for_run = |n: usize| {
+            let mut want: Vec<Result<MavlinkFrame, MavlinkError>> =
+                vec![Err(MavlinkError::UnsupportedIncompatFlags(0xFD)); n - 1];
+            want.push(Err(MavlinkError::UnsupportedIncompatFlags(9)));
+            want.push(Ok(hb_frame.clone()));
+            want
+        };
+
+        // Three maximal batches of magic bytes, then the heartbeat, fed at several fragmentations.
+        let run_len = 3 * MAVLINK_STREAM_MAX_BATCH_BYTES;
+        let mut stream = vec![MAVLINK_V2_MAGIC; run_len];
+        stream.extend_from_slice(&hb_wire);
+        for chunk_size in [1usize, 2, 7, 21, 267, MAVLINK_STREAM_MAX_BATCH_BYTES] {
+            let mut parser = MavlinkStreamParser::new();
+            assert_eq!(parser.buf.capacity(), capacity);
+            let mut outcomes = Vec::new();
+            let mut pushes = 0usize;
+            for chunk in stream.chunks(chunk_size) {
+                let retained_before = parser.buf.len();
+                let shifted_before = parser.shifted_bytes;
+                let batch = parser.push_bytes(chunk);
+                pushes += 1;
+                assert!(batch.len() <= retained_before + chunk.len());
+                assert!(parser.shifted_bytes - shifted_before < MAVLINK_V2_MAX_FRAME_LEN);
+                assert!(parser.buf.len() < MAVLINK_V2_MAX_FRAME_LEN);
+                assert_eq!(parser.buf.capacity(), capacity, "chunk_size={chunk_size}");
+                outcomes.extend(batch);
+            }
+            assert_eq!(
+                outcomes,
+                expected_for_run(run_len),
+                "chunk_size={chunk_size}"
+            );
+            // A magic run carries at most two bytes (a candidate missing its flags byte) per call;
+            // the heartbeat's own prefix is carried at most once per byte it has.
+            assert!(
+                parser.shifted_bytes <= 2 * pushes + hb_wire.len(),
+                "chunk_size={chunk_size}: shifted {} bytes over {pushes} pushes",
+                parser.shifted_bytes
+            );
+        }
+
+        // One full-size batch: 4094 candidates resolve, the last two wait for their flags byte.
+        let mut parser = MavlinkStreamParser::new();
+        let outcomes = parser.push_bytes(&[MAVLINK_V2_MAGIC; MAVLINK_STREAM_MAX_BATCH_BYTES]);
+        assert_eq!(outcomes.len(), MAVLINK_STREAM_MAX_BATCH_BYTES - 2);
+        assert_eq!(parser.buf, [MAVLINK_V2_MAGIC; 2]);
+        assert_eq!(parser.shifted_bytes, 2);
+        let mut tail = parser.push_bytes(&hb_wire);
+        tail.splice(0..0, outcomes);
+        assert_eq!(tail, expected_for_run(MAVLINK_STREAM_MAX_BATCH_BYTES));
+
+        // Oversized batch: rejected whole, and a frame split around it still decodes.
+        let mut parser = MavlinkStreamParser::new();
+        assert!(parser.push_bytes(&hb_wire[..5]).is_empty());
+        assert_eq!(
+            parser.push_bytes(&vec![0u8; MAVLINK_STREAM_MAX_BATCH_BYTES + 1]),
+            vec![Err(MavlinkError::BatchTooLarge {
+                len: 4097,
+                max: 4096,
+            })]
+        );
+        assert_eq!(parser.buf, hb_wire[..5]);
+        assert_eq!(parser.push_bytes(&hb_wire[5..]), vec![Ok(hb_frame.clone())]);
+        assert!(parser.buf.is_empty());
+
+        // Exactly the limit is accepted: a zero-filled batch gives one non-magic error, then the
+        // scan skips to the end.
+        let mut parser = MavlinkStreamParser::default();
+        assert_eq!(
+            parser.push_bytes(&[0u8; MAVLINK_STREAM_MAX_BATCH_BYTES]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
+        assert!(parser.buf.is_empty());
+        assert_eq!(parser.buf.capacity(), capacity);
+
+        // Chunking invariance covers decoded frames, not diagnostics: noise skipped inside one
+        // call reports once, the same noise split across calls reports once per call.
+        let mut parser = MavlinkStreamParser::new();
+        assert_eq!(
+            parser.push_bytes(&[0x00, 0x00]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
+        let mut parser = MavlinkStreamParser::new();
+        assert_eq!(
+            parser.push_bytes(&[0x00]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
+        assert_eq!(
+            parser.push_bytes(&[0x00]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
     }
 
     // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
