@@ -137,6 +137,7 @@ dependencies = [
  "bbcore",
  "bbcrsf",
  "bbwire",
+ "mio-serial",
 ]
 
 [[package]]

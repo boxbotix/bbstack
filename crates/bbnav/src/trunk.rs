@@ -1033,11 +1033,36 @@ fn enforce_exclusive_serial_stream(stream: &mut SerialStream) -> Result<(), Trun
     stream.set_exclusive(true).map_err(TrunkError::SerialOpen)
 }
 
+/// `true` when `err` is macOS's `ENOTTY` from setting a line speed and `path` is a pty slave
+/// (`/dev/ttys` + digits). Real macOS adapters are `/dev/tty.*` / `/dev/cu.*` and never match.
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_pty_speed_failure(path: &str, err: &tokio_serial::Error) -> bool {
+    // shortcut: `serialport` keeps only nix's `ENOTTY` text, not the errno, so this matches the
+    // text; the macOS pty test fails if a `serialport` upgrade changes it. Match the errno once
+    // `serialport` exposes one.
+    const ENOTTY_TEXT: &str = "Not a typewriter";
+    let pty_slave = path
+        .strip_prefix("/dev/ttys")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    pty_slave && err.kind() == tokio_serial::ErrorKind::Unknown && err.description == ENOTTY_TEXT
+}
+
 /// Opens the configured OS serial port (`8N1`, `FlowControl::Hardware`, exclusive lock on Unix) as
 /// a non-blocking Tokio [`SerialStream`].
+///
+/// On macOS a pseudo-terminal rejects the line-speed ioctl with `ENOTTY`; for a pty-slave path
+/// only, the open is retried once with the speed left unset (same `8N1`, RTS/CTS and lock).
 pub fn open_serial_trunk(cfg: &TrunkConfig) -> Result<SerialStream, TrunkError> {
     let builder = build_serial_port_builder(cfg)?;
-    let mut stream = SerialStream::open(&builder).map_err(TrunkError::SerialOpen)?;
+    let opened = SerialStream::open(&builder);
+    #[cfg(target_os = "macos")]
+    let opened = match opened {
+        Err(e) if is_macos_pty_speed_failure(&cfg.serial_port, &e) => {
+            SerialStream::open(&builder.baud_rate(0))
+        }
+        other => other,
+    };
+    let mut stream = opened.map_err(TrunkError::SerialOpen)?;
     #[cfg(unix)]
     enforce_exclusive_serial_stream(&mut stream)?;
     Ok(stream)
@@ -6987,7 +7012,11 @@ mod tests {
             serial_port: pty_path_a.clone(),
             ..TrunkConfig::default()
         });
-        assert!(matches!(second_trunk_open, Err(TrunkError::SerialOpen(_))));
+        // The lock, not a line-speed failure, must be what refuses the second open.
+        assert!(matches!(
+            second_trunk_open,
+            Err(TrunkError::SerialOpen(ref e)) if e.kind() == tokio_serial::ErrorKind::NoDevice
+        ));
 
         // 2. Default passive `drive_trunk_until_exit` (`bench_hold: false`) over `spawn_serial_trunk_stream`
         //    locks `ClockSync` (`healthy == true`) while keeping `tx_commands_sent == 0` and MCU in
@@ -8583,5 +8612,101 @@ mod tests {
         purge_tx2.send(2).unwrap();
         let purge_rx_outcome = write_handle2.await.unwrap();
         assert_eq!(purge_rx_outcome, WriteOutcome::StalePurge);
+    }
+
+    // spec: wire-link / Companion trunk opens Linux and macOS pseudo-terminals
+    #[test]
+    fn macos_pty_speed_retry_is_limited_to_enotty_on_pty_slave_paths() {
+        let enotty =
+            || tokio_serial::Error::new(tokio_serial::ErrorKind::Unknown, "Not a typewriter");
+        assert!(is_macos_pty_speed_failure("/dev/ttys005", &enotty()));
+        for path in [
+            "/dev/ttys",
+            "/dev/ttysa1",
+            "/dev/ttys005x",
+            "/dev/tty.usbserial-A1",
+            "/dev/cu.usbserial-A1",
+            "/dev/ttyAMA3",
+        ] {
+            assert!(
+                !is_macos_pty_speed_failure(path, &enotty()),
+                "{path} must not retry"
+            );
+        }
+        let lock = tokio_serial::Error::new(
+            tokio_serial::ErrorKind::NoDevice,
+            "Unable to acquire exclusive lock on serial port",
+        );
+        let other_unknown =
+            tokio_serial::Error::new(tokio_serial::ErrorKind::Unknown, "Input/output error");
+        assert!(!is_macos_pty_speed_failure("/dev/ttys005", &lock));
+        assert!(!is_macos_pty_speed_failure("/dev/ttys005", &other_unknown));
+    }
+
+    // spec: wire-link / Companion trunk opens Linux and macOS pseudo-terminals
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_serial_trunk_opens_a_held_pty_by_path_and_keeps_the_lock() {
+        // Both ends stay open, as `bbsim mcu --pty` holds them.
+        let (mut master, slave) = SerialStream::pair().unwrap();
+        let path = SerialPort::name(&slave).expect("pty slave path");
+        let cfg = TrunkConfig {
+            serial_port: path.clone(),
+            ..TrunkConfig::default()
+        };
+        assert_eq!(cfg.baud_rate, 921_600);
+
+        // On macOS the plain open must fail with the text the retry matches; if a `serialport`
+        // upgrade changes it, this fails before the retry silently stops firing.
+        #[cfg(target_os = "macos")]
+        {
+            let raw = SerialStream::open(&build_serial_port_builder(&cfg).unwrap()).unwrap_err();
+            assert!(
+                is_macos_pty_speed_failure(&path, &raw),
+                "unexpected raw error: {raw:?}"
+            );
+        }
+
+        let mut port = open_serial_trunk(&cfg).expect("pty must open by path");
+        assert!(port.exclusive());
+
+        let second = open_serial_trunk(&cfg);
+        assert!(matches!(
+            second,
+            Err(TrunkError::SerialOpen(ref e)) if e.kind() == tokio_serial::ErrorKind::NoDevice
+        ));
+
+        port.write_all(&[0x11, 0x22, 0x00]).await.unwrap();
+        let mut got = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(2), master.read_exact(&mut got))
+            .await
+            .expect("bytes must reach the master")
+            .unwrap();
+        assert_eq!(got, [0x11, 0x22, 0x00]);
+        drop(slave);
+    }
+
+    // spec: wire-link / Companion trunk opens Linux and macOS pseudo-terminals
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn open_serial_trunk_does_not_retry_a_pty_reached_through_another_path() {
+        // A symlink to a pty fails the same way but is outside the pty-slave namespace, so the
+        // retry must not fire: only `/dev/ttys<digits>` opens without a line speed.
+        let (_master, slave) = SerialStream::pair().unwrap();
+        let target = SerialPort::name(&slave).expect("pty slave path");
+        let dir = std::env::temp_dir().join(format!("bbnav-pty-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("tty.link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let opened = open_serial_trunk(&TrunkConfig {
+            serial_port: link.to_string_lossy().into_owned(),
+            ..TrunkConfig::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            opened,
+            Err(TrunkError::SerialOpen(ref e)) if e.description == "Not a typewriter"
+        ));
     }
 }

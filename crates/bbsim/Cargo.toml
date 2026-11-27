@@ -10,3 +10,4 @@ homepage.workspace = true
 bbcore = { path = "../bbcore" }
 bbcrsf = { path = "../bbcrsf" }
 bbwire = { path = "../bbwire" }
+mio-serial = { version = "5.0", default-features = false }

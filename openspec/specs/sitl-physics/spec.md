@@ -4,7 +4,6 @@
 Defines the shared `#![no_std]` multi-domain outer-loop and control-allocation mixer (`bbcore::mixer`), the deterministic fixed-timestep 6-DOF SITL dynamics (`bbsim::physics::SitlVehicle` across `Quadcopter`, `Rover`, and Fossen `SurfaceBoat` hydrodynamics with 2D water-current crab-angle drift), `f64` WGS84 local-tangent ellipsoidal projection (`Wgs84Origin` / `Wgs84Pose`), and opt-in `VirtualReflexNode` live `McuTelemetry` coupling.
 
 Fidelity limits: the model is lightweight rigid-body, not full 6-DOF dynamics. It has no inertia tensor or gyroscopic coupling, no motor or servo lag, linear drag only, a flat `z == 0` ground/water plane, a kinematic-bicycle rover (no pivot-in-place), and controllers read perfect truth state with no sensor noise. Each `step` integrates at most `MAX_TOTAL_STEP_US` and counts the excess in `SitlVehicle::dropped_time_us()`.
-
 ## Requirements
 ### Requirement: Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
 `bbstack` SHALL provide a deterministic, `NaN`-safe multi-domain outer-loop and control-allocation mixer mapping `(VehicleDomain, &SafeEnvelope, BodyFeedback)` onto bounded domain wrench setpoints and normalized `9`-channel actuator commands (`[f32; ACTUATOR_CHANNELS]`, compiling under `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocation where shared in `bbcore`), enforcing exact zero wrench and `[0.0; ACTUATOR_CHANNELS]` whenever `!safe.is_armed()`, `FailsafeAction::Disarm`, `!safe.is_all_finite()`, a `FailsafeAction` does not match `VehicleDomain`, or `BodyFeedback` is non-finite or degenerate (`!feedback.is_valid()`, except attitude-only `FailsafeAction::LevelDescent` on `Quadcopter` which requires only finite non-degenerate `quat_wxyz` and finite `body_rates_rad_s` without reading `vel_ned_m_s`), decoding `DirectCrsfOverride` manual RC sticks through the single `DomainManualControl` mapping shared with `CommandMux` pre-arm idle gating, suppressing pre-launch neutral or sub-threshold `CompanionTeleop` / `CompanionAutonomous` velocity demands (`!safe.has_launched()` without domain launch intent) via `DomainMixOutput::armed_idle()` across `Quadcopter`, `Rover`, and `SurfaceBoat` while supporting active local-NED velocity + yaw-rate tracking (`vx_m_s`, `vy_m_s`, `vz_m_s`, `yaw_rate_rad_s`) and `SafeAutonomousDemand::HoldPosition` active velocity damping once launched (or when launch demand is commanded), and executing domain `McuFailsafe` actions (`FailsafeAction::LevelDescent` attitude-only level sub-hover collective descent on `Quadcopter` bounded at mean motor collective `<= QUAD_DESCENT_MAX_THROTTLE_NORM` (`< QUAD_HOVER_THROTTLE_NORM`) independent of `vel_ned_m_s`, `FailsafeAction::SurfaceBrake` zero-speed braking on `Rover`, and `FailsafeAction::ZeroThrust` zero actuator thrust on `SurfaceBoat`) while prioritizing roll/pitch/steering differential authority over collective throttle during actuator desaturation across `Quadcopter`, `Rover`, and `SurfaceBoat`.
@@ -51,3 +50,19 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 #### Scenario: Companion teleop moves the simulated rover and a command blackout brakes it
 - **WHEN** a `Rover` `VirtualReflexNode` with physics is armed by synthetic CRSF with override off, and `CompanionTrunkCore` locks its clock, streams `TeleopVelocity` north `1.0 m/s` for `2 s`, then stops commands while `Ping`s continue
 - **THEN** decoded telemetry reports `CompanionTeleop` while commands flow, north position grows by more than `0.5 m` with east drift under `0.1 m`, authority becomes `McuFailsafe` on the first tick with command age over `200_000 us` (at most `201_000 us`), and ground speed falls below `0.05 m/s` within `3 s`
+
+### Requirement: Pseudo-terminal simulated MCU for the unchanged companion trunk binary
+`bbsim mcu --pty` SHALL open a non-blocking pseudo-terminal pair, print the slave path on one stdout line as `pty: <path>`, keep the slave open for the process lifetime, and drive `VirtualReflexNode::with_physics` at wall-clock 1 kHz over the master side: each tick feeds every available master byte to the node, steps it, and writes the node's outbound frames, dropping the remainder of a tick's bytes when the master would block. No synthetic RC is sent, so the simulated vehicle stays disarmed.
+
+#### Scenario: The runner answers a Ping over a pty and never blocks without a reader
+- **WHEN** the runner is driven over a pty pair for 2,000 simulated ticks with nothing reading the slave, and separately for 50 ticks over a fresh pair after a test writes one encoded companion `Ping` (`ping_seq` `0x1234_5678`, `t1` `777_000 us`) to the slave and reads it
+- **THEN** no unread tick waits on the full pty (each returns within `100 ms`), some outbound bytes are written and some are dropped, and the slave reader decodes a `Pong` echoing `ping_seq` `0x1234_5678` and `t1` `777_000 us`
+
+#### Scenario: `bbsim mcu` requires `--pty` and a known domain
+- **WHEN** `bbsim mcu` is parsed with `--pty`, `--pty --domain quad`, `--pty --domain boat`, no arguments, `--pty --domain plane`, `--pty --domain` and `--pty --serial`
+- **THEN** the first three select `Rover`, `Quadcopter` and `SurfaceBoat`, and the rest are rejected
+
+#### Scenario: Manual smoke against the unchanged companion binary
+- **WHEN** `bbsim mcu --pty` runs and `bbnav trunk --serial-port <printed path> --duration-ms 3000` is started against it on macOS or Linux
+- **THEN** the final `bbnav trunk` status line reports `clock_locked=true` and `transport_closed=false`
+
