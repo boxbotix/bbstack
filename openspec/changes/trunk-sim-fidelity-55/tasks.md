@@ -1,0 +1,20 @@
+## 1. Design Approval Gate
+
+- [ ] Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/trunk-sim-fidelity-55/proposal.md:6` (`Approved-by:` empty) and `design.md` D1–D4. Check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` with rulings on OPEN-Q-1..4 and removes this hold in the same edit; `ateam state spec-check` passes.
+
+## 2. Trunk CTS-only stall bound (`OPEN-Q-1`)
+
+- [ ] 2.1 Per the ruling, add the `// shortcut:` (Option B) or the purge (Option A) at the sync-age expiry, plus a core-level test: RX-alive telemetry every 4 ms, no `Pong` for `> 1_000_000 us`, then health is `Syncing` and `encode_command` yields `None` (Option A also asserts `has_pending_stale_tx_purge()`) — Premise: `crates/bbnav/src/trunk.rs:437-455,575-594`, `crates/bbwire/src/clock_sync.rs:127-132,235-238`. Check: `cargo test -p bbnav`; the test is cited `// spec: wire-link / CTS-only trunk stall is bounded by clock-sync lock expiry` and shown able to fail with `cargo mutants -p bbnav -f crates/bbnav/src/trunk.rs --in-diff` (or a `cp` + SHA-256 copy for the comment-only Option B).
+
+## 3. Rover curvature-limited yaw (`OPEN-Q-2`, `OPEN-Q-3`)
+
+- [ ] 3.1 Replace the rover yaw-rate target with the ruled model, add the standstill-steering test (DoD 2) with literal oracles, re-derive the turn-oracle literals by hand, and move the cross-heading test to a course under 90° off heading — Premise: `crates/bbsim/src/physics.rs:536-552,949-1018`. Check: `cargo test -p bbsim`; tests cite `sitl-physics / Rover yaw rate is curvature-limited by forward speed`; `cargo mutants -p bbsim -f crates/bbsim/src/physics.rs --in-diff` shows no survivors on the changed lines.
+- [ ] 3.2 Under OPEN-Q-3 Option A, file a `bug`, `area:safety-path` issue for the rover mixer beyond-90° standstill deadlock and link it from the PR — Premise: `crates/bbcore/src/mixer.rs:771-778`. Check: issue URL in the PR body.
+
+## 4. Step dropped-time counter (`OPEN-Q-4`)
+
+- [ ] 4.1 Add the ruled reporting (Option A: `dropped_time_us()` accessor) and a test for in-cap, `250_000 us`, and `u64::MAX` steps — Premise: `crates/bbsim/src/physics.rs:28-33,394-414,1429-1455`. Check: `cargo test -p bbsim`; test cites `sitl-physics / SITL step reports time dropped beyond the per-call cap`; mutation check on the counter.
+
+## 5. Fidelity limits docs and close
+
+- [ ] 5.1 Document the physics limits in `crates/bbsim/src/physics.rs:3-10`, `docs/ARCHITECTURE.md:32`, and the `sitl-physics` Purpose; archive the change; run `task verify` — Premise: design D5. Check: `task verify` exit `0`; `ateam state spec-check` passes after archive.
