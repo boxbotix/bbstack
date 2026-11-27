@@ -1717,9 +1717,14 @@ impl EdgeSigning {
         }
     }
 
-    /// Records `now_signing_ts` as the start watermark the first time the clock is set.
+    /// Records `now_signing_ts` as the start watermark the first time the local clock reads a
+    /// set, 48-bit-representable time (`1..=0xFFFF_FFFF_FFFF`). Any other reading is ignored, so
+    /// an out-of-range sample cannot fix a watermark no signed start can pass.
     const fn observe_clock(&mut self, now_signing_ts: u64) {
-        if self.start_watermark.is_none() && now_signing_ts != SIGNING_CLOCK_UNSET {
+        if self.start_watermark.is_none()
+            && now_signing_ts != SIGNING_CLOCK_UNSET
+            && now_signing_ts <= SIGNING_TIMESTAMP_MAX
+        {
             self.start_watermark = Some(now_signing_ts);
         }
     }
@@ -2591,6 +2596,11 @@ impl MavlinkEdgeAdapter {
         now_signing_ts: u64,
         rx: &ReceivedFrame,
     ) -> InboundOutcome {
+        // The local clock is the caller's, not the sender's: sample it before any packet check,
+        // so an unsigned or forged first frame still fixes the watermark at the first set time.
+        if let Some(signing) = self.signing.as_mut() {
+            signing.observe_clock(now_signing_ts);
+        }
         let Some(part) = &rx.signed else {
             return self.handle_inbound_frame(now_us, &rx.frame);
         };
@@ -2600,7 +2610,6 @@ impl MavlinkEdgeAdapter {
         if !signature_verifies(&signing.key, part) {
             return InboundOutcome::none();
         }
-        signing.observe_clock(now_signing_ts);
         let watermark = signing.start_watermark;
         let t = part.trailer;
         let (system_id, component_id) = (rx.frame.system_id, rx.frame.component_id);
@@ -2619,7 +2628,7 @@ impl MavlinkEdgeAdapter {
             && !self.exempt_from_start_clock_bound(&rx.frame.message)
             && (now_signing_ts == SIGNING_CLOCK_UNSET
                 || t.timestamp.abs_diff(now_signing_ts) > SIGNING_START_COMMAND_MAX_OFFSET
-                || watermark.is_some_and(|w| t.timestamp <= w));
+                || watermark.is_none_or(|w| t.timestamp <= w));
         if start_refused {
             return InboundOutcome::none();
         }
@@ -8101,8 +8110,56 @@ mod tests {
             Err(MavlinkError::SigningTimestampExhausted)
         );
         assert_eq!(b.signing.as_ref().unwrap().last_tx_timestamp, None);
+        // The unrepresentable reading fixes no start watermark either.
+        assert_eq!(b.signing.as_ref().unwrap().start_watermark, None);
         let first = decode_received(&b.encode_outbound(&frame, NOW_TS).unwrap()).unwrap();
         assert_eq!(first.signed().unwrap().trailer().timestamp(), NOW_TS);
+        // After the corrected clock sample, inbound signed starts work again.
+        assert_eq!(b.signing.as_ref().unwrap().start_watermark, Some(NOW_TS));
+        let teleop = set_mode(CompanionModeKind::TeleopVelocity);
+        assert_eq!(
+            only_ack(&b.handle_inbound_received(
+                1_000,
+                NOW_TS + 10,
+                &signed_rx(&teleop, &test_key(), 1, NOW_TS + 5)
+            )),
+            MAV_RESULT_ACCEPTED
+        );
+        // The inbound path ignores an out-of-range reading the same way, and a start seen while
+        // no watermark exists is refused.
+        let mut c = signed_adapter();
+        assert_no_effect(&c.handle_inbound_received(
+            1_000,
+            max + 1,
+            &signed_rx(&teleop, &test_key(), 1, max),
+        ));
+        assert_eq!(c.signing.as_ref().unwrap().start_watermark, None);
+    }
+
+    // spec: mavlink-edge / Signed start watermark across companion restarts
+    #[test]
+    fn the_first_inbound_clock_sample_sets_the_watermark_even_for_an_unsigned_or_forged_frame() {
+        let key = test_key();
+        let teleop = set_mode(CompanionModeKind::TeleopVelocity);
+        let hold = gcs_cmd(MAV_CMD_NAV_LOITER_UNLIM, 0.0, 0.0);
+        for first in [
+            decode_received(&encode_frame(&hold).unwrap()).unwrap(),
+            signed_rx(&hold, &golden_key(), 1, NOW_TS),
+        ] {
+            let mut a = signed_adapter();
+            assert_no_effect(&a.handle_inbound_received(1_000, NOW_TS, &first));
+            assert_eq!(a.signing.as_ref().unwrap().start_watermark, Some(NOW_TS));
+            // A genuine start sent between the two local observations is newer than the startup
+            // boundary and is accepted.
+            assert_eq!(
+                only_ack(&a.handle_inbound_received(
+                    2_000,
+                    NOW_TS + 20,
+                    &signed_rx(&teleop, &key, 2, NOW_TS + 10)
+                )),
+                MAV_RESULT_ACCEPTED
+            );
+        }
     }
 
     // spec: mavlink-edge / Signed start watermark across companion restarts

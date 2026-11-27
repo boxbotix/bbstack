@@ -53,9 +53,16 @@ Inventory at `c1ba7d9`, every file opened in this session:
 ### Decision 7 (`OPEN-Q-7`, review round 1): replay across a companion restart
 The table lives in memory. After a restart, a frame captured shortly before it passes the new-stream check once per stream: a stop within 60 s, and a start within 5 s of its own timestamp (the clock bound). A replayed `#84` drives for at most 300 ms before the deadman clamps it; a replayed mode switch restores that mode with zero velocity.
 - **A:** accept and document this; `// shortcut:` on `ReplayTable`; a restart-boundary test showing a replayed start is accepted by a fresh adapter. *Cost:* a test. *Forecloses:* nothing.
-- **B (recommended):** the adapter records the first set local signing time it sees as its start watermark and drops any signed start timestamped at or before it; stops and heartbeats are honoured from the first frame. A capture made before the restart always predates the watermark. A genuine sender whose clock lags the companion's is refused for at most that lag (under 5 s) after a restart. *Cost:* one field, about 10 LoC, a restart-boundary test. *Forecloses:* nothing; stop replay (worst effect a hold) remains.
+- **B (ruled, `sha256:800b00a6f47c`):** the adapter records the first set local signing time it sees as its start watermark and drops any signed start timestamped at or before it; stops and heartbeats are honoured from the first frame. A capture made before the restart predates the watermark only if the sender's clock was not ahead of the companion's (see Decision 8). A genuine sender whose clock lags the companion's is refused for at most that lag (under 5 s) after a restart. *Cost:* one field, about 10 LoC, a restart-boundary test. *Forecloses:* nothing; stop replay (worst effect a hold) remains.
 - **C:** persist a high-water timestamp per stream to the companion's disk. *Cost:* a durability path (write cadence, torn writes) and a design-track review of its own. *Forecloses:* nothing; closes stop replay too.
-- **Adopter seam:** none for A or B; C adds a state-file path #24 must supply.
+- **Adopter seam:** none for A or B; C adds a state-file path #24 must supply. As built (review round 2): `handle_inbound_received` samples the local clock before any packet check, and only a set 48-bit time (`1..=0xFFFF_FFFF_FFFF`) becomes the watermark; with none set, signed starts are refused.
+
+### Decision 8 (`OPEN-Q-8`, review round 2): a sender clock ahead of the companion's
+The clock bound admits a sender up to 5 s ahead. A start such a sender sent at real time `r` carries `r + d` (`d <= 5 s`). If the companion restarts and first reads its clock before `r + d`, the captured start is later than the watermark and passes once per stream, so Decision 7's guarantee holds only for `d <= 0`.
+- **A (recommended):** refuse a signed start unless its timestamp is more than 5 s past the watermark (the full admitted skew). Every capture sent before the restart is then refused, provided the companion's clock does not step backward across it. *Cost:* one comparison, tests at skew −5 s, 0 and +5 s and at the boundary. *Forecloses:* signed motion for the first 5 s after each companion restart (10 s for a sender 5 s behind, about 0 for one 5 s ahead); holds still work at once.
+- **B:** keep the watermark as built and narrow the guarantee: a start accepted before a restart from a sender ahead by `d` stays replayable once per stream when the restart completes within `d`. *Cost:* spec wording, `// shortcut:`, a test showing it. *Forecloses:* nothing.
+- **C:** persist per-stream high-water timestamps (Decision 7 C). *Cost:* a durability path. *Forecloses:* nothing; closes stop replay too.
+- **Adopter seam:** none for A or B; under A an operator sees remote motion commands ignored for about 5 s after a companion restart.
 
 ## Physical outcomes (`.agents/rules/safety-path.md`)
 
@@ -65,7 +72,9 @@ The table lives in memory. After a restart, a frame captured shortly before it p
 | Keyed bind, signed fresh `NAV_LOITER_UNLIM` or `DO_SET_MODE` Hold, sender clock not over 60 s behind | ACCEPTED, Hold staged | with companion authority: quad holds position, rover and boat stop and hold; RC P1 still overrides |
 | Keyed bind, signed fresh Teleop/Autonomous mode or `#84`, clocks within 5 s | accepted as on loopback | follows the velocity command; 300 ms deadman clamps to zero |
 | Same, clocks more than 5 s apart, or companion clock unset | dropped, no reply, replay state unchanged | keeps its current command; a lapsed teleop stream clamps to zero within 300 ms |
-| Companion restarted; a signed start recorded under 5 s earlier is resent | A: accepted once per stream; B and C: dropped | A: restores that mode with zero velocity, or drives up to 300 ms on a replayed setpoint; B and C: no effect |
+| Companion restarted; a signed start recorded before it is resent, sender clock not ahead (as built, 7B) | dropped | no effect |
+| Same, sender clock ahead by `d <= 5 s` and restart within `d` (`OPEN-Q-8`) | 8A, 8C: dropped; 8B: accepted once per stream | 8A, 8C: no effect; 8B: restores that mode with zero velocity, or drives up to 300 ms on a replayed setpoint |
+| First 5 s after a companion restart, fresh signed start from a synchronised ground station | 8A: dropped; 8B, 8C: accepted | 8A: keeps its current command until the operator resends; holds work |
 | Companion restarted; a signed hold recorded under 60 s earlier is resent | A and B: accepted once per stream; C: dropped | A and B: holds as above; C: no effect |
 | Keyed bind, signed `MAV_CMD_USER_1` | DENIED | no fault injected |
 | Keyed bind, signed `ARM_DISARM` 0 or 1 | DENIED (loopback rule until #90) | no arm or disarm |
@@ -86,7 +95,7 @@ Evidence for every row is `modelled` by host tests. Nothing is `measured` on har
 ## Risks / Trade-offs
 
 - **Shared secret:** any key holder can sign as any system ID. Keys are per deployment and replaced when a holder is lost (MAVLink-M, #41 comment).
-- **Restart replay:** with the table cleared, a stop captured in the last 60 s, and a start captured in the last 5 s, can each be replayed once per stream (Decision 7). Under B only stop replay remains; its effect is a hold.
+- **Restart replay:** with the table cleared, a stop captured in the last 60 s can be replayed once per stream (worst effect a hold). Starts are closed by the watermark for senders not ahead of the companion's clock; `OPEN-Q-8` decides the ahead case. Options A and B of Decision 8 assume the companion's clock never steps backward across a restart.
 - **#101 overlap:** textual only in `DO_SET_MODE`.
 
 ## Migration Plan
@@ -97,4 +106,4 @@ Evidence for every row is `modelled` by host tests. Nothing is `measured` on har
 
 ## Open Questions
 
-`OPEN-Q-1` to `OPEN-Q-6`: ruled A by the owner (coby, 2026-11-27, `sha256:c9804342aaeb`). `OPEN-Q-7` needs an owner ruling; the recommendation is B.
+`OPEN-Q-1` to `OPEN-Q-6`: ruled A (coby, 2026-11-27, `sha256:c9804342aaeb`). `OPEN-Q-7`: ruled B (coby, 2026-11-27, `sha256:800b00a6f47c`). `OPEN-Q-8` needs an owner ruling; the recommendation is A.

@@ -48,11 +48,15 @@ On `NetworkSigned`, a verified start command (`DO_SET_MODE` resolving to `Teleop
 - **THEN** both start commands are dropped and the `NAV_LOITER_UNLIM` stages `HoldPosition`
 
 ### Requirement: Signed start watermark across companion restarts
-On `NetworkSigned`, the adapter SHALL record the first set local signing time it observes, on an inbound or outbound call, as its start watermark, and SHALL drop a verified start command timestamped at or before it, without changing replay state. Stop commands and `#0 HEARTBEAT` SHALL be honoured from the first frame. The watermark SHALL be held in memory only, so each restart sets a new one.
+On `NetworkSigned`, the adapter SHALL record the first local signing time in `1..=0xFFFF_FFFF_FFFF` that an inbound call (before any packet check) or outbound call supplies as its start watermark, and SHALL drop a verified start timestamped at or before it, or seen while none is set, without changing replay state. Stop commands and `#0 HEARTBEAT` SHALL be honoured from the first frame. The watermark SHALL be held in memory only, so each restart sets a new one.
 
 #### Scenario: Restart boundary
 - **WHEN** a signed start and `#84` setpoint accepted before a companion restart are resent within 5 s to a fresh adapter, followed by a resent signed hold, a fresh start stamped exactly at the watermark, and one stamped one tick after it
 - **THEN** the resent start, the resent setpoint and the start at the watermark are dropped with no reply, the hold is accepted, and the start one tick after the watermark is accepted
+
+#### Scenario: Watermark sampling
+- **WHEN** an adapter's first inbound call carries an unsigned or forged frame, a later valid start is timestamped between that call's local time and its own, and another adapter first sees an out-of-range local time and then a corrected one
+- **THEN** the valid start is accepted, the out-of-range time sets no watermark, and signed starts work after the corrected sample
 
 ### Requirement: Signed outbound frames on NetworkSigned
 On `NetworkSigned` every outbound frame SHALL carry `MAVLINK_IFLAG_SIGNED` and a trailer with the socket's link ID and a timestamp that is at least local signing time and greater than the previous outbound timestamp. When no such timestamp fits in 48 bits, encoding SHALL fail without emitting a frame or changing the previous timestamp. Outbound frames on `LoopbackTrusted` and `UntrustedNetworkTelemetryOnly` SHALL stay unsigned.
