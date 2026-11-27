@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use bbnav::mcap_log::{McapRecorder, run_mcap_recorder, start_foxglove_live};
 use bbnav::{
     SimulatedMcuEndpoint, TrunkConfig, drive_trunk_until_exit, parse_soak_args, parse_trunk_args,
     run_soak, spawn_serial_trunk,
 };
+use std::fs::File;
+use std::io::BufWriter;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -15,6 +19,15 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("bbnav trunk runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Open the recording before the trunk so a bad path fails before any link traffic.
+    let mcap_file = match cfg.mcap_out.as_ref().map(File::create).transpose() {
+        Ok(f) => f.map(BufWriter::new),
+        Err(err) => {
+            eprintln!("bbnav trunk --mcap-out error: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -31,7 +44,75 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
             }
         };
 
+        let recorder_task = match mcap_file {
+            None => None,
+            Some(file) => {
+                let wall_clock_unix_ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+                let recorder = match McapRecorder::new(
+                    file,
+                    cfg.sysid,
+                    wall_clock_unix_ns,
+                    handle.now_companion_us(),
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        eprintln!("bbnav trunk --mcap-out error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let rx = handle
+                    .tap_receiver()
+                    .expect("--mcap-out enables the trunk tap");
+                Some(tokio::task::spawn_blocking(move || {
+                    run_mcap_recorder(rx, recorder)
+                }))
+            }
+        };
+        let live = match cfg.foxglove_listen {
+            None => None,
+            Some(addr) => {
+                let rx = handle
+                    .tap_receiver()
+                    .expect("--foxglove-listen enables the trunk tap");
+                match start_foxglove_live(addr, rx).await {
+                    Ok(live) => Some(live),
+                    Err(err) => {
+                        eprintln!("bbnav trunk --foxglove-listen {addr} error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        };
+
         let outcome = drive_trunk_until_exit(handle, cfg.duration_ms).await;
+        let mut recording_ok = true;
+        if let Some(task) = recorder_task {
+            match task.await {
+                Ok(Ok((_, summary))) => println!(
+                    "bbnav mcap: path={} messages={} dropped={}",
+                    cfg.mcap_out.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+                    summary.messages,
+                    summary.dropped
+                ),
+                Ok(Err(err)) => {
+                    eprintln!("bbnav mcap recorder error: {err}");
+                    recording_ok = false;
+                }
+                Err(err) => {
+                    eprintln!("bbnav mcap recorder task error: {err}");
+                    recording_ok = false;
+                }
+            }
+        }
+        if let Some(live) = live {
+            let summary = live.stop().await;
+            println!(
+                "bbnav foxglove: messages={} dropped={}",
+                summary.messages, summary.dropped
+            );
+        }
         let snap = outcome.snapshot;
         let imu_age_str = snap
             .mcu_imu_sample_age_us
@@ -61,7 +142,7 @@ fn run_trunk_cli(cfg: TrunkConfig) -> ExitCode {
             imu_age_str,
             snap.mcu_imu_fault_count,
         );
-        if outcome.healthy {
+        if outcome.healthy && recording_ok {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

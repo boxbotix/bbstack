@@ -1,0 +1,927 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Self-describing `.mcap` flight recorder and read-only Foxglove WebSocket live server fed from
+//! the trunk's opt-in [`TrunkTapEvent`] tap (`openspec` capability `telemetry-mcap`).
+//!
+//! Every channel is `json` with an embedded `jsonschema` schema derived from the `bbnav`-owned
+//! record types below, so a reader needs only the file, and old recordings stay readable after
+//! `bbwire` changes. `log_time` is the companion monotonic clock (ns since trunk start);
+//! `publish_time` is the MCU clock mapped onto the companion clock by the `ClockSync` offset in
+//! force when the item was published, or `log_time` when the clock was not locked.
+
+// shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when the #24 SITL runner couples bbsim to bbnav
+
+use std::collections::BTreeMap;
+use std::io::{Seek, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bbwire::{
+    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, McuTelemetry, VehicleDomain,
+    WIRE_SCHEMA_HASH,
+};
+use foxglove::{
+    Context, FoxgloveError, PartialMetadata, RawChannel, Schema, WebSocketServer,
+    WebSocketServerHandle,
+};
+use mcap::records::MessageHeader;
+use mcap::{McapError, WriteOptions, Writer};
+use schemars::JsonSchema;
+use serde::Serialize;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::task::JoinHandle;
+
+use crate::trunk::{LinkHealthState, TrunkHealthSnapshot, TrunkTapEvent};
+
+/// Decoded MCU telemetry frames.
+pub const TOPIC_TELEMETRY: &str = "/mcu/telemetry";
+/// Companion commands whose trunk write completed.
+pub const TOPIC_COMMAND: &str = "/companion/command";
+/// Trunk link health, `ClockSync` offset and RTT, published each writer tick.
+pub const TOPIC_HEALTH: &str = "/trunk/health";
+/// Items a lagging consumer lost from the tap, counted exactly.
+pub const TOPIC_DROPS: &str = "/bbnav/recorder_drops";
+
+/// Default Foxglove live server address documented for `--foxglove-listen`.
+pub const DEFAULT_FOXGLOVE_LISTEN: &str = "127.0.0.1:8765";
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub enum DomainRecord {
+    Quadcopter,
+    Rover,
+    SurfaceBoat,
+}
+
+impl From<VehicleDomain> for DomainRecord {
+    fn from(d: VehicleDomain) -> Self {
+        match d {
+            VehicleDomain::Quadcopter => Self::Quadcopter,
+            VehicleDomain::Rover => Self::Rover,
+            VehicleDomain::SurfaceBoat => Self::SurfaceBoat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub enum AuthorityRecord {
+    DirectCrsfOverride,
+    CompanionTeleop,
+    CompanionAutonomous,
+    McuFailsafe,
+}
+
+impl From<ControlAuthority> for AuthorityRecord {
+    fn from(a: ControlAuthority) -> Self {
+        match a {
+            ControlAuthority::DirectCrsfOverride => Self::DirectCrsfOverride,
+            ControlAuthority::CompanionTeleop => Self::CompanionTeleop,
+            ControlAuthority::CompanionAutonomous => Self::CompanionAutonomous,
+            ControlAuthority::McuFailsafe => Self::McuFailsafe,
+        }
+    }
+}
+
+// shortcut: non-finite f32 fields serialize as JSON null against a `number` schema, map them to an explicit flag if a reader ever rejects such a record
+/// One `/mcu/telemetry` message: [`McuTelemetry`] flattened so Foxglove can plot each field.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct McuTelemetryRecord {
+    pub uptime_us: u64,
+    pub domain: DomainRecord,
+    pub active_authority: AuthorityRecord,
+    pub armed: bool,
+    pub quat_wxyz: [f32; 4],
+    pub imu_available: bool,
+    pub imu_sample_mcu_us: Option<u64>,
+    pub imu_latest_read_ok: Option<bool>,
+    pub body_rates_rad_s: Option<[f32; 3]>,
+    pub accel_body_m_s2: Option<[f32; 3]>,
+    pub imu_temp_c: Option<f32>,
+    pub imu_fault_count: u32,
+    pub loop_dt_us: u16,
+    pub max_loop_dt_us: u16,
+    pub failsafe_count: u32,
+    pub crc_error_count: u32,
+    pub schema_mismatch_count: u32,
+    /// `ClockSync` offset (`mcu_us - companion_us`) used for `publish_time`; null when unlocked.
+    pub clock_offset_us: Option<i64>,
+}
+
+impl McuTelemetryRecord {
+    #[must_use]
+    pub fn new(t: &McuTelemetry, clock_offset_us: Option<i64>) -> Self {
+        let (imu_available, sample) = match t.imu {
+            ImuTelemetry::Unavailable => (false, None),
+            ImuTelemetry::Sample {
+                sample_mcu_us,
+                latest_read_ok,
+                body_rates_rad_s,
+                accel_body_m_s2,
+                temp_c,
+            } => (
+                true,
+                Some((
+                    sample_mcu_us,
+                    latest_read_ok,
+                    body_rates_rad_s,
+                    accel_body_m_s2,
+                    temp_c,
+                )),
+            ),
+        };
+        Self {
+            uptime_us: t.uptime_us,
+            domain: t.domain.into(),
+            active_authority: t.active_authority.into(),
+            armed: t.armed,
+            quat_wxyz: t.quat_wxyz,
+            imu_available,
+            imu_sample_mcu_us: sample.map(|s| s.0),
+            imu_latest_read_ok: sample.map(|s| s.1),
+            body_rates_rad_s: sample.map(|s| s.2),
+            accel_body_m_s2: sample.map(|s| s.3),
+            imu_temp_c: sample.map(|s| s.4),
+            imu_fault_count: t.imu_fault_count,
+            loop_dt_us: t.loop_dt_us,
+            max_loop_dt_us: t.max_loop_dt_us,
+            failsafe_count: t.failsafe_count,
+            crc_error_count: t.crc_error_count,
+            schema_mismatch_count: t.schema_mismatch_count,
+            clock_offset_us,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub enum CommandModeRecord {
+    Disarmed,
+    TeleopVelocity,
+    AutonomousVelocity,
+    HoldPosition,
+}
+
+/// One `/companion/command` message: a sent [`CompanionCommand`] with its velocity setpoint
+/// flattened (null for modes without one).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CompanionCommandRecord {
+    pub seq: u32,
+    pub producer_mcu_us: u64,
+    pub source_age_us: u64,
+    pub mode: CommandModeRecord,
+    pub vx_m_s: Option<f32>,
+    pub vy_m_s: Option<f32>,
+    pub vz_m_s: Option<f32>,
+    pub yaw_rate_rad_s: Option<f32>,
+    pub clock_offset_us: Option<i64>,
+}
+
+impl CompanionCommandRecord {
+    #[must_use]
+    pub fn new(c: &CompanionCommand, clock_offset_us: Option<i64>) -> Self {
+        let (mode, vel) = match c.mode {
+            CompanionMode::Disarmed => (CommandModeRecord::Disarmed, None),
+            CompanionMode::HoldPosition => (CommandModeRecord::HoldPosition, None),
+            CompanionMode::TeleopVelocity {
+                vx_m_s,
+                vy_m_s,
+                vz_m_s,
+                yaw_rate_rad_s,
+            } => (
+                CommandModeRecord::TeleopVelocity,
+                Some([vx_m_s, vy_m_s, vz_m_s, yaw_rate_rad_s]),
+            ),
+            CompanionMode::AutonomousVelocity {
+                vx_m_s,
+                vy_m_s,
+                vz_m_s,
+                yaw_rate_rad_s,
+            } => (
+                CommandModeRecord::AutonomousVelocity,
+                Some([vx_m_s, vy_m_s, vz_m_s, yaw_rate_rad_s]),
+            ),
+        };
+        Self {
+            seq: c.seq,
+            producer_mcu_us: c.producer_mcu_us,
+            source_age_us: c.source_age_us,
+            mode,
+            vx_m_s: vel.map(|v| v[0]),
+            vy_m_s: vel.map(|v| v[1]),
+            vz_m_s: vel.map(|v| v[2]),
+            yaw_rate_rad_s: vel.map(|v| v[3]),
+            clock_offset_us,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub enum LinkStateRecord {
+    Connecting,
+    Syncing,
+    Healthy,
+    Stale,
+}
+
+impl From<LinkHealthState> for LinkStateRecord {
+    fn from(s: LinkHealthState) -> Self {
+        match s {
+            LinkHealthState::Connecting => Self::Connecting,
+            LinkHealthState::Syncing => Self::Syncing,
+            LinkHealthState::Healthy => Self::Healthy,
+            LinkHealthState::Stale => Self::Stale,
+        }
+    }
+}
+
+/// One `/trunk/health` message: a [`TrunkHealthSnapshot`]. `peer_build_id` is hex text because a
+/// `u64` exceeds the integer range JavaScript readers decode exactly.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TrunkHealthRecord {
+    pub state: LinkStateRecord,
+    pub transport_closed: bool,
+    pub clock_locked: bool,
+    pub offset_us: Option<i64>,
+    pub last_rtt_us: Option<u64>,
+    pub valid_clock_samples: u32,
+    pub rejected_clock_samples: u32,
+    pub rx_frames_ok: u64,
+    pub rx_telemetry_frames: u64,
+    pub rx_pong_frames: u64,
+    pub rx_decode_errors: u64,
+    pub rx_schema_mismatches: u64,
+    pub tx_pings_sent: u64,
+    pub tx_commands_sent: u64,
+    pub tx_write_timeouts: u64,
+    pub last_rx_age_us: Option<u64>,
+    pub peer_build_id: Option<String>,
+}
+
+impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
+    fn from(h: &TrunkHealthSnapshot) -> Self {
+        Self {
+            state: h.state.into(),
+            transport_closed: h.transport_closed,
+            clock_locked: h.clock_locked,
+            offset_us: h.offset_us,
+            last_rtt_us: h.last_rtt_us,
+            valid_clock_samples: h.valid_clock_samples,
+            rejected_clock_samples: h.rejected_clock_samples,
+            rx_frames_ok: h.rx_frames_ok,
+            rx_telemetry_frames: h.rx_telemetry_frames,
+            rx_pong_frames: h.rx_pong_frames,
+            rx_decode_errors: h.rx_decode_errors,
+            rx_schema_mismatches: h.rx_schema_mismatches,
+            tx_pings_sent: h.tx_pings_sent,
+            tx_commands_sent: h.tx_commands_sent,
+            tx_write_timeouts: h.tx_write_timeouts,
+            last_rx_age_us: h.last_rx_age_us,
+            peer_build_id: h.peer_build_id.map(|id| format!("{id:016x}")),
+        }
+    }
+}
+
+/// One `/bbnav/recorder_drops` message: tap items the named consumer lost because it lagged.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RecorderDropsRecord {
+    /// `"mcap"` or `"foxglove"`.
+    pub consumer: String,
+    pub dropped: u64,
+    pub dropped_total: u64,
+}
+
+/// A channel the recorder and live server both advertise.
+pub struct ChannelSpec {
+    pub topic: &'static str,
+    pub schema_name: &'static str,
+    pub schema_json: Vec<u8>,
+}
+
+fn json_schema<T: JsonSchema>() -> Vec<u8> {
+    serde_json::to_vec(&schemars::schema_for!(T)).expect("derived JSON Schema serializes")
+}
+
+/// The four recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
+#[must_use]
+pub fn channel_specs() -> [ChannelSpec; 4] {
+    [
+        ChannelSpec {
+            topic: TOPIC_TELEMETRY,
+            schema_name: "bbnav.McuTelemetryRecord",
+            schema_json: json_schema::<McuTelemetryRecord>(),
+        },
+        ChannelSpec {
+            topic: TOPIC_COMMAND,
+            schema_name: "bbnav.CompanionCommandRecord",
+            schema_json: json_schema::<CompanionCommandRecord>(),
+        },
+        ChannelSpec {
+            topic: TOPIC_HEALTH,
+            schema_name: "bbnav.TrunkHealthRecord",
+            schema_json: json_schema::<TrunkHealthRecord>(),
+        },
+        ChannelSpec {
+            topic: TOPIC_DROPS,
+            schema_name: "bbnav.RecorderDropsRecord",
+            schema_json: json_schema::<RecorderDropsRecord>(),
+        },
+    ]
+}
+
+const CH_TELEMETRY: usize = 0;
+const CH_COMMAND: usize = 1;
+const CH_HEALTH: usize = 2;
+const CH_DROPS: usize = 3;
+
+/// A tap item serialized for one channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedMessage {
+    /// Index into [`channel_specs`].
+    pub channel: usize,
+    pub log_time_ns: u64,
+    pub publish_time_ns: u64,
+    pub data: Vec<u8>,
+}
+
+/// Maps an MCU timestamp onto the companion clock in ns (`companion = mcu - offset`), or returns
+/// `fallback_ns` when the clock was unlocked or the mapping falls before the companion epoch.
+#[must_use]
+pub fn mcu_us_to_companion_ns(mcu_us: u64, clock_offset_us: Option<i64>, fallback_ns: u64) -> u64 {
+    let Some(offset) = clock_offset_us else {
+        return fallback_ns;
+    };
+    let companion_us = i128::from(mcu_us) - i128::from(offset);
+    u64::try_from(companion_us)
+        .ok()
+        .and_then(|us| us.checked_mul(1_000))
+        .unwrap_or(fallback_ns)
+}
+
+fn us_to_ns(us: u64) -> u64 {
+    us.saturating_mul(1_000)
+}
+
+fn to_json<T: Serialize>(record: &T) -> Vec<u8> {
+    serde_json::to_vec(record).expect("record types serialize to JSON")
+}
+
+/// Serializes one tap item for its channel.
+#[must_use]
+pub fn encode_tap_event(event: &TrunkTapEvent) -> EncodedMessage {
+    match event {
+        TrunkTapEvent::Telemetry {
+            rx_companion_us,
+            clock_offset_us,
+            telemetry,
+        } => {
+            let log_time_ns = us_to_ns(*rx_companion_us);
+            EncodedMessage {
+                channel: CH_TELEMETRY,
+                log_time_ns,
+                publish_time_ns: mcu_us_to_companion_ns(
+                    telemetry.uptime_us,
+                    *clock_offset_us,
+                    log_time_ns,
+                ),
+                data: to_json(&McuTelemetryRecord::new(telemetry, *clock_offset_us)),
+            }
+        }
+        TrunkTapEvent::CommandSent {
+            tx_companion_us,
+            clock_offset_us,
+            command,
+        } => {
+            let log_time_ns = us_to_ns(*tx_companion_us);
+            EncodedMessage {
+                channel: CH_COMMAND,
+                log_time_ns,
+                publish_time_ns: mcu_us_to_companion_ns(
+                    command.producer_mcu_us,
+                    *clock_offset_us,
+                    log_time_ns,
+                ),
+                data: to_json(&CompanionCommandRecord::new(command, *clock_offset_us)),
+            }
+        }
+        TrunkTapEvent::Health {
+            companion_us,
+            health,
+        } => {
+            let log_time_ns = us_to_ns(*companion_us);
+            EncodedMessage {
+                channel: CH_HEALTH,
+                log_time_ns,
+                publish_time_ns: log_time_ns,
+                data: to_json(&TrunkHealthRecord::from(health)),
+            }
+        }
+    }
+}
+
+fn encode_drops(
+    consumer: &str,
+    log_time_ns: u64,
+    dropped: u64,
+    dropped_total: u64,
+) -> EncodedMessage {
+    EncodedMessage {
+        channel: CH_DROPS,
+        log_time_ns,
+        publish_time_ns: log_time_ns,
+        data: to_json(&RecorderDropsRecord {
+            consumer: consumer.to_string(),
+            dropped,
+            dropped_total,
+        }),
+    }
+}
+
+/// What a finished recording held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecorderSummary {
+    pub messages: u64,
+    pub dropped: u64,
+}
+
+/// Writes tap items to an `.mcap` stream. File I/O is blocking: run it on a blocking thread
+/// ([`run_mcap_recorder`]), never on a trunk task.
+pub struct McapRecorder<W: Write + Seek> {
+    writer: Writer<W>,
+    channel_ids: [u16; 4],
+    sequence: u32,
+    summary: RecorderSummary,
+    last_log_time_ns: u64,
+    sysid: u8,
+    domain: Option<VehicleDomain>,
+    peer_build_id: Option<u64>,
+}
+
+impl<W: Write + Seek> McapRecorder<W> {
+    /// Starts a recording and writes the `clock` metadata record pairing `wall_clock_unix_ns`
+    /// with `start_companion_us` on the trunk's monotonic clock.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] if the header, schemas, channels or metadata cannot
+    /// be written.
+    pub fn new(
+        w: W,
+        sysid: u8,
+        wall_clock_unix_ns: u64,
+        start_companion_us: u64,
+    ) -> Result<Self, McapError> {
+        let mut writer = WriteOptions::new()
+            .compression(Some(mcap::Compression::Zstd))
+            .profile("")
+            .library(concat!("bbnav/", env!("CARGO_PKG_VERSION")))
+            .create(w)?;
+        let mut channel_ids = [0u16; 4];
+        for (slot, spec) in channel_ids.iter_mut().zip(channel_specs()) {
+            let schema_id = writer.add_schema(spec.schema_name, "jsonschema", &spec.schema_json)?;
+            *slot = writer.add_channel(schema_id, spec.topic, "json", &BTreeMap::new())?;
+        }
+        writer.write_metadata(&mcap::records::Metadata {
+            name: "clock".to_string(),
+            metadata: BTreeMap::from([
+                (
+                    "wall_clock_unix_ns".to_string(),
+                    wall_clock_unix_ns.to_string(),
+                ),
+                (
+                    "companion_monotonic_ns".to_string(),
+                    us_to_ns(start_companion_us).to_string(),
+                ),
+                (
+                    "log_time".to_string(),
+                    "companion monotonic ns since trunk start".to_string(),
+                ),
+                (
+                    "publish_time".to_string(),
+                    "MCU time mapped onto the companion clock by the ClockSync offset when locked, else log_time".to_string(),
+                ),
+            ]),
+        })?;
+        Ok(Self {
+            writer,
+            channel_ids,
+            sequence: 0,
+            summary: RecorderSummary::default(),
+            last_log_time_ns: us_to_ns(start_companion_us),
+            sysid,
+            domain: None,
+            peer_build_id: None,
+        })
+    }
+
+    fn write_encoded(&mut self, msg: &EncodedMessage) -> Result<(), McapError> {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.writer.write_to_known_channel(
+            &MessageHeader {
+                channel_id: self.channel_ids[msg.channel],
+                sequence: self.sequence,
+                log_time: msg.log_time_ns,
+                publish_time: msg.publish_time_ns,
+            },
+            &msg.data,
+        )?;
+        self.summary.messages += 1;
+        self.last_log_time_ns = self.last_log_time_ns.max(msg.log_time_ns);
+        Ok(())
+    }
+
+    /// Records one tap item on its channel.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] on a write failure.
+    pub fn record(&mut self, event: &TrunkTapEvent) -> Result<(), McapError> {
+        match event {
+            TrunkTapEvent::Telemetry { telemetry, .. } => {
+                self.domain.get_or_insert(telemetry.domain);
+            }
+            TrunkTapEvent::Health { health, .. } => {
+                if health.peer_build_id.is_some() {
+                    self.peer_build_id = health.peer_build_id;
+                }
+            }
+            TrunkTapEvent::CommandSent { .. } => {}
+        }
+        self.write_encoded(&encode_tap_event(event))
+    }
+
+    /// Records that this recorder lost `dropped` tap items, stamped at the latest `log_time` seen
+    /// so the drops channel stays monotonic.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] on a write failure.
+    pub fn record_dropped(&mut self, dropped: u64) -> Result<(), McapError> {
+        self.summary.dropped += dropped;
+        let msg = encode_drops("mcap", self.last_log_time_ns, dropped, self.summary.dropped);
+        self.write_encoded(&msg)
+    }
+
+    /// Writes the `vehicle` metadata record and the MCAP summary and footer.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] if metadata or the summary cannot be written.
+    pub fn finish(mut self) -> Result<(W, RecorderSummary), McapError> {
+        let mut vehicle = BTreeMap::from([
+            ("sysid".to_string(), self.sysid.to_string()),
+            (
+                "wire_schema_hash".to_string(),
+                format!("{WIRE_SCHEMA_HASH:08x}"),
+            ),
+            (
+                "bbnav_version".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+        ]);
+        if let Some(domain) = self.domain {
+            vehicle.insert("domain".to_string(), format!("{domain:?}"));
+        }
+        if let Some(id) = self.peer_build_id {
+            vehicle.insert("peer_build_id".to_string(), format!("{id:016x}"));
+        }
+        self.writer.write_metadata(&mcap::records::Metadata {
+            name: "vehicle".to_string(),
+            metadata: vehicle,
+        })?;
+        self.writer.finish()?;
+        Ok((self.writer.into_inner(), self.summary))
+    }
+}
+
+/// Drains `rx` into `recorder` until every tap sender is dropped, then finishes the file. A
+/// `Lagged(n)` gap is written to `/bbnav/recorder_drops`. Blocking: call from
+/// `tokio::task::spawn_blocking` or a plain thread.
+///
+/// # Errors
+/// Returns the first [`McapError`]; the trunk is unaffected because the tap never waits on it.
+pub fn run_mcap_recorder<W: Write + Seek>(
+    mut rx: broadcast::Receiver<TrunkTapEvent>,
+    mut recorder: McapRecorder<W>,
+) -> Result<(W, RecorderSummary), McapError> {
+    loop {
+        match rx.blocking_recv() {
+            Ok(event) => recorder.record(&event)?,
+            Err(RecvError::Lagged(n)) => recorder.record_dropped(n)?,
+            Err(RecvError::Closed) => return recorder.finish(),
+        }
+    }
+}
+
+/// The live forwarder's accounting: turns each tap receive into the message to log, or `None`
+/// once the tap has closed. A `Lagged(n)` gap becomes a `/bbnav/recorder_drops` message stamped
+/// at the latest `log_time` forwarded, so that channel stays monotonic.
+#[derive(Debug, Default)]
+struct LiveForwardState {
+    summary: RecorderSummary,
+    last_log_time_ns: u64,
+}
+
+impl LiveForwardState {
+    fn next(&mut self, received: Result<TrunkTapEvent, RecvError>) -> Option<EncodedMessage> {
+        let msg = match received {
+            Ok(event) => {
+                let msg = encode_tap_event(&event);
+                self.last_log_time_ns = self.last_log_time_ns.max(msg.log_time_ns);
+                msg
+            }
+            Err(RecvError::Lagged(n)) => {
+                self.summary.dropped += n;
+                encode_drops("foxglove", self.last_log_time_ns, n, self.summary.dropped)
+            }
+            Err(RecvError::Closed) => return None,
+        };
+        self.summary.messages += 1;
+        Some(msg)
+    }
+}
+
+/// A running read-only Foxglove WebSocket server and the task forwarding the tap into it.
+pub struct FoxgloveLive {
+    server: WebSocketServerHandle,
+    forwarder: JoinHandle<RecorderSummary>,
+}
+
+impl FoxgloveLive {
+    /// The bound TCP port (useful when listening on port `0`).
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    /// Stops the server and returns what the forwarder sent and lost. The forwarder ends when
+    /// every tap sender is dropped, so shut the trunk down first.
+    pub async fn stop(self) -> RecorderSummary {
+        let summary = self.forwarder.await.unwrap_or_default();
+        self.server.stop().wait().await;
+        summary
+    }
+}
+
+/// Starts a Foxglove WebSocket server on `addr` advertising the four recorded channels with
+/// their `jsonschema` schemas and no client capabilities (no publish, parameters or services),
+/// and forwards `rx` into it. A slow client loses its oldest queued messages inside the server;
+/// a lagging forwarder writes its loss to `/bbnav/recorder_drops`.
+///
+/// # Errors
+/// Returns [`FoxgloveError`] if a channel cannot be created or the listener cannot bind.
+pub async fn start_foxglove_live(
+    addr: SocketAddr,
+    mut rx: broadcast::Receiver<TrunkTapEvent>,
+) -> Result<FoxgloveLive, FoxgloveError> {
+    let ctx = Context::new();
+    let mut channels: Vec<Arc<RawChannel>> = Vec::with_capacity(4);
+    for spec in channel_specs() {
+        channels.push(
+            ctx.channel_builder(spec.topic)
+                .message_encoding("json")
+                .schema(Schema::new(
+                    spec.schema_name,
+                    "jsonschema",
+                    spec.schema_json,
+                ))
+                .build_raw()?,
+        );
+    }
+    let server = WebSocketServer::new()
+        .name("bbnav")
+        .context(&ctx)
+        .bind(addr.ip().to_string(), addr.port())
+        .start()
+        .await?;
+    let forwarder = tokio::spawn(async move {
+        let mut state = LiveForwardState::default();
+        while let Some(msg) = state.next(rx.recv().await) {
+            channels[msg.channel].log_with_meta(
+                &msg.data,
+                PartialMetadata {
+                    log_time: Some(msg.log_time_ns),
+                },
+            );
+        }
+        // Keep the context (and its channels) alive until the tap closes.
+        drop(ctx);
+        state.summary
+    });
+    Ok(FoxgloveLive { server, forwarder })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn telemetry(uptime_us: u64, domain: VehicleDomain) -> McuTelemetry {
+        McuTelemetry {
+            uptime_us,
+            domain,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Sample {
+                sample_mcu_us: uptime_us - 1_000,
+                latest_read_ok: true,
+                body_rates_rad_s: [0.1, -0.2, 0.3],
+                accel_body_m_s2: [0.0, 0.0, -9.80665],
+                temp_c: 31.5,
+            },
+            imu_fault_count: 2,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_250,
+            failsafe_count: 1,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        }
+    }
+
+    fn recorded(buf: &[u8]) -> Vec<(String, u64, u64, serde_json::Value)> {
+        mcap::MessageStream::new(buf)
+            .unwrap()
+            .map(|m| {
+                let m = m.unwrap();
+                (
+                    m.channel.topic.clone(),
+                    m.log_time,
+                    m.publish_time,
+                    serde_json::from_slice(&m.data).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn metadata(buf: &[u8], name: &str) -> BTreeMap<String, String> {
+        mcap::read::LinearReader::new(buf)
+            .unwrap()
+            .find_map(|r| match r.unwrap() {
+                mcap::records::Record::Metadata(m) if m.name == name => Some(m.metadata),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {name} metadata record"))
+    }
+
+    // spec: telemetry-mcap / Non-blocking trunk telemetry tap with counted drop-oldest loss
+    #[test]
+    fn live_forwarder_counts_lag_and_stamps_drops_at_latest_log_time() {
+        let mut state = LiveForwardState::default();
+        let telem = state
+            .next(Ok(TrunkTapEvent::Telemetry {
+                rx_companion_us: 600_000,
+                clock_offset_us: None,
+                telemetry: telemetry(1_000_000, VehicleDomain::Rover),
+            }))
+            .unwrap();
+        assert_eq!(telem.log_time_ns, 600_000_000);
+        let drops = state.next(Err(RecvError::Lagged(3))).unwrap();
+        assert_eq!(drops.log_time_ns, 600_000_000);
+        let v: serde_json::Value = serde_json::from_slice(&drops.data).unwrap();
+        assert_eq!(
+            (
+                v["consumer"].as_str(),
+                v["dropped"].as_u64(),
+                v["dropped_total"].as_u64()
+            ),
+            (Some("foxglove"), Some(3), Some(3))
+        );
+        // An older item must not pull the drops stamp backwards.
+        let health = crate::trunk::CompanionTrunkCore::new(200_000, 20_000, 500).snapshot(0);
+        state
+            .next(Ok(TrunkTapEvent::Health {
+                companion_us: 500_000,
+                health,
+            }))
+            .unwrap();
+        let drops = state.next(Err(RecvError::Lagged(2))).unwrap();
+        assert_eq!(drops.log_time_ns, 600_000_000);
+        let v: serde_json::Value = serde_json::from_slice(&drops.data).unwrap();
+        assert_eq!(v["dropped_total"], 5);
+        assert!(state.next(Err(RecvError::Closed)).is_none());
+        assert_eq!(
+            state.summary,
+            RecorderSummary {
+                messages: 4,
+                dropped: 5
+            }
+        );
+    }
+
+    // spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+    #[test]
+    fn mcu_time_maps_onto_companion_clock_by_offset() {
+        // offset = mcu_us - companion_us. MCU 1_000_000 us with offset 420_000 us was companion
+        // 580_000 us = 580_000_000 ns. A sign error would give 1_420_000_000.
+        assert_eq!(
+            mcu_us_to_companion_ns(1_000_000, Some(420_000), 7),
+            580_000_000
+        );
+        // MCU booted after the companion: offset -250_000 us -> companion 1_250_000 us.
+        assert_eq!(
+            mcu_us_to_companion_ns(1_000_000, Some(-250_000), 7),
+            1_250_000_000
+        );
+        // Unlocked, or mapped before the companion epoch: fall back to log_time.
+        assert_eq!(mcu_us_to_companion_ns(1_000_000, None, 7), 7);
+        assert_eq!(mcu_us_to_companion_ns(100, Some(420_000), 7), 7);
+    }
+
+    // spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+    // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
+    #[test]
+    fn recorder_writes_json_channels_publish_time_and_metadata() {
+        let mut rec =
+            McapRecorder::new(Cursor::new(Vec::new()), 7, 1_700_000_000_123, 500_000).unwrap();
+        rec.record(&TrunkTapEvent::Telemetry {
+            rx_companion_us: 600_000,
+            clock_offset_us: Some(420_000),
+            telemetry: telemetry(1_000_000, VehicleDomain::Rover),
+        })
+        .unwrap();
+        rec.record(&TrunkTapEvent::CommandSent {
+            tx_companion_us: 610_000,
+            clock_offset_us: Some(420_000),
+            command: CompanionCommand {
+                seq: 9,
+                producer_mcu_us: 1_020_000,
+                source_age_us: 0,
+                mode: CompanionMode::TeleopVelocity {
+                    vx_m_s: 1.5,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: -0.5,
+                },
+            },
+        })
+        .unwrap();
+        let mut health = crate::trunk::CompanionTrunkCore::new(200_000, 20_000, 500).snapshot(0);
+        health.peer_build_id = Some(0xABCD);
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 620_000,
+            health,
+        })
+        .unwrap();
+        rec.record(&TrunkTapEvent::Telemetry {
+            rx_companion_us: 700_000,
+            clock_offset_us: None,
+            telemetry: telemetry(1_100_000, VehicleDomain::Quadcopter),
+        })
+        .unwrap();
+        rec.record_dropped(3).unwrap();
+        let (cursor, summary) = rec.finish().unwrap();
+        assert_eq!(
+            summary,
+            RecorderSummary {
+                messages: 5,
+                dropped: 3
+            }
+        );
+        let buf = cursor.into_inner();
+
+        let msgs = recorded(&buf);
+        let times: Vec<(&str, u64, u64)> = msgs
+            .iter()
+            .map(|(t, l, p, _)| (t.as_str(), *l, *p))
+            .collect();
+        assert_eq!(
+            times,
+            [
+                // 1_000_000 - 420_000 = 580_000 us
+                (TOPIC_TELEMETRY, 600_000_000, 580_000_000),
+                // 1_020_000 - 420_000 = 600_000 us
+                (TOPIC_COMMAND, 610_000_000, 600_000_000),
+                (TOPIC_HEALTH, 620_000_000, 620_000_000),
+                // unlocked: publish_time = log_time
+                (TOPIC_TELEMETRY, 700_000_000, 700_000_000),
+                // drops stamped at the latest log_time seen
+                (TOPIC_DROPS, 700_000_000, 700_000_000),
+            ]
+        );
+        assert_eq!(msgs[0].3["domain"], "Rover");
+        assert_eq!(
+            msgs[0].3["body_rates_rad_s"][2].as_f64().unwrap() as f32,
+            0.3
+        );
+        assert_eq!(msgs[0].3["clock_offset_us"], 420_000);
+        assert_eq!(msgs[1].3["mode"], "TeleopVelocity");
+        assert_eq!(msgs[1].3["yaw_rate_rad_s"], -0.5);
+        assert_eq!(msgs[2].3["peer_build_id"], "000000000000abcd");
+        assert!(msgs[3].3["clock_offset_us"].is_null());
+        assert_eq!(msgs[4].3["consumer"], "mcap");
+        assert_eq!(msgs[4].3["dropped_total"], 3);
+
+        for m in mcap::MessageStream::new(&buf).unwrap() {
+            let m = m.unwrap();
+            assert_eq!(m.channel.message_encoding, "json");
+            assert_eq!(m.channel.schema.as_ref().unwrap().encoding, "jsonschema");
+        }
+
+        let clock = metadata(&buf, "clock");
+        assert_eq!(clock["wall_clock_unix_ns"], "1700000000123");
+        assert_eq!(clock["companion_monotonic_ns"], "500000000");
+        let vehicle = metadata(&buf, "vehicle");
+        assert_eq!(vehicle["sysid"], "7");
+        // First-seen domain, not the latest.
+        assert_eq!(vehicle["domain"], "Rover");
+        assert_eq!(vehicle["peer_build_id"], "000000000000abcd");
+        assert_eq!(
+            vehicle["wire_schema_hash"],
+            format!("{WIRE_SCHEMA_HASH:08x}")
+        );
+    }
+}

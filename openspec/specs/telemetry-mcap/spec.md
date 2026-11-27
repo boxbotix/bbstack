@@ -1,0 +1,34 @@
+# telemetry-mcap Specification
+
+## Purpose
+Defines `bbnav`'s opt-in companion flight recorder and live view: a never-awaiting trunk telemetry tap with counted drop-oldest loss, a self-describing `.mcap` file (JSON messages with embedded JSON Schema, stated `log_time` / `publish_time` clocks, and `clock` and `vehicle` metadata), and a read-only Foxglove WebSocket server fed from the same tap.
+
+## Requirements
+### Requirement: Self-describing `.mcap` flight recorder channels
+`bbnav` SHALL, when started with `--mcap-out <path>`, write an `.mcap` file whose channels `/mcu/telemetry` (`McuTelemetry`), `/companion/command` (each `CompanionCommand` sent on the trunk), `/trunk/health` (`TrunkHealthSnapshot` including `ClockSync` offset and RTT) and `/bbnav/recorder_drops` each use message encoding `json` with a `jsonschema` `Schema` record embedded in the file, so that every message decodes from the file alone without `bbwire` type definitions.
+
+#### Scenario: Independent reader decodes every channel from embedded schemas
+- **WHEN** a simulated trunk run over `Quadcopter`, `Rover` and `SurfaceBoat` domains, including a trunk blackout, is recorded to a temporary `.mcap` file and read back with an independent MCAP reader
+- **THEN** every channel has a `jsonschema` schema, every message validates against its channel's embedded schema, per-channel message counts plus recorded drop counts equal the counts the simulated peer produced, and `log_time` is non-decreasing within each channel
+
+### Requirement: Non-blocking trunk telemetry tap with counted drop-oldest loss
+`bbnav::trunk` SHALL publish recorded telemetry, health and sent commands to an optional bounded tap using a send that never awaits a consumer; a consumer that falls behind SHALL lose the oldest unread items and the recorder SHALL write the exact number lost. With no tap attached the trunk SHALL behave as it does without this capability.
+
+#### Scenario: Stalled recorder or slow Foxglove client never delays trunk ticks
+- **WHEN** the MCAP writer is stalled or a Foxglove WebSocket client stops reading while the trunk runs at its configured `Ping` and `CompanionCommand` intervals
+- **THEN** every `Ping` and `CompanionCommand` is still written within its interval, the vehicle receives the same commands as with recording off, and the recorder's drop count equals the items the stalled consumer did not receive
+
+### Requirement: Recorder clock semantics and vehicle identity metadata
+Each message SHALL carry `log_time` = companion monotonic time at receipt or send (ns since trunk start) and `publish_time` = MCU time mapped onto the companion clock by the `ClockSync` offset when locked, else `log_time`. The file SHALL hold a `clock` metadata record (wall-clock UNIX time paired with companion monotonic time at start) and a `vehicle` record (system id from `--sysid`, default `1`; domain; MCU build id; wire schema hash; `bbnav` version).
+
+#### Scenario: Recording carries clock anchor and vehicle identity
+- **WHEN** a recording made with `--sysid 7` after `ClockSync` locks is read back
+- **THEN** the `vehicle` metadata names system id `7` and the observed domain, the `clock` metadata holds a wall-clock and monotonic pair, and each `/mcu/telemetry` message's `publish_time` equals its `uptime_us` shifted by the recorded `ClockSync` offset
+
+### Requirement: Read-only Foxglove WebSocket live telemetry server
+`bbnav` SHALL, when started with `--foxglove-listen <addr>` (no default listener; documented address `127.0.0.1:8765`), serve the recorder's channels and schemas over the Foxglove WebSocket protocol without advertising client publishing, parameters or services, so a connected client cannot send commands to the vehicle.
+
+#### Scenario: Live client receives telemetry and cannot publish
+- **WHEN** a Foxglove WebSocket client connects to `--foxglove-listen 127.0.0.1:0` during a simulated trunk run
+- **THEN** it receives the advertised channels with their `jsonschema` schemas and live `/mcu/telemetry` messages, the server advertises no client-publish, parameter or service capability, and the trunk sends no command that originated from the client
+

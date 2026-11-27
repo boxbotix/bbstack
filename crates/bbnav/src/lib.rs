@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod mavlink;
+pub mod mcap_log;
 pub mod soak;
 pub mod trunk;
 
@@ -23,9 +24,9 @@ pub use soak::{
 };
 pub use trunk::{
     CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
-    DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_WRITE_TIMEOUT_US, LinkHealthState,
-    MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError, TrunkHealthSnapshot, TrunkRunOutcome,
-    build_serial_port_builder, drive_trunk_until_exit, open_serial_trunk, parse_trunk_args,
-    spawn_companion_trunk_io, spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk,
-    spawn_serial_trunk_stream,
+    DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY,
+    DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError,
+    TrunkHealthSnapshot, TrunkRunOutcome, TrunkTapEvent, build_serial_port_builder,
+    drive_trunk_until_exit, open_serial_trunk, parse_trunk_args, spawn_companion_trunk_io,
+    spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk, spawn_serial_trunk_stream,
 };
