@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Deterministic fixed-timestep (`dt_us`) multi-domain 6-DOF SITL dynamics (`Quadcopter`, `Rover`,
+//! Deterministic fixed-timestep (`dt_us`) multi-domain rigid-body SITL dynamics (`Quadcopter`, `Rover`,
 //! `SurfaceBoat` Fossen hydrodynamics + 2D water-current crab-angle drift) and `f64` WGS84
 //! local-tangent ellipsoidal projection (`lat_deg_e7`, `lon_deg_e7`, `alt_mm`, `relative_alt_mm`,
 //! `hdg_cdeg`).
+//!
+//! Fidelity limits: this is a lightweight rigid-body model, not a full 6-DOF dynamics
+//! simulator. It has no inertia tensor or gyroscopic coupling (rates track commands through
+//! first-order lags), no motor or servo lag, linear drag only, a flat `z == 0` ground/water
+//! plane with no waves, a kinematic-bicycle rover (no pivot-in-place, no tyre force model), and
+//! controllers read perfect truth state with no sensor noise, bias, or latency. Each `step` call
+//! integrates at most [`MAX_TOTAL_STEP_US`]; the excess is counted in
+//! [`SitlVehicle::dropped_time_us`].
 //!
 //! Provenance: 100% first-principles rigid-body kinematics, Thor I. Fossen (*Handbook of Marine
 //! Craft Hydrodynamics and Motion Control*) 3-DOF surge/sway/yaw relative-velocity marine
@@ -56,6 +64,8 @@ const ROVER_LON_DRAG_1_S: f32 = 2.0;
 const ROVER_LON_GAIN_M_S2: f32 = ROVER_LON_DRAG_1_S * ROVER_MAX_SPEED_M_S;
 const ROVER_LAT_TIRE_DAMP_1_S: f32 = 14.0;
 const ROVER_YAW_TAU_1_S: f32 = 16.0;
+/// Maximum path curvature (`1/m`) at full steering: max yaw rate at max speed (`3 m` minimum radius).
+const ROVER_MAX_CURVATURE_1_M: f32 = ROVER_MAX_YAW_RATE_RAD_S / ROVER_MAX_SPEED_M_S;
 
 // --- SurfaceBoat (USV) Fossen hydrodynamic constants ---
 /// Peak twin-thruster surge acceleration (`m/s^2`) at `0.5 * (port + starboard) == 1.0`, chosen so
@@ -328,6 +338,8 @@ pub struct SitlVehicle {
     /// sub-millimeter `1 kHz` increments never round away at multi-kilometer offsets before
     /// updating `state.pos_ned_m` (`f32`) and [`Self::wgs84_pose`].
     pos_ned_f64: [f64; 3],
+    /// Cumulative requested time beyond [`MAX_TOTAL_STEP_US`] per call that was not integrated.
+    dropped_time_us: u64,
 }
 
 impl SitlVehicle {
@@ -339,7 +351,15 @@ impl SitlVehicle {
             config: sanitize_config(config),
             state: VehicleState::at_origin_rest(),
             pos_ned_f64: [0.0; 3],
+            dropped_time_us: 0,
         }
+    }
+
+    /// Total requested `dt_us` discarded by the per-call [`MAX_TOTAL_STEP_US`] cap since
+    /// creation (saturating), so callers can see when the simulation ran slower than wall time.
+    #[must_use]
+    pub const fn dropped_time_us(&self) -> u64 {
+        self.dropped_time_us
     }
 
     #[must_use]
@@ -390,10 +410,12 @@ impl SitlVehicle {
     }
 
     /// Steps outer-loop control allocation + 6-DOF vehicle physics across `dt_us` microseconds
-    /// (substepping at `<= 1_000 us` and capping pathological jumps at `100_000 us`).
+    /// (substepping at `<= 1_000 us` and capping pathological jumps at `100_000 us`; the excess is
+    /// counted in [`Self::dropped_time_us`], not integrated).
     pub fn step(&mut self, dt_us: u64, safe: &SafeEnvelope) -> DomainMixOutput {
         const MAX_SUBSTEPS_PER_CALL: u64 = 100;
         let bounded_us = dt_us.min(MAX_TOTAL_STEP_US);
+        self.dropped_time_us = self.dropped_time_us.saturating_add(dt_us - bounded_us);
         if bounded_us == 0 {
             let mix = mix_safe_envelope(self.domain, safe, self.state.body_feedback());
             self.state.actuators = mix.actuators;
@@ -543,8 +565,9 @@ impl SitlVehicle {
         let v_lat = -sin_y * self.state.vel_ned_m_s[0] + cos_y * self.state.vel_ned_m_s[1];
         let r_prev = self.state.body_rates_rad_s[2];
 
-        // Yaw rate tracks `steer_cmd * ROVER_MAX_YAW_RATE_RAD_S` (`0.0` when disarmed since `actuators == 0`).
-        let r_target = steer_cmd * ROVER_MAX_YAW_RATE_RAD_S;
+        // Kinematic bicycle: yaw rate tracks forward speed times commanded curvature, so a stopped
+        // rover cannot yaw and reversing flips the turn direction (`0.0` when disarmed).
+        let r_target = u_fwd * steer_cmd * ROVER_MAX_CURVATURE_1_M;
         let r_dot = ROVER_YAW_TAU_1_S * (r_target - r_prev);
         let r_next = clamp_rate(r_prev + r_dot * dt_s);
         let yaw_next = wrap_pi(yaw + 0.5 * (r_prev + r_next) * dt_s);
@@ -788,7 +811,7 @@ mod tests {
     use super::*;
     use bbcore::{FailsafeAction, SafeAutonomousDemand, SanitizedRcSticks, VelocitySetpoint};
     use bbwire::ControlAuthority;
-    use core::f32::consts::{FRAC_PI_2, PI};
+    use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     fn armed_vel(vx_m_s: f32, vy_m_s: f32, vz_m_s: f32, yaw_rate_rad_s: f32) -> SafeEnvelope {
         SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(VelocitySetpoint {
@@ -949,9 +972,10 @@ mod tests {
     fn rover_planar_circular_turn_matches_kinematic_radius_oracle() {
         // Independent circular-motion oracle:
         // Steady planar speed `v` and constant yaw rate `omega` trace a circle of radius `R = v / omega`.
-        // Using manual RC (`DirectCrsfOverride` with `pitch = 0.5 -> v_ss = 3.0 m/s`,
-        // `steer = 0.5 -> omega_ss = 1.0 rad/s`), steady-state radius is `R = 3.0 / 1.0 = 3.0 m`
-        // and centripetal body-Y specific force is `a_y_body ≈ v * omega = +3.0 m/s^2`!
+        // Using manual RC (`DirectCrsfOverride` with `pitch = 0.5 -> v_ss = 3.0 m/s`, `steer = 0.5`),
+        // the kinematic bicycle gives `omega_ss = v * steer * (2.0 rad/s / 6.0 m/s) = 3.0 * 0.5 / 3.0
+        // = 0.5 rad/s`, steady-state radius `R = 3.0 / 0.5 = 6.0 m`, and centripetal body-Y specific
+        // force `a_y_body ≈ v * omega = +1.5 m/s^2`.
         let mut sim = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
         let rc_circle = armed_rc(0.5, 0.5, 0.0, 0.0);
 
@@ -968,8 +992,8 @@ mod tests {
         let omega = sim.state().body_rates_rad_s[2];
         assert!((speed - 3.0).abs() < 0.08, "expected ~3.0 m/s, got {speed}");
         assert!(
-            (omega - 1.0).abs() < 0.02,
-            "expected ~1.0 rad/s, got {omega}"
+            (omega - 0.5).abs() < 0.02,
+            "expected ~0.5 rad/s, got {omega}"
         );
 
         // Sample 3 points separated by 1.0 s along the steady-state arc and compute circumcircle radius:
@@ -989,33 +1013,91 @@ mod tests {
             (radius_m - expected_r).abs() < 0.12,
             "circumradius {radius_m} m diverged from kinematic v/omega {expected_r} m"
         );
-        // Centripetal acceleration in body +Y (`v * omega ≈ +3.0 m/s^2`):
+        assert!(
+            (radius_m - 6.0).abs() < 0.3,
+            "expected ~6.0 m radius, got {radius_m}"
+        );
+        // Centripetal acceleration in body +Y (`v * omega ≈ +1.5 m/s^2`):
         assert!((sim.state().accel_body_m_s2[1] - speed * omega).abs() < 0.25);
 
-        // North-facing rover (`yaw == 0`) commanded pure Eastward NED velocity (`vx = 0, vy = 2.0, yaw_rate = 0`)
-        // steers right onto the Eastward course and builds > 1.0 m/s Eastward velocity within 1.0 s (`1_000` ticks):
-        let mut east_rover = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
-        let east_vel = armed_vel(0.0, 2.0, 0.0, 0.0);
-        let first_mix = east_rover.step(1_000, &east_vel);
+        // North-facing rover (`yaw == 0`) commanded a North-East NED velocity (`vx = vy = 1.5`,
+        // course 45 deg) steers right while pulling away and settles onto the course. (A course
+        // more than 90 deg off heading is not reachable from rest with today's rover mixer; see
+        // #98.)
+        let mut ne_rover = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+        let ne_vel = armed_vel(1.5, 1.5, 0.0, 0.0);
+        let first_mix = ne_rover.step(1_000, &ne_vel);
         assert!(
             first_mix.actuators[0] > 0.9,
-            "North-facing rover commanded East must steer right immediately, got {}",
+            "North-facing rover commanded North-East must steer right immediately, got {}",
             first_mix.actuators[0]
         );
-        for _ in 1..1_000 {
-            let _ = east_rover.step(1_000, &east_vel);
+        assert!(first_mix.actuators[1] > 0.0, "it must also pull away");
+        for _ in 1..3_000 {
+            let _ = ne_rover.step(1_000, &ne_vel);
         }
         assert!(
-            east_rover.state().vel_ned_m_s[1] > 1.0,
-            "expected Eastward velocity > 1.0 m/s after 1.0 s, got {:?}",
-            east_rover.state().vel_ned_m_s
+            ne_rover.state().vel_ned_m_s[1] > 1.0 && ne_rover.state().pos_ned_m[1] > 0.5,
+            "expected Eastward progress after 3.0 s, got vel {:?} pos {:?}",
+            ne_rover.state().vel_ned_m_s,
+            ne_rover.state().pos_ned_m
         );
+        assert!((ne_rover.state().yaw_rad() - FRAC_PI_4).abs() < 0.1);
+    }
+
+    // spec: sitl-physics / Rover yaw rate is curvature-limited by forward speed
+    #[test]
+    fn rover_steering_at_standstill_does_not_yaw_and_reverse_flips_turn() {
+        // Full right steering with zero drive from rest: the wheels turn but nothing rolls, so a
+        // kinematic bicycle has zero yaw rate. A pivoting model would reach 2.0 rad/s here.
+        let mut parked = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+        let steer_only = armed_rc(1.0, 0.0, 0.0, 0.0);
+        for _ in 0..2_000 {
+            let mix = parked.step(1_000, &steer_only);
+            assert_eq!(mix.actuators[0], 1.0, "steering must actually be commanded");
+            assert_eq!(mix.actuators[1], 0.0);
+        }
+        assert_eq!(parked.state().body_rates_rad_s, [0.0; 3]);
+        assert_eq!(parked.state().yaw_rad(), 0.0);
+        assert_eq!(parked.state().pos_ned_m, [0.0; 3]);
+
+        // Reversing at `drive = -0.5` (`v_ss = -3.0 m/s`) with `steer = +0.5` turns the other way:
+        // `omega = -3.0 * 0.5 / 3.0 = -0.5 rad/s` by the same hand derivation as the forward turn.
+        let mut reversing = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+        let back_right = armed_rc(0.5, -0.5, 0.0, 0.0);
+        for _ in 0..4_000 {
+            let _ = reversing.step(1_000, &back_right);
+        }
+        let omega = reversing.state().body_rates_rad_s[2];
         assert!(
-            east_rover.state().pos_ned_m[1] > 0.4,
-            "expected Eastward displacement > 0.4 m after 1.0 s, got {:?}",
-            east_rover.state().pos_ned_m
+            (omega + 0.5).abs() < 0.02,
+            "expected ~-0.5 rad/s, got {omega}"
         );
-        assert!((east_rover.state().yaw_rad() - FRAC_PI_2).abs() < 0.35);
+    }
+
+    // spec: sitl-physics / SITL step reports time dropped beyond the per-call cap
+    #[test]
+    fn step_counts_time_dropped_beyond_the_per_call_cap() {
+        let rc = armed_rc(0.2, 0.4, 0.0, 0.0);
+        let mut sim = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+        for _ in 0..50 {
+            let _ = sim.step(1_000, &rc);
+        }
+        let _ = sim.step(MAX_TOTAL_STEP_US, &rc);
+        assert_eq!(sim.dropped_time_us(), 0, "in-cap steps drop nothing");
+
+        let mut capped = sim.clone();
+        let _ = sim.step(250_000, &rc);
+        let _ = capped.step(100_000, &rc);
+        assert_eq!(sim.dropped_time_us(), 150_000);
+        assert_eq!(
+            sim.state(),
+            capped.state(),
+            "only the first 100 ms is integrated"
+        );
+
+        let _ = sim.step(u64::MAX, &rc);
+        assert_eq!(sim.dropped_time_us(), u64::MAX, "the counter saturates");
     }
 
     // spec: sitl-physics / Deterministic fixed-timestep 6-DOF multi-domain SITL dynamics and USV crab-angle drift
@@ -1628,7 +1710,10 @@ mod tests {
         let (sy0, cy0) = yr0.sin_cos();
         let u0 = cy0 * 2.4 + sy0 * (-0.9);
         let vl0 = -sy0 * 2.4 + cy0 * (-0.9);
-        let r_next = -0.45 + 16.0 * (-0.4 * f64::from(ROVER_MAX_YAW_RATE_RAD_S) - (-0.45)) * dt;
+        // Kinematic bicycle: yaw-rate target = forward speed * steer * max curvature, where max
+        // curvature is 2.0 rad/s max yaw rate over 6.0 m/s max speed = 1/3 per metre.
+        let r_target = u0 * -0.4 * (2.0 / 6.0);
+        let r_next = -0.45 + 16.0 * (r_target - (-0.45)) * dt;
         let yr1 = yr0 + 0.5 * (-0.45 + r_next) * dt;
         let u1 = u0 + (2.0 * f64::from(ROVER_MAX_SPEED_M_S) * 0.65 - 2.0 * u0) * dt;
         let vl1 = vl0 + (-14.0 * vl0) * dt;

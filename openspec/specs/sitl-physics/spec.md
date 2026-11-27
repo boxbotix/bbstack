@@ -2,6 +2,9 @@
 
 ## Purpose
 Defines the shared `#![no_std]` multi-domain outer-loop and control-allocation mixer (`bbcore::mixer`), the deterministic fixed-timestep 6-DOF SITL dynamics (`bbsim::physics::SitlVehicle` across `Quadcopter`, `Rover`, and Fossen `SurfaceBoat` hydrodynamics with 2D water-current crab-angle drift), `f64` WGS84 local-tangent ellipsoidal projection (`Wgs84Origin` / `Wgs84Pose`), and opt-in `VirtualReflexNode` live `McuTelemetry` coupling.
+
+Fidelity limits: the model is lightweight rigid-body, not full 6-DOF dynamics. It has no inertia tensor or gyroscopic coupling, no motor or servo lag, linear drag only, a flat `z == 0` ground/water plane, a kinematic-bicycle rover (no pivot-in-place), and controllers read perfect truth state with no sensor noise. Each `step` integrates at most `MAX_TOTAL_STEP_US` and counts the excess in `SitlVehicle::dropped_time_us()`.
+
 ## Requirements
 ### Requirement: Multi-domain SafeEnvelope outer-loop and control-allocation mixer seed
 `bbstack` SHALL provide a deterministic, `NaN`-safe multi-domain outer-loop and control-allocation mixer mapping `(VehicleDomain, &SafeEnvelope, BodyFeedback)` onto bounded domain wrench setpoints and normalized `9`-channel actuator commands (`[f32; ACTUATOR_CHANNELS]`, compiling under `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocation where shared in `bbcore`), enforcing exact zero wrench and `[0.0; ACTUATOR_CHANNELS]` whenever `!safe.is_armed()`, `FailsafeAction::Disarm`, `!safe.is_all_finite()`, a `FailsafeAction` does not match `VehicleDomain`, or `BodyFeedback` is non-finite or degenerate (`!feedback.is_valid()`, except attitude-only `FailsafeAction::LevelDescent` on `Quadcopter` which requires only finite non-degenerate `quat_wxyz` and finite `body_rates_rad_s` without reading `vel_ned_m_s`), decoding `DirectCrsfOverride` manual RC sticks through the single `DomainManualControl` mapping shared with `CommandMux` pre-arm idle gating, suppressing pre-launch neutral or sub-threshold `CompanionTeleop` / `CompanionAutonomous` velocity demands (`!safe.has_launched()` without domain launch intent) via `DomainMixOutput::armed_idle()` across `Quadcopter`, `Rover`, and `SurfaceBoat` while supporting active local-NED velocity + yaw-rate tracking (`vx_m_s`, `vy_m_s`, `vz_m_s`, `yaw_rate_rad_s`) and `SafeAutonomousDemand::HoldPosition` active velocity damping once launched (or when launch demand is commanded), and executing domain `McuFailsafe` actions (`FailsafeAction::LevelDescent` attitude-only level sub-hover collective descent on `Quadcopter` bounded at mean motor collective `<= QUAD_DESCENT_MAX_THROTTLE_NORM` (`< QUAD_HOVER_THROTTLE_NORM`) independent of `vel_ned_m_s`, `FailsafeAction::SurfaceBrake` zero-speed braking on `Rover`, and `FailsafeAction::ZeroThrust` zero actuator thrust on `SurfaceBoat`) while prioritizing roll/pitch/steering differential authority over collective throttle during actuator desaturation across `Quadcopter`, `Rover`, and `SurfaceBoat`.
@@ -28,10 +31,23 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 - **WHEN** local-NED offsets up to `±5_000 m` North/East and `±500 m` Down are projected to `Wgs84Pose` and inverted back to local NED against an independent `f64` ellipsoidal geodesy oracle, and `VirtualReflexNode` with physics enabled executes an armed `CompanionTeleop` maneuver followed by a `> 200 ms` companion blackout into `McuFailsafe`
 - **THEN** WGS84 round-trip error stays within `<= 1 degE7` (`~1.11 cm`) horizontally and `<= 1 mm` vertically with `hdg_cdeg` normalized to `0..36_000`, `VirtualReflexNode` emits non-identity `McuTelemetry.{quat_wxyz, body_rates_rad_s, accel_body_m_s2}` reflecting physical motion and braking into `McuFailsafe`, and `run_fault_campaign` continues to pass all `CampaignReport::invariants_hold()` checks
 
+### Requirement: Rover yaw rate is curvature-limited by forward speed
+`bbsim::physics` SHALL model `VehicleDomain::Rover` steering as a kinematic bicycle: the yaw-rate target is forward speed × normalized steering × a fixed maximum curvature (`ROVER_MAX_YAW_RATE_RAD_S / ROVER_MAX_SPEED_M_S`), so a stationary rover does not yaw under any steering command and yaw direction reverses with travel direction.
+
+#### Scenario: Steering at standstill and in a steady turn
+- **WHEN** an armed `Rover` at rest receives full steering with zero drive for `2 s` at `1 kHz`, and separately holds manual steer `0.5` / drive `0.5` until speed settles near `3.0 m/s`
+- **THEN** the stationary rover's yaw and yaw rate stay exactly `0.0`, and the turning rover settles near `0.5 rad/s` on a circle of radius `v / omega` (about `6 m`)
+
+### Requirement: SITL step reports time dropped beyond the per-call cap
+`SitlVehicle::step` SHALL integrate at most `MAX_TOTAL_STEP_US` per call and SHALL accumulate every microsecond requested beyond it into a saturating counter readable through `SitlVehicle::dropped_time_us()`, which stays `0` while every call is within the cap.
+
+#### Scenario: Over-cap step is counted, in-cap steps are not
+- **WHEN** a fresh `SitlVehicle` steps `1_000 us` repeatedly, then once with `250_000 us`, then once with `u64::MAX`
+- **THEN** `dropped_time_us()` reads `0` after the in-cap steps, `150_000` after the `250_000 us` step, saturates at `u64::MAX` after the last, and the over-cap step leaves the same state as a `100_000 us` step
+
 ### Requirement: Firmware-faithful simulated MCU and closed companion-to-vehicle loop
 `bbsim::VirtualReflexNode` SHALL be the workspace's only simulated MCU, built from `McuTrunkEndpoint`, `McuRcEndpoint` with `RcPendingBridge`, the shared per-tick input step and `SitlVehicle`; it SHALL keep only the newest companion command between ticks, stamp outbound frames at the harness-supplied TX time, and queue telemetry every fourth tick. A deterministic test SHALL close the loop from `bbnav::CompanionTrunkCore` to `SitlVehicle` motion and back.
 
 #### Scenario: Companion teleop moves the simulated rover and a command blackout brakes it
 - **WHEN** a `Rover` `VirtualReflexNode` with physics is armed by synthetic CRSF with override off, and `CompanionTrunkCore` locks its clock, streams `TeleopVelocity` north `1.0 m/s` for `2 s`, then stops commands while `Ping`s continue
 - **THEN** decoded telemetry reports `CompanionTeleop` while commands flow, north position grows by more than `0.5 m` with east drift under `0.1 m`, authority becomes `McuFailsafe` on the first tick with command age over `200_000 us` (at most `201_000 us`), and ground speed falls below `0.05 m/s` within `3 s`
-
