@@ -447,6 +447,7 @@ impl CompanionTrunkCore {
             }
             return;
         }
+        // shortcut: a CTS-only stall (RX alive, our TX blocked) is bounded only by this lock lapse, which stops command encoding after 1 s; the queued OS TX backlog (<= ~4 KB, ~44 ms at 921,600 baud) is not purged and bursts out on release, safe because the MCU mux ages every command by its producer stamp (#35); upgrade to a purge here if the MCU ever acts on a frame without a producer-age check
         if let Some(last_t4_us) = self.clock_sync.last_accepted_t4_us()
             && now_companion_us.saturating_sub(last_t4_us) > DEFAULT_MAX_SYNC_AGE_US
         {
@@ -1911,6 +1912,73 @@ mod tests {
         let comp_us = elapsed_us(boot);
         let shifted = i128::from(comp_us) + i128::from(offset_us);
         u64::try_from(shifted.max(0)).unwrap_or(u64::MAX)
+    }
+
+    // spec: wire-link / CTS-only trunk stall is bounded by clock-sync lock expiry
+    #[test]
+    fn cts_only_stall_with_rx_alive_stops_command_encoding_after_sync_age() {
+        // CTS-only stall: our Pings never reach the MCU (TX blocked), so no Pong comes back, while
+        // MCU telemetry keeps arriving every 4 ms. Oracle: the requirement's 1_000_000 us sync age
+        // measured from the last accepted Pong (t4 = 1_000_200), so 2_000_200 is the last locked
+        // instant and 2_000_201 the first unlocked one; RX never goes quiet, so never Stale.
+        let mut core = CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+        let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        let (Some(hello), _) = mcu_ep
+            .encode_next_outbound(1_000_000, None, &mut mcu_buf)
+            .unwrap()
+        else {
+            panic!("initial Hello must encode");
+        };
+        core.ingest_rx_bytes(1_000_000, hello);
+        let ping0 = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
+        let _ = mcu_ep.ingest_rx_bytes(1_000_100, ping0);
+        let pong0 = mcu_ep
+            .encode_next_pong(1_000_100, &mut mcu_buf)
+            .unwrap()
+            .unwrap();
+        core.ingest_rx_bytes(1_000_200, pong0);
+        assert_eq!(core.snapshot(1_000_200).state, LinkHealthState::Healthy);
+
+        let mut now_us = 1_000_200_u64;
+        while now_us < 2_100_000 {
+            now_us += 4_000;
+            if now_us % 25_000 < 4_000 {
+                // Companion keeps pinging; the bytes sit in the blocked TX path and are dropped here.
+                let _ = core.encode_ping(now_us, &mut wire_buf).unwrap();
+            }
+            let telem = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
+            let wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut mcu_buf).unwrap();
+            assert!(core.ingest_rx_bytes(now_us, wire).is_some());
+
+            if now_us == 2_000_200 {
+                assert_eq!(core.snapshot(now_us).state, LinkHealthState::Healthy);
+                assert!(
+                    core.encode_command(now_us, CompanionMode::HoldPosition, &mut wire_buf)
+                        .unwrap()
+                        .is_some(),
+                    "exactly 1 s since the last Pong must still encode"
+                );
+                assert_lapsed(&mut core, 2_000_201, &mut wire_buf);
+            }
+        }
+        assert_lapsed(&mut core, now_us, &mut wire_buf);
+
+        fn assert_lapsed(core: &mut CompanionTrunkCore, probe_us: u64, buf: &mut [u8]) {
+            let snap = core.snapshot(probe_us);
+            assert_eq!(snap.state, LinkHealthState::Syncing);
+            assert!(!snap.clock_locked);
+            assert!(
+                core.encode_command(probe_us, CompanionMode::HoldPosition, buf)
+                    .unwrap()
+                    .is_none(),
+                "no command may encode once the lock lapsed at {probe_us}"
+            );
+            // Pins the shortcut: RX is alive, so the stale TX purge does not fire.
+            assert!(!core.has_pending_stale_tx_purge());
+        }
     }
 
     // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting

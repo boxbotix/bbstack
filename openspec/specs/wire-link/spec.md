@@ -86,3 +86,11 @@ The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 #### Scenario: Exclusive lock contention, Stale TX purge, and opt-in `--bench-hold` `P3 -> P4` failsafe
 - **WHEN** a second `open_serial_trunk` opens a locked Unix tty/pty, a stalled link enters `LinkHealthState::Stale` before reconnecting, or `bbnav trunk` runs uncommanded vs with `--bench-hold` across a `> 200 ms` blackout
 - **THEN** the second open returns `Err(TrunkError::...)`, `Stale` purges queued OS TX bytes and resynchronizes cleanly on reconnect, uncommanded `bbnav trunk` sends `tx_cmds == 0`, and `--bench-hold` enters disarmed `CompanionAutonomous` (`HoldPosition`) and increments `failsafe_count` across the blackout
+
+### Requirement: CTS-only trunk stall is bounded by clock-sync lock expiry
+`bbnav::trunk` SHALL stop encoding `CompanionCommand` frames once no `Pong` has been accepted for more than `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us`), even while valid MCU frames keep arriving (a CTS-only outbound stall with RX alive), so the outbound backlog is bounded to frames staged before the lock lapsed and the MCU discards those by producer age on release.
+
+#### Scenario: RX alive, Pongs absent past the sync age
+- **WHEN** a locked trunk core keeps ingesting valid `McuTelemetry` within `stale_timeout_us` but accepts no `Pong` for more than `1_000_000 us`
+- **THEN** link health reports `Syncing` rather than `Healthy` or `Stale`, and encoding a fresh `CompanionCommand` yields no frame
+
