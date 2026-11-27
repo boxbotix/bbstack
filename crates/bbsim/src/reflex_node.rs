@@ -52,6 +52,8 @@ pub struct VirtualReflexNode {
     rc_bridge: RcPendingBridge,
     /// Newest companion command since the last tick, like the firmware's `COMPANION_CMD_WATCH`.
     latest_cmd: Option<(u64, CompanionCommand)>,
+    /// MCU receive time of the newest companion command ever decoded.
+    last_command_rx_us: Option<u64>,
     /// Newest unsent telemetry, like the firmware's `TELEMETRY_WATCH`.
     pending_telemetry: Option<McuTelemetry>,
     mux: CommandMux,
@@ -75,6 +77,7 @@ impl VirtualReflexNode {
             rc: McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7),
             rc_bridge: RcPendingBridge::new(),
             latest_cmd: None,
+            last_command_rx_us: None,
             pending_telemetry: None,
             mux: CommandMux::with_rc_policy(domain, rc_policy),
             physics: None,
@@ -144,6 +147,11 @@ impl VirtualReflexNode {
         self.max_loop_dt_us
     }
 
+    /// MCU receive time of the newest companion command fed so far, if any.
+    pub const fn last_command_rx_us(&self) -> Option<u64> {
+        self.last_command_rx_us
+    }
+
     pub const fn rx_wire_ok(&self) -> u32 {
         self.wire_trunk.rx_frames_ok()
     }
@@ -157,6 +165,7 @@ impl VirtualReflexNode {
     pub fn feed_companion_bytes(&mut self, rx_us: u64, bytes: &[u8]) {
         let step = self.wire_trunk.ingest_rx_bytes(rx_us, bytes);
         if let Some(latest) = step.latest_command {
+            self.last_command_rx_us = Some(latest.0);
             self.latest_cmd = Some(latest);
         }
     }
