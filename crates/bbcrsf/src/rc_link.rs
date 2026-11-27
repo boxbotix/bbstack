@@ -112,6 +112,23 @@ pub struct RcMuxSnapshot {
 }
 
 impl RcMuxSnapshot {
+    /// The one mapping from an RC snapshot to the [`bbcore::CrsfInput`] fed to `CommandMux`,
+    /// used by `firmware/bbpilot` and `bbsim`.
+    #[inline]
+    #[must_use]
+    pub const fn to_crsf_input(&self) -> bbcore::CrsfInput {
+        bbcore::CrsfInput {
+            last_frame_us: self.last_frame_us,
+            link_quality: self.link_quality,
+            arm_switch_active: self.arm_switch_active,
+            override_switch_active: self.override_switch_active,
+            roll_norm: self.roll_norm,
+            pitch_norm: self.pitch_norm,
+            yaw_norm: self.yaw_norm,
+            throttle_norm: self.throttle_norm,
+        }
+    }
+
     /// Synthetic `link_quality == 0` disconnect/reset snapshot that clears `CommandMux`'s
     /// `armed` and `seen_clean_disarm` latches at `last_frame_us`.
     #[inline]
