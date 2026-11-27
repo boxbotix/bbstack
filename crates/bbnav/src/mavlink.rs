@@ -4668,7 +4668,8 @@ mod tests {
         assert_eq!(parser.push_bytes(&hb_wire[5..]), vec![Ok(hb_frame.clone())]);
         assert!(parser.buf.is_empty());
 
-        // Exactly the limit is accepted: one non-magic error, then the scan skips to the end.
+        // Exactly the limit is accepted: a zero-filled batch gives one non-magic error, then the
+        // scan skips to the end.
         let mut parser = MavlinkStreamParser::default();
         assert_eq!(
             parser.push_bytes(&[0u8; MAVLINK_STREAM_MAX_BATCH_BYTES]),
@@ -4676,6 +4677,23 @@ mod tests {
         );
         assert!(parser.buf.is_empty());
         assert_eq!(parser.buf.capacity(), capacity);
+
+        // Chunking invariance covers decoded frames, not diagnostics: noise skipped inside one
+        // call reports once, the same noise split across calls reports once per call.
+        let mut parser = MavlinkStreamParser::new();
+        assert_eq!(
+            parser.push_bytes(&[0x00, 0x00]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
+        let mut parser = MavlinkStreamParser::new();
+        assert_eq!(
+            parser.push_bytes(&[0x00]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
+        assert_eq!(
+            parser.push_bytes(&[0x00]),
+            vec![Err(MavlinkError::NonV2Magic(0))]
+        );
     }
 
     // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
