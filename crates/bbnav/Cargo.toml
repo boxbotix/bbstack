@@ -9,7 +9,7 @@ homepage.workspace = true
 [dependencies]
 bbcore = { path = "../bbcore" }
 bbwire = { path = "../bbwire" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 tokio-serial.workspace = true
 
 [dev-dependencies]
