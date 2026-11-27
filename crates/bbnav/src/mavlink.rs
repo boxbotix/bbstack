@@ -4582,6 +4582,7 @@ mod tests {
     /// then the heartbeat decodes. Work is bounded by the bytes compaction moves, which stays below
     /// one frame per call, and the buffer never reallocates.
     // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    // spec: mavlink-edge / Bounded MavlinkStreamParser input, retained buffer, outcomes, and resynchronization work
     #[test]
     fn stream_parser_bounds_work_and_memory_on_magic_runs_fragments_and_oversized_batches() {
         let hb_frame = MavlinkFrame {
