@@ -3,7 +3,7 @@
 Track: `design` (touches `crates/bbnav/src/trunk.rs`, a safety-path file, and two capabilities: `wire-link`, `sitl-physics`)
 Addresses: #55 (the four items under "Remaining" in its audit #81 status)
 Author: `claude` (`opus`, `high`)
-Approved-by:
+Approved-by: coby (2026-11-27) sha256:e43371abbb55
 
 ## Decisions you are making by approving
 

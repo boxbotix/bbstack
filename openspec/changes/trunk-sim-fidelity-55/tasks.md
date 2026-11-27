@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [ ] Hold: OPEN-Q proposal awaits owner approval — Premise: `openspec/changes/trunk-sim-fidelity-55/proposal.md:6` (`Approved-by:` empty) and `design.md` D1–D4. Check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` with rulings on OPEN-Q-1..4 and removes this hold in the same edit; `ateam state spec-check` passes.
+- [x] 1.1 Owner rulings recorded: `OPEN-Q-1` Option B (`// shortcut:` + pinning test, no `trunk.rs` behaviour change), `OPEN-Q-2` Option A (kinematic bicycle rover yaw), `OPEN-Q-3` Option A (separate unmilestoned `area:safety-path` mixer issue), `OPEN-Q-4` Option A (`dropped_time_us()` accessor) — Premise: `openspec/changes/trunk-sim-fidelity-55/proposal.md:6` and `design.md` D1–D4. Check: `Approved-by: coby (2026-11-27) sha256:e43371abbb55` in `proposal.md`; `ateam state spec-check` passes.
 
 ## 2. Trunk CTS-only stall bound (`OPEN-Q-1`)
 
