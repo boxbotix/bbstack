@@ -1452,15 +1452,28 @@ const fn ingress_for_bound_ip(ip: IpAddr) -> EdgeIngress {
     }
 }
 
-/// Binds the MAVLink UDP edge socket for a resolved `bind` and returns it with the
-/// [`EdgeIngress`] of the address the OS actually bound, which the caller passes to
-/// [`MavlinkEdgeAdapter::new`].
+/// Binds the MAVLink UDP edge socket for a resolved `bind` and returns it with its
+/// [`EdgeIngress`], which the caller passes to [`MavlinkEdgeAdapter::new`].
+///
+/// The trust class of the address the OS actually bound must equal `bind.ingress()`; on a
+/// mismatch the socket is dropped and an [`std::io::ErrorKind::InvalidData`] error returned, so
+/// the startup warning and the adapter's trust can never disagree.
 pub async fn bind_mavlink_udp(
     bind: &MavlinkUdpBind,
 ) -> std::io::Result<(tokio::net::UdpSocket, EdgeIngress)> {
     let socket = tokio::net::UdpSocket::bind(bind.addr).await?;
-    let ingress = ingress_for_bound_ip(socket.local_addr()?.ip());
-    Ok((socket, ingress))
+    let bound = socket.local_addr()?;
+    let bound_ingress = ingress_for_bound_ip(bound.ip());
+    if bound_ingress != bind.ingress {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "MAVLink UDP bind {} resolved as {:?} but the socket bound {bound} ({bound_ingress:?})",
+                bind.addr, bind.ingress
+            ),
+        ));
+    }
+    Ok((socket, bound_ingress))
 }
 
 /// Explicit attitude quaternion observation state with companion monotonic receipt timestamp.
@@ -6384,7 +6397,10 @@ mod tests {
         assert_eq!(&buf[..n], b"local");
 
         // ... and receives nothing sent to the same port at the LAN address.
-        let _ = sender.send_to(b"remote", (lan_ip, local_addr.port()));
+        let sent = sender
+            .send_to(b"remote", (lan_ip, local_addr.port()))
+            .expect("negative probe must be sent, or the timeout below proves nothing");
+        assert_eq!(sent, b"remote".len());
         assert!(
             tokio::time::timeout(Duration::from_millis(500), local_sock.recv_from(&mut buf))
                 .await
@@ -6497,5 +6513,49 @@ mod tests {
             );
         }
         assert!(lo.handle_inbound_frame(20_000, &setpoint).command.is_some());
+    }
+
+    // spec: mavlink-edge / Bind-derived EdgeIngress fixed at construction
+    #[tokio::test]
+    async fn bind_refuses_a_socket_whose_bound_trust_differs_from_the_resolved_trust() {
+        use EdgeIngress::{LoopbackTrusted as Trusted, UntrustedNetworkTelemetryOnly as Untrusted};
+        // Oracle: spec line "the bind helper SHALL re-check the bound socket's local address
+        // against the resolved trust". Port 0 is ephemeral, so only the trust class is compared.
+        // `MavlinkUdpBind` is built directly to forge resolved trust that `resolve` never emits.
+        let cases: [(&str, EdgeIngress, Option<EdgeIngress>); 4] = [
+            ("127.0.0.1:0", Trusted, Some(Trusted)),
+            ("0.0.0.0:0", Untrusted, Some(Untrusted)),
+            // Resolved untrusted, bound loopback:
+            ("127.0.0.1:0", Untrusted, None),
+            // Resolved trusted, bound all-interfaces:
+            ("0.0.0.0:0", Trusted, None),
+        ];
+        for (addr, resolved, want) in cases {
+            let bind = MavlinkUdpBind {
+                addr: addr.parse().unwrap(),
+                ingress: resolved,
+            };
+            match (bind_mavlink_udp(&bind).await, want) {
+                (Ok((sock, ingress)), Some(expected)) => {
+                    assert_eq!(ingress, expected, "{addr} {resolved:?}");
+                    assert_eq!(
+                        sock.local_addr().unwrap().ip(),
+                        bind.addr().ip(),
+                        "{addr} {resolved:?}"
+                    );
+                }
+                (Err(err), None) => {
+                    assert_eq!(
+                        err.kind(),
+                        std::io::ErrorKind::InvalidData,
+                        "{addr} {resolved:?}"
+                    );
+                }
+                (got, want) => panic!(
+                    "{addr} {resolved:?}: got {:?}, want {want:?}",
+                    got.map(|(_, ingress)| ingress)
+                ),
+            }
+        }
     }
 }
