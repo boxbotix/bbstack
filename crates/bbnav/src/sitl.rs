@@ -398,30 +398,30 @@ impl SimMcu {
     }
 
     /// One tick at `t`: input that arrived before `t + 1 ms` (so on this tick's slot or earlier)
-    /// is delivered
-    /// (directives, then bytes unless a blackout is active), the synthetic receiver sends on its
-    /// own 2 ms schedule, and the reflex loop steps.
+    /// is delivered in arrival order, a directive first on a tie, and bytes are dropped when a
+    /// blackout covers their arrival time, so bytes that arrived in a slot that had already run
+    /// are still judged by when they arrived; then the synthetic receiver sends on its own 2 ms
+    /// schedule and the reflex loop steps.
     fn tick(&mut self, t: u64) {
-        let arrived = |arrive_us: u64| arrive_us < t + 1_000;
-        while let Some(&(arrive_us, directive)) = self.directives.front() {
-            if !arrived(arrive_us) {
-                break;
-            }
-            self.directives.pop_front();
-            self.faults.apply(t, &directive);
-            if let Some(physics) = self.node.physics_mut() {
-                apply_drift(self.domain, physics, directive.drift_ned_m_s);
-            }
-        }
-        let blackout = self.faults.blackout_active(t);
-        while self
-            .chunks
-            .front()
-            .is_some_and(|(arrive_us, _)| arrived(*arrive_us))
-        {
-            let (_, chunk) = self.chunks.pop_front().expect("front checked");
-            if !blackout {
-                self.node.feed_companion_bytes(t, &chunk);
+        let due = |arrive_us: u64| arrive_us < t + 1_000;
+        loop {
+            let directive_us = self.directives.front().map(|&(a, _)| a).filter(|&a| due(a));
+            let chunk_us = self.chunks.front().map(|(a, _)| *a).filter(|&a| due(a));
+            match (directive_us, chunk_us) {
+                (Some(d), c) if c.is_none_or(|c| d <= c) => {
+                    let (_, directive) = self.directives.pop_front().expect("front checked");
+                    self.faults.apply(t, &directive);
+                    if let Some(physics) = self.node.physics_mut() {
+                        apply_drift(self.domain, physics, directive.drift_ned_m_s);
+                    }
+                }
+                (_, Some(arrive_us)) => {
+                    let (_, chunk) = self.chunks.pop_front().expect("front checked");
+                    if !self.faults.blackout_active(arrive_us) {
+                        self.node.feed_companion_bytes(t, &chunk);
+                    }
+                }
+                _ => break,
             }
         }
         if t >= self.next_rc_us {
@@ -462,18 +462,23 @@ async fn run_vehicle_node(
     base: Instant,
     mcu_offset_us: u64,
     mcu_io: DuplexStream,
-    mut faults_rx: mpsc::UnboundedReceiver<SitlFaultDirective>,
+    mut faults_rx: mpsc::UnboundedReceiver<(Instant, SitlFaultDirective)>,
     obs_tx: watch::Sender<SimObservation>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mcu_now = || mcu_offset_us + u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let mut mcu = SimMcu::new(domain, mcu_now());
+    let mcu_at = |at: Instant| {
+        mcu_offset_us
+            + u64::try_from(at.saturating_duration_since(base).as_micros()).unwrap_or(u64::MAX)
+    };
+    let mut mcu = SimMcu::new(domain, mcu_at(Instant::now()));
     let (mut rd, mut wr) = tokio::io::split(mcu_io);
-    let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Bytes carry the instant the read returned, so a late MCU wake still delivers them on the
+    // tick their arrival falls in.
+    let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
     let reader = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         while let Ok(n) = rd.read(&mut buf).await {
-            if n == 0 || chunk_tx.send(buf[..n].to_vec()).is_err() {
+            if n == 0 || chunk_tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
                 break;
             }
         }
@@ -487,12 +492,12 @@ async fn run_vehicle_node(
             _ = stop.changed() => break,
             _ = tick.tick() => {}
         }
-        let now = mcu_now();
-        while let Ok(directive) = faults_rx.try_recv() {
-            mcu.queue_directive(now, directive);
+        let now = mcu_at(Instant::now());
+        while let Ok((at, directive)) = faults_rx.try_recv() {
+            mcu.queue_directive(mcu_at(at), directive);
         }
-        while let Ok(chunk) = chunk_rx.try_recv() {
-            mcu.queue_bytes(now, chunk);
+        while let Ok((at, chunk)) = chunk_rx.try_recv() {
+            mcu.queue_bytes(mcu_at(at), chunk);
         }
         // Catch up in bounded batches, yielding between them, until every due tick has run.
         while mcu.run_due(now, SITL_MAX_TICKS_PER_BATCH) == SITL_MAX_TICKS_PER_BATCH {
@@ -529,7 +534,7 @@ fn ground_contact(domain: VehicleDomain, state: &VehicleState, now_us: u64) -> G
 struct EdgeVehicle {
     adapter: MavlinkEdgeAdapter,
     trunk: CompanionTrunkHandle,
-    faults_tx: mpsc::UnboundedSender<SitlFaultDirective>,
+    faults_tx: mpsc::UnboundedSender<(Instant, SitlFaultDirective)>,
     truth: watch::Receiver<SimObservation>,
     tap: broadcast::Receiver<TrunkTapEvent>,
     /// Newest MCU telemetry with the companion time the trunk received it.
@@ -541,7 +546,7 @@ impl EdgeVehicle {
     fn new(
         adapter: MavlinkEdgeAdapter,
         trunk: CompanionTrunkHandle,
-        faults_tx: mpsc::UnboundedSender<SitlFaultDirective>,
+        faults_tx: mpsc::UnboundedSender<(Instant, SitlFaultDirective)>,
         truth: watch::Receiver<SimObservation>,
     ) -> Self {
         let tap = trunk
@@ -664,7 +669,7 @@ fn dispatch_datagram(
             let out = v.adapter.handle_inbound_frame(rx_us, &frame);
             replies.extend(out.outbound_frames);
             if let Some(directive) = out.sitl_fault {
-                let _ = v.faults_tx.send(directive);
+                let _ = v.faults_tx.send((rx_at, directive));
             }
             if let Some(cmd) = out.command {
                 if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
@@ -1046,6 +1051,145 @@ mod tests {
         assert_eq!(mcu.run_due(20_000, 100), 4);
         assert_eq!(last_rx(&mcu), Some(17_000));
         assert!(mcu.chunks.is_empty());
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[test]
+    fn queued_bytes_and_directives_apply_in_arrival_order_against_the_blackout() {
+        let mut mcu = SimMcu::new(VehicleDomain::Rover, 0);
+        mcu.queue_directive(1_000, directive(20, None, None));
+        assert_eq!(mcu.run_due(20_000, 100), 20);
+        assert_eq!(mcu.faults.blackout_until_us, Some(21_000));
+        // Read at 20.5 ms, inside the blackout, after the 20 ms tick had already run: it is
+        // delivered on the 21 ms tick but judged by its arrival, so it stays dropped.
+        mcu.queue_bytes(20_500, hold_bytes(1, 20_500));
+        assert_eq!(mcu.run_due(21_000, 100), 1);
+        assert_eq!(last_rx(&mcu), None);
+
+        // One wake holds bytes before, inside and after a 5 ms blackout that starts at 31 ms.
+        mcu.queue_bytes(30_000, hold_bytes(2, 30_000));
+        mcu.queue_directive(31_000, directive(5, None, None));
+        mcu.queue_bytes(32_000, hold_bytes(3, 32_000));
+        mcu.queue_bytes(36_000, hold_bytes(4, 36_000));
+        assert_eq!(mcu.run_due(35_000, 100), 14);
+        assert_eq!(
+            last_rx(&mcu),
+            Some(30_000),
+            "the 32 ms bytes fell in the blackout"
+        );
+        assert_eq!(mcu.run_due(36_000, 100), 1);
+        assert_eq!(last_rx(&mcu), Some(36_000));
+
+        // Within one slot, bytes read before the directive still land; bytes after it do not.
+        mcu.queue_bytes(50_200, hold_bytes(5, 50_200));
+        mcu.queue_directive(50_600, directive(5, None, None));
+        mcu.queue_bytes(50_800, hold_bytes(6, 50_800));
+        assert_eq!(mcu.run_due(50_000, 100), 14);
+        let (rx, cmd) = mcu.node.last_command().expect("the 50.2 ms bytes landed");
+        assert_eq!((rx, cmd.seq), (50_000, 5));
+    }
+
+    /// Polls the node until it parks on its next tick, letting the duplex reader and the
+    /// companion-side drain run between polls.
+    async fn settle<F: std::future::Future<Output = ()>>(node: &mut std::pin::Pin<&mut F>) {
+        for _ in 0..32 {
+            std::future::poll_fn(|cx| {
+                assert!(node.as_mut().poll(cx).is_pending(), "the node exited");
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Writes one frame into a duplex that holds exactly one frame and returns once the reader
+    /// has taken the whole frame off it in a single read.
+    async fn write_consumed(to_mcu: &mut tokio::io::WriteHalf<DuplexStream>, frame: &[u8]) {
+        to_mcu.write_all(frame).await.unwrap();
+        // This extra COBS delimiter only fits once the reader has read the frame; it decodes as
+        // an empty frame whenever the reader gets to it.
+        tokio::time::timeout(Duration::from_millis(1), to_mcu.write_all(&[0x00]))
+            .await
+            .expect("the duplex reader consumed the frame")
+            .unwrap();
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[tokio::test(start_paused = true)]
+    async fn bytes_read_during_a_blackout_stay_dropped_however_late_the_node_wakes() {
+        for poll_at_10_ms in [true, false] {
+            let base = Instant::now();
+            let advance_to =
+                |ms: u64| tokio::time::advance((base + Duration::from_millis(ms)) - Instant::now());
+            let frame = hold_bytes(1, 10_000);
+            // Producer stamps of the same varint width keep both frames the duplex's size.
+            let fresh = hold_bytes(2, 16_000);
+            assert_eq!(fresh.len(), frame.len());
+            let (companion, mcu_io) = tokio::io::duplex(frame.len());
+            let (mut from_mcu, mut to_mcu) = tokio::io::split(companion);
+            let drain = tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while from_mcu.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            });
+            let probe =
+                VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
+            let initial = observe(
+                &probe,
+                0,
+                &Transitions::new(0, probe.mux().active_authority()),
+                FaultState::default(),
+            );
+            let (obs_tx, obs_rx) = watch::channel(initial);
+            let (faults_tx, faults_rx) = mpsc::unbounded_channel();
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let node = run_vehicle_node(
+                VehicleDomain::Rover,
+                base,
+                0,
+                mcu_io,
+                faults_rx,
+                obs_tx,
+                stop_rx,
+            );
+            let mut node = std::pin::pin!(node);
+            settle(&mut node).await;
+
+            advance_to(1).await;
+            faults_tx
+                .send((Instant::now(), directive(20, None, None)))
+                .unwrap();
+            advance_to(10).await;
+            if poll_at_10_ms {
+                // The node runs its 10 ms tick before the reader sees the frame.
+                settle(&mut node).await;
+                assert_eq!(obs_rx.borrow().faults.blackout_until_us, Some(21_000));
+            }
+            write_consumed(&mut to_mcu, &frame).await;
+
+            advance_to(22).await;
+            settle(&mut node).await;
+            let at_22 = obs_rx.borrow().clone();
+            assert_eq!(at_22.mcu_us, 22_000);
+            assert_eq!(
+                at_22.faults.blackout_until_us,
+                Some(21_000),
+                "{poll_at_10_ms}"
+            );
+            assert_eq!(at_22.last_command_rx_mcu_us, None, "{poll_at_10_ms}");
+
+            // A command read after the blackout lands on its own tick even when the node wakes
+            // 7 ms later.
+            advance_to(23).await;
+            write_consumed(&mut to_mcu, &fresh).await;
+            advance_to(30).await;
+            settle(&mut node).await;
+            assert_eq!(
+                obs_rx.borrow().last_command_rx_mcu_us,
+                Some(23_000),
+                "{poll_at_10_ms}"
+            );
+            drain.abort();
+        }
     }
 
     // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
