@@ -1,6 +1,6 @@
 ## 1. Design Approval Gate
 
-- [ ] Hold: OPEN-Q proposal awaits owner approval — re-approval after PR #104 review round 2 (https://github.com/boxbotix/bbstack/pull/104#issuecomment-7229372190). Premise: `proposal.md:6` (`Approved-by:` cleared; earlier approvals `sha256:c9804342aaeb` ruled `OPEN-Q-1`..`OPEN-Q-6` A and `sha256:800b00a6f47c` ruled `OPEN-Q-7` B, relay https://github.com/boxbotix/bbstack/pull/104#issuecomment-7229193489) and `design.md` Decision 8. Check: owner rules `OPEN-Q-8`, fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` with the digest `ateam state spec-queue` prints and removes this hold in the same edit; `ateam state spec-check` passes.
+- [x] 1.1 Owner approval recorded: `Approved-by: coby (2026-11-27) sha256:aaaf35eda290`, `OPEN-Q-8` Option A (relay https://github.com/boxbotix/bbstack/pull/104#issuecomment-7231166999); earlier `sha256:c9804342aaeb` ruled `OPEN-Q-1`..`OPEN-Q-6` A and `sha256:800b00a6f47c` ruled `OPEN-Q-7` B.
 
 ## 2. Signed framing and verifier (Decisions 3, 4, 6)
 
