@@ -142,18 +142,20 @@ pub struct FaultState {
 }
 
 impl FaultState {
-    /// Applies a directive received at MCU time `now_us`: a positive blackout replaces any active
-    /// one, `0` leaves it unchanged; `None` switches stay as they are.
-    pub fn apply(&mut self, now_us: u64, directive: &SitlFaultDirective) {
+    /// Applies a directive that arrived at MCU time `arrive_us` on the tick at `tick_us`: a
+    /// positive blackout replaces any active one and runs from the arrival, so its expiry does not
+    /// depend on which tick applied it; `0` leaves it unchanged. Switches change on the tick, and
+    /// `None` switches stay as they are.
+    pub fn apply(&mut self, arrive_us: u64, tick_us: u64, directive: &SitlFaultDirective) {
         if directive.trunk_blackout_ms > 0 {
             self.blackout_until_us =
-                Some(now_us.saturating_add(u64::from(directive.trunk_blackout_ms) * 1_000));
+                Some(arrive_us.saturating_add(u64::from(directive.trunk_blackout_ms) * 1_000));
         }
         if let Some(on) = directive.crsf_override_active
             && on != self.override_high
         {
             self.override_high = on;
-            self.override_changed_us = Some(now_us);
+            self.override_changed_us = Some(tick_us);
         }
         if let Some(on) = directive.arm_switch_high {
             self.arm_high = on;
@@ -410,7 +412,7 @@ impl SimMcu {
             match (directive_us, chunk_us) {
                 (Some(d), c) if c.is_none_or(|c| d <= c) => {
                     let (_, directive) = self.directives.pop_front().expect("front checked");
-                    self.faults.apply(t, &directive);
+                    self.faults.apply(d, t, &directive);
                     if let Some(physics) = self.node.physics_mut() {
                         apply_drift(self.domain, physics, directive.drift_ned_m_s);
                     }
@@ -1116,6 +1118,73 @@ mod tests {
 
     // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
     #[tokio::test(start_paused = true)]
+    async fn a_blackout_expires_at_its_arrival_plus_duration_whichever_tick_applies_it() {
+        // A 20 ms blackout read at 1.8 ms expires at 21.8 ms: a frame read 1 us before that is
+        // dropped and one read on it lands, whether the node ran its 1 ms tick before the
+        // directive arrived or only during the 22 ms catch-up.
+        for ran_1_ms_tick_first in [false, true] {
+            for (frame_us, delivered) in [(21_799_u64, false), (21_800, true)] {
+                let case = format!("tick first {ran_1_ms_tick_first}, frame at {frame_us} us");
+                let base = Instant::now();
+                let advance_to = |us: u64| {
+                    tokio::time::advance((base + Duration::from_micros(us)) - Instant::now())
+                };
+                let frame = hold_bytes(1, frame_us);
+                let (companion, mcu_io) = tokio::io::duplex(frame.len());
+                let (mut from_mcu, mut to_mcu) = tokio::io::split(companion);
+                let drain = tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while from_mcu.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                });
+                let probe =
+                    VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
+                let initial = observe(
+                    &probe,
+                    0,
+                    &Transitions::new(0, probe.mux().active_authority()),
+                    FaultState::default(),
+                );
+                let (obs_tx, obs_rx) = watch::channel(initial);
+                let (faults_tx, faults_rx) = mpsc::unbounded_channel();
+                let (_stop_tx, stop_rx) = watch::channel(false);
+                let node = run_vehicle_node(
+                    VehicleDomain::Rover,
+                    base,
+                    0,
+                    mcu_io,
+                    faults_rx,
+                    obs_tx,
+                    stop_rx,
+                );
+                let mut node = std::pin::pin!(node);
+                settle(&mut node).await;
+
+                advance_to(1_000).await;
+                if ran_1_ms_tick_first {
+                    settle(&mut node).await;
+                    assert_eq!(obs_rx.borrow().mcu_us, 1_000, "{case}");
+                }
+                advance_to(1_800).await;
+                faults_tx
+                    .send((Instant::now(), directive(20, None, None)))
+                    .unwrap();
+                advance_to(frame_us).await;
+                write_consumed(&mut to_mcu, &frame).await;
+
+                advance_to(22_000).await;
+                settle(&mut node).await;
+                let at_22 = obs_rx.borrow().clone();
+                assert_eq!(at_22.mcu_us, 22_000, "{case}");
+                assert_eq!(at_22.faults.blackout_until_us, Some(21_800), "{case}");
+                let expected = delivered.then_some(21_000);
+                assert_eq!(at_22.last_command_rx_mcu_us, expected, "{case}");
+                drain.abort();
+            }
+        }
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[tokio::test(start_paused = true)]
     async fn bytes_read_during_a_blackout_stay_dropped_however_late_the_node_wakes() {
         for poll_at_10_ms in [true, false] {
             let base = Instant::now();
@@ -1196,25 +1265,29 @@ mod tests {
     #[test]
     fn blackout_replaces_on_positive_ms_and_zero_leaves_it_unchanged() {
         let mut f = FaultState::default();
-        f.apply(1_000_000, &directive(350, None, None));
+        f.apply(1_000_000, 1_000_000, &directive(350, None, None));
         assert_eq!(f.blackout_until_us, Some(1_350_000));
         assert!(f.blackout_active(1_349_999));
         assert!(!f.blackout_active(1_350_000));
 
         // param1 = 0 with a switch change leaves the active blackout as it was.
-        f.apply(1_100_000, &directive(0, Some(true), Some(true)));
+        f.apply(1_100_000, 1_100_000, &directive(0, Some(true), Some(true)));
         assert_eq!(f.blackout_until_us, Some(1_350_000));
         assert!(f.override_high && f.arm_high);
 
         // A new positive blackout replaces the old one, even when it ends sooner.
-        f.apply(1_200_000, &directive(50, None, None));
+        f.apply(1_200_000, 1_200_000, &directive(50, None, None));
         assert_eq!(f.blackout_until_us, Some(1_250_000));
         assert!(
             f.override_high && f.arm_high,
             "None switches stay unchanged"
         );
 
-        f.apply(1_300_000, &directive(0, Some(false), Some(false)));
+        f.apply(
+            1_300_000,
+            1_300_000,
+            &directive(0, Some(false), Some(false)),
+        );
         assert!(!f.override_high && !f.arm_high);
     }
 
