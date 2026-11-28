@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use bbnav::mcap_log::{McapRecorder, spawn_mcap_recorder, start_foxglove_live};
+use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
     CompanionTrunkHandle, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or, parse_soak_args,
     parse_trunk_args, run_fault_campaign, run_soak, spawn_serial_trunk,
@@ -192,6 +193,46 @@ where
     }
 }
 
+fn run_sitl_cli(cfg: &SitlRunConfig) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("bbnav sitl runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async {
+        let runner = match start_sitl(cfg).await {
+            Ok(runner) => runner,
+            Err(err) => {
+                eprintln!("bbnav sitl start error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "bbnav sitl: mavlink_udp={} vehicles={:?} sysids={:?}",
+            runner.local_addr(),
+            cfg.vehicles,
+            runner.sysids()
+        );
+        match cfg.duration_ms {
+            Some(ms) => {
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+                    () = shutdown_signal() => {}
+                }
+            }
+            None => shutdown_signal().await,
+        }
+        runner.shutdown().await;
+        ExitCode::SUCCESS
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -248,6 +289,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("sitl") => match parse_sitl_args(&args[1..]) {
+            Ok(cfg) => run_sitl_cli(&cfg),
+            Err(err) => {
+                eprintln!("bbnav sitl argument error: {err}");
+                ExitCode::from(2)
+            }
+        },
         Some("trunk") => match parse_trunk_args(&args[1..]) {
             Ok(cfg) => run_trunk_cli(cfg),
             Err(err) => {

@@ -55,6 +55,13 @@ The `bbnav::mavlink` inbound translator SHALL represent "no companion command st
 - **WHEN** an adapter built from a keyless resolved network bind receives `MAV_CMD_COMPONENT_ARM_DISARM` with `param1` `1.0` and `0.0`, mode-switch commands and `#84` setpoints
 - **THEN** every command is answered `MAV_RESULT_DENIED`, no companion command is staged, and no setpoint is applied
 
+### Requirement: SitlLocal MAV_CMD_USER_1 synthetic arm switch parameter
+`MavlinkEdgeAdapter` SHALL decode `MAV_CMD_USER_1 (31010)` `param5` into `SitlFaultDirective::arm_switch_high`: `None` when `param5 < 0.0`, `Some(false)` when `param5 == 0.0`, `Some(true)` when `param5 == 1.0`, and SHALL answer `MAV_RESULT_DENIED` with no directive for any other value, under the same `LoopbackTrusted` + `SitlLocal` conditions as the other directive parameters.
+
+#### Scenario: Arm switch parameter values
+- **WHEN** a `LoopbackTrusted` `SitlLocal` adapter receives `MAV_CMD_USER_1` with `param5` of `-1.0`, `0.0`, `1.0` and `0.5`, and a `DirectBench` adapter receives `param5 = 1.0`
+- **THEN** the first three are accepted with `arm_switch_high` of `None`, `Some(false)` and `Some(true)`, and `0.5` and the `DirectBench` command are `MAV_RESULT_DENIED` with no directive
+
 ### Requirement: Signed MAVLink v2 frame verification
 `bbnav::mavlink` SHALL decode frames whose `incompat_flags` equal `MAVLINK_IFLAG_SIGNED` (`0x01`) with their 13-byte trailer (`link_id`, 48-bit LE timestamp in 10 µs since 2015-01-01 UTC, 6-byte signature) and SHALL reject any other non-zero flags. A signature SHALL verify only when it equals the first 6 bytes of SHA-256 over `key || header || payload || CRC || link_id || timestamp` as received. Only the decoder SHALL build a `ReceivedFrame`, and its message and trailer SHALL be read-only.
 

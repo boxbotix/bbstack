@@ -2062,6 +2062,8 @@ pub struct SitlFaultDirective {
     pub crsf_override_active: Option<bool>,
     /// 2D horizontal water current or wind drift `[v_north_m_s, v_east_m_s]` (`param3, param4`).
     pub drift_ned_m_s: [f32; 2],
+    /// Synthetic safety-pilot arm switch (`param5`), decoded like `crsf_override_active`.
+    pub arm_switch_high: Option<bool>,
 }
 
 /// Deterministic action produced by [`MavlinkEdgeAdapter::handle_inbound_frame`].
@@ -2828,24 +2830,35 @@ impl MavlinkEdgeAdapter {
                 let Some(trunk_blackout_ms) = exact_u32_ms(cmd.param1) else {
                     return (MAV_RESULT_DENIED, None, None);
                 };
-                let crsf_override_active = if cmd.param2 < 0.0 {
-                    None
-                } else if cmd.param2 == 0.0 {
-                    Some(false)
-                } else if cmd.param2 == 1.0 {
-                    Some(true)
-                } else {
+                let (Some(crsf_override_active), Some(arm_switch_high)) =
+                    (sitl_switch_param(cmd.param2), sitl_switch_param(cmd.param5))
+                else {
                     return (MAV_RESULT_DENIED, None, None);
                 };
                 let directive = SitlFaultDirective {
                     trunk_blackout_ms,
                     crsf_override_active,
                     drift_ned_m_s: [clean_zero(cmd.param3), clean_zero(cmd.param4)],
+                    arm_switch_high,
                 };
                 (MAV_RESULT_ACCEPTED, None, Some(directive))
             }
             _ => (MAV_RESULT_UNSUPPORTED, None, None),
         }
+    }
+}
+
+/// Decodes a `MAV_CMD_USER_1` switch parameter: `< 0` leaves the switch unchanged (`Some(None)`),
+/// `0.0` is low, `1.0` is high, and any other value is invalid (`None`, answered `DENIED`).
+fn sitl_switch_param(param: f32) -> Option<Option<bool>> {
+    if param < 0.0 {
+        Some(None)
+    } else if param == 0.0 {
+        Some(Some(false))
+    } else if param == 1.0 {
+        Some(Some(true))
+    } else {
+        None
     }
 }
 
@@ -4055,6 +4068,65 @@ mod tests {
         assert_eq!(t5.len(), 2);
     }
 
+    // spec: mavlink-edge / SitlLocal MAV_CMD_USER_1 synthetic arm switch parameter
+    #[test]
+    fn sitl_user_1_param5_drives_the_synthetic_arm_switch() {
+        let user_1 = |param5: f32| MavlinkFrame {
+            sequence: 0,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                target_system: 1,
+                target_component: 1,
+                command: MAV_CMD_USER_1,
+                confirmation: 0,
+                param1: 0.0,
+                param2: -1.0,
+                param3: 0.0,
+                param4: 0.0,
+                param5,
+                param6: 0.0,
+                param7: 0.0,
+            }),
+        };
+        let ack_result = |out: &InboundOutcome| match out.outbound_frames[0].message {
+            MavlinkMessage::CommandAck(ack) => ack.result,
+            ref other => panic!("expected COMMAND_ACK, got {other:?}"),
+        };
+        let mut sitl = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .expect("adapter");
+        for (param5, expected) in [(-1.0, None), (0.0, Some(false)), (1.0, Some(true))] {
+            let out = sitl.handle_inbound_frame(1_000, &user_1(param5));
+            assert_eq!(ack_result(&out), MAV_RESULT_ACCEPTED, "param5 = {param5}");
+            assert_eq!(
+                out.sitl_fault.map(|d| d.arm_switch_high),
+                Some(expected),
+                "param5 = {param5}"
+            );
+        }
+        let half = sitl.handle_inbound_frame(2_000, &user_1(0.5));
+        assert_eq!(ack_result(&half), MAV_RESULT_DENIED);
+        assert!(half.sitl_fault.is_none());
+
+        let mut bench = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .expect("adapter");
+        let denied = bench.handle_inbound_frame(3_000, &user_1(1.0));
+        assert_eq!(ack_result(&denied), MAV_RESULT_DENIED);
+        assert!(denied.sitl_fault.is_none());
+    }
+
     // spec: mavlink-edge / Bounded inbound velocity, mode, arming, and SitlLocal-only fault command translation
     #[test]
     fn inbound_body_ned_rotation_deadman_lora_lockout_nan_rejection_and_sitl_fault_gating() {
@@ -4349,6 +4421,7 @@ mod tests {
                 trunk_blackout_ms: 350,
                 crsf_override_active: Some(true),
                 drift_ned_m_s: [0.75, -0.5],
+                arm_switch_high: Some(false),
             })
         );
         assert_eq!(

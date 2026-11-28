@@ -2,6 +2,7 @@
 
 pub mod mavlink;
 pub mod mcap_log;
+pub mod sitl;
 pub mod soak;
 pub mod trunk;
 

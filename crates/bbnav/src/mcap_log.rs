@@ -9,7 +9,7 @@
 //! `publish_time` is the MCU clock mapped onto the companion clock by the `ClockSync` offset in
 //! force when the item was published, or `log_time` when the clock was not locked.
 
-// shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when the #24 SITL runner couples bbsim to bbnav
+// shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when `bbnav sitl` gains recording (#107)
 
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
