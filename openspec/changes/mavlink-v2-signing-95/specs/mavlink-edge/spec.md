@@ -48,15 +48,19 @@ On `NetworkSigned`, a verified start command (`DO_SET_MODE` resolving to `Teleop
 - **THEN** both start commands are dropped and the `NAV_LOITER_UNLIM` stages `HoldPosition`
 
 ### Requirement: Signed start watermark across companion restarts
-On `NetworkSigned`, the adapter SHALL record the first local signing time in `1..=0xFFFF_FFFF_FFFF` that an inbound call (before any packet check) or outbound call supplies as its start watermark, and SHALL drop a verified start timestamped at or before it, or seen while none is set, without changing replay state. Stop commands and `#0 HEARTBEAT` SHALL be honoured from the first frame. The watermark SHALL be held in memory only, so each restart sets a new one.
+On `NetworkSigned`, the adapter SHALL record the first local signing time in `1..=0xFFFF_FFFF_FFFF` that an inbound call (before any packet check) or outbound call supplies as its start watermark `W`, and SHALL drop a verified start timestamped at or before `W + 5 s`, or seen while no `W` is set, without changing replay state. Stops and `#0 HEARTBEAT` SHALL be honoured from the first frame. `W` SHALL be held in memory only.
 
-#### Scenario: Restart boundary
-- **WHEN** a signed start and `#84` setpoint accepted before a companion restart are resent within 5 s to a fresh adapter, followed by a resent signed hold, a fresh start stamped exactly at the watermark, and one stamped one tick after it
-- **THEN** the resent start, the resent setpoint and the start at the watermark are dropped with no reply, the hold is accepted, and the start one tick after the watermark is accepted
+#### Scenario: Restart boundary across sender clock skew
+- **WHEN** a fresh adapter first reads `W`, then receives a signed start, `#84` setpoint and hold sent one tick before `W` by senders whose clocks run 5 s behind, in step with, and 5 s ahead of the companion, and later a fresh start from each stamped `W + 5 s + 1 tick`
+- **THEN** every captured start and setpoint is dropped with no reply, every hold is accepted at once, and every fresh start is accepted
+
+#### Scenario: Startup gate boundary
+- **WHEN** after the watermark `W` a signed start stamped exactly `W + 5 s` arrives, then one stamped `W + 5 s + 1 tick`
+- **THEN** the first is dropped with no reply and the second is accepted
 
 #### Scenario: Watermark sampling
-- **WHEN** an adapter's first inbound call carries an unsigned or forged frame, a later valid start is timestamped between that call's local time and its own, and another adapter first sees an out-of-range local time and then a corrected one
-- **THEN** the valid start is accepted, the out-of-range time sets no watermark, and signed starts work after the corrected sample
+- **WHEN** an adapter's first inbound call carries an unsigned or forged frame, a later valid start past the startup gate is timestamped before its own call's local time, and another adapter first sees an out-of-range local time and then a corrected one
+- **THEN** the valid start is accepted, the out-of-range time sets no watermark, and signed starts work after the corrected sample once past the startup gate
 
 ### Requirement: Signed outbound frames on NetworkSigned
 On `NetworkSigned` every outbound frame SHALL carry `MAVLINK_IFLAG_SIGNED` and a trailer with the socket's link ID and a timestamp that is at least local signing time and greater than the previous outbound timestamp. When no such timestamp fits in 48 bits, encoding SHALL fail without emitting a frame or changing the previous timestamp. Outbound frames on `LoopbackTrusted` and `UntrustedNetworkTelemetryOnly` SHALL stay unsigned.
