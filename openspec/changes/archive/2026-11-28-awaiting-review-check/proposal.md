@@ -1,7 +1,7 @@
 # Wait for review before running the merge check
 
 Track: design (merge-gate workflow)
-Approved-by:
+Approved-by: coby (2026-11-28) sha256:97a91c37ac37
 
 ## Decisions you are making by approving
 
