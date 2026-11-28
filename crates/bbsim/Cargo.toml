@@ -10,3 +10,7 @@ homepage.workspace = true
 bbcore = { path = "../bbcore" }
 bbcrsf = { path = "../bbcrsf" }
 bbwire = { path = "../bbwire" }
+
+# Pseudo-terminals exist only on Unix; the physics and reflex library builds everywhere.
+[target.'cfg(unix)'.dependencies]
+mio-serial = { version = "5.0", default-features = false }

@@ -125,6 +125,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-serial",
  "tokio-tungstenite",
@@ -137,6 +138,7 @@ dependencies = [
  "bbcore",
  "bbcrsf",
  "bbwire",
+ "mio-serial",
 ]
 
 [[package]]
