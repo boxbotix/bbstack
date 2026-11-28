@@ -21,9 +21,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  merge-check:
-    name: Merge check
+  awaiting:
+    name: Merge check probe
     if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      # Detect a previous successful Merge check on this PR head.
+      checks: read
+    outputs:
+      awaiting: ${{ steps.probe.outputs.awaiting }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Install ateam (pinned in .agents/ateam.json)
+        run: go install "github.com/c360studio/ateam/cmd/ateam@$(jq -r .ateam_version .agents/ateam.json)"
+
+      - name: Is the pull request awaiting its review record
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          out=$(ateam review gate --awaiting "$PR_NUMBER")
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -xE 'awaiting=(true|false)' >> "$GITHUB_OUTPUT"
+
+  merge-check:
+    # Only a completed gate may supply the required check name. On probe failure, run it.
+    needs: awaiting
+    name: ${{ github.event.pull_request.draft && 'Merge check (draft, skipped)' || needs.awaiting.outputs.awaiting == 'true' && 'Merge check (awaiting review record, skipped)' || 'Merge check' }}
+    if: ${{ always() && !github.event.pull_request.draft && needs.awaiting.outputs.awaiting != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
