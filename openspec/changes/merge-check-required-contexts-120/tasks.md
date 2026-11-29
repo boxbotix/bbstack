@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval — approve revised `proposal.md` + `design.md` digest from `task spec:queue` reconciling `proposal.md:30` with pre-existing `main` baseline warnings. Premise: `.agents/protocol.md:19,54-60`, `Cargo.toml:30`, `crates/bblink/Cargo.toml:10`. Acceptance: `Approved-by:` carries the new 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
+- [x] 1. Approve revised `proposal.md` + `design.md` digest (`sha256:32a8937dd073`) from `task spec:queue` reconciling `proposal.md:30` with pre-existing `main` baseline warnings. Premise: `.agents/protocol.md:19,54-60`, `Cargo.toml:30`, `crates/bblink/Cargo.toml:10`. Acceptance: `Approved-by:` carries the new 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
 
 ## Implementation and verification
 
@@ -9,5 +9,5 @@
 
 ## Review Round 1 (`3bd5527c`)
 
-- [ ] 4. Reconcile `proposal.md:30` verification criterion with `main` (`4bdd0e4c`) baseline warnings (`Cargo.toml:30` `heapless`, `crates/bblink/Cargo.toml:10` `bbcore`, and `ateam doctor --check` advisories), obtain owner re-approval on the revised digest, and compare `task verify` warnings against the baseline on the next run. Premise: `openspec/changes/merge-check-required-contexts-120/proposal.md:30`, `Cargo.toml:30`, `crates/bblink/Cargo.toml:10`. Acceptance: owner `Approved-by:` recorded for the revised digest, `task verify` exits 0 with zero warnings beyond the recorded `main` baseline, and Round 2 review runs.
+- [x] 4. Reconcile `proposal.md:30` verification criterion with `main` (`4bdd0e4c`) baseline warnings (`Cargo.toml:30` `heapless`, `crates/bblink/Cargo.toml:10` `bbcore`, and `ateam doctor --check` advisories), obtain owner re-approval on the revised digest, and compare `task verify` warnings against the baseline on the next run. Premise: `openspec/changes/merge-check-required-contexts-120/proposal.md:30`, `Cargo.toml:30`, `crates/bblink/Cargo.toml:10`. Acceptance: owner `Approved-by:` recorded for the revised digest, `task verify` exits 0 with zero warnings beyond the recorded `main` baseline, and Round 2 review runs.
 - [ ] 5. Mark PR #123 ready/re-reviewed for cross-provider `Verdict: APPROVE`, confirm GitHub `Merge check` logs both contexts on PR #123, archive the change in one docs-only commit after `Verdict: APPROVE`, and record the owner's head-bound `gate-change-approved: <sha>` before arming squash auto-merge. Premise: `Taskfile.yml:81-93`, `.agents/protocol.md:22-23,54-60`. Acceptance: `task verify` exits 0, `task merge:check -- 123` and GitHub `Merge check` pass logging both contexts, and `gate-change-approved: <head-sha>` is recorded on the owner's yes.
