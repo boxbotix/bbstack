@@ -1,5 +1,5 @@
 # Proposal: Have the merge gate verify both required checks in the main ruleset
-Approved-by:
+Approved-by: coby (2026-11-29) sha256:bee94ff3f91a
 
 ## Track
 

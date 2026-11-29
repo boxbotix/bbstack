@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval (`proposal.md` + `design.md` digest from `task spec:queue`). Premise: `.agents/protocol.md:19,54-60`, `.github/workflows/merge-check.yml:89-94`. Acceptance: `Approved-by:` carries the 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
+- [x] 1. Approve the proposal and design (`proposal.md` + `design.md` digest from `task spec:queue`). Premise: `.agents/protocol.md:19,54-60`, `.github/workflows/merge-check.yml:89-94`. Acceptance: `Approved-by:` carries the 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
 
 ## Implementation and verification
 
