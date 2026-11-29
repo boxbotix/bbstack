@@ -3,7 +3,7 @@
 Track: `design` (modifies gate file `.agents/review-policy.json`)
 Addresses: #121
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-11-29) sha256:68c3c719e9c3
 
 ## Decisions you are making by approving
 
