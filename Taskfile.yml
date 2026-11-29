@@ -56,7 +56,7 @@ tasks:
   merge:check:
     desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"
     cmds:
-      - ateam review gate {{.CLI_ARGS}}
+      - ATEAM_REQUIRED_CHECKS="${ATEAM_REQUIRED_CHECKS:-Required,Merge check}" ateam review gate {{.CLI_ARGS}}
 
   spec:check:
     desc: "Validate OpenSpec changes/specs and fail on a Hold: written outside every task"
