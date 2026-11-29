@@ -1,0 +1,9 @@
+## Approval
+
+- [ ] 1. Hold: OPEN-Q proposal awaits owner approval (`proposal.md` + `design.md` digest from `task spec:queue`). Premise: `.agents/protocol.md:19,54-60`, `.github/workflows/merge-check.yml:89-94`. Acceptance: `Approved-by:` carries the 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
+
+## Implementation and verification
+
+- [ ] 2. Set `ATEAM_REQUIRED_CHECKS: Required,Merge check` on the `ateam review gate` step in `.github/workflows/merge-check.yml:90-94`, default `ATEAM_REQUIRED_CHECKS` to `Required,Merge check` in `Taskfile.yml:56-60`, and sync `openspec/specs/review-workflow/spec.md:18-28`. Premise: `.github/workflows/merge-check.yml:89-94`, `Taskfile.yml:56-60`, `openspec/specs/review-workflow/spec.md:7-28`. Acceptance: `actionlint .github/workflows/merge-check.yml` and `task spec:check` exit 0.
+- [ ] 3. Verify positive and negative ruleset evaluation using both `task merge:check` against live `main` ruleset `27981071` (plus missing-context override) and pinned `ateam v0.4.9`'s mock-forge `TestGate` required-check fixtures. Premise: `.agents/ateam.json:1`, `Taskfile.yml:56-60`, `.github/workflows/merge-check.yml:89-94`. Acceptance: normal run logs both `context=Required` and `context=Merge check` and exits 0; missing-context run exits 1 naming the missing context (`no rule in force on main requires ...`).
+- [ ] 4. Run full `task verify`, mark the PR ready for cross-provider review, confirm GitHub `Merge check` logs both contexts on the PR, archive the change in one docs-only commit after `Verdict: APPROVE`, and record the owner's head-bound `gate-change-approved: <sha>` before arming squash auto-merge. Premise: `Taskfile.yml:81-93`, `.agents/protocol.md:22-23,54-60`. Acceptance: `task verify` exits 0, `task merge:check -- <pr>` and GitHub `Merge check` pass logging both contexts, and `gate-change-approved: <head-sha>` is recorded on the owner's yes.
