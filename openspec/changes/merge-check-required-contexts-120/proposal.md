@@ -1,5 +1,5 @@
 # Proposal: Have the merge gate verify both required checks in the main ruleset
-Approved-by: coby (2026-11-29) sha256:bee94ff3f91a
+Approved-by:
 
 ## Track
 
@@ -27,6 +27,6 @@ GitHub ruleset `27981071` on `main` actively requires both `Required` and `Merge
 
 ## Definition of Done
 
-- `actionlint .github/workflows/merge-check.yml` and `task verify` pass with zero errors/warnings.
+- `actionlint .github/workflows/merge-check.yml .github/workflows/ci.yml` exits 0 with no diagnostics, and `task verify` exits 0 introducing no new warnings beyond the `main` baseline (`Cargo.toml:30` unused workspace dependency `heapless`, `crates/bblink/Cargo.toml:10` unused dependency `bbcore`, and `ateam doctor --check` host/token advisories).
 - Normal `task merge:check` and GitHub `Merge check` runs evaluate and log both `context=Required` and `context=Merge check`, and a negative fixture/probe missing a required context fails closed.
 - Cross-provider `Verdict: APPROVE` recorded, OpenSpec change archived after approval, and owner `gate-change-approved: <sha>` recorded on the final head SHA before squash auto-merge.
