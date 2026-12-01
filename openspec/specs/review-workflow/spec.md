@@ -4,6 +4,7 @@
 Define when GitHub evaluates the required merge check as a pull request moves through review, which branch-protection checks the merge gate verifies on `main`, and how judge delegation preserves owner-only gate approvals.
 
 ## Requirements
+
 ### Requirement: Awaiting a review keeps the required merge check pending
 The GitHub workflow SHALL reserve the exact required check name for a full review-gate evaluation. On a non-draft PR it SHALL use the base-pinned ateam awaiting probe and run the full gate unless the probe explicitly reports that review is pending.
 
@@ -36,3 +37,14 @@ When the full merge gate evaluates a pull request in GitHub Actions or through t
 #### Scenario: A required context is missing from main rules
 - **WHEN** the full merge gate runs and active strict branch rules on `main` omit either `Required` or `Merge check`
 - **THEN** the merge gate fails naming the missing required context
+
+### Requirement: Host review-launch manifests keep the bbstack effort floor and Gemini guard
+Each `.agents/hosts/*.toml` launch instruction SHALL resolve a reviewer's effort to `high` whenever the requested effort is none, minimal, low, medium or default, and SHALL stop before launching a Gemini reviewer on a host that cannot pin Gemini's reasoning effort. Upgrading ateam SHALL NOT remove either rule.
+
+#### Scenario: Low-effort reviewer requested
+- **WHEN** `ateam review request` resolves a reviewer with effort `medium` on herdr, Enjoy or T3 Code
+- **THEN** the launch instruction starts the reviewer at effort `high` and reports `high` as the launch setting
+
+#### Scenario: Gemini reviewer requested on herdr
+- **WHEN** `ateam review request` resolves a `gemini` reviewer under herdr or T3 Code
+- **THEN** the launch instruction stops before opening a pane or worktree and directs the review to a host that pins Gemini effort
