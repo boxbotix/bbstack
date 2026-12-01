@@ -29,3 +29,7 @@ Evidence (task 4a, live): `t4` (`review-pr-126`) started codex gpt-6.2-astra hig
 
 - [x] 11. Gate the #529 workaround on recorded trust (task 8, round 2) inside the launch text. Premise: `.agents/hosts/herdr.toml:10-20,41`, `internal/bootstrap/codextrust.go:17-66` @ v0.4.11. Acceptance: main checkout doctor `codex_hook_trust` = `trusted` and hooks.json identical → proceeds (t4 reached review and notify); same doctor with an empty `CODEX_HOME` prints `not checked: …` → stops; a differing hooks.json → stops.
 - [x] 12. Retry on `name_taken` with a suffixed name used in both places; fix task 4a's literal. Acceptance: launch text names the retry; task 4a describes `N`.
+
+## Round 3 (codex gpt-6.2-astra high, REQUEST CHANGES at 139e4c0; owner ruling 2026-12-01: Codex hooks/list gate, `review-rounds-continue: 3`)
+
+- [x] 13. Replace the round-2 doctor/cmp checks with a Codex `app-server` `hooks/list` gate before every unattended codex launch: proceed only when every project hook for the checkout is `enabled` with `trustStatus` `trusted`. Premise: `.agents/hosts/herdr.toml:10-22,48`; codex-cli 0.172.0 app-server `hooks/list` (`cwds` → per-hook `enabled`, `currentHash`, `trustStatus`). Acceptance: the exact gate string parsed from the manifest prints `true`/exit 0 with current approvals, `false`/exit 1 with an empty `CODEX_HOME`, and `false`/exit 1 with a `config.toml` copy whose `trusted_hash` values no longer match (hooks report `modified`); the dry run carries the gate verbatim and no round-2 doctor check.
