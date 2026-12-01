@@ -1,22 +1,54 @@
-# herdr host manifest for ateam review request and notify (adapted from
-# C360Studio/ateam v0.4.3). Changes here alter review_launch: agent behavior
-# and require owner review before merging to main.
+# herdr host manifest for ateam review request and notify, retargeted at the
+# herdr app (herdr-core CLI `hc`) from C360Studio/ateam v0.4.11's herdr 0.9.5
+# manifest. Changes here alter review_launch: agent behavior and require owner
+# review before merging to main.
 #
-# herdr 0.9.5 starts an agent only in an existing pane at a shell prompt and
-# takes the prompt once the agent is ready (herdr agent start --help), so a
-# launch is three calls passing the new pane's id: there is no one-command form
-# to run, and the launch is tool text the agent follows. Arguments after -- go to
-# the selected agent's own CLI, whose model and effort flags differ by agent.
-# The new pane opens in the requester's checkout, so --env ATEAM_ROLE=review
-# keeps the reviewer's hooks off that checkout's writer lease (#315).
-# Effort floor: use 'high' whenever {effort} is none, minimal, low, medium, or default.
-# Gemini guard: the standalone gemini CLI exposes no reasoning-effort flag, so
-# when {agent} is gemini, stop before splitting a pane and request the Gemini
+# shortcut: ateam v0.4.11 detects herdr only via HERDR_ENV and reads return_to
+# from HERDR_PANE_ID, which the herdr app does not set; request reviews with
+# `ATEAM_HOST=herdr ateam review request --return-to $HC_TERMINAL_ID <n>` until
+# C360Studio/ateam#537 ships hc support, then take upstream's manifest.
+# Codex trust gate (owner ruling on round 3, 2026-12-01): ateam v0.4.11's
+# hook-trust refusal is unreliable both ways. It refuses a linked worktree that
+# codex trusts through the main checkout's hooks.json (C360Studio/ateam#529),
+# misses a missing codex config ("not checked" never refuses), and checks key
+# presence, not the recorded hash. So before every unattended codex launch the
+# launch text asks codex itself, through `codex app-server` hooks/list for this
+# checkout, and proceeds only when every project hook is enabled with
+# trustStatus "trusted"; anything else ("untrusted", "modified", no answer)
+# stops before hc run for the interactive trust flow (open codex here and
+# approve its hooks) or a non-codex reviewer. From a linked worktree the
+# request itself exits 2 on #529, so use its --dry-run output, which prints
+# this launch. Never add trust keys by hand or pass
+# --dangerously-bypass-hook-trust.
+#
+# hc runs each program in its own terminal; `hc run --bg` starts it without
+# streaming its screen and prints JSON whose `address` is the new terminal id.
+# The first task goes in the run itself, because a send to a booting agent can
+# be dropped (`hc --skill`). A task passed as argv gets no `first_message`
+# receipt from hc 0.1.23, so delivery is checked by reading the screen.
+# The reviewer starts in the requester's checkout, so ATEAM_ROLE=review keeps
+# its hooks off that checkout's writer lease (#315). hc also notes the child's
+# turn end, block or exit to the requester terminal on its own. Each launch
+# takes a unique name (a fresh review may start while the last reviewer's
+# terminal is still live, and hc refuses a taken name), and --from uses that
+# name, not $HC_TERMINAL_ID: a codex shell may not inherit HC_* (#516). Codex
+# needs --no-daemon, or its commands run outside hc (`hc --skill`).
+#
+# A codex reviewer runs unattended (#515): -a never returns anything the
+# sandbox blocks to codex instead of asking the owner, and workspace-write with
+# network on and the shared .git, .worktrees, .ateam and Go caches writable
+# covers what a review does. ateam review request refuses a codex reviewer
+# here while codex has not trusted the checkout's hooks: the trust dialog
+# would swallow the first task.
+#
+# bbstack effort floor: use 'high' whenever {effort} is none, minimal, low, medium, or default.
+# bbstack Gemini guard: the standalone gemini CLI exposes no reasoning-effort flag, so
+# when {agent} is gemini, stop before starting a terminal and request the Gemini
 # review on a host that pins reasoning effort (such as Enjoy Antigravity).
 
 [launch]
-tool = "if '{agent}' is 'gemini', stop before splitting any pane: the standalone gemini CLI exposes no reasoning-effort flag to enforce the 'high' review floor, so run the '{agent}:{model}' review at high effort on a host that pins Gemini reasoning effort (such as Enjoy Antigravity); otherwise run herdr pane split --pane {return_to} --direction right --no-focus --env ATEAM_ROLE=review and read the new pane id; then herdr agent start review-pr-{pr} --kind {agent} --pane <new pane id> -- <{agent}'s own flags for model {model} and effort <high when {effort} is none, minimal, low, medium, or default, else {effort}>: claude takes --model {model} --effort <resolved effort>, codex takes -m {model} -c model_reasoning_effort=<resolved effort>>; then herdr agent prompt <new pane id> '{prompt} at {sha}; launch settings reported by the herdr host for this pane: provider {agent}, model {model}, reasoning effort <high when {effort} is none, minimal, low, medium, or default, else {effort}> (you cannot read these from inside the session; use the actual settings in your reviewed-by: line unless you have evidence they are wrong, and if you do, say so in the record); finish with ateam review notify --record <record file> --return-to {return_to} {pr}' (substitute every <...> placeholder before running, except leave literal '<record file>' for the reviewer to fill)"
+tool = '''if '{agent}' is 'gemini', stop before starting any terminal: the standalone gemini CLI exposes no reasoning-effort flag to enforce the 'high' review floor, so run the '{agent}:{model}' review at high effort on a host that pins Gemini reasoning effort (such as Enjoy Antigravity); otherwise, if '{agent}' is 'codex', first run this codex trust gate from the checkout root and stop before starting any terminal unless it prints true and exits 0 (on a stop, open codex interactively here to approve its hooks or pick a non-codex reviewer; never hand-edit trust or bypass it): { printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"ateam-gate","version":"0"}}}' '{"jsonrpc":"2.0","method":"initialized"}' "$(jq -nc --arg cwd "$(git rev-parse --show-toplevel)" '{jsonrpc:"2.0",id:2,method:"hooks/list",params:{cwds:[$cwd]}}')"; sleep 3; } | codex app-server 2>/dev/null | jq -e -s '[.[] | select(.id == 2)][0].result.data[0].hooks | map(select(.source == "project")) | length > 0 and all(.enabled and .trustStatus == "trusted")'; then resolve E as high when {effort} is none, minimal, low, medium, or default, else {effort}, and N as review-pr-{pr}-<what date +%s prints>, used for both --name and --from (if hc run fails with name_taken, append -2, -3 and so on to N and rerun with that name in both places), and run hc run --bg --json --name N --cwd <absolute path git rev-parse --show-toplevel prints> env ATEAM_ROLE=review <{agent}'s own CLI and flags for model {model} and effort E: claude --model {model} --effort E, codex --no-daemon -m {model} -c model_reasoning_effort=E -a never -s workspace-write -c sandbox_workspace_write.network_access=true --add-dir C --add-dir R/.worktrees --add-dir R/.ateam (and --add-dir G --add-dir D when go is on PATH; C is what git rev-parse --path-format=absolute --git-common-dir prints, R its parent directory, G and D what go env GOCACHE and go env GOMODCACHE print)> followed by this text as one single-quoted final argument: '{prompt} at {sha}; launch settings reported by the herdr host for this terminal: provider {agent}, model {model}, reasoning effort E (you cannot read these from inside the session; use the actual settings in your reviewed-by: line unless you have evidence they are wrong, and if you do, say so in the record); finish with {notify} --record <record file> --from N --return-to {return_to} {pr}', writing E and N as resolved and leaving <record file> for the reviewer; then confirm delivery with hc read --lines 40 N, which shows the text as the agent's first prompt once it starts working; if it is absent, read again before any hc send N with the same text, and never resend while it is present or the screen is unclear'''
 
 # The fixed message is appended as the last argument, never substituted.
 [notify]
-command = ["herdr", "agent", "prompt", "{return_to}"]
+command = ["hc", "send", "{return_to}"]
