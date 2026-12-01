@@ -3,7 +3,7 @@
 Track: `design` (modifies gate files `.agents/hosts/` and `.agents/review-policy.json`)
 Addresses: #125
 Author: `claude` (`claude-opus-5-5`, `low`)
-Approved-by:
+Approved-by: coby (2026-12-01) sha256:450882518218
 
 ## Decisions you are making by approving
 
