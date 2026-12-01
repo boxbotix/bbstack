@@ -33,3 +33,7 @@ Evidence (task 4a, live): `t4` (`review-pr-126`) started codex gpt-6.2-astra hig
 ## Round 3 (codex gpt-6.2-astra high, REQUEST CHANGES at 139e4c0; owner ruling 2026-12-01: Codex hooks/list gate, `review-rounds-continue: 3`)
 
 - [x] 13. Replace the round-2 doctor/cmp checks with a Codex `app-server` `hooks/list` gate before every unattended codex launch: proceed only when every project hook for the checkout is `enabled` with `trustStatus` `trusted`. Premise: `.agents/hosts/herdr.toml:10-22,48`; codex-cli 0.172.0 app-server `hooks/list` (`cwds` → per-hook `enabled`, `currentHash`, `trustStatus`). Acceptance: the exact gate string parsed from the manifest prints `true`/exit 0 with current approvals, `false`/exit 1 with an empty `CODEX_HOME`, and `false`/exit 1 with a `config.toml` copy whose `trusted_hash` values no longer match (hooks report `modified`); the dry run carries the gate verbatim and no round-2 doctor check.
+
+## Round 4 (fresh codex gpt-6.2-astra high, REQUEST CHANGES at 8a905c5)
+
+- [x] 14. Build the gate's `hooks/list` request with `jq -nc --arg cwd "$(git rev-parse --show-toplevel)"` instead of splicing the path into JSON. Premise: `.agents/hosts/herdr.toml:50`. Acceptance: the emitted `params.cwds[0]` equals `git rev-parse --show-toplevel` for checkouts named `with space`, `Flight "A"` and a literal backslash-t; the gate string parsed from the manifest still prints `true`/0 (current approvals), `false`/1 (empty `CODEX_HOME`), `false`/1 (stale `trusted_hash`).
