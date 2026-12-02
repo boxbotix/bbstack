@@ -1,6 +1,9 @@
 # Enjoy host manifest for ateam review request and notify (adapted from
-# C360Studio/ateam v0.4.11). Changes here alter review_launch: agent behavior
+# C360Studio/ateam v0.4.12). Changes here alter review_launch: agent behavior
 # and require owner review before merging to main.
+#
+# shortcut: instruct launched reviewers to apply the AGENTS.md Ponytail ladder
+# to findings until C360Studio/ateam#538 ships (#127).
 #
 # Enjoy is MCP-only: it starts and messages conversations through its MCP
 # tools, never a command, so both actions are tool text the agent follows.
@@ -18,7 +21,7 @@
 # {effort} resolves to a low/mid band value (none, minimal, low, medium, default).
 
 [launch]
-tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'>, model: '{model}', reasoning: <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>} (all three; omit permissionMode to inherit within this conversation's permissions; if start_conversation rejects that reasoning value, rerun ateam review request with --reviewer {agent}:{model}:<a high-band effort list_agents offers> rather than launching without one), and text set to '{prompt} at {sha}' then a blank line and 'Launch settings reported by the Enjoy host for this conversation: provider {agent}, model {model}, reasoning effort <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>. You cannot read these from inside the session. Use them in your reviewed-by: line unless you have evidence they are wrong; if you do, say so in the record. Finish with {notify} --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}, then call the queue_message it prints.'"
+tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'>, model: '{model}', reasoning: <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>} (all three; omit permissionMode to inherit within this conversation's permissions; if start_conversation rejects that reasoning value, rerun ateam review request with --reviewer {agent}:{model}:<a high-band effort list_agents offers> rather than launching without one), and text set to '{prompt} at {sha}' then a blank line and 'Launch settings reported by the Enjoy host for this conversation: provider {agent}, model {model}, reasoning effort <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>. You cannot read these from inside the session. Use them in your reviewed-by: line unless you have evidence they are wrong; if you do, say so in the record. Apply the Ponytail ladder in AGENTS.md to findings: a shortcut:-marked, issue-linked interim blocks only on a concrete hazard the shortcut itself introduces, not for falling short of the upstream fix (anything else is non-blocking or a follow-up issue); name the whole family of a finding (all inputs and states it covers) in round one with the smallest correction that closes all of it; a hardening ask blocks only when it names the concrete failure it prevents and how that failure occurs, while security, safety-path, trust-boundary validation, data-loss error handling, and tests on non-trivial logic remain blocking. Finish with {notify} --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}, then call the queue_message it prints.'"
 
 [notify]
 tool = "call the Enjoy MCP tool queue_message with conversationId '{return_to}' and text set to the message below (message_project_conversation only when that conversation is in another project)"
