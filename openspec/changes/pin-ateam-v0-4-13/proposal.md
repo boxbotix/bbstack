@@ -3,7 +3,7 @@
 Track: `design` (modifies gate files `.agents/hosts/*.toml` and updates `review-workflow` spec)
 Addresses: #131
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-12-03) sha256:f78ee15cab76
 
 ## Decisions you are making by approving
 
