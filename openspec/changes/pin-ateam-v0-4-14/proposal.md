@@ -3,7 +3,7 @@
 Track: `design` (modifies gate files `.github/workflows/merge-check.yml` and `.agents/hosts/enjoy.toml`, and updates `review-workflow` spec)
 Addresses: #133
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-12-04) sha256:1cca2fbaead3
 
 ## Decisions you are making by approving
 

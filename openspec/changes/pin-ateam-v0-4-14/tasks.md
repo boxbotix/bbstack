@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval (`proposal.md` + `design.md` digest from `task spec:queue`; touches gate files `.github/workflows/merge-check.yml` and `.agents/hosts/enjoy.toml`). Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9`. Acceptance: `Approved-by:` carries the current digest, the approval hold is removed in the same commit, and `task spec:check` passes.
+- [x] 1. Approve the proposal and design (`proposal.md` + `design.md` digest from `task spec:queue`; touches gate files `.github/workflows/merge-check.yml` and `.agents/hosts/enjoy.toml`). Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9`. Acceptance: `Approved-by:` carries the current digest, the approval hold is removed in the same commit, and `task spec:check` passes.
 
 ## Implementation and verification
 
