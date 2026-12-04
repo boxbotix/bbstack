@@ -23,8 +23,12 @@ When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec
 - **THEN** `ateam state spec-check` accepts the change without requiring `Approved-by:` to be filled
 
 #### Scenario: Gate-file edit still stops for the owner
-- **WHEN** a proposal's `tasks.md` or pull request diff modifies `.agents/review-policy.json`, `.github/workflows/`, `.agents/hosts/`, or `Taskfile.yml` (or a proposal handoff omits whether `tasks.md` touches gate files) while `"hold_my_beer": true` is active
-- **THEN** neither a coordinator nor a judge approves the proposal or gate-file change, and merge waits for owner proposal approval, cross-provider review, and the owner's head-bound `gate-change-approved: <sha>`
+- **WHEN** a pull request's base-to-head diff modifies `.agents/review-policy.json`, `.github/workflows/`, `.gitea/workflows/`, `.agents/hosts/`, `scripts/merge-check.sh`, `scripts/gate-files.sh`, or `Taskfile.yml` while `"hold_my_beer": true` is active
+- **THEN** neither a coordinator nor a judge approves the gate-file change, and merge waits for cross-provider review plus the owner's head-bound `gate-change-approved: <sha>`
+
+#### Scenario: Gate-file or undeclared proposal skips judge delegation
+- **WHEN** `.agents/review-policy.json` sets `"hold_my_beer": true` and a proposal's `tasks.md` names a gate file (including `Taskfile.yml`) or the developer's proposal handoff omits whether `tasks.md` touches gate files
+- **THEN** neither a coordinator nor a judge approves the proposal (routing proposal approval to the owner), while merge-time `gate-change-approved: <sha>` is required only if the delivered pull request diff modifies a gate file
 
 ### Requirement: Host review-launch manifests keep the bbstack effort floor and Gemini guard
 Each `.agents/hosts/*.toml` launch instruction SHALL resolve a reviewer's effort to `high` whenever the requested effort is none, minimal, low, medium or default, and SHALL stop before launching a Gemini reviewer on a host that cannot pin Gemini's reasoning effort unattended. Upgrading ateam SHALL NOT remove either rule.
