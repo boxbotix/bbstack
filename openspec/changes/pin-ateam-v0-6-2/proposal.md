@@ -3,7 +3,7 @@
 Track: `quick` (harness version pin and instruction/skill refresh only; adds no spec requirement and touches no gate file, safety path, boot path, or durability behavior)
 Addresses: #135
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-12-11) sha256:f04508af9c72
 
 ## Decisions you are making by approving
 
