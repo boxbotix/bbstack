@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval (`proposal.md` + `design.md` digest from `ateam state spec-queue`; planned gate-file edits: `.agents/review-policy.json`). Premise: `.agents/protocol.md:19,58-61`, `.agents/contracts/developer.md:9,25`. Acceptance: `Approved-by:` carries the owner's name, date, and current `ateam state spec-queue` digest, this hold is removed in the same commit quoting the owner's words, and `ateam state spec-check` passes.
+- [x] 1. Approve the proposal and design (`proposal.md` + `design.md` digest from `ateam state spec-queue`; planned gate-file edits: `.agents/review-policy.json`). Premise: `.agents/protocol.md:19,58-61`, `.agents/contracts/developer.md:9,25`. Acceptance: `Approved-by:` carries the owner's name, date, and current `ateam state spec-queue` digest, this hold is removed in the same commit quoting the owner's words, and `ateam state spec-check` passes.
 
 ## Implementation and verification
 
