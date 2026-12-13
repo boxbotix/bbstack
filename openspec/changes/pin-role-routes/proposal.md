@@ -3,7 +3,7 @@
 Track: `quick` (coordinator contract and skill role-routing instructions only; adds no spec requirement and touches no gate file, safety path, boot path, or durability behavior)
 Addresses: #140
 Author: `gemini` (`gemini-4-carbon`, `medium`)
-Approved-by:
+Approved-by: coby (2026-12-13) sha256:0a13b68cdf76
 
 ## Decisions you are making by approving
 

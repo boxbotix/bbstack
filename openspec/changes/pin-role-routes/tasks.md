@@ -1,7 +1,6 @@
 ## Approval
 
-- [ ] 1. Approve the proposal (`proposal.md` digest from `ateam state spec-queue`).
-  - Hold: OPEN-Q proposal awaits owner approval
+- [x] 1. Approve the proposal (`proposal.md` digest from `ateam state spec-queue`).
   - Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9`. Acceptance: `Approved-by:` carries the owner's name, date, and current `ateam state spec-queue` digest, this hold is removed in the same commit quoting the owner's words, and `ateam state spec-check` passes.
 
 ## Implementation and verification
