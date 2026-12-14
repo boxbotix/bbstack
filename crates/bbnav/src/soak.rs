@@ -413,7 +413,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         }
                     }
                     tx_bytes.extend_from_slice(encoded);
-                    core.note_command_sent();
+                    core.note_command_sent(companion_now_us);
                 }
             }
         }

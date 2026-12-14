@@ -379,7 +379,7 @@ pub struct CompanionTrunkCore {
     tx_commands_sent: u64,
     tx_write_timeouts: u64,
     tap: Option<broadcast::Sender<TrunkTapEvent>>,
-    pending_tap_command: Option<(u64, CompanionCommand)>,
+    pending_tap_command: Option<(CompanionCommand, Option<i64>)>,
     last_tap_health_us: u64,
 }
 
@@ -700,7 +700,8 @@ impl CompanionTrunkCore {
     /// `skew_bound_us(source_age_raw) + delta_hold <= 31 us` keeps modelled single-packet early
     /// expiry within one conservative budget of `<= 5_285 us` (`5.285 ms`, including rounding; e.g.,
     /// `5_204 us` early on the `d_fwd = 1 us`, `d_rev = 4_999 us`, `+80 ppm` `HoldPosition` trace).
-    /// Call [`Self::note_command_sent`] once the wire write completes.
+    /// Call [`Self::note_command_sent`] with the local write-completion timestamp once the wire
+    /// write completes.
     pub fn encode_command_staged<'a>(
         &mut self,
         now_companion_us: u64,
@@ -759,17 +760,20 @@ impl CompanionTrunkCore {
         };
         let wire = encode_companion_frame(&CompanionFrame::Command(cmd), out)?;
         self.next_cmd_seq = cmd_seq;
-        self.pending_tap_command = self.tap.is_some().then_some((now_companion_us, cmd));
+        self.pending_tap_command = self
+            .tap
+            .is_some()
+            .then_some((cmd, self.locked_clock_offset_us()));
         Ok(Some(wire))
     }
 
-    /// Records completion of an outbound `CompanionCommand` wire write.
-    pub fn note_command_sent(&mut self) {
+    /// Records completion of an outbound `CompanionCommand` wire write at `sent_companion_us`.
+    pub fn note_command_sent(&mut self, sent_companion_us: u64) {
         self.tx_commands_sent = self.tx_commands_sent.saturating_add(1);
-        if let Some((tx_companion_us, command)) = self.pending_tap_command.take() {
+        if let Some((command, clock_offset_us)) = self.pending_tap_command.take() {
             self.publish_tap(TrunkTapEvent::CommandSent {
-                tx_companion_us,
-                clock_offset_us: self.locked_clock_offset_us(),
+                tx_companion_us: sent_companion_us,
+                clock_offset_us,
                 command,
             });
         }
@@ -1673,11 +1677,12 @@ where
                             .await;
                             match outcome {
                                 WriteOutcome::Delivered => {
+                                    let sent_us = elapsed_us(boot);
                                     last_delivered_cmd = Some((staged_cmd.revision, lock_epoch));
                                     writer_core
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .note_command_sent();
+                                        .note_command_sent(sent_us);
                                 }
                                 WriteOutcome::StalePurge => {
                                     if !drain_pending_stale_purge(
@@ -2266,6 +2271,134 @@ mod tests {
         assert_eq!(stamps, [1_620, 1_620, 1_700]);
     }
 
+    // spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+    #[test]
+    fn tap_command_sent_uses_completion_stamp_and_preserves_encode_time_offset_across_sync_expiry()
+    {
+        let mut core = CompanionTrunkCore::new(200_000, 20_000, 500);
+        let (tx, mut rx) = broadcast::channel(16);
+        core.set_tap(tx);
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // Lock ClockSync with a symmetric Ping/Pong:
+        // t1 = 20_000, t2 = 520_090, t3 = 520_100, t4 = 20_190
+        // => midpoint offset = 500_000 us, t3 - t4 = 499_910 us.
+        let _ = core.encode_ping(20_000, &mut out).unwrap();
+        core.note_ping_sent();
+        let pong = encode_mcu_frame(
+            &McuFrame::Pong(PongFrame {
+                ping_seq: 1,
+                t1_companion_tx_us: 20_000,
+                t2_mcu_rx_us: 520_090,
+                t3_mcu_tx_us: 520_100,
+            }),
+            &mut mcu_buf,
+        )
+        .unwrap();
+        assert_eq!(core.ingest_rx_bytes(20_190, pong), None);
+        assert_eq!(core.snapshot(20_190).offset_us, Some(500_000));
+
+        // 1. Delayed delivery while locked:
+        //    encode at now = 100_000, staged_at = 95_000, source = 90_000; deliver at 130_000.
+        //    Hand derivation:
+        //    |95_000 - 20_190| = 74_810 => skew_bound = ceil(74_810 * 100 / 1_000_000) = 8 us
+        //    lower_offset = 499_910 - (25 + 8) = 499_877 => producer_mcu_us = 95_000 + 499_877 = 594_877
+        //    source_age_us = 5_000 + ceil(5_000 * 100 / 1_000_000) = 5_001.
+        let encoded1 = core
+            .encode_command_staged(
+                100_000,
+                95_000,
+                90_000,
+                CompanionMode::HoldPosition,
+                &mut out,
+            )
+            .unwrap()
+            .expect("locked trunk encodes command 1");
+        assert_eq!(
+            decode_companion_frame(encoded1).unwrap(),
+            CompanionFrame::Command(CompanionCommand {
+                seq: 1,
+                producer_mcu_us: 594_877,
+                source_age_us: 5_001,
+                mode: CompanionMode::HoldPosition,
+            })
+        );
+        core.note_command_sent(130_000);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TrunkTapEvent::CommandSent {
+                tx_companion_us: 130_000,
+                clock_offset_us: Some(500_000),
+                command: CompanionCommand {
+                    seq: 1,
+                    producer_mcu_us: 594_877,
+                    source_age_us: 5_001,
+                    mode: CompanionMode::HoldPosition,
+                },
+            }
+        );
+
+        // 2. Delayed delivery across ClockSync sync-age expiry (RX alive, no new Pong):
+        //    Keep RX alive with telemetry every 100 ms up to 1_010_000 (989_810 us since t4 <= 1 s).
+        for comp_us in (200_000..=1_000_000).step_by(100_000) {
+            let telem =
+                sample_mcu_telemetry(comp_us + 500_000, ControlAuthority::McuFailsafe, 0, 0);
+            let wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut mcu_buf).unwrap();
+            assert!(core.ingest_rx_bytes(comp_us, wire).is_some());
+            let _ = rx.try_recv().unwrap();
+        }
+        let telem = sample_mcu_telemetry(1_510_000, ControlAuthority::McuFailsafe, 0, 0);
+        let wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut mcu_buf).unwrap();
+        assert!(core.ingest_rx_bytes(1_010_000, wire).is_some());
+        let _ = rx.try_recv().unwrap();
+        assert!(core.snapshot(1_010_000).clock_locked);
+
+        //    Encode command 2 at 1_010_000:
+        //    |1_010_000 - 20_190| = 989_810 => skew_bound = ceil(989_810 * 100 / 1_000_000) = 99 us
+        //    lower_offset = 499_910 - (25 + 99) = 499_786 => producer_mcu_us = 1_010_000 + 499_786 = 1_509_786.
+        let encoded2 = core
+            .encode_command(1_010_000, CompanionMode::HoldPosition, &mut out)
+            .unwrap()
+            .expect("still locked at 1_010_000");
+        assert_eq!(
+            decode_companion_frame(encoded2).unwrap(),
+            CompanionFrame::Command(CompanionCommand {
+                seq: 2,
+                producer_mcu_us: 1_509_786,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            })
+        );
+
+        //    Before the write finishes, RX telemetry arrives at 1_025_000 (1_004_810 us since t4 > 1 s),
+        //    clearing the ClockSync lock while keeping transport RX alive (no stale purge).
+        let telem_late = sample_mcu_telemetry(1_525_000, ControlAuthority::McuFailsafe, 0, 0);
+        let wire_late = encode_mcu_frame(&McuFrame::Telemetry(telem_late), &mut mcu_buf).unwrap();
+        assert!(core.ingest_rx_bytes(1_025_000, wire_late).is_some());
+        let _ = rx.try_recv().unwrap();
+        assert!(!core.snapshot(1_025_000).clock_locked);
+        assert_eq!(core.snapshot(1_025_000).offset_us, None);
+
+        //    Write completes at 1_035_000 (25 ms after encode): CommandSent carries the completion
+        //    stamp AND preserves the encode-time Some(500_000) offset so publish_time stays anchored
+        //    to producer_mcu_us rather than collapsing to log_time.
+        core.note_command_sent(1_035_000);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TrunkTapEvent::CommandSent {
+                tx_companion_us: 1_035_000,
+                clock_offset_us: Some(500_000),
+                command: CompanionCommand {
+                    seq: 2,
+                    producer_mcu_us: 1_509_786,
+                    source_age_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                },
+            }
+        );
+    }
+
     // spec: telemetry-mcap / Self-describing `.mcap` flight recorder channels
     // spec: telemetry-mcap / Read-only Foxglove WebSocket live telemetry server
     #[test]
@@ -2556,7 +2689,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(core.snapshot(30_000).tx_commands_sent, 0);
-        core.note_command_sent();
+        core.note_command_sent(30_000);
         let cframe = decode_companion_frame(cwire).unwrap();
         // `t3 - t4 = 520_100 - 20_190 = 499_910`, `drift_guard = 25 + skew_bound_us(9_810) = 26` -> `lower_offset = 499_884`.
         assert_eq!(
@@ -4433,7 +4566,7 @@ mod tests {
             .encode_command(10_500, CompanionMode::HoldPosition, &mut comp_tx)
             .unwrap()
             .expect("locked trunk must emit CompanionCommand");
-        core.note_command_sent();
+        core.note_command_sent(10_500);
         let rx_cmd1 = mcu_boot1.ingest_rx_bytes(8_530, cmd1);
         assert_eq!(rx_cmd1.latest_command.map(|(_, c)| c.seq), Some(1));
 
@@ -4514,7 +4647,7 @@ mod tests {
             .encode_command(12_400, CompanionMode::HoldPosition, &mut comp_tx)
             .unwrap()
             .expect("re-locked trunk must resume CompanionCommand transmission");
-        core.note_command_sent();
+        core.note_command_sent(12_400);
         let rx_cmd2 = mcu_boot2.ingest_rx_bytes(9_420, cmd2);
         assert_eq!(rx_cmd2.latest_command.map(|(_, c)| c.seq), Some(2));
         assert_eq!(rx_cmd2.latest_transport_rx_mcu_us, Some(9_420));

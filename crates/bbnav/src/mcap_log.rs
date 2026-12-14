@@ -5,9 +5,10 @@
 //!
 //! Every channel is `json` with an embedded `jsonschema` schema derived from the `bbnav`-owned
 //! record types below, so a reader needs only the file, and old recordings stay readable after
-//! `bbwire` changes. `log_time` is the companion monotonic clock (ns since trunk start);
-//! `publish_time` is the MCU clock mapped onto the companion clock by the `ClockSync` offset in
-//! force when the item was published, or `log_time` when the clock was not locked.
+//! `bbwire` changes. `log_time` is the companion monotonic clock (ns since trunk start, sampled at
+//! receipt or local command write completion); `publish_time` is the MCU clock mapped onto the
+//! companion clock by the `ClockSync` offset in force when the item was published (or when the
+//! command was encoded), or `log_time` when the clock was not locked.
 
 // shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when `bbnav sitl` gains recording (#107)
 

@@ -914,3 +914,266 @@ async fn disk_fault_is_reported_mid_run_while_the_trunk_keeps_pinging() {
     assert!(snapshot.tx_pings_sent > at_report.tx_pings_sent + 4);
     assert!(recorder.join().unwrap().is_err());
 }
+
+struct DelayedWriteObservation {
+    cmd: CompanionCommand,
+    entered: Instant,
+    completed: Instant,
+    delay: Duration,
+}
+
+struct ActiveDelayedCommand {
+    cmd: CompanionCommand,
+    entered: Instant,
+    delay: Duration,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+/// Test-only `AsyncWrite` wrapper that delays `CompanionFrame::Command` writes according to a
+/// scripted delay schedule (passing `Ping`/`Hello`/resync bytes immediately) and independently
+/// records `(entered, completed)` instants around each completed command write.
+struct DelayedCommandWriter<W> {
+    inner: W,
+    accepted_delays: Vec<Duration>,
+    overflow_delay: Duration,
+    commands_seen: usize,
+    active: Option<ActiveDelayedCommand>,
+    attempted: std::sync::Arc<std::sync::Mutex<Vec<CompanionCommand>>>,
+    observations: std::sync::Arc<std::sync::Mutex<Vec<DelayedWriteObservation>>>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DelayedCommandWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Ok(bbwire::CompanionFrame::Command(cmd)) = bbwire::decode_companion_frame(buf) {
+            let same_active = self.active.as_ref().is_some_and(|a| a.cmd.seq == cmd.seq);
+            if !same_active {
+                let idx = self.commands_seen;
+                self.commands_seen += 1;
+                let delay = self
+                    .accepted_delays
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(self.overflow_delay);
+                let entered = Instant::now();
+                self.attempted.lock().unwrap().push(cmd);
+                self.active = Some(ActiveDelayedCommand {
+                    cmd,
+                    entered,
+                    delay,
+                    sleep: Box::pin(tokio::time::sleep(delay)),
+                });
+            }
+            if let Some(active) = self.active.as_mut() {
+                if active.sleep.as_mut().poll(cx).is_pending() {
+                    return std::task::Poll::Pending;
+                }
+            }
+            let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let std::task::Poll::Ready(Ok(n)) = res {
+                let completed = Instant::now();
+                if let Some(active) = self.active.take() {
+                    self.observations
+                        .lock()
+                        .unwrap()
+                        .push(DelayedWriteObservation {
+                            cmd: active.cmd,
+                            entered: active.entered,
+                            completed,
+                            delay: active.delay,
+                        });
+                }
+                return std::task::Poll::Ready(Ok(n));
+            }
+            return res;
+        }
+        self.active = None;
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+#[tokio::test(start_paused = true)]
+async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
+    let test_boot = Instant::now();
+    let (comp_side, mcu_side) = tokio::io::duplex(8192);
+    let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+
+    let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let delayed_tx = DelayedCommandWriter {
+        inner: comp_tx,
+        // Two delayed writes inside the 50 ms default write timeout, then an 80 ms stall that times out.
+        accepted_delays: vec![Duration::from_millis(25), Duration::from_millis(30)],
+        overflow_delay: Duration::from_millis(80),
+        commands_seen: 0,
+        active: None,
+        attempted: attempted.clone(),
+        observations: observations.clone(),
+    };
+
+    let cfg = TrunkConfig {
+        tap_capacity: Some(4096),
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rx, delayed_tx, cfg).unwrap();
+    let rx = handle.tap_receiver().unwrap();
+    let recorder =
+        McapRecorder::new(Cursor::new(Vec::new()), 7, 1_700_000_000_000_000_000, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let peer = spawn_peer(
+        mcu_side,
+        PeerPlan {
+            domain: VehicleDomain::Rover,
+            ticks: 400,
+            blackout: 0..0,
+        },
+        stop_rx,
+    );
+
+    // Wait for ClockSync lock before staging commands.
+    let mut health_rx = handle.health_receiver();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !health_rx.borrow_and_update().clock_locked {
+            health_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("clock sync locks");
+
+    // Command 1 (25 ms delayed write)
+    assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while health_rx.borrow_and_update().tx_commands_sent < 1 {
+            health_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("first delayed command delivered");
+
+    // Command 2 (30 ms delayed write)
+    assert!(handle.set_command_mode(CompanionMode::AutonomousVelocity {
+        vx_m_s: 1.25,
+        vy_m_s: 0.0,
+        vz_m_s: 0.0,
+        yaw_rate_rad_s: -0.1,
+    }));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while health_rx.borrow_and_update().tx_commands_sent < 2 {
+            health_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("second delayed command delivered");
+
+    // Command 3 (80 ms delay > 50 ms default write timeout -> must time out and stay excluded)
+    assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while health_rx.borrow_and_update().tx_write_timeouts < 1 {
+            health_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("third stalled command timed out");
+    handle.clear_command_mode();
+
+    let snapshot = handle.shutdown().await;
+    let _ = stop_tx.send(true);
+    let report = peer.await.unwrap();
+    let (cursor, summary) = recorder.join().unwrap().unwrap();
+    assert_eq!(summary.dropped, 0);
+
+    let rb = read_back(&cursor.into_inner());
+    let obs = observations.lock().unwrap();
+    let att = attempted.lock().unwrap();
+
+    assert_eq!(obs.len(), 2, "exactly two delayed writes succeeded");
+    assert!(
+        att.len() >= 3,
+        "at least one additional command write timed out"
+    );
+    assert_eq!(snapshot.tx_commands_sent, 2);
+    assert!(snapshot.tx_write_timeouts >= 1);
+
+    let recorded_cmds = &rb.by_topic[TOPIC_COMMAND];
+    assert_eq!(
+        recorded_cmds.len(),
+        2,
+        "timed-out command write must be excluded from /companion/command"
+    );
+    assert_eq!(report.commands_received.len(), 2);
+
+    for (idx, ((log_ns, publish_ns, json), o)) in recorded_cmds.iter().zip(obs.iter()).enumerate() {
+        let entered_ns = u64::try_from((o.entered - test_boot).as_nanos()).unwrap();
+        let completed_ns = u64::try_from((o.completed - test_boot).as_nanos()).unwrap();
+        let delay_ns = u64::try_from(o.delay.as_nanos()).unwrap();
+
+        // log_time must land in the independently observed write-completion window, not before the delay.
+        assert!(
+            *log_ns >= completed_ns && *log_ns <= completed_ns + 1_000_000,
+            "cmd {idx}: log_time {log_ns} outside completion window [{completed_ns}, {}]",
+            completed_ns + 1_000_000
+        );
+        assert!(
+            *log_ns >= entered_ns + delay_ns,
+            "cmd {idx}: log_time {log_ns} did not advance past pre-write {entered_ns} + delay {delay_ns}"
+        );
+
+        // Original wire producer_mcu_us and publish_time stay anchored to the pre-write producer stamp.
+        assert_eq!(json["seq"].as_u64().unwrap(), u64::from(o.cmd.seq));
+        assert_eq!(
+            json["producer_mcu_us"].as_u64().unwrap(),
+            o.cmd.producer_mcu_us
+        );
+        assert_eq!(report.commands_received[idx], o.cmd);
+
+        let offset = json["clock_offset_us"]
+            .as_i64()
+            .expect("command carries encode-time clock offset");
+        assert_eq!(
+            i128::from(*publish_ns),
+            (i128::from(o.cmd.producer_mcu_us) - i128::from(offset)) * 1_000
+        );
+        assert!(
+            *publish_ns <= entered_ns + 1_000_000,
+            "cmd {idx}: publish_time {publish_ns} shifted past pre-write entry {entered_ns}"
+        );
+        assert!(
+            log_ns.saturating_sub(*publish_ns) >= delay_ns - 1_000_000,
+            "cmd {idx}: log_time - publish_time ({}) understated write delay {delay_ns}",
+            log_ns.saturating_sub(*publish_ns)
+        );
+    }
+
+    // Verify timed-out command seq(s) never appear in /companion/command.
+    let recorded_seqs: Vec<u64> = recorded_cmds
+        .iter()
+        .map(|(_, _, v)| v["seq"].as_u64().unwrap())
+        .collect();
+    for timed_out in &att[2..] {
+        assert!(
+            !recorded_seqs.contains(&u64::from(timed_out.seq)),
+            "timed-out seq {} leaked into /companion/command",
+            timed_out.seq
+        );
+    }
+}
