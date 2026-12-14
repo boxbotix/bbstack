@@ -4,6 +4,7 @@ Track: `quick` (host soak monitor logic, unit tests, and `fault-soak` spec wordi
 Addresses: #110
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:47c643ce32c5
 
 ## Decisions you are making by approving
 
