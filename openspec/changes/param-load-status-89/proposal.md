@@ -4,6 +4,7 @@ Track: `design` (alters arming and authority behaviour in safety-path files `cra
 Addresses: #89
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:75618bbf7124
 
 ## Decisions you are making by approving
 

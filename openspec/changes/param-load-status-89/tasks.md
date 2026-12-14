@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval — Approve revised `proposal.md`, `design.md`, and spec deltas at the `ateam state spec-queue` digest (design questions resolved by judge ruling `PR #144#issuecomment-7714982120`).
+- [x] 1. Revised proposal, design, and spec deltas approved by judge at `sha256:75618bbf7124`.
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `.agents/skills/design/SKILL.md:28-30`. Acceptance: `Approved-by:` (or judge `Judged-by:` under hold-my-beer) carries the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification
