@@ -6786,6 +6786,10 @@ mod tests {
                        comp_t: u64,
                        mcu_t: u64| {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            if core.peer_hello().is_none() {
+                let hello = mcu_ep.encode_hello(mcu_t, &mut wire_buf).unwrap();
+                let _ = core.ingest_rx_bytes(comp_t, hello);
+            }
             for (dt, mode) in [
                 (0_u64, CompanionMode::Disarmed),
                 (1_000, CompanionMode::HoldPosition),
