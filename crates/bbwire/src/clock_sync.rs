@@ -242,15 +242,22 @@ impl ClockSync {
     ///
     /// Writing `t3 - t4 = Delta(t4) - d_rev_mcu`, the effective delay term equals
     /// `d_eff = d_rev_mcu + slew_lag = max(d_rev_mcu, Delta(t4) - offset_us)`. Under the default
-    /// trunk model (`DEFAULT_MAX_RTT_US = 5_000 us`, `DEFAULT_MAX_SLEW_US = 500 us`,
+    /// trunk lock model (`DEFAULT_MAX_RTT_US = 5_000 us`, `DEFAULT_MAX_SLEW_US = 500 us`,
     /// `DEFAULT_MAX_SYNC_AGE_US = 1_000_000 us`, `±MAX_CLOCK_SKEW_PPM = ±100 ppm`, no unreset clock
-    /// step, and bounded MCU ISR turnaround `<= 1_000 us`), `d_rev_mcu <= 5_001 us` (including
-    /// `+100 ppm` RTT rounding) and `Delta(t4) - offset_us <= 2_501 us` by induction across accepted
-    /// samples because `max_slew_us = 500 us` outpaces `<= 100 us` drift per `1 s` lock window.
-    /// Adding `CLOCK_DRIFT_GUARD_US` (`25 us`), `skew_bound_us(sync_age) + delta_sync` (`<= 200 us`),
-    /// and physical-time `source_age_us` scaling plus hold gain (`<= 31 us` over `source_age + hold <= 300_000 us`;
-    /// under `-100 ppm` slow MCU, `delta_sync` cancels sync skew while `source_age_us` adds `<= 60 us`)
-    /// bounds modelled single-packet early expiry to `<= 5_285 us` (`5.285 ms`, with rounding headroom).
+    /// step, and bounded MCU ISR turnaround `<= 1_000 us`), the caller MUST call [`Self::clear_lock`]
+    /// whenever the gap since [`Self::last_accepted_t4_us`] exceeds `DEFAULT_MAX_SYNC_AGE_US`
+    /// **before** calling [`Self::observe`] on the next `Pong` (as `bbnav::trunk::CompanionTrunkCore`
+    /// does in `expire_if_stale`) as well as before staging. `ClockSync::observe` does not enforce
+    /// this gap limit internally: direct callers that retain a lock across `> 1_000_000 us` gaps can
+    /// accumulate `slew_lag > 5_000 us` (e.g. `5_527 us` shortfall after a `60 s` `+100 ppm` gap)
+    /// until `clear_lock()` or subsequent slewing catches up. With the caller-enforced `1 s` reset,
+    /// `d_rev_mcu <= 5_001 us` (including `+100 ppm` RTT rounding) and `Delta(t4) - offset_us <= 2_501 us`
+    /// by induction across retained samples because `max_slew_us = 500 us` outpaces `<= 100 us` drift
+    /// per `1 s` window. Adding `CLOCK_DRIFT_GUARD_US` (`25 us`), `skew_bound_us(sync_age) + delta_sync`
+    /// (`<= 200 us`), and physical-time `source_age_us` scaling plus hold gain over the remaining
+    /// freshness window (`<= 31 us` for `source_age + hold <= 300_000 us`; under `-100 ppm` slow MCU,
+    /// `delta_sync` cancels sync skew while `source_age_us` adds `<= 60 us`) bounds modelled
+    /// single-packet early expiry to `<= 5_285 us` (`5.285 ms`, with rounding headroom).
     ///
     /// Returns `None` if unlocked, if the lower-bound MCU timestamp is negative (precedes or
     /// cannot be causally separated from the MCU boot epoch), or if it overflows `u64`.
@@ -570,5 +577,47 @@ mod tests {
         assert!(stamp_neg_100 <= 2_004_799);
         assert_eq!(2_004_799 - stamp_neg_100, 25);
         assert!(2_004_799 - stamp_neg_100 <= CONSERVATIVE_EARLY_BUDGET_US);
+
+        // 4. Caller-enforced `DEFAULT_MAX_SYNC_AGE_US` lock-reset boundary across a `60 s` gap
+        //    (`M(c) = floor(1.0001 * c)`, both `rtt = 200 us`, zero turnaround, no clock step):
+        //    - Without `clear_lock()` before the second observation, `offset_us` slews only
+        //      `100 -> 600` across `+6_000 us` drift (`slew_lag = 5_400`), giving stamp
+        //      `61_010_774` vs true MCU `61_016_301` (`5_527 us > 5_285 us`).
+        //    - With `clear_lock()` before the second observation (the default trunk lock model),
+        //      `offset_us` re-locks directly at `6_100` (`slew_lag = 0`), giving stamp
+        //      `61_016_174` (`127 us <= 5_285 us`).
+        let mut retained = ClockSync::default();
+        retained
+            .observe(1_000_000, 1_000_200, 1_000_200, 1_000_200)
+            .unwrap();
+        assert_eq!(retained.offset_us(), Some(100));
+        retained
+            .observe(61_000_000, 61_006_200, 61_006_200, 61_000_200)
+            .unwrap();
+        assert_eq!(retained.offset_us(), Some(600));
+        assert_eq!(retained.sample_offset_bounds_us(), Some((6_000, 6_200)));
+        let retained_stamp = retained
+            .companion_to_mcu_lower_bound_us(61_010_200)
+            .unwrap();
+        assert_eq!(retained_stamp, 61_010_774);
+        assert_eq!(61_016_301 - retained_stamp, 5_527);
+        assert!(61_016_301 - retained_stamp > CONSERVATIVE_EARLY_BUDGET_US);
+
+        let mut reset_on_gap = ClockSync::default();
+        reset_on_gap
+            .observe(1_000_000, 1_000_200, 1_000_200, 1_000_200)
+            .unwrap();
+        reset_on_gap.clear_lock();
+        reset_on_gap
+            .observe(61_000_000, 61_006_200, 61_006_200, 61_000_200)
+            .unwrap();
+        assert_eq!(reset_on_gap.offset_us(), Some(6_100));
+        let reset_stamp = reset_on_gap
+            .companion_to_mcu_lower_bound_us(61_010_200)
+            .unwrap();
+        assert_eq!(reset_stamp, 61_016_174);
+        assert!(reset_stamp <= 61_016_301);
+        assert_eq!(61_016_301 - reset_stamp, 127);
+        assert!(61_016_301 - reset_stamp <= CONSERVATIVE_EARLY_BUDGET_US);
     }
 }

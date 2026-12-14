@@ -30,7 +30,7 @@ The streaming frame decoder SHALL accept arbitrary byte chunks (from 1 byte at a
 - **THEN** the decoder discards the oversized burst until its terminating `0x00`, reports `FrameOverflow` once, and decodes the subsequent valid frame intact
 
 ### Requirement: Four-timestamp ping-pong microsecond clock synchronization
-`ClockSync` SHALL compute integer `rtt_us`, midpoint `offset_us`, causal bounds `[t3 - t4, t2 - t1]`, and latest accepted `t4_companion_rx_us`, reject `rtt_us > max_rtt_us` or non-monotonic timestamps, clamp post-lock midpoint steps to `max_slew_us`, and expose lower-bound translation (`min(offset_us, t3 - t4) - (25 + skew_bound_us(|c - t4|))`, `t3`-floored for `c >= t4`) and `scale_interval_upper_bound_us` (`MAX_CLOCK_SKEW_PPM = 100`), with modelled single-packet early expiry `<= 5.285 ms`.
+`ClockSync` SHALL compute integer `rtt_us`, midpoint `offset_us`, causal bounds `[t3 - t4, t2 - t1]`, and latest accepted `t4_companion_rx_us`, reject `rtt_us > max_rtt_us` or non-monotonic timestamps, clamp post-lock steps to `max_slew_us`, and expose lower-bound translation (`min(offset_us, t3 - t4) - (25 + skew_bound_us(|c - t4|))`, `t3`-floored for `c >= t4`) and `scale_interval_upper_bound_us` (`100 ppm`); under the default trunk lock model, modelled early expiry is `<= 5.285 ms`.
 
 #### Scenario: Convergence to true clock offset under bounded jitter
 - **WHEN** valid four-timestamp ping-pong samples `(t1, t2, t3, t4)` with `|d_fwd - d_rev| <= 100 us` and `rtt_us <= max_rtt_us` are observed
@@ -45,8 +45,8 @@ The streaming frame decoder SHALL accept arbitrary byte chunks (from 1 byte at a
 - **THEN** lower-bound translation never exceeds true MCU time, scaled interval age never undercounts true MCU stick age, and negative lower-bound MCU timestamps return `None`
 
 #### Scenario: Modelled single-packet early-expiry bound accounts for return delay, slew lag, deductions, and relative oscillator gain
-- **WHEN** a command is staged at `c >= t4` within `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us`) across accepted `Pong`s (`rtt_us <= 5_000 us`, `max_slew_us = 500 us`, bounded MCU turnaround) under `±MAX_CLOCK_SKEW_PPM` (`±100 ppm`) skew
-- **THEN** staging shortfall is `<= d_rev_mcu + max(0, (t3 - t4) - offset_us) + 25 + skew_bound_us(sync_age) + delta_sync` (reduced by the `t3` floor; lag zero when `sample_min` controls), and including `source_age_us` scaling and hold gain keeps modelled early expiry `<= 5_285 us` alongside the `200_001 us` / `300_001 us` late bounds
+- **WHEN** the trunk clears `ClockSync` lock on `> 1_000_000 us` gaps before the next `Pong` and stages at `c >= t4` within `1_000_000 us` (`rtt_us <= 5_000 us`, `max_slew_us = 500 us`, turnaround `<= 1_000 us`, no unreset clock step, `±100 ppm` skew)
+- **THEN** staging shortfall is `<= d_rev_mcu + max(0, (t3 - t4) - offset_us) + 25 + skew_bound_us(sync_age) + delta_sync` (reduced by the `t3` floor; lag zero when `sample_min` controls), and adding `source_age_us` scaling plus hold gain over the remaining freshness window keeps modelled early expiry `<= 5_285 us` alongside the `200_001 us` / `300_001 us` late bounds
 
 ### Requirement: MCU health and watchdog telemetry diagnostics
 Every outbound `McuTelemetry` payload SHALL carry `max_loop_dt_us: u16` (monotonic peak reflex-loop period since MCU boot/reset), `failsafe_count: u32` (cumulative transitions into `ControlAuthority::McuFailsafe`), `crc_error_count: u32` (cumulative wire/RC checksum, COBS, overflow, or UART hardware RX errors), and `schema_mismatch_count: u32` (cumulative pre-deserialize version/schema/direction rejections, tracked distinctly from `crc_error_count`) alongside `uptime_us`, `domain`, `active_authority`, `armed`, IMU state arrays, and instantaneous `loop_dt_us`, encoding within `MAX_WIRE_FRAME_LEN` (`256` bytes) with zero heap allocation.
