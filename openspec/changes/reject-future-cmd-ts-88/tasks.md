@@ -1,0 +1,26 @@
+## 1. Approval Gate
+
+- [ ] 1.1 Approve the design-track proposal (`proposal.md`, `design.md`, and `specs/{crsf-mux,wire-link}/spec.md` digest from `ateam state spec-queue`). Hold: OPEN-Q proposal awaits owner approval
+  - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/reject-future-cmd-ts-88/design.md` Decisions 1–3. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) carries the current `ateam state spec-queue` digest, this hold is removed in the approval commit, and `ateam state spec-check` passes.
+
+## 2. Failing-First Reset Probe
+
+- [ ] 2.1 Add an in-repo deterministic probe test in `crates/bbnav/src/trunk.rs` using real `CompanionTrunkCore`, `McuTrunkEndpoint`, and `CommandMux` that reproduces `#88`'s literal numbers (command staged at `S`, encoded at `S + 190 ms` with pre-reset offset arriving as `producer_mcu_us = 601_059_724` against post-reset `rx_us = 150_000`) and asserts the reset MCU stays in `McuFailsafe` rather than holding `CompanionAutonomous`; confirm it fails against pre-fix code before implementing Tasks 3–4.
+  - Premise: `#88` defect/probe description, `crates/bbcore/src/mux.rs:1358-1370`, `crates/bbwire/src/trunk.rs:460-474`. Acceptance: test fails before Tasks 3–4 and passes afterward with valid `// spec:` attribution.
+
+## 3. Bounded Future-Timestamp Rejection in `CommandMux`
+
+- [ ] 3.1 Define `pub const COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US: u64 = 2_000` in `crates/bbcore/src/mux.rs` and re-export it from `crates/bbcore/src/lib.rs:40-46`, enforce `cmd.producer_mcu_us <= rx_us.saturating_add(COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US)` in `CommandMux::update_companion_command` (clamping `[rx_us, rx_us + 2_000]` to `rx_us` and dropping frames beyond tolerance without updating companion liveness, `last_companion_cmd`, `seen_companion_disarm`, or launch demand), and enforce the same bound in `CommandMux::request_network_arm` (returning `Err(NetworkArmReject::ReplayOrStaleRequest)` beyond tolerance).
+  - Premise: `crates/bbcore/src/mux.rs:1154-1182,1358-1403`, `crates/bbcore/src/lib.rs:40-46`, `design.md` Decisions 1–3. Acceptance: `cargo test -p bbcore` passes; literal-time unit tests cover `rx_us`, `rx_us + 2_000`, `rx_us + 2_001`, `u64::MAX`, mid-session preservation/expiry of prior valid command, non-refresh of `seen_companion_disarm`, and `request_network_arm` rejection (`crates/bbcore/src/mux.rs:1851-1868` updated from clamp to reject); `cargo mutants -p bbcore -f crates/bbcore/src/mux.rs` on `update_companion_command` and `request_network_arm` catches all boundary and branch mutants.
+
+## 4. Pre-`Hello` Command Gate in `McuTrunkEndpoint` and Session-Invalidation `Hello` Reset in `bbnav`
+
+- [ ] 4.1 In `crates/bbwire/src/trunk.rs`, reject `CompanionFrame::Command` in `McuTrunkEndpoint::ingest_rx_bytes` while `self.peer_hello.is_none()`, counting dropped frames in `pre_hello_commands` (on `McuTrunkEndpoint` and `TrunkRxStep`) without modifying `last_cmd_seq`, `latest_command`, `latest_transport_rx_mcu_us`, `last_companion_rx_mcu_us`, or `rx_frames_ok` (while continuing to accept `Ping` and `Hello`), and clear `self.peer_hello = None` in `reseed_session_nonce`.
+  - Premise: `crates/bbwire/src/trunk.rs:209-233,254,305-316,421-489`, `design.md` Decision 1. Acceptance: `cargo test -p bbwire` passes with unit tests covering pre-`Hello` command rejection at boot, after `reset()`, and after `reseed_session_nonce()`, `Ping` acceptance before `Hello`, and command acceptance once companion `Hello` arrives; `cargo mutants -p bbwire -f crates/bbwire/src/trunk.rs` catches the new guard mutants.
+- [ ] 4.2 In `crates/bbnav/src/trunk.rs`, clear `self.last_hello_tx_companion_us = None` inside `CompanionTrunkCore::invalidate_clock_session` so uptime-regression and stale recoveries immediately re-send companion `Hello`, and update existing host unit/integration tests in `crates/bbwire/src/trunk.rs`, `crates/bbsim/src/reflex_node.rs`, and `crates/bbnav/src/trunk.rs` that feed `CompanionFrame::Command` directly into `McuTrunkEndpoint` / `VirtualReflexNode` without a prior `Hello`, plus add a low-uptime reset test proving a pre-reset command cannot hold `CompanionAutonomous` across a reset even when `producer_mcu_us <= rx_us`.
+  - Premise: `crates/bbnav/src/trunk.rs:505-516,799-801,832-834,3381-3505`, `crates/bbsim/src/reflex_node.rs:170-176`. Acceptance: `cargo test --workspace` passes including SITL, soak, and both high-uptime (`601_059_724` vs `150_000`) and low-uptime reset tests with `// spec:` attribution.
+
+## 5. Specs, Verification, Review, and Archive
+
+- [ ] 5.1 Apply the `specs/crsf-mux/spec.md` and `specs/wire-link/spec.md` deltas to `openspec/specs/{crsf-mux,wire-link}/spec.md`, run full `task verify` (`fmt:check`, `lint`, `test`, `check:nostd`, `check:firmware`, `check:boundary`, `spec:check`, `test:spec`, `doctor`), mark the PR ready once CI starts on the pushed head, complete cross-provider review, and archive `reject-future-cmd-ts-88` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when the coordinator releases the PR.
+  - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits `0`, all required CI checks pass, approving `reviewed-by:` record is posted, and the archive commit passes `ateam state spec-check`.
