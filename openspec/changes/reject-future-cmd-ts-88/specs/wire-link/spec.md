@@ -1,12 +1,12 @@
 ## ADDED Requirements
 
-### Requirement: Pre-Hello MCU command gate and session-invalidation Hello re-handshake
-`McuTrunkEndpoint` SHALL reject `CompanionFrame::Command` until a companion `HelloFrame` arrives after boot, `reset()`, or `reseed_session_nonce()`, counting drops in `pre_hello_commands` without updating `last_cmd_seq`, `latest_command`, `latest_transport_rx_mcu_us`, or `rx_frames_ok` while still accepting `Ping` and `Hello`. `CompanionTrunkCore::invalidate_clock_session` SHALL clear outbound `Hello` pacing so the companion immediately re-handshakes after reset or stale recovery.
+### Requirement: Current-MCU-session command binding across boot, reset, and reseed
+Under Wire v4 (`WIRE_PROTOCOL_VERSION = 4`), `CompanionCommand` SHALL echo `mcu_session_nonce: u32` from the MCU's `HelloFrame`. `McuTrunkEndpoint` SHALL accept `CompanionFrame::Command` only when `cmd.mcu_session_nonce == self.session_nonce`, rejecting mismatches without advancing `last_cmd_seq`, refreshing liveness, or incrementing `rx_frames_ok`. `CompanionTrunkCore::invalidate_clock_session` SHALL clear `peer_hello` and withhold commands until a new MCU `HelloFrame` arrives.
 
-#### Scenario: Pre-Hello commands after MCU boot or reset are rejected until companion Hello completes
-- **WHEN** `McuTrunkEndpoint` boots, resets, or reseeds its session nonce and ingests a `CompanionFrame::Command` before any `CompanionFrame::Hello`, followed by a `Ping`, a `Hello`, and a second `Command`
-- **THEN** the first command increments `pre_hello_commands` with `latest_command == None` and `rx_frames_ok` unchanged, the `Ping` queues a `Pong`, and the post-`Hello` command surfaces in `latest_command`
+#### Scenario: Old periodic Hello followed by an otherwise-fresh pre-reset command is rejected
+- **WHEN** a freshly reset `McuTrunkEndpoint` (with a new `session_nonce`) and `CommandMux` receive a queued pre-reset `CompanionFrame::Hello` followed by a pre-reset `CompanionCommand` stamped `149_000 us` (with the old `mcu_session_nonce`) at `rx_us = 150_000 us`
+- **THEN** the endpoint rejects the command without advancing `last_cmd_seq` or refreshing liveness, `CommandMux` stays in `McuFailsafe`, and a subsequent command carrying the new `session_nonce` and valid timestamp recovers cleanly
 
-#### Scenario: Pre-reset command cannot hold CompanionAutonomous across an MCU warm reset
-- **WHEN** a command stamped with a pre-reset offset (`producer_mcu_us = 601_059_724` at post-reset `rx_us = 150_000`) or a low-uptime pre-reset command arrives at a freshly reset `McuTrunkEndpoint` and `CommandMux` before post-reset `Hello` and `ClockSync` lock
-- **THEN** neither pre-reset command holds `CompanionAutonomous`, and `CommandMux` remains in `McuFailsafe` until a post-reset companion `Hello`, clock lock, and fresh command arrive
+#### Scenario: Pre-reset command with old clock offset cannot hold CompanionAutonomous across MCU reset
+- **WHEN** a command staged and encoded under a pre-reset clock offset (`producer_mcu_us = 601_059_724`, old `mcu_session_nonce`) arrives at post-reset `rx_us = 150_000` on a reset `McuTrunkEndpoint` and `CommandMux`
+- **THEN** both session-nonce validation and the `2_000 us` future-timestamp check reject it, `CommandMux` stays in `McuFailsafe`, and recovery succeeds once the companion ingests the new MCU `Hello`, locks `ClockSync`, and sends a new-session command
