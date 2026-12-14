@@ -27,4 +27,4 @@ Evidence (tasks 2–3):
 Evidence (task 6):
 - `fmt:check` (workspace + `firmware/bbpilot`), `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, `check:nostd`, `check:firmware` (`bsp-ark-h7` + `bsp-lucid-h7` check + dev/release ELF source/binary gates), `check:boundary`, `ateam test-spec`, and `ateam doctor --check` (`passed: true`, `violations: []`) all exit 0.
 - Non-destructive mutation check on `CompanionTrunkCore::expire_if_stale` (`cp` + `shasum -a 256` exact match `6d1c3ce38d4d98aaab11ab61e78a363e1a775494acee57114c6c1b9c2eed15d8`): removing `self.clock_sync.clear_lock()` -> `detection` in `single_packet_early_expiry_lower_bound_and_late_expiry_upper_bound_hold_under_oscillator_skew`.
-- `ateam state spec-queue`: new digest `sha256:647bad466ef9` awaits re-approval on task 5 (`Hold: OPEN-Q proposal awaits owner approval`).
+- `ateam state spec-queue`: new digest `sha256:647bad466ef9` awaits re-approval on task 5.
