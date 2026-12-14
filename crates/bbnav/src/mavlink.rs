@@ -2867,7 +2867,7 @@ fn sitl_switch_param(param: f32) -> Option<Option<bool>> {
 /// selection cannot bypass the `ARM_DISARM` disarm guard). Every value below `2^31` lacks the
 /// magic, so a PX4-convention `main_mode` (`MANUAL = 1`, `ALTCTL = 2`, `POSCTL = 3`) never
 /// aliases a `CompanionModeKind`. Every IEEE-754 `f32` in `[2^31, 2^32)` has `ULP = 256`, so
-/// `[7:0] == 0x00` automatically; a sender must zero that byte itself or it rounds into another mode.
+/// `[7:0] == 0x00` automatically; a sender must zero that byte itself or it can round into another mode.
 fn decode_set_mode_param2(
     param2: f32,
     expected_domain: VehicleDomain,
