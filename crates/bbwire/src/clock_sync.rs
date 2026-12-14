@@ -230,6 +230,28 @@ impl ClockSync {
     /// floored at `t3_mcu_tx_us` when `companion_us >= t4_companion_rx_us` because `Pong` receipt
     /// at `t4` causally follows `Pong` transmission at MCU uptime `t3 >= 0`.
     ///
+    /// # Modelled Early-Expiry Shortfall (`companion_us >= t4`)
+    ///
+    /// Let `d_rev_mcu = M_4 - t3` be the MCU elapsed return interval at `t4`, `sync_age = companion_us - t4`,
+    /// `slew_lag = max(0, (t3 - t4) - offset_us)` (`0` when `t3 - t4` controls `min(offset_us, t3 - t4)`),
+    /// and `delta_sync = (M_s - M_4) - sync_age` be actual relative MCU clock gain across `sync_age`.
+    /// Because the `t3` floor can only increase the returned timestamp, the MCU-clock staging shortfall
+    /// satisfies:
+    ///
+    /// `M_s - producer_mcu_us <= d_rev_mcu + slew_lag + CLOCK_DRIFT_GUARD_US + skew_bound_us(sync_age) + delta_sync`
+    ///
+    /// Writing `t3 - t4 = Delta(t4) - d_rev_mcu`, the effective delay term equals
+    /// `d_eff = d_rev_mcu + slew_lag = max(d_rev_mcu, Delta(t4) - offset_us)`. Under the default
+    /// trunk model (`DEFAULT_MAX_RTT_US = 5_000 us`, `DEFAULT_MAX_SLEW_US = 500 us`,
+    /// `DEFAULT_MAX_SYNC_AGE_US = 1_000_000 us`, `±MAX_CLOCK_SKEW_PPM = ±100 ppm`, no unreset clock
+    /// step, and bounded MCU ISR turnaround `<= 1_000 us`), `d_rev_mcu <= 5_001 us` (including
+    /// `+100 ppm` RTT rounding) and `Delta(t4) - offset_us <= 2_501 us` by induction across accepted
+    /// samples because `max_slew_us = 500 us` outpaces `<= 100 us` drift per `1 s` lock window.
+    /// Adding `CLOCK_DRIFT_GUARD_US` (`25 us`), `skew_bound_us(sync_age) + delta_sync` (`<= 200 us`),
+    /// and physical-time `source_age_us` scaling plus hold gain (`<= 31 us` over `source_age + hold <= 300_000 us`;
+    /// under `-100 ppm` slow MCU, `delta_sync` cancels sync skew while `source_age_us` adds `<= 60 us`)
+    /// bounds modelled single-packet early expiry to `<= 5_285 us` (`5.285 ms`, with rounding headroom).
+    ///
     /// Returns `None` if unlocked, if the lower-bound MCU timestamp is negative (precedes or
     /// cannot be causally separated from the MCU boot epoch), or if it overflows `u64`.
     pub fn companion_to_mcu_lower_bound_us(&self, companion_us: u64) -> Option<u64> {
@@ -423,6 +445,34 @@ mod tests {
             Some(40_000 + 8_000 - CLOCK_DRIFT_GUARD_US - skew_bound_us(10_000))
         );
 
+        // Return-delay drop (`5_000 us -> 1 us`) under `+100 ppm` MCU clock (`M(c) = floor(1.0001 * c)`):
+        // sample 1 sets `offset = -2_490`; sample 2 (`sample_min = +11`) slews `offset` to `-1_990`,
+        // leaving `slew_lag = 11 - (-1_990) = 2_001 us`. At `c = 135_001` (`M_s = 135_014`), shortfall
+        // equals `d_rev_mcu (1) + slew_lag (2_001) + guard (25) + skew (1) + delta_sync (1) = 2_029 us`;
+        // at `c == t4 = 125_001` (`M_4 = 125_013`), the `t3` floor clamps to `125_012` (`1 us` shortfall).
+        let mut rtt_drop_sync = ClockSync::default();
+        rtt_drop_sync
+            .observe(100_000, 100_010, 100_010, 105_000)
+            .unwrap();
+        assert_eq!(rtt_drop_sync.offset_us(), Some(-2_490));
+        rtt_drop_sync
+            .observe(125_000, 125_012, 125_012, 125_001)
+            .unwrap();
+        assert_eq!(rtt_drop_sync.offset_us(), Some(-1_990));
+        assert_eq!(rtt_drop_sync.sample_offset_bounds_us(), Some((11, 12)));
+        let drop_stamp = rtt_drop_sync
+            .companion_to_mcu_lower_bound_us(135_001)
+            .unwrap();
+        assert_eq!(drop_stamp, 132_985);
+        assert!(drop_stamp <= 135_014);
+        assert_eq!(135_014 - drop_stamp, 2_029);
+        assert!(135_014 - drop_stamp <= 5_285);
+        let t4_floor_stamp = rtt_drop_sync
+            .companion_to_mcu_lower_bound_us(125_001)
+            .unwrap();
+        assert_eq!(t4_floor_stamp, 125_012);
+        assert_eq!(125_013 - t4_floor_stamp, 1);
+
         // 4. Exact `100 ppm` ceiling arithmetic, `u64::MAX` saturation, and `u64::MAX` / `i64` overflow rejections:
         assert_eq!(skew_bound_us(0), 0);
         assert_eq!(skew_bound_us(1), 1);
@@ -465,5 +515,60 @@ mod tests {
         );
         assert!(!ovf_sync.is_locked());
         assert_eq!(ovf_sync.rejected_samples(), 2);
+    }
+
+    // spec: wire-link / Four-timestamp ping-pong microsecond clock synchronization
+    #[test]
+    fn modelled_single_packet_early_expiry_shortfall_and_late_bound_hold_across_skew_signs() {
+        const CONSERVATIVE_EARLY_BUDGET_US: u64 = 5_285;
+
+        // 1. PR #65 / #72 `+80 ppm` trace (`d_fwd = 1, d_rev_mcu = 4_999`, `sync_age = 1_000_000`):
+        //    true MCU at `c = 2_005_000` is `2_005_080`; stamp is `1_999_876` (`5_204 us` shortfall).
+        //    Staging at `c == t4 = 1_005_000` floors at `t3 = 1_000_001` (`4_999 us` shortfall).
+        let mut trace_80 = ClockSync::default();
+        trace_80
+            .observe(1_000_000, 1_000_001, 1_000_001, 1_005_000)
+            .unwrap();
+        let stamp_80 = trace_80.companion_to_mcu_lower_bound_us(2_005_000).unwrap();
+        assert_eq!(stamp_80, 1_999_876);
+        assert!(stamp_80 <= 2_005_080);
+        assert_eq!(2_005_080 - stamp_80, 5_204);
+        assert!(2_005_080 - stamp_80 <= CONSERVATIVE_EARLY_BUDGET_US);
+        assert_eq!(
+            trace_80.companion_to_mcu_lower_bound_us(1_005_000),
+            Some(1_000_001)
+        );
+
+        // 2. Worst-case `+100 ppm` rounding trace (`M(c) = floor(1.0001 * c)`, `d_fwd = 0`,
+        //    `t1 = 1_005_000`, `t2 = t3 = 1_005_100`, `t4 = 1_010_000`, `M_4 = 1_010_101` ->
+        //    `d_rev_mcu = 5_001`): at `c = 2_010_000` (`M_s = 2_010_201`), shortfall equals
+        //    `5_001 + 25 + 100 + 100 = 5_226 us <= 5_285 us`.
+        let mut trace_pos_100 = ClockSync::default();
+        trace_pos_100
+            .observe(1_005_000, 1_005_100, 1_005_100, 1_010_000)
+            .unwrap();
+        let stamp_pos_100 = trace_pos_100
+            .companion_to_mcu_lower_bound_us(2_010_000)
+            .unwrap();
+        assert_eq!(stamp_pos_100, 2_004_975);
+        assert!(stamp_pos_100 <= 2_010_201);
+        assert_eq!(2_010_201 - stamp_pos_100, 5_226);
+        assert!(2_010_201 - stamp_pos_100 <= CONSERVATIVE_EARLY_BUDGET_US);
+
+        // 3. Opposite skew sign (`-100 ppm` slow MCU, `M(c) = floor(0.9999 * c)`, `d_fwd = 5_000`,
+        //    `d_rev_mcu = 0`, `t1 = 1_000_000`, `t2 = t3 = 1_004_899`, `t4 = 1_005_000`):
+        //    at `c = 2_005_000` (`M_s = 2_004_799`), late-expiry upper bound still holds (`<= M_s`)
+        //    with `25 us` shortfall (`0 + 25 + 100 - 100`).
+        let mut trace_neg_100 = ClockSync::default();
+        trace_neg_100
+            .observe(1_000_000, 1_004_899, 1_004_899, 1_005_000)
+            .unwrap();
+        let stamp_neg_100 = trace_neg_100
+            .companion_to_mcu_lower_bound_us(2_005_000)
+            .unwrap();
+        assert_eq!(stamp_neg_100, 2_004_774);
+        assert!(stamp_neg_100 <= 2_004_799);
+        assert_eq!(2_004_799 - stamp_neg_100, 25);
+        assert!(2_004_799 - stamp_neg_100 <= CONSERVATIVE_EARLY_BUDGET_US);
     }
 }
