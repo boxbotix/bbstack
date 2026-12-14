@@ -684,6 +684,23 @@ impl CompanionTrunkCore {
     /// `source_age_us` (`scale_interval_upper_bound_us(staged_at_companion_us - source_companion_us)`),
     /// ensuring neither asymmetric `Ping`/`Pong` delays nor fast/slow companion crystals allow
     /// `200 ms` producer failsafe or `300 ms` teleop stick deadman to slip past physical time.
+    ///
+    /// On the early-expiry side (`modelled`), for a single unrefreshed command staged at
+    /// `staged_at_companion_us >= t4` within `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us`), both
+    /// conservative deductions (`d_rev_mcu + max(0, (t3 - t4) - offset_us) + 25 + skew_bound_us(sync_age) + skew_bound_us(source_age_raw)`,
+    /// with the `t3` floor only reducing shortfall and lag zero when `t3 - t4` controls) and actual
+    /// relative `±MAX_CLOCK_SKEW_PPM` (`±100 ppm`) MCU oscillator gain across `sync_age` (`<= 100 us`)
+    /// and the remaining `200..300 ms` hold contribute. Because [`Self::expire_if_stale`] clears the
+    /// `ClockSync` lock on any `> DEFAULT_MAX_SYNC_AGE_US` gap before observing the next `Pong`,
+    /// under `DEFAULT_MAX_RTT_US = 5_000 us`, `DEFAULT_MAX_SLEW_US = 500 us`, no unreset clock step,
+    /// and bounded MCU ISR turnaround (`<= 1_000 us`), effective delay
+    /// `max(d_rev_mcu, Delta(t4) - offset_us) <= 5_001 us`; for a source within the remaining
+    /// freshness window (`source_age_raw + hold <= 300_000 us` for teleop / `<= 200_000 us` for
+    /// non-teleop; an already-expired teleop stick with `source_age_raw > 300_000 us` encodes its
+    /// inflated `source_age_us` and clamps immediately on arrival with no remaining hold window),
+    /// `skew_bound_us(source_age_raw) + delta_hold <= 31 us` keeps modelled single-packet early
+    /// expiry within one conservative budget of `<= 5_285 us` (`5.285 ms`, including rounding; e.g.,
+    /// `5_204 us` early on the `d_fwd = 1 us`, `d_rev = 4_999 us`, `+80 ppm` `HoldPosition` trace).
     /// Call [`Self::note_command_sent`] once the wire write completes.
     pub fn encode_command_staged<'a>(
         &mut self,
@@ -6747,6 +6764,501 @@ mod tests {
         let _ = handle.shutdown().await;
         let _ = stop_tx.send(true);
         let _ = mcu_task.await;
+    }
+
+    // spec: wire-link / Four-timestamp ping-pong microsecond clock synchronization
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[test]
+    fn single_packet_early_expiry_lower_bound_and_late_expiry_upper_bound_hold_under_oscillator_skew()
+     {
+        const CONSERVATIVE_EARLY_BUDGET_US: u64 = 5_285;
+        let teleop_one = CompanionMode::TeleopVelocity {
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+
+        // Helper to arm an RC-optional Rover mux through the wire endpoint.
+        let arm_mux = |core: &mut CompanionTrunkCore,
+                       mcu_ep: &mut McuTrunkEndpoint<8>,
+                       mux: &mut CommandMux,
+                       comp_t: u64,
+                       mcu_t: u64| {
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            for (dt, mode) in [
+                (0_u64, CompanionMode::Disarmed),
+                (1_000, CompanionMode::HoldPosition),
+            ] {
+                let w = core
+                    .encode_command_staged(
+                        comp_t + dt,
+                        comp_t + dt,
+                        comp_t + dt,
+                        mode,
+                        &mut wire_buf,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let (rx_us, cmd) = mcu_ep
+                    .ingest_rx_bytes(mcu_t + dt, w)
+                    .latest_command
+                    .unwrap();
+                mux.update_companion_command(rx_us, cmd);
+            }
+            mux.request_network_arm(
+                mcu_t + 2_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: mcu_t + 2_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            )
+            .unwrap();
+        };
+
+        // Helper to deliver one `McuTelemetry` frame (draining any due `Hello` first) so
+        // transport RX stays fresh without advancing `ClockSync`'s accepted `Pong` anchor.
+        let deliver_telem = |core: &mut CompanionTrunkCore,
+                             mcu_ep: &mut McuTrunkEndpoint<8>,
+                             comp_t: u64,
+                             mcu_t: u64,
+                             authority: ControlAuthority| {
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let telem = sample_mcu_telemetry(mcu_t, authority, 0, 0);
+            let mut got_telem = false;
+            for _ in 0..2 {
+                let (Some(out_w), consumed) = mcu_ep
+                    .encode_next_outbound(mcu_t, Some(telem), &mut mcu_buf)
+                    .unwrap()
+                else {
+                    break;
+                };
+                if core.ingest_rx_bytes(comp_t, out_w).is_some() {
+                    got_telem = true;
+                }
+                if consumed {
+                    break;
+                }
+            }
+            assert!(got_telem, "telemetry frame must decode at comp_t={comp_t}");
+        };
+
+        // 1. PR #65 / #72 `+80 ppm` `HoldPosition` trace (`d_fwd = 1 us`, `d_rev = 4_999 us`,
+        //    `sync_age = 1_000_000 us`): true MCU staging time `2_005_080 us`, stamp `1_999_876 us`.
+        //    Failsafe fires at MCU tick `2_199_877` (true MCU age `194_797 us`, `5_204 us` early;
+        //    companion elapsed age `194_781 us`, `5_220 us` early `<= 5_285 us`) and is active by
+        //    `200_001 us` late bound (`2_205_081`).
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            let ping = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(1_000_001, ping);
+            let pong = mcu_ep
+                .encode_next_pong(1_000_001, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(1_005_000, pong);
+            arm_mux(&mut core, &mut mcu_ep, &mut mux, 1_006_000, 1_006_000);
+
+            // Keep transport RX fresh out to `c = 2_005_000` (`sync_age = 1_000_000 us`).
+            for step in 1..=10_u64 {
+                let comp_t = 1_005_000 + step * 100_000;
+                let mcu_t = 1_005_000 + step * 100_008;
+                deliver_telem(
+                    &mut core,
+                    &mut mcu_ep,
+                    comp_t,
+                    mcu_t,
+                    ControlAuthority::CompanionAutonomous,
+                );
+            }
+
+            let w = core
+                .encode_command_staged(
+                    2_005_000,
+                    2_005_000,
+                    2_005_000,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                )
+                .unwrap()
+                .expect("HoldPosition at exact 1_000_000 us sync age must encode");
+            let (rx_us, cmd) = mcu_ep.ingest_rx_bytes(2_005_081, w).latest_command.unwrap();
+            assert_eq!(cmd.producer_mcu_us, 1_999_876);
+            assert_eq!(cmd.source_age_us, 0);
+            mux.update_companion_command(rx_us, cmd);
+
+            // Early-expiry lower bound: active through `2_199_876` (`194_796 us` true MCU age).
+            assert_eq!(
+                mux.step(2_199_876).command,
+                MuxCommand::CompanionAutonomous(bbcore::AutonomousAction::HoldPosition)
+            );
+            // Exact failsafe transition at `2_199_877` (`194_797 us` true MCU age, `5_204 us` early).
+            assert_eq!(
+                mux.step(2_199_877).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+            assert_eq!(2_205_081 - 2_199_877, 5_204);
+            // Companion-clock early expiry (`floor(194_797 * 1_000_000 / 1_000_080) = 194_781 us`):
+            let comp_age_80 = (194_797_u64 * 1_000_000) / 1_000_080;
+            assert_eq!(comp_age_80, 194_781);
+            assert!(200_001 - comp_age_80 <= CONSERVATIVE_EARLY_BUDGET_US);
+            // Late-expiry upper bound: failsafe holds at `M_s + 200_001`.
+            assert_eq!(
+                mux.step(2_205_081).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+        }
+
+        // 2. Worst-case `+100 ppm` (`M(c) = floor(1.0001 * c)`, `d_rev_mcu = 5_001` with rounding,
+        //    `sync_age = 1_000_000`) for both `HoldPosition` (`200 ms`) and `TeleopVelocity` (`300 ms`).
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            let ping = core.encode_ping(1_005_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(1_005_100, ping);
+            let pong = mcu_ep
+                .encode_next_pong(1_005_100, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(1_010_000, pong);
+            arm_mux(&mut core, &mut mcu_ep, &mut mux, 1_011_000, 1_011_101);
+
+            for step in 1..=10_u64 {
+                let comp_t = 1_010_000 + step * 100_000;
+                let mcu_t = (comp_t * 10_001) / 10_000;
+                deliver_telem(
+                    &mut core,
+                    &mut mcu_ep,
+                    comp_t,
+                    mcu_t,
+                    ControlAuthority::CompanionAutonomous,
+                );
+            }
+
+            // (a) `HoldPosition` at `c_s = 2_010_000` (`M_s = 2_010_201`):
+            let w_hold = core
+                .encode_command_staged(
+                    2_010_000,
+                    2_010_000,
+                    2_010_000,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                )
+                .unwrap()
+                .unwrap();
+            let (rx_hold, cmd_hold) = mcu_ep
+                .ingest_rx_bytes(2_010_202, w_hold)
+                .latest_command
+                .unwrap();
+            assert_eq!(cmd_hold.producer_mcu_us, 2_004_975);
+            mux.update_companion_command(rx_hold, cmd_hold);
+            assert_eq!(
+                mux.step(2_204_975).command,
+                MuxCommand::CompanionAutonomous(bbcore::AutonomousAction::HoldPosition)
+            );
+            assert_eq!(
+                mux.step(2_204_976).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+            assert_eq!(2_210_202 - 2_204_976, 5_226);
+            // Companion tick reaching `M = 2_204_976` is `c_exp = 2_204_756` (`194_756 us` elapsed -> `5_245 us` early).
+            assert_eq!((2_204_755_u64 * 10_001) / 10_000, 2_204_975);
+            assert_eq!((2_204_756_u64 * 10_001) / 10_000, 2_204_976);
+            assert_eq!(200_001 - (2_204_756 - 2_010_000), 5_245);
+            assert!(200_001 - (2_204_756 - 2_010_000) <= CONSERVATIVE_EARLY_BUDGET_US);
+            assert_eq!(
+                mux.step(2_210_202).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+
+            // (b) `TeleopVelocity` (`source_comp = 1_810_000`, `M_src = 1_810_181`) at `c_s = 2_010_000`:
+            let mut mux_teleop =
+                CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut core_t =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_t_ep = McuTrunkEndpoint::<8>::new();
+            let ping_t = core_t.encode_ping(1_005_000, &mut wire_buf).unwrap();
+            let _ = mcu_t_ep.ingest_rx_bytes(1_005_100, ping_t);
+            let pong_t = mcu_t_ep
+                .encode_next_pong(1_005_100, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core_t.ingest_rx_bytes(1_010_000, pong_t);
+            arm_mux(
+                &mut core_t,
+                &mut mcu_t_ep,
+                &mut mux_teleop,
+                1_011_000,
+                1_011_101,
+            );
+            for step in 1..=10_u64 {
+                let comp_t = 1_010_000 + step * 100_000;
+                let mcu_t = (comp_t * 10_001) / 10_000;
+                deliver_telem(
+                    &mut core_t,
+                    &mut mcu_t_ep,
+                    comp_t,
+                    mcu_t,
+                    ControlAuthority::CompanionTeleop,
+                );
+            }
+
+            let w_tel = core_t
+                .encode_command_staged(2_010_000, 2_010_000, 1_810_000, teleop_one, &mut wire_buf)
+                .unwrap()
+                .unwrap();
+            let (rx_tel, cmd_tel) = mcu_t_ep
+                .ingest_rx_bytes(2_010_202, w_tel)
+                .latest_command
+                .unwrap();
+            assert_eq!(cmd_tel.producer_mcu_us, 2_004_975);
+            assert_eq!(cmd_tel.source_age_us, 200_020);
+            mux_teleop.update_companion_command(rx_tel, cmd_tel);
+
+            assert!(!mux_teleop.step(2_104_955).teleop_deadman_active());
+            assert!(mux_teleop.step(2_104_956).teleop_deadman_active());
+            assert_eq!(2_110_182 - 2_104_956, 5_226);
+            // Companion tick reaching `M = 2_104_956` is `c_exp = 2_104_746` (`294_746 us` stick age -> `5_255 us` early).
+            assert_eq!((2_104_745_u64 * 10_001) / 10_000, 2_104_955);
+            assert_eq!((2_104_746_u64 * 10_001) / 10_000, 2_104_956);
+            assert_eq!(300_001 - (2_104_746 - 1_810_000), 5_255);
+            assert!(300_001 - (2_104_746 - 1_810_000) <= CONSERVATIVE_EARLY_BUDGET_US);
+            // Late-expiry upper bounds: deadman at `M_src + 300_001`, failsafe at `M_s + 200_001`.
+            assert!(mux_teleop.step(2_110_182).teleop_deadman_active());
+            assert_eq!(
+                mux_teleop.step(2_210_202).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+
+            // (c) Already-expired `400_000 us`-old teleop stick (`source_comp = 1_610_000`)
+            //     encodes `source_age_us = 400_040` and clamps immediately on arrival (no remaining
+            //     hold window to expire early).
+            let w_stale_stick = core_t
+                .encode_command_staged(2_010_000, 2_010_000, 1_610_000, teleop_one, &mut wire_buf)
+                .unwrap()
+                .unwrap();
+            let (rx_stale, cmd_stale) = mcu_t_ep
+                .ingest_rx_bytes(2_010_203, w_stale_stick)
+                .latest_command
+                .unwrap();
+            assert_eq!(cmd_stale.source_age_us, 400_040);
+            let mut mux_stale_stick =
+                CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            mux_stale_stick.update_companion_command(rx_stale, cmd_stale);
+            assert!(mux_stale_stick.step(rx_stale).teleop_deadman_active());
+        }
+
+        // 3. Opposite skew (`-100 ppm` slow MCU, `M(c) = floor(0.9999 * c)`, `d_rev_mcu = 4_999`,
+        //    `source_age_raw = 250_000`): both early-expiry (`<= 5_285 us`) and late-expiry bounds hold.
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            let ping = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(999_900, ping);
+            let pong = mcu_ep
+                .encode_next_pong(999_900, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(1_005_000, pong);
+            arm_mux(&mut core, &mut mcu_ep, &mut mux, 1_006_000, 1_005_899);
+
+            for step in 1..=10_u64 {
+                let comp_t = 1_005_000 + step * 100_000;
+                let mcu_t = (comp_t * 9_999) / 10_000;
+                deliver_telem(
+                    &mut core,
+                    &mut mcu_ep,
+                    comp_t,
+                    mcu_t,
+                    ControlAuthority::CompanionTeleop,
+                );
+            }
+
+            let w = core
+                .encode_command_staged(2_005_000, 2_005_000, 1_755_000, teleop_one, &mut wire_buf)
+                .unwrap()
+                .unwrap();
+            let (rx_us, cmd) = mcu_ep.ingest_rx_bytes(2_004_800, w).latest_command.unwrap();
+            assert_eq!(cmd.producer_mcu_us, 1_999_775);
+            assert_eq!(cmd.source_age_us, 250_025);
+            mux.update_companion_command(rx_us, cmd);
+
+            assert!(!mux.step(2_049_750).teleop_deadman_active());
+            assert!(mux.step(2_049_751).teleop_deadman_active());
+            // `M_src = floor(0.9999 * 1_755_000) = 1_754_824` -> MCU early expiry `5_074 us <= 5_285 us`.
+            assert_eq!(2_054_825 - 2_049_751, 5_074);
+            assert!(2_054_825 - 2_049_751 <= CONSERVATIVE_EARLY_BUDGET_US);
+            // Companion tick reaching `M = 2_049_751` is `2_049_956` (`294_956 us` -> `5_045 us` early).
+            assert_eq!((2_049_955_u64 * 9_999) / 10_000, 2_049_750);
+            assert_eq!((2_049_956_u64 * 9_999) / 10_000, 2_049_751);
+            assert_eq!(300_001 - (2_049_956 - 1_755_000), 5_045);
+            assert!(300_001 - (2_049_956 - 1_755_000) <= CONSERVATIVE_EARLY_BUDGET_US);
+            // Late-expiry upper bounds hold.
+            assert!(mux.step(2_054_825).teleop_deadman_active());
+            assert_eq!(
+                mux.step(2_204_800).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+        }
+
+        // 4. Two-`Pong` return-delay drop (`5_000 us -> 1 us`) under `+100 ppm` through trunk + mux:
+        //    slew lag (`2_001 us`) shifts `HoldPosition` failsafe `2_029 us` early (`<= 5_285 us`).
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            let p1 = core.encode_ping(100_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(100_010, p1);
+            let pong1 = mcu_ep
+                .encode_next_pong(100_010, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(105_000, pong1);
+            arm_mux(&mut core, &mut mcu_ep, &mut mux, 106_000, 106_010);
+
+            let p2 = core.encode_ping(125_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(125_012, p2);
+            let pong2 = mcu_ep
+                .encode_next_pong(125_012, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(125_001, pong2);
+
+            let w = core
+                .encode_command_staged(
+                    135_001,
+                    135_001,
+                    135_001,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                )
+                .unwrap()
+                .unwrap();
+            let (rx_us, cmd) = mcu_ep.ingest_rx_bytes(135_015, w).latest_command.unwrap();
+            assert_eq!(cmd.producer_mcu_us, 132_985);
+            mux.update_companion_command(rx_us, cmd);
+
+            assert_eq!(
+                mux.step(332_985).command,
+                MuxCommand::CompanionAutonomous(bbcore::AutonomousAction::HoldPosition)
+            );
+            assert_eq!(
+                mux.step(332_986).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+            assert_eq!(335_015 - 332_986, 2_029);
+            assert!(335_015 - 332_986 <= CONSERVATIVE_EARLY_BUDGET_US);
+            assert_eq!(
+                mux.step(335_015).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+        }
+
+        // 5. `60 s` gap between two accepted `Pong`s under `+100 ppm` while `McuTelemetry` keeps
+        //    transport RX alive: `CompanionTrunkCore::expire_if_stale` clears `ClockSync` lock
+        //    before observing the second `Pong`, so `offset_us` re-locks directly at `6_100`
+        //    (instead of slewing `100 -> 600` to a `5_527 us` shortfall) and `HoldPosition`
+        //    expires only `127 us` early (`<= 5_285 us`) and still fails safe by `200_001 us`.
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut mcu_ep = McuTrunkEndpoint::<8>::new();
+            let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            let p1 = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(1_000_200, p1);
+            let pong1 = mcu_ep
+                .encode_next_pong(1_000_200, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(1_000_200, pong1);
+            assert_eq!(core.snapshot(1_000_200).offset_us, Some(100));
+
+            // Keep transport RX alive at `100 ms` intervals for `60 s` without another `Pong`:
+            // lock lapses to `Syncing` after `1 s` via `DEFAULT_MAX_SYNC_AGE_US`.
+            for step in 1..=599_u64 {
+                let comp_t = 1_000_200 + step * 100_000;
+                let mcu_t = (comp_t * 10_001) / 10_000;
+                deliver_telem(
+                    &mut core,
+                    &mut mcu_ep,
+                    comp_t,
+                    mcu_t,
+                    ControlAuthority::McuFailsafe,
+                );
+            }
+            let snap_before = core.snapshot(60_999_000);
+            assert_eq!(snap_before.state, LinkHealthState::Syncing);
+            assert!(!snap_before.clock_locked);
+
+            let p2 = core.encode_ping(61_000_000, &mut wire_buf).unwrap();
+            let _ = mcu_ep.ingest_rx_bytes(61_006_200, p2);
+            let pong2 = mcu_ep
+                .encode_next_pong(61_006_200, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(61_000_200, pong2);
+            assert_eq!(core.clock_lock_epoch(), 2);
+            assert_eq!(core.snapshot(61_000_200).offset_us, Some(6_100));
+
+            arm_mux(&mut core, &mut mcu_ep, &mut mux, 61_002_000, 61_008_100);
+
+            let w = core
+                .encode_command_staged(
+                    61_010_200,
+                    61_010_200,
+                    61_010_200,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                )
+                .unwrap()
+                .unwrap();
+            let (rx_us, cmd) = mcu_ep
+                .ingest_rx_bytes(61_016_302, w)
+                .latest_command
+                .unwrap();
+            assert_eq!(cmd.producer_mcu_us, 61_016_174);
+            mux.update_companion_command(rx_us, cmd);
+
+            assert_eq!(
+                mux.step(61_216_174).command,
+                MuxCommand::CompanionAutonomous(bbcore::AutonomousAction::HoldPosition)
+            );
+            assert_eq!(
+                mux.step(61_216_175).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+            assert_eq!(61_216_302 - 61_216_175, 127);
+            assert!(61_216_302 - 61_216_175 <= CONSERVATIVE_EARLY_BUDGET_US);
+            assert_eq!(
+                mux.step(61_216_302).command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+        }
     }
 
     // spec: wire-link / Explicit IMU measurement availability, sample age, and fault count in McuTelemetry
