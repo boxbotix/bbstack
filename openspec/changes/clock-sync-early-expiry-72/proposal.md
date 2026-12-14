@@ -4,6 +4,7 @@ Track: `quick` (rustdoc, deterministic unit tests, and `wire-link` spec wording 
 Addresses: #72
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:647bad466ef9
 
 ## Decisions you are making by approving
 
