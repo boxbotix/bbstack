@@ -356,6 +356,7 @@ mod tests {
         let mut feed = |node: &mut VirtualReflexNode, seq: u32, t_us: u64, mode: CompanionMode| {
             let frame = CompanionFrame::Command(CompanionCommand {
                 seq,
+                mcu_session_nonce: 1,
                 producer_mcu_us: t_us,
                 source_age_us: 0,
                 mode,
@@ -408,6 +409,7 @@ mod tests {
         };
         let hold_frame = CompanionFrame::Command(CompanionCommand {
             seq: 0,
+            mcu_session_nonce: 1,
             producer_mcu_us: 1_000,
             source_age_us: 0,
             mode: CompanionMode::HoldPosition,
@@ -451,6 +453,7 @@ mod tests {
         // (age == 200_000 us) and transitions at 211_000 us (actual age == 201_000 us).
         let auto_frame = CompanionFrame::Command(CompanionCommand {
             seq: 1,
+            mcu_session_nonce: 1,
             producer_mcu_us: 10_000,
             source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
@@ -505,6 +508,7 @@ mod tests {
             if now_us == 260_000 {
                 let hold = CompanionFrame::Command(CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -527,6 +531,7 @@ mod tests {
         }
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 3,
+            mcu_session_nonce: 1,
             producer_mcu_us: 300_000,
             source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
@@ -563,6 +568,7 @@ mod tests {
             if step > 0 && step.is_multiple_of(40) {
                 let frozen_teleop = CompanionFrame::Command(CompanionCommand {
                     seq: 500 + step as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: now_us - 300_000,
                     mode: CompanionMode::TeleopVelocity {
@@ -615,6 +621,7 @@ mod tests {
         // followed by a nominal 1_000 us telemetry tick at 212_250 us.
         let auto_frame = CompanionFrame::Command(CompanionCommand {
             seq: 1,
+            mcu_session_nonce: 1,
             producer_mcu_us: 10_000,
             source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
@@ -706,6 +713,7 @@ mod tests {
         // applies RC before the tick's command (as the board does), so the companion speaks first.
         let pre_arm_hold = CompanionFrame::Command(CompanionCommand {
             seq: 2,
+            mcu_session_nonce: 1,
             producer_mcu_us: 299_500,
             source_age_us: 0,
             mode: CompanionMode::HoldPosition,
@@ -718,6 +726,7 @@ mod tests {
         now_us = 300_000;
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 3,
+            mcu_session_nonce: 1,
             producer_mcu_us: 300_000,
             source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
@@ -763,6 +772,7 @@ mod tests {
                 cmd_seq = cmd_seq.wrapping_add(1);
                 let relay_refresh = CompanionFrame::Command(CompanionCommand {
                     seq: cmd_seq,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: now_us - 300_000,
                     mode: CompanionMode::TeleopVelocity {
@@ -801,6 +811,7 @@ mod tests {
         cmd_seq = cmd_seq.wrapping_add(1);
         let auto2 = CompanionFrame::Command(CompanionCommand {
             seq: cmd_seq,
+            mcu_session_nonce: 1,
             producer_mcu_us: 603_000,
             source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
@@ -845,6 +856,7 @@ mod tests {
             // Command active forward motion at 10_000 us across all domains
             let auto_frame = CompanionFrame::Command(CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -1006,6 +1018,7 @@ mod tests {
                 );
                 let cmd = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -1241,6 +1254,7 @@ mod tests {
                 );
                 let climb = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -1268,6 +1282,7 @@ mod tests {
             if step.is_multiple_of(20) {
                 let hold = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -1313,6 +1328,7 @@ mod tests {
             if step.is_multiple_of(20) {
                 let climb = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -1345,6 +1361,7 @@ mod tests {
                 );
                 let drive = CompanionFrame::Command(CompanionCommand {
                     seq: step as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: now_us,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -1401,6 +1418,7 @@ mod tests {
             // Accept fresh advancing `CompanionCommand(seq = 1)` at `10_000 us`.
             let fresh_auto = CompanionFrame::Command(CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -1435,6 +1453,7 @@ mod tests {
                 if step > 0 && step.is_multiple_of(20) {
                     let dup_cmd = CompanionFrame::Command(CompanionCommand {
                         seq: 1,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: now_us,
                         source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
@@ -1451,6 +1470,7 @@ mod tests {
 
                     let stale_cmd = CompanionFrame::Command(CompanionCommand {
                         seq: 0,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: now_us,
                         source_age_us: 0,
                         mode: CompanionMode::HoldPosition,
@@ -1490,6 +1510,7 @@ mod tests {
             // A genuinely advancing `seq = 2` command at `310_000 us` recovers companion authority cleanly.
             let recovery_cmd = CompanionFrame::Command(CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 310_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -1554,6 +1575,7 @@ mod tests {
                 // dies while `bbnav::trunk` continues sending `40 Hz` `Ping`s + `1 Hz` `Hello`s!
                 let cmd_frame = CompanionFrame::Command(CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 10_000,
                     source_age_us: 0,
                     mode,

@@ -2341,6 +2341,7 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = Some(mode);
         CompanionCommand {
             seq: self.cmd_seq,
+            mcu_session_nonce: 1,
             producer_mcu_us: now_us,
             source_age_us: 0,
             mode,
@@ -6132,7 +6133,8 @@ mod tests {
         use bbcore::{AutonomousAction, CommandMux, CrsfInput, FailsafeAction, MuxCommand};
         use bbwire::{
             CompanionFrame, CompanionFrameDecoder, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
-            MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, PongFrame, encode_mcu_frame,
+            HelloFrame, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, PongFrame,
+            encode_mcu_frame,
         };
 
         let mut mux = CommandMux::for_domain(VehicleDomain::Quadcopter);
@@ -6242,6 +6244,9 @@ mod tests {
         });
         let pong_wire = encode_mcu_frame(&pong_frame, &mut wire_buf).expect("pong");
         trunk.ingest_rx_bytes(550_020, pong_wire);
+        let hello_wire = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut wire_buf)
+            .expect("hello");
+        trunk.ingest_rx_bytes(550_020, hello_wire);
 
         let mut state = sample_edge_input(LinkTier::SitlLocal);
         state.telemetry.domain = VehicleDomain::Quadcopter;

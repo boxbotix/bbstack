@@ -327,6 +327,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                         let mut bad = [0u8; MAX_WIRE_FRAME_LEN];
                         let frame = CompanionFrame::Command(CompanionCommand {
                             seq: 999_999,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: now_mcu_us,
                             source_age_us: 0,
                             mode: CompanionMode::HoldPosition,
@@ -684,10 +685,11 @@ mod tests {
         assert!(report_a.failsafe_transitions >= 20);
         assert!(report_a.teleop_deadman_activations >= 10);
         assert!(report_a.override_activations >= 100);
-        // Determinism pins for this seed (re-measured in #47 when the campaign moved onto
-        // `CompanionTrunkCore` and `McuRcEndpoint`), not requirement limits.
-        assert_eq!(report_a.crc_error_count, 867);
-        assert_eq!(report_a.schema_mismatch_count, 2_384);
+        // Determinism pins for this seed (re-measured in #47 on `CompanionTrunkCore` /
+        // `McuRcEndpoint` and in #88 after silence-recovery `Hello` shifted TX ticks), not
+        // requirement limits.
+        assert_eq!(report_a.crc_error_count, 847);
+        assert_eq!(report_a.schema_mismatch_count, 2_393);
         assert!(report_a.wrong_direction_count >= 1_000);
 
         // Second independent seed (20,000 ticks) confirms seed independence

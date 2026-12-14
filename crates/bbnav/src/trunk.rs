@@ -510,6 +510,7 @@ impl CompanionTrunkCore {
             .prior_rejected_clock_samples
             .saturating_add(self.clock_sync.rejected_samples());
         self.clock_sync = ClockSync::new(self.max_rtt_us, self.max_slew_us);
+        self.peer_hello = None;
         self.inflight_pings = [None; MAX_INFLIGHT_PINGS];
         self.last_mcu_telem_uptime_us = None;
         self.last_pong_mcu_t3_us = None;
@@ -705,6 +706,9 @@ impl CompanionTrunkCore {
         if producer_age_us > COMPANION_TIMEOUT_US {
             return Ok(None);
         }
+        let Some(peer_hello) = self.peer_hello else {
+            return Ok(None);
+        };
         let Some(producer_mcu_us) = self
             .clock_sync
             .companion_to_mcu_lower_bound_us(staged_at_companion_us)
@@ -736,6 +740,7 @@ impl CompanionTrunkCore {
         let cmd_seq = self.next_cmd_seq.wrapping_add(1);
         let cmd = CompanionCommand {
             seq: cmd_seq,
+            mcu_session_nonce: peer_hello.session_nonce,
             producer_mcu_us,
             source_age_us,
             mode,
@@ -1358,13 +1363,18 @@ where
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let prev_epoch = guard.clock_lock_epoch();
+                                let prev_peer_nonce = guard.peer_hello().map(|h| h.session_nonce);
                                 let prev_purge_epoch = guard.stale_purge_epoch();
                                 let telem = guard.ingest_rx_bytes(now_us, &rx_buf[..n]);
                                 let next_purge_epoch = guard.stale_purge_epoch();
                                 let purge_epoch = (guard.has_pending_stale_tx_purge()
                                     || next_purge_epoch != prev_purge_epoch)
                                     .then_some(next_purge_epoch);
-                                (telem, guard.clock_lock_epoch() != prev_epoch, purge_epoch)
+                                let wake_cmd = guard.clock_lock_epoch() != prev_epoch
+                                    || (guard.peer_hello().map(|h| h.session_nonce)
+                                        != prev_peer_nonce
+                                        && guard.peer_hello().is_some());
+                                (telem, wake_cmd, purge_epoch)
                             };
                             if let Some(epoch) = purge_epoch {
                                 let _ = purge_tx.send(epoch);
@@ -2515,6 +2525,9 @@ mod tests {
         // 5. Non-finite CompanionMode (NaN) is rejected without incrementing tx_commands_sent;
         //    valid CompanionMode encodes with exact translated MCU timestamp (now + 500_000) and
         //    increments tx_commands_sent only when note_command_sent() confirms wire delivery.
+        let hello_wire =
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
+        core.ingest_rx_bytes(20_250, hello_wire);
         let nan_mode = CompanionMode::AutonomousVelocity {
             vx_m_s: f32::NAN,
             vy_m_s: 0.0,
@@ -2546,6 +2559,7 @@ mod tests {
             cframe,
             CompanionFrame::Command(CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 529_884,
                 source_age_us: 0,
                 mode: valid_mode,
@@ -2976,6 +2990,9 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(110, pong);
+            let mcu_hello =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(110, mcu_hello);
             assert_eq!(core.snapshot(110).offset_us, Some(-1));
 
             let teleop = CompanionMode::TeleopVelocity {
@@ -3010,6 +3027,7 @@ mod tests {
                 .unwrap();
             let cmd_at = CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 299_859,
                 source_age_us: 299_945,
                 mode: teleop,
@@ -3047,6 +3065,7 @@ mod tests {
                     .unwrap();
                 let expected_cmd = CompanionCommand {
                     seq,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: expected_prod_mcu,
                     source_age_us: expected_age,
                     mode: teleop,
@@ -3116,6 +3135,11 @@ mod tests {
                             let tx_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
                             let wire_len = ep.encode_next_pong(tx_mcu_us, &mut wire_buf).unwrap().unwrap().len();
                             mcu_tx.write_all(&wire_buf[..wire_len]).await.unwrap();
+                        }
+                        if ep.has_pending_hello() {
+                            let tx_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+                            let hlen = ep.encode_hello(tx_mcu_us, &mut wire_buf).unwrap().len();
+                            mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
                         }
                     }
                 }
@@ -3433,6 +3457,10 @@ mod tests {
                         }
 
                         let now_mcu_us = compute_mcu_us(boot, current_offset_us);
+                        if suppress_pongs_ticks == 0 && ep.is_hello_due(now_mcu_us) {
+                            let hlen = ep.encode_hello(now_mcu_us, &mut wire_buf).unwrap().len();
+                            mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+                        }
                         let mux_out = mux.step(now_mcu_us);
                         let telem = sample_mcu_telemetry(
                             now_mcu_us,
@@ -3679,6 +3707,9 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(10_100, pong);
+            let mcu_hello =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut rx_buf).unwrap();
+            core.ingest_rx_bytes(10_100, mcu_hello);
 
             let teleop = CompanionMode::TeleopVelocity {
                 vx_m_s: 1.0,
@@ -3807,6 +3838,11 @@ mod tests {
                             let tx_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
                             let wire_len = ep.encode_next_pong(tx_mcu_us, &mut wire_buf).unwrap().unwrap().len();
                             let _ = mcu_tx.write_all(&wire_buf[..wire_len]).await;
+                        }
+                        if ep.has_pending_hello() {
+                            let tx_mcu_us = compute_mcu_us(boot, true_mcu_offset_us);
+                            let hlen = ep.encode_hello(tx_mcu_us, &mut wire_buf).unwrap().len();
+                            let _ = mcu_tx.write_all(&wire_buf[..hlen]).await;
                         }
                     }
                     _ = telem_ticker.tick() => {
@@ -3953,6 +3989,10 @@ mod tests {
                     .len();
                 mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
             }
+            if ep.has_pending_hello() {
+                let hlen = ep.encode_hello(now_us, &mut wire_buf).unwrap().len();
+                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(30)).await;
             tokio::task::yield_now().await;
             assert!(handle.latest_health().tx_commands_sent >= 1);
@@ -4048,6 +4088,10 @@ mod tests {
                     .unwrap()
                     .len();
                 mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+            }
+            if ep.has_pending_hello() {
+                let hlen = ep.encode_hello(now_us, &mut wire_buf).unwrap().len();
+                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
             }
             let telem1 = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
             let len1 = ep.encode_telemetry(telem1, &mut wire_buf).unwrap().len();
@@ -4872,6 +4916,7 @@ mod tests {
                 100_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 100_000,
                     source_age_us: 0,
                     mode: CompanionMode::Disarmed,
@@ -4881,6 +4926,7 @@ mod tests {
                 110_000,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 110_000,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -4903,6 +4949,7 @@ mod tests {
                     ts,
                     CompanionCommand {
                         seq: 10 + step_idx as u32,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: ts,
                         source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
@@ -4958,6 +5005,14 @@ mod tests {
                                     .unwrap()
                                     .len();
                                 mcu_tx.write_all(&wire_buf[..wire_len]).await.unwrap();
+                            }
+                            if ep.has_pending_hello() {
+                                let mcu_hello_us = compute_mcu_us(boot, true_mcu_offset_us);
+                                let hlen = ep
+                                    .encode_hello(mcu_hello_us, &mut wire_buf)
+                                    .unwrap()
+                                    .len();
+                                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
                             }
                         }
                     }
@@ -5089,6 +5144,14 @@ mod tests {
                                     .len();
                                 mcu_tx.write_all(&wire_buf[..wire_len]).await.unwrap();
                             }
+                            if ep.has_pending_hello() {
+                                let mcu_hello_us = elapsed_us(boot) - mcu_reboot_comp_us;
+                                let hlen = ep
+                                    .encode_hello(mcu_hello_us, &mut wire_buf)
+                                    .unwrap()
+                                    .len();
+                                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+                            }
                         }
                     }
                 }
@@ -5167,6 +5230,9 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(110_000, pong);
+            let mcu_hello =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(110_000, mcu_hello);
             assert_eq!(core.snapshot(110_000).offset_us, Some(-100_000));
 
             // Keep RX fresh through t = 310_000 us (`mcu_uptime = 210_000 us`).
@@ -5333,6 +5399,7 @@ mod tests {
                 100_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 100_000,
                     source_age_us: 0,
                     mode: CompanionMode::Disarmed,
@@ -5342,6 +5409,7 @@ mod tests {
                 110_000,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 110_000,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -5363,6 +5431,7 @@ mod tests {
                     ts,
                     CompanionCommand {
                         seq: 10 + i as u32,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: ts,
                         source_age_us: 0,
                         mode: auto_one,
@@ -5373,6 +5442,8 @@ mod tests {
             assert!(mux.has_launched());
 
             // Lock `ClockSync` at `t = 230_000` (`mcu = 1_230_000`, `offset = +1_000_000`).
+            let hello = mcu_ep.encode_hello(1_230_000, &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(230_000, hello);
             let ping = core.encode_ping(230_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(1_230_000, ping);
             let pong = mcu_ep
@@ -5450,6 +5521,8 @@ mod tests {
             let mut pong_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
             // Lock `ClockSync` after MCU warm reset (`mcu_boot = 295_000` -> at `comp = 303_000`, `mcu = 8_000`).
+            let hello = mcu_ep.encode_hello(8_000, &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(303_000, hello);
             let ping = core.encode_ping(303_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(8_000, ping);
             let pong = mcu_ep
@@ -5785,6 +5858,8 @@ mod tests {
 
             // `Ping` at `t1 = 295_000`, arrives at MCU `t2 = 4_200`, `Pong` at `t3 = 4_300`,
             // arrives at companion `t4 = 299_500`.
+            let hello = mcu_ep.encode_hello(4_200, &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(299_500, hello);
             let ping = core.encode_ping(295_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(4_200, ping);
             let pong = mcu_ep
@@ -6469,6 +6544,8 @@ mod tests {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut pong_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let hello = mcu_ep.encode_hello(19_999, &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(500_000, hello);
             let ping = core.encode_ping(499_998, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(19_999, ping);
             let pong = mcu_ep
@@ -7752,6 +7829,9 @@ mod tests {
             });
             let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
+            let init_hello = McuFrame::Hello(HelloFrame::current(0x1111_0001));
+            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -7919,6 +7999,9 @@ mod tests {
             });
             let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
+            let init_hello = McuFrame::Hello(HelloFrame::current(0x1111_0002));
+            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -8169,6 +8252,9 @@ mod tests {
             });
             let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
+            let init_hello = McuFrame::Hello(HelloFrame::current(0x1111_0001));
+            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -8780,5 +8866,217 @@ mod tests {
             opened,
             Err(TrunkError::SerialOpen(ref e)) if e.description == "Not a typewriter"
         ));
+    }
+
+    // spec: wire-link / Current-MCU-session command binding across boot, reset, and reseed
+    // spec: crsf-mux / Bounded future-timestamp tolerance and rejection on CommandMux
+    #[test]
+    fn pre_reset_commands_cannot_hold_companion_autonomous_across_mcu_reset() {
+        // 1. Literal #88 probe: pre-reset MCU running ~10 minutes ahead of companion (+600_000_000 us).
+        //    Command staged at S = 1_059_755 (span_from_t4 = 59_755 -> skew_bound = 6, guard = 31 ->
+        //    producer_mcu_us = 601_059_724) and encoded at S + 190_000 arrives on a freshly reset MCU
+        //    at rx_us = 150_000. Both McuTrunkEndpoint and direct CommandMux ingestion must keep
+        //    the reset MCU in McuFailsafe rather than holding CompanionAutonomous.
+        let mut comp = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut mcu_old = McuTrunkEndpoint::<8>::with_session_nonce(0x1111_0001);
+        let mut comp_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        let mcu_old_hello = mcu_old.encode_hello(600_999_000, &mut mcu_buf).unwrap();
+        comp.ingest_rx_bytes(999_000, mcu_old_hello);
+
+        let ping1 = comp.encode_ping(1_000_000, &mut comp_buf).unwrap();
+        let _ = mcu_old.ingest_rx_bytes(601_000_000, ping1);
+        let pong1 = mcu_old
+            .encode_next_pong(601_000_000, &mut mcu_buf)
+            .unwrap()
+            .unwrap();
+        comp.ingest_rx_bytes(1_000_000, pong1);
+        // Keep transport RX fresh before reset (as 250 Hz telemetry does) while the producer sits
+        // idle for 190 ms after staging at S.
+        let telem_pre_reset = mcu_old
+            .encode_telemetry(
+                sample_mcu_telemetry(601_150_000, ControlAuthority::CompanionAutonomous, 0, 0),
+                &mut mcu_buf,
+            )
+            .unwrap();
+        comp.ingest_rx_bytes(1_150_000, telem_pre_reset);
+
+        let staged_s = 1_059_755_u64;
+        let encoded_at = staged_s + 190_000;
+        let pre_reset_wire = comp
+            .encode_command_staged(
+                encoded_at,
+                staged_s,
+                staged_s,
+                CompanionMode::HoldPosition,
+                &mut comp_buf,
+            )
+            .unwrap()
+            .expect("pre-reset command encodes under old lock");
+        let CompanionFrame::Command(pre_reset_cmd) =
+            decode_companion_frame(pre_reset_wire).unwrap()
+        else {
+            panic!("expected CompanionCommand");
+        };
+        assert_eq!(pre_reset_cmd.producer_mcu_us, 601_059_724);
+
+        let mut mcu_new = McuTrunkEndpoint::<8>::with_session_nonce(0x2222_0002);
+        let mut mux_new = CommandMux::new();
+        let rx_step = mcu_new.ingest_rx_bytes(150_000, pre_reset_wire);
+        assert_eq!(rx_step.latest_command, None);
+        assert_eq!(rx_step.valid_frames, 0);
+        if let Some((cmd_rx_us, cmd)) = rx_step.latest_command {
+            mux_new.update_companion_command(cmd_rx_us, cmd);
+        }
+        assert_eq!(
+            mux_new.step(150_000).authority(),
+            ControlAuthority::McuFailsafe
+        );
+        // Defense-in-depth: even if delivered directly to CommandMux, 601_059_724 vs 150_000 is rejected.
+        mux_new.update_companion_command(150_000, pre_reset_cmd);
+        assert_eq!(
+            mux_new.step(150_000).authority(),
+            ControlAuthority::McuFailsafe
+        );
+
+        // 2. Queued pre-reset periodic Hello followed by an otherwise-fresh pre-reset command
+        //    (producer_mcu_us = 149_000 arriving at post-reset rx_us = 150_000) must be rejected
+        //    without advancing last_cmd_seq or refreshing liveness, and a valid new-session command
+        //    must recover cleanly.
+        let mut comp2 = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut mcu_boot1 = McuTrunkEndpoint::<8>::with_session_nonce(0xAAAA_0001);
+        let h1 = mcu_boot1.encode_hello(99_000, &mut mcu_buf).unwrap();
+        comp2.ingest_rx_bytes(99_000, h1);
+        let p1 = comp2.encode_ping(100_000, &mut comp_buf).unwrap();
+        let _ = mcu_boot1.ingest_rx_bytes(100_000, p1);
+        let po1 = mcu_boot1
+            .encode_next_pong(100_000, &mut mcu_buf)
+            .unwrap()
+            .unwrap();
+        comp2.ingest_rx_bytes(100_000, po1);
+
+        let mut old_hello_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let old_hello_wire = comp2.encode_hello(149_000, &mut old_hello_buf).unwrap();
+        // span_from_t4 = 49_030 -> skew_bound = 5 -> guard = 30 -> producer_mcu_us = 149_000 exact
+        let mut old_cmd_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let old_cmd_wire = comp2
+            .encode_command_staged(
+                149_030,
+                149_030,
+                149_030,
+                CompanionMode::HoldPosition,
+                &mut old_cmd_buf,
+            )
+            .unwrap()
+            .expect("pre-reset low-uptime command encodes");
+        let CompanionFrame::Command(old_cmd) = decode_companion_frame(old_cmd_wire).unwrap() else {
+            panic!("expected CompanionCommand");
+        };
+        assert_eq!(old_cmd.producer_mcu_us, 149_000);
+
+        // MCU warm-resets with a fresh session_nonce.
+        let mut mcu_boot2 = McuTrunkEndpoint::<8>::with_session_nonce(0xBBBB_0002);
+        let mut mux_boot2 = CommandMux::new();
+        let hello_step = mcu_boot2.ingest_rx_bytes(149_500, old_hello_wire);
+        assert_eq!(hello_step.hellos_received, 1);
+        let ok_after_hello = mcu_boot2.rx_frames_ok();
+
+        let bad_cmd_step = mcu_boot2.ingest_rx_bytes(150_000, old_cmd_wire);
+        assert_eq!(bad_cmd_step.latest_command, None);
+        assert_eq!(bad_cmd_step.valid_frames, 0);
+        assert_eq!(bad_cmd_step.latest_transport_rx_mcu_us, None);
+        assert_eq!(mcu_boot2.rx_frames_ok(), ok_after_hello);
+        assert_eq!(
+            mux_boot2.step(150_000).authority(),
+            ControlAuthority::McuFailsafe
+        );
+
+        // Recovery: companion ingests new MCU Hello, re-locks ClockSync, and sends a new-session command.
+        let h2 = mcu_boot2.encode_hello(160_000, &mut mcu_buf).unwrap();
+        comp2.ingest_rx_bytes(160_000, h2);
+        assert_eq!(
+            comp2
+                .encode_command(161_000, CompanionMode::HoldPosition, &mut comp_buf)
+                .unwrap(),
+            None,
+            "commands stay gated until ClockSync re-locks on the new session"
+        );
+
+        let p2 = comp2.encode_ping(170_000, &mut comp_buf).unwrap();
+        let _ = mcu_boot2.ingest_rx_bytes(170_000, p2);
+        let po2 = mcu_boot2
+            .encode_next_pong(170_000, &mut mcu_buf)
+            .unwrap()
+            .unwrap();
+        comp2.ingest_rx_bytes(170_000, po2);
+
+        let fresh_wire = comp2
+            .encode_command(180_000, CompanionMode::HoldPosition, &mut comp_buf)
+            .unwrap()
+            .expect("new-session command encodes after new Hello and ClockSync lock");
+        let fresh_step = mcu_boot2.ingest_rx_bytes(180_000, fresh_wire);
+        let (rx_us, fresh_cmd) = fresh_step
+            .latest_command
+            .expect("new-session command accepted");
+        assert_eq!(rx_us, 180_000);
+        mux_boot2.update_companion_command(rx_us, fresh_cmd);
+        assert_eq!(
+            mux_boot2.step(180_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+
+        // 3. `invalidate_clock_session` on telemetry uptime regression (without an MCU Hello yet)
+        //    MUST clear `peer_hello` and withhold commands even if a new Pong re-locks ClockSync,
+        //    until the new MCU `HelloFrame` arrives with the new `session_nonce`.
+        let regressed_telem = encode_mcu_frame(
+            &McuFrame::Telemetry(sample_mcu_telemetry(
+                50_000,
+                ControlAuthority::McuFailsafe,
+                0,
+                0,
+            )),
+            &mut mcu_buf,
+        )
+        .unwrap();
+        comp2.ingest_rx_bytes(190_000, regressed_telem);
+        assert_eq!(comp2.peer_hello(), None);
+
+        let mut mcu_boot3 = McuTrunkEndpoint::<8>::with_session_nonce(0xCCCC_0003);
+        let p3 = comp2.encode_ping(200_000, &mut comp_buf).unwrap();
+        let _ = mcu_boot3.ingest_rx_bytes(60_000, p3);
+        let po3 = mcu_boot3
+            .encode_next_pong(60_000, &mut mcu_buf)
+            .unwrap()
+            .unwrap();
+        comp2.ingest_rx_bytes(200_000, po3);
+        assert!(comp2.snapshot(200_000).clock_locked);
+        assert_eq!(
+            comp2
+                .encode_command(201_000, CompanionMode::HoldPosition, &mut comp_buf)
+                .unwrap(),
+            None,
+            "commands must remain withheld after clock-session invalidation until a new MCU Hello arrives"
+        );
+        let h3 = mcu_boot3.encode_hello(62_000, &mut mcu_buf).unwrap();
+        comp2.ingest_rx_bytes(202_000, h3);
+        let recovered_wire = comp2
+            .encode_command(203_000, CompanionMode::HoldPosition, &mut comp_buf)
+            .unwrap()
+            .expect("commands resume once new MCU Hello provides current session_nonce");
+        let CompanionFrame::Command(recovered_cmd) =
+            decode_companion_frame(recovered_wire).unwrap()
+        else {
+            panic!("expected CompanionCommand");
+        };
+        assert_eq!(recovered_cmd.mcu_session_nonce, 0xCCCC_0003);
     }
 }

@@ -974,6 +974,7 @@ mod tests {
         let mut buf = [0u8; bbwire::MAX_WIRE_FRAME_LEN];
         let frame = bbwire::CompanionFrame::Command(bbwire::CompanionCommand {
             seq,
+            mcu_session_nonce: 1,
             producer_mcu_us,
             source_age_us: 0,
             mode: CompanionMode::HoldPosition,
