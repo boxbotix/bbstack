@@ -67,7 +67,8 @@ fn mcu_us(boot: Instant) -> u64 {
 fn telemetry(now_mcu_us: u64, domain: VehicleDomain) -> McuTelemetry {
     McuTelemetry {
         uptime_us: now_mcu_us,
-        domain,
+        domain: Some(domain),
+        param_status: bbwire::ParamLoadStatus::Loaded,
         active_authority: ControlAuthority::McuFailsafe,
         armed: false,
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
@@ -975,7 +976,7 @@ async fn multi_boot_recording_preserves_first_seen_domain_and_build_id() {
         .await
         .unwrap();
     telem_rx
-        .wait_for(|t| t.is_some_and(|t| t.domain == VehicleDomain::Rover))
+        .wait_for(|t| t.is_some_and(|t| t.domain == Some(VehicleDomain::Rover)))
         .await
         .unwrap();
     // Advance past at least two writer ticks so /trunk/health records FIRST_BUILD_ID on the tap.
@@ -1005,7 +1006,7 @@ async fn multi_boot_recording_preserves_first_seen_domain_and_build_id() {
         .await
         .unwrap();
     telem_rx
-        .wait_for(|t| t.is_some_and(|t| t.domain == VehicleDomain::SurfaceBoat))
+        .wait_for(|t| t.is_some_and(|t| t.domain == Some(VehicleDomain::SurfaceBoat)))
         .await
         .unwrap();
     // Advance past at least two writer ticks so /trunk/health records SECOND_BUILD_ID on the tap.
