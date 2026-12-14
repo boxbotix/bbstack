@@ -1,12 +1,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
-`bbcore::CommandMux` SHALL arbitrate authority at 1 kHz (`DirectCrsfOverride` > `CompanionTeleop` > `CompanionAutonomous` > `McuFailsafe`) using internal command types, enforce the domain-aware pre-arm and active-command-source gates, define single-source RC timeouts (`CRSF_TIMEOUT_US = 150_000`, `CRSF_LINK_STATS_TIMEOUT_US = 300_000`), and enforce real-timestamp channel and link-stats freshness, companion liveness/deadman timeouts, launch latch, and `#31`/`#32` failsafe actions.
+`bbcore::CommandMux` SHALL arbitrate authority at 1 kHz (`DirectCrsfOverride` > `CompanionTeleop` > `CompanionAutonomous` > `McuFailsafe`) using internal command types, enforce the domain-aware pre-arm and active-command-source gates, define single-source RC timeouts (`CRSF_TIMEOUT_US = 150_000`, `CRSF_LINK_STATS_TIMEOUT_US = 300_000`), and check both real channel and link-stats ages inclusively everywhere alongside companion timeouts, launch latch, and `#31`/`#32` failsafe actions.
 
 #### Scenario: Hardware CRSF override preempts companion and expires after 150 ms
-- **WHEN** a `CrsfInput` with `link_quality > 0` and `override_switch_active == true` ages from `150_000 us` to `150_001 us` on real `last_frame_us`
-- **AND** separately its real `last_link_stats_us` ages past `RcLinkStatsTimeout::Standard150Ms` (`150_001 us`) or `RcLinkStatsTimeout::Crsf300Ms` (`300_001 us`) while `last_frame_us` stays fresh
-- **THEN** `CommandMux` emits `DirectCrsfOverride` through both inclusive boundaries and drops out of `DirectCrsfOverride` at the first microsecond past either timeout without fabricating `last_frame_us`
+- **WHEN** a `CrsfInput` with `link_quality > 0`, `override_switch_active == true`, real `last_frame_us`, and real `last_link_stats_us` ages from `150_000 us` to `150_001 us` on `last_frame_us`
+- **AND** separately its `last_link_stats_us` ages past `Standard150Ms` (`150_001 us`) or `Crsf300Ms` (`300_001 us`), or a newer link-stats stamp arrives after sticks expired or after a prior link-stats gap
+- **THEN** `CommandMux` holds `DirectCrsfOverride` through both inclusive boundaries, drops out at the first microsecond past either timeout across `step`, `update_crsf`, `request_network_arm`, and launch-demand checks, and never lets a stats refresh renew stale sticks or erase a prior stats gap
 
 #### Scenario: Companion producer 200 ms failsafe and 300 ms teleop zero-velocity deadman across normal and post-reset uptimes
 - **WHEN** a companion teleop relay delivers advancing `CompanionCommand` frames within `<= 200_000 us` producer age whose stick sample ages from `300_000 us` to `300_001 us` (including across warm reboot)
@@ -25,7 +25,7 @@
 - **AND** auto-disarms past `10_000_000 us` on ground, disarms immediately on pre-launch `McuFailsafe` or `AutonomousAction::Disarm`, and runs timed domain `McuFailsafe` on post-launch `AutonomousAction::Disarm`
 
 ### Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
-`bbcrsf::ghst` SHALL decode `0x82`/`0x89` single-wire `GHST` streams via the shared sliding-window CRC-8 framing engine, encode `0x89` telemetry with zero heap allocation, and provide `GhstLinkTracker` built on the shared explicit `LinkState` enum and `bbcore::CRSF_TIMEOUT_US` (`150_000 us`), rejecting `link_quality > 100` before updating `last_uplink_us`, emitting real `last_frame_us` (`Ch 5–8`) and `last_link_stats_us` (`0x13`), and emitting one `lq == 0` disconnect on `lq == 0` or rollback.
+`bbcrsf::ghst` SHALL decode `0x82`/`0x89` single-wire `GHST` streams via the shared sliding-window CRC-8 framing engine, encode `0x89` telemetry with zero heap allocation, and provide `GhstLinkTracker` on the shared 3-state `LinkState` enum and `bbcore::CRSF_TIMEOUT_US` (`150_000 us`), rejecting `link_quality > 100` before updating `last_uplink_us`, keeping aux ages local, emitting real `last_frame_us` and `last_link_stats_us`, and emitting one neutral disconnect on rollback when owed.
 
 #### Scenario: Hardware-captured GHST uplink frames decode primary 12-bit sticks, multiplexed aux banks, and link statistics
 - **WHEN** captured `0x82` Ghost UART frames (`0x10`, `0x11`, `0x13` with `link_quality` in `0..=100`, including split reads and trailing extension bytes `<= 16`) are decoded
@@ -37,13 +37,13 @@
 
 #### Scenario: GhstLinkTracker prevents multiplexed boot, pre-lock failsafe, selective dropout, clock rollback, or reconnect frames from bypassing CommandMux pre-arm latch
 - **WHEN** a Ghost receiver boots, reconnects after `> 150_000 us`, receives typed `link_quality > 100` across a `> 150_000 us` gap, rolls back its clock, or lets `0x10` or `0x13` independently exceed `150_000 us` with `Ch 5` held high
-- **THEN** `GhstLinkTracker` rejects `link_quality > 100` before updating `last_uplink_us`, ignores pre-health `Ch 5–8`, emits `lq == 0` disconnect on `lq == 0` or rollback when the consumer held a healthy snapshot, and reports real `last_frame_us` and `last_link_stats_us`
+- **THEN** `GhstLinkTracker` rejects `link_quality > 100` before updating `last_uplink_us`, ignores pre-health `Ch 5–8`, emits one neutral disconnect on rollback when owed (and disconnect on `lq == 0`), and reports real `last_frame_us` and `last_link_stats_us`
 - **AND** `CommandMux` expires at `150_001 us` past either `0x10` or `0x13` and stays disarmed until a live post-health `Ch 5` low-to-high cycle at idle throttle
 
 ### Requirement: Pure `#![no_std]` MCU RC link endpoint and CRSF link-readiness tracker
-`bbcrsf::rc_link` SHALL compile `#![no_std]` / `#![forbid(unsafe_code)]` sharing `bbcore` timeouts, provide `CrsfLinkTracker` on the shared explicit `LinkState` enum emitting real `last_frame_us` and `last_link_stats_us`, replace 16-slot overflow queues with an O(1) `RcPendingBridge` (`<= 3` ordered disconnect/disarm/latest snapshots, zero overflow), size `RC_USART6_DMA_RING_BYTES` (`32` B) for `< 2_000 us` wakeup, and inhibit `Auto` bus-switching whenever `armed == true`.
+`bbcrsf::rc_link` SHALL compile `#![no_std]` / `#![forbid(unsafe_code)]` aliasing `bbcore` timeouts, provide `CrsfLinkTracker` on the shared 3-state `LinkState` enum emitting real `last_frame_us`/`last_link_stats_us` (deriving `RcLinkStatsTimeout` from `protocol` in `to_crsf_input`), replace 16-slot overflow queues with bounded insertion-ordered coalescing (`RcPendingBridge`, zero overflow disconnect) equivalent to per-frame `update_crsf`, and inhibit `Auto` unlock/switching while `inhibited`.
 
 #### Scenario: CrsfLinkTracker and McuRcEndpoint enforce pre-arm link readiness, ordered batching parity, link-stats expiry, immediate LQ=0 disconnect, and UART error recovery
-- **WHEN** `McuRcEndpoint` and `RcPendingBridge` ingest fragmented `CRSF`/`GHST` streams with pre-health sticks, `lq > 100`, `[lq == 0, healthy]`, `[healthy, lq == 0]`, `[disarm, lq == 0]`, `[disarm_idle, arm_idle]`, `> 16`-frame stalls `< 150_000 us` while armed, expired `0x14` (`> 300_000 us`), rollbacks, `Auto` polling with `armed == true` past `1_000_000 us`, and UART errors
-- **THEN** `lq > 100` never updates liveness or lock, stalls `< 150_000 us` coalesce with zero overflow and zero authority change, latched disconnect/disarm edges reach `CommandMux` in arrival order, and `poll_bus_switch(now_us, true)` returns `None` without unlocking
-- **AND** real `last_frame_us` and `last_link_stats_us` expire `0x14` at `300_001 us`, UART errors reset partial parser bytes and increment `rx_error_count`, and modeled wire-plus-DMA wakeup stays `< 2 ms`
+- **WHEN** `McuRcEndpoint` and `RcPendingBridge` ingest `CRSF`/`GHST` streams with pre-health sticks, `lq > 100`, `[clean_low, arm_raised, arm_idle]` (same-batch and cross-drain), reverse `[clean_low, arm_idle, arm_raised]`, launch interruptions, `145 ms` stalls with `5 ms` continuous frames vs real `> 150 ms` gaps, split DMA batches, `[lq=0, healthy]`/`[disarm, lq=0]`, expired `0x14`, rollbacks, inhibited `Auto` polling past `1 s`, and UART errors
+- **THEN** coalesced drains match ordered per-frame `CommandMux::update_crsf` calls followed by one `step` across every case with zero overflow disconnect, `< 150 ms` continuous stalls never false-gap or change authority, and `poll_bus_switch(now_us, true)` stays pinned and restarts scan timing on disarm without inventing an uplink
+- **AND** `lq > 100` never updates liveness or lock, real `last_frame_us`/`last_link_stats_us` expire `0x14` at `300_001 us`, UART errors reset partial parser bytes and count `rx_error_count`, and modeled `32`-byte DMA wakeup stays `< 2 ms`
