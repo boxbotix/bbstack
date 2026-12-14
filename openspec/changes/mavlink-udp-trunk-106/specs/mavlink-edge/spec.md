@@ -1,0 +1,19 @@
+## ADDED Requirements
+
+### Requirement: Live DirectBench MAVLink v2 UDP edge and initial peer on bbnav trunk
+`bbnav trunk` SHALL run the shared MAVLink v2 UDP edge loop at `LinkTier::DirectBench` via `--mavlink-udp <ip:port>`, `--mavlink-allow-network-bind`, and `--mavlink-peer <ip:port>`, enforcing the `#41` keyless bind policy and stderr warning. An explicit `--mavlink-peer` SHALL receive outbound telemetry without waiting for inbound traffic and SHALL stay pinned against unauthenticated LAN redirection on `UntrustedNetworkTelemetryOnly` (replies still go to each sender).
+
+#### Scenario: Unsigned LAN DirectBench streams telemetry to `--mavlink-peer`, denies commands without hijacking telemetry, and bursts transitions
+- **WHEN** `bbnav trunk` runs over `tokio::io::duplex` against an `McuTrunkEndpoint` with a non-loopback `--mavlink-udp`, `--mavlink-allow-network-bind`, and `--mavlink-peer` pointing at a listening peer that sends nothing first, a second UDP socket sends an unsigned `#76 COMMAND_LONG` and `#84` setpoint, and the MCU switches to `DirectCrsfOverride` and later goes silent past `200_000 us`
+- **THEN** `--mavlink-peer` receives `0xB1` `#0 HEARTBEAT` (`LinkTier::DirectBench`, `VehicleDomain`, `HealthFlags`) and `#1 SYS_STATUS` with `#31`/`#32`/`#33` withheld, the second socket receives `MAV_RESULT_DENIED` with zero `CompanionCommand` frames reaching `McuTrunkEndpoint` while periodic telemetry stays pinned to `--mavlink-peer`, and both transitions emit immediate `#0 HEARTBEAT` + `#253 STATUSTEXT` pairs to `--mavlink-peer`
+
+### Requirement: Trunk MAVLink CLI validation, pre-EKF inputs, and domain/reboot gating
+Before opening the serial port or creating `--mcap-out`, `bbnav trunk` SHALL reject invalid bind/peer flags, `--bench-hold` with `--mavlink-udp`, and `--sysid 255` with `--mavlink-udp`. Pre-EKF `DirectBench` SHALL pass unavailable attitude/load/ground-contact, no poses, and `crsf_link_healthy` only on `DirectCrsfOverride`. Loopback commands SHALL stay denied/dropped until `Loaded` telemetry confirms `VehicleDomain`, and MCU reboots SHALL clear cached telemetry and staged commands.
+
+#### Scenario: Loopback DirectBench gates commands until Loaded domain, drives CommandMux authority and teleop deadman, and clears state on MCU reboot
+- **WHEN** `bbnav trunk` runs over `tokio::io::duplex` against `McuTrunkEndpoint` + `CommandMux` on loopback `--mavlink-udp`: before `Loaded` telemetry arrives a client sends `DO_SET_MODE`, after `Loaded` `Rover` telemetry arrives it sends `MAV_CMD_USER_1`, `ARM_DISARM`, `BODY_NED` `#84`, `DO_SET_MODE` Hold, and `LOCAL_NED` `#84` velocity setpoints stopping past `300_000 us`, and then the MCU reboots with a new `HelloFrame.session_nonce`
+- **THEN** pre-telemetry `DO_SET_MODE`, `MAV_CMD_USER_1`, `ARM_DISARM`, and `BODY_NED` `#84` are denied/dropped with zero staged change, post-`Loaded` Hold and `LOCAL_NED` `#84` drive `CommandMux` into `CompanionAutonomous` and `CompanionTeleop` and clamp to zero velocity by the `300 ms` deadman, and after the MCU reboot zero stale pre-reboot commands are re-sent to the freshly booted MCU
+
+#### Scenario: Trunk MAVLink CLI validation and bind-failure safety before recording
+- **WHEN** `parse_trunk_args` / `TrunkConfig::validate` receives a non-loopback `--mavlink-udp` without `--mavlink-allow-network-bind`, `--mavlink-peer` or `--mavlink-allow-network-bind` without `--mavlink-udp`, `--mavlink-peer` with port `0` / unspecified / multicast / broadcast / IP-family mismatch / non-loopback on loopback bind, `--bench-hold` with `--mavlink-udp`, or `--sysid 255` with `--mavlink-udp`, and when `run_trunk_session` runs with an occupied `--mavlink-udp` port plus `--mcap-out`
+- **THEN** every invalid configuration fails validation before opening any serial port, and an occupied UDP bind fails `run_trunk_session` without creating a partial `.mcap` file so the path can be retried
