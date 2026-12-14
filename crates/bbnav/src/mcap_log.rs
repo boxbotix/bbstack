@@ -158,7 +158,11 @@ impl McuTelemetryRecord {
         };
         Self {
             uptime_us: t.uptime_us,
-            domain: t.domain.map(Into::into),
+            domain: if t.param_status == ParamLoadStatus::Loaded {
+                t.domain.map(Into::into)
+            } else {
+                None
+            },
             param_status: t.param_status.into(),
             active_authority: t.active_authority.into(),
             armed: t.armed,
@@ -322,7 +326,11 @@ impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
             tx_write_timeouts: h.tx_write_timeouts,
             last_rx_age_us: h.last_rx_age_us,
             peer_build_id: h.peer_build_id.map(|id| format!("{id:016x}")),
-            mcu_domain: h.mcu_domain.map(Into::into),
+            mcu_domain: if h.mcu_param_status == Some(ParamLoadStatus::Loaded) {
+                h.mcu_domain.map(Into::into)
+            } else {
+                None
+            },
             mcu_param_status: h.mcu_param_status.map(Into::into),
             mcu_crc_error_count: h.mcu_crc_error_count,
             mcu_schema_mismatch_count: h.mcu_schema_mismatch_count,
@@ -1047,7 +1055,8 @@ mod tests {
         })
         .unwrap();
 
-        // Even a malformed frame claiming Some(Quadcopter) while faulted must not record observed domain.
+        // Even a malformed frame claiming Some(Quadcopter) while faulted must record null domain
+        // in both `/mcu/telemetry` JSON and observed `vehicle.domain` metadata.
         let mut bad_fault_telem = telemetry(108_000, VehicleDomain::Quadcopter);
         bad_fault_telem.param_status = ParamLoadStatus::FlashReadFailed;
         rec.record(&TrunkTapEvent::Telemetry {
@@ -1057,13 +1066,27 @@ mod tests {
         })
         .unwrap();
 
+        // Direct faulted `/trunk/health` snapshots with a leaked domain also strip `mcu_domain` to null.
+        let mut bad_health =
+            crate::trunk::CompanionTrunkCore::new(200_000, 5_000, 500).snapshot(112_000);
+        bad_health.mcu_domain = Some(VehicleDomain::Quadcopter);
+        bad_health.mcu_param_status = Some(ParamLoadStatus::UnsupportedNewerVersion);
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 112_000,
+            health: bad_health,
+        })
+        .unwrap();
+
         let (cursor, summary) = rec.finish().unwrap();
-        assert_eq!(summary.messages, 2);
+        assert_eq!(summary.messages, 3);
         let buf = cursor.into_inner();
         let msgs = recorded(&buf);
         assert!(msgs[0].3["domain"].is_null());
         assert_eq!(msgs[0].3["param_status"], "CorruptUnrecovered");
+        assert!(msgs[1].3["domain"].is_null());
         assert_eq!(msgs[1].3["param_status"], "FlashReadFailed");
+        assert!(msgs[2].3["mcu_domain"].is_null());
+        assert_eq!(msgs[2].3["mcu_param_status"], "UnsupportedNewerVersion");
 
         let vehicle = metadata(&buf, "vehicle");
         assert_eq!(vehicle["sysid"], "9");

@@ -247,6 +247,14 @@ impl ImuTelemetry {
 }
 
 impl McuTelemetry {
+    /// Returns `true` iff `domain` is `Some(_)` when and only when `param_status` is
+    /// [`ParamLoadStatus::Loaded`].
+    #[inline]
+    #[must_use]
+    pub const fn has_consistent_domain_status(&self) -> bool {
+        matches!(self.param_status, ParamLoadStatus::Loaded) == self.domain.is_some()
+    }
+
     /// Returns `(sample_age_us, body_rates_rad_s)` when `self.imu` is [`ImuTelemetry::Sample`],
     /// `sample_mcu_us <= self.uptime_us`, `self.uptime_us - sample_mcu_us <= max_age_us`, and all
     /// sample floats are finite.
@@ -1479,5 +1487,111 @@ mod tests {
             decode_mcu_frame(v3_wire),
             Err(DecodeError::UnsupportedVersion(3))
         );
+
+        // Inconsistent (domain, param_status) pairs are rejected by typed encode, typed decode,
+        // and streaming McuFrameDecoder (CRC-valid Wire v4 raw payloads).
+        let base_telem = McuTelemetry {
+            uptime_us: 42,
+            domain: None,
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1,
+            max_loop_dt_us: 2,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        assert!(!base_telem.has_consistent_domain_status());
+        assert_eq!(
+            encode_mcu_frame(&McuFrame::Telemetry(base_telem), &mut buf),
+            Err(EncodeError::SerializeFailure)
+        );
+        // Raw postcard payload for Loaded (0x00) + domain: None (0x00):
+        let mut loaded_none_payload = [0u8; 29];
+        loaded_none_payload[0] = 0x00; // McuFrame::Telemetry
+        loaded_none_payload[1] = 42;
+        loaded_none_payload[2] = 0x00; // Option::None
+        loaded_none_payload[3] = 0x00; // ParamLoadStatus::Loaded
+        loaded_none_payload[4] = 0x03; // McuFailsafe
+        loaded_none_payload[6..10].copy_from_slice(&1.0f32.to_le_bytes());
+        loaded_none_payload[24] = 0x01;
+        loaded_none_payload[25] = 0x02;
+        let raw_loaded_none = encode_raw_payload_with_header(
+            WIRE_PROTOCOL_VERSION,
+            WireDirection::McuToCompanion.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &loaded_none_payload,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_mcu_frame(raw_loaded_none),
+            Err(DecodeError::IntegrityOrDeserializeFailure)
+        );
+        let mut stream = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut seen_loaded_none = None;
+        for &b in raw_loaded_none {
+            if let Some(outcome) = stream.push_byte(b) {
+                seen_loaded_none = Some(outcome);
+            }
+        }
+        assert_eq!(
+            seen_loaded_none,
+            Some(Err(DecodeError::IntegrityOrDeserializeFailure))
+        );
+
+        for (status, status_disc) in failure_cases {
+            for (domain, dom_disc) in [
+                (VehicleDomain::Quadcopter, 0x00u8),
+                (VehicleDomain::Rover, 0x01u8),
+                (VehicleDomain::SurfaceBoat, 0x02u8),
+            ] {
+                let bad = McuTelemetry {
+                    domain: Some(domain),
+                    param_status: status,
+                    ..base_telem
+                };
+                assert!(!bad.has_consistent_domain_status());
+                assert_eq!(
+                    encode_mcu_frame(&McuFrame::Telemetry(bad), &mut buf),
+                    Err(EncodeError::SerializeFailure)
+                );
+
+                let mut bad_payload = [0u8; 30];
+                bad_payload[0] = 0x00; // McuFrame::Telemetry
+                bad_payload[1] = 42;
+                bad_payload[2] = 0x01; // Option::Some
+                bad_payload[3] = dom_disc;
+                bad_payload[4] = status_disc;
+                bad_payload[5] = 0x03; // McuFailsafe
+                bad_payload[7..11].copy_from_slice(&1.0f32.to_le_bytes());
+                bad_payload[25] = 0x01;
+                bad_payload[26] = 0x02;
+                let raw_bad = encode_raw_payload_with_header(
+                    WIRE_PROTOCOL_VERSION,
+                    WireDirection::McuToCompanion.as_byte(),
+                    WIRE_SCHEMA_HASH,
+                    &bad_payload,
+                    &mut buf,
+                )
+                .unwrap();
+                assert_eq!(
+                    decode_mcu_frame(raw_bad),
+                    Err(DecodeError::IntegrityOrDeserializeFailure)
+                );
+                let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut seen = None;
+                for &b in raw_bad {
+                    if let Some(outcome) = dec.push_byte(b) {
+                        seen = Some(outcome);
+                    }
+                }
+                assert_eq!(seen, Some(Err(DecodeError::IntegrityOrDeserializeFailure)));
+            }
+        }
     }
 }

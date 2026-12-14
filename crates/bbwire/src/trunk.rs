@@ -1653,24 +1653,26 @@ mod tests {
 
     // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
     #[test]
-    fn legacy_wire_v2_peer_fails_closed_at_mcu_endpoint_while_wire_v3_interoperates() {
+    fn legacy_wire_v2_and_v3_peers_fail_closed_at_mcu_endpoint_while_wire_v4_interoperates() {
         let mut ep = McuTrunkEndpoint::<4>::new();
         let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
         let _ = ep.encode_hello(0, &mut cbuf).unwrap();
 
-        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) Ping, Hello, and single-timestamp
-        // Command frames must all fail closed before postcard decoding (`schema_mismatch_count += 1`,
-        // zero `valid_frames`, zero `pending_pong_count`, `peer_hello == None`, `latest_command == None`).
-        let legacy_payloads: [&[u8]; 3] = [
-            &[0x01, 0x01, 0xA0, 0x8D, 0x06],       // Wire v2 PingFrame
-            &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B], // Wire v2 HelloFrame prefix
-            &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01], // Wire v2 single-timestamp CompanionCommand(HoldPosition)
+        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) and Wire v3 (`version = 3`,
+        // `schema_hash = 0x0181_faa8`) Ping, Hello, and Command frames must all fail closed before
+        // postcard decoding (`schema_mismatch_count += 1`, zero `valid_frames`, zero
+        // `pending_pong_count`, `peer_hello == None`, `latest_command == None`).
+        let legacy_cases: [(u8, u32, &[u8]); 4] = [
+            (2, 0xa64a_ee57, &[0x01, 0x01, 0xA0, 0x8D, 0x06]), // Wire v2 PingFrame
+            (2, 0xa64a_ee57, &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B]), // Wire v2 HelloFrame prefix
+            (2, 0xa64a_ee57, &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01]), // Wire v2 Command(HoldPosition)
+            (3, 0x0181_faa8, &[0x01, 0x02, 0xA0, 0x8D, 0x06]),       // Wire v3 PingFrame
         ];
-        for (idx, payload) in legacy_payloads.iter().enumerate() {
+        for (idx, (legacy_ver, legacy_hash, payload)) in legacy_cases.iter().enumerate() {
             let wire = encode_raw_payload_with_header(
-                2,
+                *legacy_ver,
                 WireDirection::CompanionToMcu.as_byte(),
-                0xa64a_ee57,
+                *legacy_hash,
                 payload,
                 &mut cbuf,
             )
@@ -1683,11 +1685,12 @@ mod tests {
             assert!(!ep.has_pending_pong());
             assert_eq!(ep.peer_hello(), None);
         }
-        assert_eq!(ep.schema_mismatch_count(), 3);
+        assert_eq!(ep.schema_mismatch_count(), 4);
         assert_eq!(ep.crc_error_count(), 0);
 
-        // Upgraded Wire v3 (`WIRE_PROTOCOL_VERSION == 3`) Command with relative `source_age_us` succeeds.
-        let v3_cmd = CompanionCommand {
+        // Upgraded Wire v4 (`WIRE_PROTOCOL_VERSION == 4`) Command with relative `source_age_us` succeeds.
+        assert_eq!(WIRE_PROTOCOL_VERSION, 4);
+        let v4_cmd = CompanionCommand {
             seq: 1,
             producer_mcu_us: 20_000,
             source_age_us: 295_000,
@@ -1698,10 +1701,18 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
-        let v3_wire = encode_companion_frame(&CompanionFrame::Command(v3_cmd), &mut cbuf).unwrap();
-        let v3_step = ep.ingest_rx_bytes(20_000, v3_wire);
-        assert_eq!(v3_step.valid_frames, 1);
-        assert_eq!(v3_step.schema_mismatches, 0);
-        assert_eq!(v3_step.latest_command, Some((20_000, v3_cmd)));
+        let v4_wire = encode_companion_frame(&CompanionFrame::Command(v4_cmd), &mut cbuf).unwrap();
+        let v4_step = ep.ingest_rx_bytes(20_000, v4_wire);
+        assert_eq!(v4_step.valid_frames, 1);
+        assert_eq!(v4_step.schema_mismatches, 0);
+        assert_eq!(v4_step.latest_command, Some((20_000, v4_cmd)));
+
+        // McuTrunkEndpoint::encode_telemetry must also reject inconsistent (domain, param_status).
+        let mut bad_telem = sample_telemetry(25_000, 0, 0);
+        bad_telem.param_status = ParamLoadStatus::CorruptUnrecovered;
+        assert_eq!(
+            ep.encode_telemetry(bad_telem, &mut cbuf),
+            Err(EncodeError::SerializeFailure)
+        );
     }
 }

@@ -22,3 +22,14 @@
 
 - [ ] 7. Run `task verify`, mark PR ready after push lands and CI passes required checks, complete cross-provider review (`Verdict: APPROVE`), and archive `openspec/changes/param-load-status-89/` to `openspec/changes/archive/<date>-param-load-status-89/` in one docs-only commit before waiting on coordinator auto-merge instruction.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits 0, `ateam review gate` passes, archived change has all tasks checked and passes `ateam state spec-check`.
+
+## Round 1 (codex gpt-6.3-astra high, REQUEST CHANGES at b732665)
+
+- [x] 8. Invalidate cached per-boot MCU telemetry (`latest_telemetry`, `mcu_domain`, `mcu_param_status`, coalesced `chunk_telemetry`, and async `telemetry_tx` watch) in `crates/bbnav/src/trunk.rs` on every detected MCU session change (`Hello` `session_nonce`/`build_id` change, matched `Pong` clock regression including across stale gaps, and regressing `Telemetry` uptime), and add tests covering loaded -> fault, fault -> loaded, Pong regression without Hello, regressing telemetry, coalesced reads, and async `CompanionTrunkHandle` watch clearing.
+  - Premise: `crates/bbnav/src/trunk.rs:508-519,809-874,977-989,1382-1409`. Acceptance: `cargo test -p bbnav boot_session_change_invalidates_domain_and_param_status_until_next_telemetry` passes and `task verify` exits 0.
+
+- [x] 9. Enforce `Loaded iff domain.is_some()` via `McuTelemetry::has_consistent_domain_status()` in `encode_mcu_frame` and `decode_mcu_frame` / `McuFrameDecoder` (`crates/bbwire/src/{lib.rs,frame.rs}`), guard direct recorder/Foxglove/SITL/snapshot inputs (`crates/bbnav/src/{mcap_log.rs,trunk.rs,sitl.rs}`), and add tests covering CRC-valid raw Wire v4 inconsistent pairs, `McuTrunkEndpoint::encode_telemetry`, faulted MCAP `/mcu/telemetry` and `/trunk/health` JSON records, and `edge_state_input` `GroundContact::Unknown`.
+  - Premise: `crates/bbwire/src/{lib.rs:240-262,frame.rs:230-240}`, `crates/bbnav/src/{mcap_log.rs:139-165,301-335,sitl.rs:631}`. Acceptance: `cargo test --workspace` passes with all 6 valid round trips intact and every inconsistent pair rejected/stripped across wire, trunk, recorder, and SITL.
+
+- [x] 10. Clean up legacy v2/v3/v4 test names, comments, and locals in `crates/bbwire/src/trunk.rs:1656` and `crates/bbnav/src/trunk.rs:5703` so both accurately reflect Wire v4 interoperability and v2/v3 rejection.
+  - Premise: `crates/bbwire/src/trunk.rs:1656-1706`, `crates/bbnav/src/trunk.rs:5703-5782`. Acceptance: renamed tests pass under `cargo test --workspace` and `ateam test-spec` exits 0.

@@ -628,9 +628,13 @@ fn edge_state_input(
             quat_wxyz: telemetry.quat_wxyz,
         },
         mainloop_load: MainloopLoad::UNAVAILABLE,
-        ground_contact: telemetry
-            .domain
-            .map_or(GroundContact::Unknown, |d| ground_contact(d, &s, now_us)),
+        ground_contact: if telemetry.param_status == bbwire::ParamLoadStatus::Loaded {
+            telemetry
+                .domain
+                .map_or(GroundContact::Unknown, |d| ground_contact(d, &s, now_us))
+        } else {
+            GroundContact::Unknown
+        },
         clock_sync_locked: health.clock_locked,
         crsf_link_healthy: true,
         companion_trunk_healthy: health.state == LinkHealthState::Healthy,
@@ -1400,6 +1404,20 @@ mod tests {
                 .any(|f| matches!(f.message, MavlinkMessage::AttitudeQuaternion(_)));
             assert_eq!(has_31, sent, "now = {now_us} us");
         }
+
+        // Faulted parameter status must report GroundContact::Unknown even if domain were populated.
+        let mut fault_telem = telemetry;
+        fault_telem.param_status = bbwire::ParamLoadStatus::CorruptUnrecovered;
+        let truth = *v.truth.borrow();
+        assert_eq!(
+            edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
+            GroundContact::Unknown
+        );
+        fault_telem.domain = None;
+        assert_eq!(
+            edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
+            GroundContact::Unknown
+        );
     }
 
     fn frame_bytes(message: MavlinkMessage) -> Vec<u8> {
