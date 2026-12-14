@@ -229,7 +229,8 @@ impl VirtualReflexNode {
         if self.tick.is_multiple_of(4) {
             self.pending_telemetry = Some(McuTelemetry {
                 uptime_us: now_us,
-                domain: self.domain,
+                domain: Some(self.domain),
+                param_status: bbwire::ParamLoadStatus::Loaded,
                 active_authority: out.authority(),
                 armed: self.mux.is_armed(),
                 quat_wxyz,
@@ -879,7 +880,8 @@ mod tests {
                     let echoed_telem = McuFrame::Telemetry(McuTelemetry {
                         uptime_us: now_us,
                         active_authority: ControlAuthority::CompanionAutonomous,
-                        domain,
+                        domain: Some(domain),
+                        param_status: bbwire::ParamLoadStatus::Loaded,
                         armed: true,
                         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                         imu: bbwire::ImuTelemetry::Unavailable,
@@ -1030,7 +1032,7 @@ mod tests {
             }
         }
         let active_t = last_active_telem.expect("expected live McuTelemetry during teleop");
-        assert_eq!(active_t.domain, VehicleDomain::SurfaceBoat);
+        assert_eq!(active_t.domain, Some(VehicleDomain::SurfaceBoat));
         assert_eq!(active_t.active_authority, ControlAuthority::CompanionTeleop);
         assert!(active_t.armed);
         assert!(

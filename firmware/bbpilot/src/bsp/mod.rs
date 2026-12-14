@@ -185,6 +185,17 @@ pub const fn boot_entropy_error_label(err: BootEntropyError) -> &'static str {
     }
 }
 
+/// Human-readable label for [`bbwire::ParamLoadStatus`] diagnostic logging.
+#[must_use]
+pub const fn param_load_status_label(status: bbwire::ParamLoadStatus) -> &'static str {
+    match status {
+        bbwire::ParamLoadStatus::Loaded => "loaded",
+        bbwire::ParamLoadStatus::UnsupportedNewerVersion => "unsupported_newer_version",
+        bbwire::ParamLoadStatus::CorruptUnrecovered => "corrupt_unrecovered",
+        bbwire::ParamLoadStatus::FlashReadFailed => "flash_read_failed",
+    }
+}
+
 /// Shared `STM32H743` `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`VOS0`)
 /// clock configuration driven by an external `HSE` crystal oscillator.
 ///

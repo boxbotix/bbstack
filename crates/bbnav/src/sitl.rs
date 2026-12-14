@@ -628,7 +628,9 @@ fn edge_state_input(
             quat_wxyz: telemetry.quat_wxyz,
         },
         mainloop_load: MainloopLoad::UNAVAILABLE,
-        ground_contact: ground_contact(telemetry.domain, &s, now_us),
+        ground_contact: telemetry
+            .domain
+            .map_or(GroundContact::Unknown, |d| ground_contact(d, &s, now_us)),
         clock_sync_locked: health.clock_locked,
         crsf_link_healthy: true,
         companion_trunk_healthy: health.state == LinkHealthState::Healthy,
@@ -1345,7 +1347,8 @@ mod tests {
         // A sample whose IMU reading is 0 us old when sent, received by the trunk at 1_000 us.
         let telemetry = McuTelemetry {
             uptime_us: 5_000_000,
-            domain: VehicleDomain::Rover,
+            domain: Some(VehicleDomain::Rover),
+            param_status: bbwire::ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],

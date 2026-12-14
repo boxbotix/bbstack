@@ -166,11 +166,12 @@ async fn main(spawner: Spawner) {
     };
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
-    let domain = bsp::decode_vehicle_domain(board.params().vehicle_domain);
-    let mut mux = CommandMux::with_rc_policy(domain, board.params().rc_policy);
+    let boot_params = board.boot_param_state();
+    let param_status = boot_params.status.to_wire();
+    let mut mux = CommandMux::from_boot_params(boot_params);
 
     defmt::info!(
-        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_gen={}, reset={}, IWDG1={}us, SAFE_DISARMED)",
+        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_status={}, param_gen={}, reset={}, IWDG1={}us, SAFE_DISARMED)",
         bsp::BOARD_NAME,
         variant_name,
         rc_online,
@@ -178,6 +179,7 @@ async fn main(spawner: Spawner) {
         trunk_online,
         DEFAULT_TRUNK_BAUD,
         trunk_nonce,
+        bsp::param_load_status_label(param_status),
         board.param_generation(),
         reset_cause,
         bsp::CONTROL_LOOP_WATCHDOG_TIMEOUT_US,
@@ -239,7 +241,8 @@ async fn main(spawner: Spawner) {
                 trunk::trunk_crc_error_count().saturating_add(rc::rc_rx_error_count());
             trunk::publish_mcu_telemetry(McuTelemetry {
                 uptime_us: now_mcu_us,
-                domain,
+                domain: mux.domain(),
+                param_status,
                 active_authority: mux_out.authority(),
                 armed: board.is_armed(),
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],

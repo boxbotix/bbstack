@@ -22,8 +22,9 @@ use bbwire::{
     ClockSync, CompanionCommand, CompanionFrame, CompanionMode, DEFAULT_HELLO_INTERVAL_US,
     DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US, DEFAULT_TRUNK_BAUD,
     DecodeError, EncodeError, HelloFrame, ImuTelemetry, MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD,
-    MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry, PingFrame,
-    encode_companion_frame, is_valid_trunk_baud, scale_interval_upper_bound_us,
+    MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry, ParamLoadStatus,
+    PingFrame, VehicleDomain, encode_companion_frame, is_valid_trunk_baud,
+    scale_interval_upper_bound_us,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, broadcast, watch};
@@ -291,6 +292,8 @@ pub struct TrunkHealthSnapshot {
     pub tx_write_timeouts: u64,
     pub last_rx_age_us: Option<u64>,
     pub peer_build_id: Option<u64>,
+    pub mcu_domain: Option<VehicleDomain>,
+    pub mcu_param_status: Option<ParamLoadStatus>,
     pub mcu_crc_error_count: u32,
     pub mcu_schema_mismatch_count: u32,
     pub mcu_failsafe_count: u32,
@@ -944,6 +947,8 @@ impl CompanionTrunkCore {
         };
 
         let (
+            mcu_domain,
+            mcu_param_status,
             mcu_crc_error_count,
             mcu_schema_mismatch_count,
             mcu_failsafe_count,
@@ -963,6 +968,8 @@ impl CompanionTrunkCore {
                     } => (true, latest_read_ok, t.uptime_us.checked_sub(sample_mcu_us)),
                 };
                 (
+                    t.domain,
+                    Some(t.param_status),
                     t.crc_error_count,
                     t.schema_mismatch_count,
                     t.failsafe_count,
@@ -973,7 +980,7 @@ impl CompanionTrunkCore {
                     t.imu_fault_count,
                 )
             }
-            None => (0, 0, 0, 0, false, false, None, 0),
+            None => (None, None, 0, 0, 0, 0, false, false, None, 0),
         };
 
         TrunkHealthSnapshot {
@@ -1002,6 +1009,8 @@ impl CompanionTrunkCore {
             tx_write_timeouts: self.tx_write_timeouts,
             last_rx_age_us,
             peer_build_id: self.peer_hello.map(|h| h.build_id),
+            mcu_domain,
+            mcu_param_status,
             mcu_crc_error_count,
             mcu_schema_mismatch_count,
             mcu_failsafe_count,
@@ -2106,7 +2115,8 @@ mod tests {
     ) -> McuTelemetry {
         McuTelemetry {
             uptime_us,
-            domain: VehicleDomain::Quadcopter,
+            domain: Some(VehicleDomain::Quadcopter),
+            param_status: ParamLoadStatus::Loaded,
             active_authority: authority,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
@@ -6756,6 +6766,28 @@ mod tests {
         let s4 = core.snapshot(150_000);
         assert!(s4.mcu_imu_available);
         assert_eq!(s4.mcu_imu_sample_age_us, None);
+        assert_eq!(s4.mcu_domain, Some(VehicleDomain::Quadcopter));
+        assert_eq!(s4.mcu_param_status, Some(ParamLoadStatus::Loaded));
+
+        // 5. Param load failure frames surface `mcu_domain = None` and each distinct `ParamLoadStatus`.
+        for (idx, status) in [
+            ParamLoadStatus::UnsupportedNewerVersion,
+            ParamLoadStatus::CorruptUnrecovered,
+            ParamLoadStatus::FlashReadFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = 160_000 + (idx as u64) * 4_000;
+            let mut fault_t = sample_mcu_telemetry(ts, ControlAuthority::McuFailsafe, 0, 0);
+            fault_t.domain = None;
+            fault_t.param_status = status;
+            let w = encode_mcu_frame(&McuFrame::Telemetry(fault_t), &mut wire_buf).unwrap();
+            let _ = core.ingest_rx_bytes(ts, w);
+            let snap = core.snapshot(ts);
+            assert_eq!(snap.mcu_domain, None);
+            assert_eq!(snap.mcu_param_status, Some(status));
+        }
     }
 
     // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer

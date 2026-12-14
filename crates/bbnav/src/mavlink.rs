@@ -21,7 +21,9 @@ use std::path::Path;
 use bbcore::{
     BodyFeedback, COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US, mode_is_finite, quat_to_euler_rad,
 };
-use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, McuTelemetry, VehicleDomain};
+use bbwire::{
+    CompanionCommand, CompanionMode, ControlAuthority, McuTelemetry, ParamLoadStatus, VehicleDomain,
+};
 use sha2::{Digest, Sha256};
 
 /// Maximum MCU-domain IMU sample age (`50_000 us` = `50 ms`) permitted when emitting MAVLink `#31`
@@ -2116,6 +2118,7 @@ pub struct MavlinkEdgeAdapter {
     last_attitude_tx_us: Option<u64>,
     last_local_pos_tx_us: Option<u64>,
     last_global_pos_tx_us: Option<u64>,
+    last_param_status: Option<ParamLoadStatus>,
     signing: Option<EdgeSigning>,
 }
 
@@ -2160,6 +2163,7 @@ impl MavlinkEdgeAdapter {
             last_attitude_tx_us: None,
             last_local_pos_tx_us: None,
             last_global_pos_tx_us: None,
+            last_param_status: None,
             signing: None,
         })
     }
@@ -2351,7 +2355,13 @@ impl MavlinkEdgeAdapter {
     /// edge-burst detector at monotonic timestamp `now_us`.
     pub fn poll_outbound(&mut self, now_us: u64, input: &EdgeStateInput) -> Vec<MavlinkFrame> {
         self.link_tier = input.link_tier;
-        self.domain = input.telemetry.domain;
+        let param_status = input.telemetry.param_status;
+        let param_fault = param_status != ParamLoadStatus::Loaded;
+        if !param_fault && let Some(domain) = input.telemetry.domain {
+            self.domain = domain;
+        }
+        let param_fault_edge = param_fault && self.last_param_status != Some(param_status);
+        self.last_param_status = Some(param_status);
         // Record sample receipt timestamps verbatim from `input.attitude` and `input.ground_contact`
         // without stamping `now_us` or reading `McuTelemetry.quat_wxyz` directly, so pre-EKF
         // `[1, 0, 0, 0]` hardware placeholders and unchanged snapshots never supply a false heading.
@@ -2422,9 +2432,12 @@ impl MavlinkEdgeAdapter {
         let hb_edge = self.last_emitted_hb.is_some_and(|prev| prev != current_hb);
         let hb_periodic = is_due(self.last_heartbeat_tx_us, now_us, HEARTBEAT_INTERVAL_US);
 
-        if hb_edge || hb_periodic {
-            let system_status =
-                system_status_for(current_hb.armed, current_hb.custom.control_authority);
+        if hb_edge || hb_periodic || param_fault_edge {
+            let system_status = if param_fault {
+                MAV_STATE_CRITICAL
+            } else {
+                system_status_for(current_hb.armed, current_hb.custom.control_authority)
+            };
             let hb_msg = encode_vehicle_heartbeat(VehicleHeartbeat {
                 armed: current_hb.armed,
                 base_mode: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
@@ -2440,6 +2453,14 @@ impl MavlinkEdgeAdapter {
                 out.push(self.next_frame(MavlinkMessage::StatusText(StatusTextMsg {
                     severity,
                     text,
+                    id: 0,
+                    chunk_seq: 0,
+                })));
+            }
+            if param_fault_edge {
+                out.push(self.next_frame(MavlinkMessage::StatusText(StatusTextMsg {
+                    severity: MAV_SEVERITY_WARNING,
+                    text: param_fault_statustext(param_status).to_string(),
                     id: 0,
                     chunk_seq: 0,
                 })));
@@ -2918,6 +2939,15 @@ const fn system_status_for(armed: bool, authority: ControlAuthority) -> u8 {
     }
 }
 
+const fn param_fault_statustext(status: ParamLoadStatus) -> &'static str {
+    match status {
+        ParamLoadStatus::Loaded => "bbnav: params loaded",
+        ParamLoadStatus::UnsupportedNewerVersion => "bbnav: param fault (UnsupportedNewerVersion)",
+        ParamLoadStatus::CorruptUnrecovered => "bbnav: param fault (CorruptUnrecovered)",
+        ParamLoadStatus::FlashReadFailed => "bbnav: param fault (FlashReadFailed)",
+    }
+}
+
 fn describe_state_edge(
     prev: EmittedHeartbeatState,
     curr: EmittedHeartbeatState,
@@ -3062,7 +3092,8 @@ mod tests {
     fn sample_telemetry() -> McuTelemetry {
         McuTelemetry {
             uptime_us: 2_500_000,
-            domain: VehicleDomain::SurfaceBoat,
+            domain: Some(VehicleDomain::SurfaceBoat),
+            param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::CompanionTeleop,
             armed: true,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
@@ -3888,7 +3919,7 @@ mod tests {
         .expect("valid lora adapter");
         let mut lora_counts = [0usize; 256];
         let mut lora_input = sample_edge_input(LinkTier::MeshSupervisory);
-        lora_input.telemetry.domain = VehicleDomain::Rover;
+        lora_input.telemetry.domain = Some(VehicleDomain::Rover);
         for step in 0..1_000u64 {
             let now_us = step * 10_000;
             set_fresh_uptime_us(&mut lora_input.telemetry, now_us);
@@ -3921,7 +3952,7 @@ mod tests {
         )
         .expect("bench adapter");
         let mut unfixed = sample_edge_input(LinkTier::DirectBench);
-        unfixed.telemetry.domain = VehicleDomain::Quadcopter;
+        unfixed.telemetry.domain = Some(VehicleDomain::Quadcopter);
         unfixed.telemetry.loop_dt_us = 1_200;
         unfixed.telemetry.quat_wxyz = [1.0, 0.0, 0.0, 0.0];
         unfixed.attitude = AttitudeObservation::Unavailable;
@@ -4716,7 +4747,7 @@ mod tests {
 
         // 1. Outbound saturation, battery sentinels (-1), and boot_ms conversion + u64::MAX saturation:
         let mut inp = sample_edge_input(LinkTier::SitlLocal);
-        inp.telemetry.domain = VehicleDomain::Rover;
+        inp.telemetry.domain = Some(VehicleDomain::Rover);
         inp.telemetry.active_authority = ControlAuthority::DirectCrsfOverride;
         inp.telemetry.crc_error_count = 70_000;
         inp.telemetry.failsafe_count = 80_000;
@@ -6018,7 +6049,7 @@ mod tests {
         )
         .expect("bench adapter");
         let mut bench_state = sample_edge_input(LinkTier::DirectBench);
-        bench_state.telemetry.domain = VehicleDomain::Quadcopter;
+        bench_state.telemetry.domain = Some(VehicleDomain::Quadcopter);
         set_fresh_uptime_us(&mut bench_state.telemetry, 500_000);
         // Exact pre-EKF placeholder emitted by `firmware/bbpilot/src/main.rs:147`:
         bench_state.telemetry.quat_wxyz = [1.0, 0.0, 0.0, 0.0];
@@ -6244,7 +6275,7 @@ mod tests {
         trunk.ingest_rx_bytes(550_020, pong_wire);
 
         let mut state = sample_edge_input(LinkTier::SitlLocal);
-        state.telemetry.domain = VehicleDomain::Quadcopter;
+        state.telemetry.domain = Some(VehicleDomain::Quadcopter);
         set_fresh_uptime_us(&mut state.telemetry, 560_000);
         state.telemetry.armed = true;
         state.telemetry.active_authority = ControlAuthority::DirectCrsfOverride;
@@ -8459,5 +8490,76 @@ mod tests {
             )),
             MAV_RESULT_ACCEPTED
         );
+    }
+
+    // spec: wire-link / Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
+    #[test]
+    fn mavlink_edge_forces_critical_heartbeat_and_fault_edge_statustext_on_param_load_failure() {
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+
+        for (idx, (status, expected_text)) in [
+            (
+                ParamLoadStatus::UnsupportedNewerVersion,
+                "bbnav: param fault (UnsupportedNewerVersion)",
+            ),
+            (
+                ParamLoadStatus::CorruptUnrecovered,
+                "bbnav: param fault (CorruptUnrecovered)",
+            ),
+            (
+                ParamLoadStatus::FlashReadFailed,
+                "bbnav: param fault (FlashReadFailed)",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t0 = 1_000_000 + (idx as u64) * 2_000_000;
+            let mut input = sample_edge_input(LinkTier::DirectBench);
+            input.telemetry.domain = None;
+            input.telemetry.param_status = status;
+            input.telemetry.armed = false;
+            input.telemetry.active_authority = ControlAuthority::CompanionAutonomous; // synthetic non-failsafe: must still force CRITICAL
+
+            let frames = adapter.poll_outbound(t0, &input);
+            let hb = frames
+                .iter()
+                .find_map(|f| match &f.message {
+                    MavlinkMessage::Heartbeat(h) => Some(*h),
+                    _ => None,
+                })
+                .expect("expected immediate HEARTBEAT on param fault edge");
+            assert_eq!(hb.system_status, MAV_STATE_CRITICAL);
+            assert_eq!(hb.mav_type, MAV_TYPE_GROUND_ROVER);
+
+            let status_texts: Vec<&StatusTextMsg> = frames
+                .iter()
+                .filter_map(|f| match &f.message {
+                    MavlinkMessage::StatusText(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                status_texts
+                    .iter()
+                    .any(|s| s.severity == MAV_SEVERITY_WARNING && s.text == expected_text),
+                "missing warning STATUSTEXT {expected_text:?}, got {status_texts:?}"
+            );
+
+            // Second poll with identical fault must not re-spam fault STATUSTEXT before next periodic tick.
+            let frames_repeat = adapter.poll_outbound(t0 + 10_000, &input);
+            assert!(
+                !frames_repeat
+                    .iter()
+                    .any(|f| matches!(f.message, MavlinkMessage::StatusText(_)))
+            );
+        }
     }
 }

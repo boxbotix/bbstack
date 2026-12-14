@@ -615,8 +615,8 @@ mod tests {
         encode_raw_payload_with_header,
     };
     use crate::{
-        CompanionMode, ControlAuthority, ImuTelemetry, VehicleDomain, WIRE_BUILD_ID,
-        WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
+        CompanionMode, ControlAuthority, ImuTelemetry, ParamLoadStatus, VehicleDomain,
+        WIRE_BUILD_ID, WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
     };
 
     fn sample_telemetry(
@@ -626,7 +626,8 @@ mod tests {
     ) -> McuTelemetry {
         McuTelemetry {
             uptime_us,
-            domain: VehicleDomain::Quadcopter,
+            domain: Some(VehicleDomain::Quadcopter),
+            param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
