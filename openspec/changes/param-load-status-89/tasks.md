@@ -33,3 +33,8 @@
 
 - [x] 10. Clean up legacy v2/v3/v4 test names, comments, and locals in `crates/bbwire/src/trunk.rs:1656` and `crates/bbnav/src/trunk.rs:5703` so both accurately reflect Wire v4 interoperability and v2/v3 rejection.
   - Premise: `crates/bbwire/src/trunk.rs:1656-1706`, `crates/bbnav/src/trunk.rs:5703-5782`. Acceptance: renamed tests pass under `cargo test --workspace` and `ateam test-spec` exits 0.
+
+## Round 2 (codex gpt-6.3-astra high, REQUEST CHANGES at b4839ee)
+
+- [x] 11. Retain `last_pong_mcu_t3_us` (and `last_mcu_telem_uptime_us`) as per-boot clock watermarks across clock-only staleness expiry (`invalidate_clock_session`), clearing them only on actual boot invalidation (`invalidate_boot_session`) while still clearing clock lock and inflight pings on staleness, and extend the stale-gap test in `crates/bbnav/src/trunk.rs` with the reviewer's within-skew-window `Pong` regression reproduction (`512_010 -> 500_010` plus `490_000`/`512_009`) and advancing control (`1_512_010`) across loaded and faulted starting states, snapshots, and the async `CompanionTrunkHandle` watch.
+  - Premise: `crates/bbnav/src/trunk.rs:516-536,575-586,829-841,7464-7648`. Acceptance: `cargo test -p bbnav boot_session_change_invalidates_domain_and_param_status_until_next_telemetry` passes and `task verify` exits 0.

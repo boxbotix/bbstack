@@ -522,15 +522,16 @@ impl CompanionTrunkCore {
             .saturating_add(self.clock_sync.rejected_samples());
         self.clock_sync = ClockSync::new(self.max_rtt_us, self.max_slew_us);
         self.inflight_pings = [None; MAX_INFLIGHT_PINGS];
-        self.last_mcu_telem_uptime_us = None;
-        self.last_pong_mcu_t3_us = None;
     }
 
-    /// Invalidates both clock synchronization and cached per-boot MCU telemetry observations
-    /// (`latest_telemetry`, `mcu_domain`, `mcu_param_status`) upon a detected MCU boot/session
-    /// change so a newly booted MCU never inherits the previous boot's diagnosis.
+    /// Invalidates clock synchronization, per-boot MCU clock watermarks, and cached per-boot MCU
+    /// telemetry observations (`latest_telemetry`, `mcu_domain`, `mcu_param_status`) upon a
+    /// detected MCU boot/session change so a newly booted MCU never inherits the previous boot's
+    /// clock lock or parameter diagnosis.
     fn invalidate_boot_session(&mut self) {
         self.invalidate_clock_session();
+        self.last_mcu_telem_uptime_us = None;
+        self.last_pong_mcu_t3_us = None;
         self.latest_telemetry = None;
         self.boot_session_epoch = self.boot_session_epoch.wrapping_add(1);
     }
@@ -826,13 +827,10 @@ impl CompanionTrunkCore {
                             if self
                                 .take_matching_inflight_ping(pong.ping_seq, pong.t1_companion_tx_us)
                             {
-                                let prev_telem_up = self
-                                    .last_mcu_telem_uptime_us
-                                    .or_else(|| self.latest_telemetry.map(|t| t.uptime_us));
                                 let regressed = self
                                     .last_pong_mcu_t3_us
                                     .is_some_and(|prev_t3| pong.t3_mcu_tx_us < prev_t3)
-                                    || prev_telem_up.is_some_and(|prev_up| {
+                                    || self.last_mcu_telem_uptime_us.is_some_and(|prev_up| {
                                         pong.t3_mcu_tx_us.saturating_add(MCU_TASK_SKEW_TOLERANCE_US)
                                             < prev_up
                                     });
@@ -863,10 +861,8 @@ impl CompanionTrunkCore {
                         }
                         McuFrame::Telemetry(telem) => {
                             self.rx_telemetry_frames = self.rx_telemetry_frames.saturating_add(1);
-                            let prev_telem_up = self
+                            let regressed = self
                                 .last_mcu_telem_uptime_us
-                                .or_else(|| self.latest_telemetry.map(|t| t.uptime_us));
-                            let regressed = prev_telem_up
                                 .is_some_and(|prev_up| telem.uptime_us < prev_up)
                                 || self.last_pong_mcu_t3_us.is_some_and(|prev_t3| {
                                     telem.uptime_us.saturating_add(MCU_TASK_SKEW_TOLERANCE_US)
@@ -7472,6 +7468,84 @@ mod tests {
         assert_eq!(s_pong_reg.mcu_domain, None);
         assert_eq!(s_pong_reg.mcu_param_status, None);
 
+        // 3b. Stale-gap matched Pong regression INSIDE the 20 ms cross-stream skew tolerance
+        //     (`500_010` < prior Pong `512_010`, while `500_010 + 20_000 >= 510_000` telemetry uptime)
+        //     must still clear boot diagnosis via retained `last_pong_mcu_t3_us`, while an advancing
+        //     Pong (`1_512_010`) preserves the same-boot diagnosis across both Loaded and Faulted states:
+        for (start_domain, start_status) in [
+            (Some(VehicleDomain::Rover), ParamLoadStatus::Loaded),
+            (None, ParamLoadStatus::CorruptUnrecovered),
+        ] {
+            for (next_t2, next_t3, should_clear) in [
+                (500_000_u64, 500_010_u64, true),
+                (489_990_u64, 490_000_u64, true),
+                (512_000_u64, 512_009_u64, true),
+                (1_512_000_u64, 1_512_010_u64, false),
+            ] {
+                let mut stale_core = CompanionTrunkCore::new(200_000, 5_000, 1_000);
+                assert_eq!(
+                    send_hello(&mut stale_core, 100_000, 1, 1, &mut wire_buf),
+                    None
+                );
+                let mut start_telem =
+                    sample_mcu_telemetry(510_000, ControlAuthority::McuFailsafe, 0, 0);
+                start_telem.domain = start_domain;
+                start_telem.param_status = start_status;
+                let w = encode_mcu_frame(&McuFrame::Telemetry(start_telem), &mut wire_buf).unwrap();
+                assert_eq!(stale_core.ingest_rx_bytes(108_000, w), Some(start_telem));
+                assert_eq!(
+                    send_matched_pong(
+                        &mut stale_core,
+                        110_000,
+                        512_000,
+                        512_010,
+                        110_110,
+                        &mut wire_buf
+                    ),
+                    None
+                );
+                let s_before = stale_core.snapshot(110_110);
+                assert_eq!(s_before.state, LinkHealthState::Healthy);
+                assert!(s_before.clock_locked);
+                assert_eq!(s_before.mcu_domain, start_domain);
+                assert_eq!(s_before.mcu_param_status, Some(start_status));
+
+                // Cross stale timeout (>200 ms silence): clock lock & inflight pings clear, boot diagnosis retained.
+                stale_core.expire_if_stale(1_109_000);
+                let s_stale = stale_core.snapshot(1_109_000);
+                assert_eq!(s_stale.state, LinkHealthState::Stale);
+                assert!(!s_stale.clock_locked);
+                assert_eq!(s_stale.mcu_domain, start_domain);
+                assert_eq!(s_stale.mcu_param_status, Some(start_status));
+
+                // Fresh post-stale Ping/Pong before any replacement Hello or Telemetry:
+                assert_eq!(
+                    send_matched_pong(
+                        &mut stale_core,
+                        1_110_000,
+                        next_t2,
+                        next_t3,
+                        1_110_110,
+                        &mut wire_buf
+                    ),
+                    None
+                );
+                let s_after = stale_core.snapshot(1_110_110);
+                assert_eq!(s_after.state, LinkHealthState::Healthy);
+                assert!(s_after.clock_locked);
+                assert_eq!(s_after.valid_clock_samples, 2);
+                assert_eq!(s_after.rejected_clock_samples, 0);
+                assert_eq!(s_after.unmatched_pongs, 0);
+                if should_clear {
+                    assert_eq!(s_after.mcu_domain, None);
+                    assert_eq!(s_after.mcu_param_status, None);
+                } else {
+                    assert_eq!(s_after.mcu_domain, start_domain);
+                    assert_eq!(s_after.mcu_param_status, Some(start_status));
+                }
+            }
+        }
+
         // 4. Regressing Telemetry supplies the new boot's diagnosis directly:
         let mut boot4_loaded = sample_mcu_telemetry(600_000, ControlAuthority::McuFailsafe, 0, 0);
         boot4_loaded.domain = Some(VehicleDomain::Quadcopter);
@@ -7645,6 +7719,154 @@ mod tests {
 
         drop(mcu_side);
         let _ = handle.shutdown().await;
+
+        // 8. Async CompanionTrunkHandle watch + snapshot across a stale gap for a matched Pong
+        //    regression inside the 20 ms cross-stream skew window (`500_010` vs prior Pong `512_010`
+        //    and telemetry `510_000`) plus an advancing control (`1_512_010`), across both Loaded and
+        //    Faulted starting states before any replacement Hello or Telemetry arrives:
+        async fn next_companion_ping(
+            mcu_rx: &mut tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            decoder: &mut bbwire::CompanionFrameDecoder,
+        ) -> bbwire::PingFrame {
+            let mut rx_buf = [0u8; 256];
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(5), mcu_rx.read(&mut rx_buf)).await
+                {
+                    for &b in &rx_buf[..n] {
+                        if let Some(Ok(bbwire::CompanionFrame::Ping(ping))) = decoder.push_byte(b) {
+                            return ping;
+                        }
+                    }
+                } else {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
+            }
+            panic!("timed out waiting for CompanionFrame::Ping");
+        }
+
+        for (start_domain, start_status) in [
+            (Some(VehicleDomain::Rover), ParamLoadStatus::Loaded),
+            (None, ParamLoadStatus::CorruptUnrecovered),
+        ] {
+            for (next_t2, next_t3, should_clear) in [
+                (500_000_u64, 500_010_u64, true),
+                (1_512_000_u64, 1_512_010_u64, false),
+            ] {
+                let (comp_side, mcu_side) = tokio::io::duplex(4096);
+                let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+                let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+                let handle =
+                    spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+                let mut comp_dec = bbwire::CompanionFrameDecoder::new();
+
+                let mut start_telem =
+                    sample_mcu_telemetry(510_000, ControlAuthority::McuFailsafe, 0, 0);
+                start_telem.domain = start_domain;
+                start_telem.param_status = start_status;
+
+                let mut init_chunk = Vec::new();
+                init_chunk.extend_from_slice(
+                    encode_mcu_frame(
+                        &McuFrame::Hello(HelloFrame {
+                            wire_version: WIRE_PROTOCOL_VERSION,
+                            schema_hash: WIRE_SCHEMA_HASH,
+                            build_id: 201,
+                            session_nonce: 201,
+                        }),
+                        &mut wire_buf,
+                    )
+                    .unwrap(),
+                );
+                init_chunk.extend_from_slice(
+                    encode_mcu_frame(&McuFrame::Telemetry(start_telem), &mut wire_buf).unwrap(),
+                );
+                mcu_tx.write_all(&init_chunk).await.unwrap();
+
+                let ping1 = next_companion_ping(&mut mcu_rx, &mut comp_dec).await;
+                tokio::time::advance(Duration::from_micros(110)).await;
+                let pong1 = encode_mcu_frame(
+                    &McuFrame::Pong(PongFrame {
+                        ping_seq: ping1.ping_seq,
+                        t1_companion_tx_us: ping1.t1_companion_tx_us,
+                        t2_mcu_rx_us: 512_000,
+                        t3_mcu_tx_us: 512_010,
+                    }),
+                    &mut wire_buf,
+                )
+                .unwrap();
+                mcu_tx.write_all(pong1).await.unwrap();
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(handle.latest_telemetry(), Some(start_telem));
+                let h_before = handle.latest_health();
+                assert_eq!(h_before.state, LinkHealthState::Healthy);
+                assert!(h_before.clock_locked);
+                assert_eq!(h_before.mcu_domain, start_domain);
+                assert_eq!(h_before.mcu_param_status, Some(start_status));
+
+                // Silence across stale timeout (>200 ms): drain any companion pings without replying.
+                let mut drain = [0u8; 512];
+                for _ in 0..8 {
+                    tokio::time::advance(Duration::from_millis(40)).await;
+                    tokio::task::yield_now().await;
+                    while let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(1), mcu_rx.read(&mut drain))
+                            .await
+                    {
+                        if n == 0 {
+                            break;
+                        }
+                        for &b in &drain[..n] {
+                            let _ = comp_dec.push_byte(b);
+                        }
+                    }
+                }
+                let h_stale = handle.latest_health();
+                assert_eq!(h_stale.state, LinkHealthState::Stale);
+                assert!(!h_stale.clock_locked);
+                assert_eq!(handle.latest_telemetry(), Some(start_telem));
+                assert_eq!(h_stale.mcu_domain, start_domain);
+                assert_eq!(h_stale.mcu_param_status, Some(start_status));
+
+                // Reply to a fresh post-stale Ping with matching Pong only (no replacement Hello or Telemetry):
+                let ping2 = next_companion_ping(&mut mcu_rx, &mut comp_dec).await;
+                tokio::time::advance(Duration::from_micros(110)).await;
+                let pong2 = encode_mcu_frame(
+                    &McuFrame::Pong(PongFrame {
+                        ping_seq: ping2.ping_seq,
+                        t1_companion_tx_us: ping2.t1_companion_tx_us,
+                        t2_mcu_rx_us: next_t2,
+                        t3_mcu_tx_us: next_t3,
+                    }),
+                    &mut wire_buf,
+                )
+                .unwrap();
+                mcu_tx.write_all(pong2).await.unwrap();
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+
+                let h_after = handle.latest_health();
+                assert_eq!(h_after.state, LinkHealthState::Healthy);
+                assert!(h_after.clock_locked);
+                if should_clear {
+                    assert_eq!(handle.latest_telemetry(), None);
+                    assert_eq!(h_after.mcu_domain, None);
+                    assert_eq!(h_after.mcu_param_status, None);
+                } else {
+                    assert_eq!(handle.latest_telemetry(), Some(start_telem));
+                    assert_eq!(h_after.mcu_domain, start_domain);
+                    assert_eq!(h_after.mcu_param_status, Some(start_status));
+                }
+
+                drop(mcu_tx);
+                drop(mcu_rx);
+                let _ = handle.shutdown().await;
+            }
+        }
     }
 
     // spec: wire-link / Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
