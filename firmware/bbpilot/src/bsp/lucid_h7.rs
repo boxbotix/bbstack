@@ -10,7 +10,7 @@ use bbcore::actuator::{
 };
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{ImuSample, ImuVariant};
-use bbcore::param::{ParamBlock, ParamStoreError, RcReceiverMode};
+use bbcore::param::{BootParamState, BootParamStatus, ParamBlock, ParamStoreError, RcReceiverMode};
 use embassy_executor::Spawner;
 use embassy_stm32::flash::Error as FlashError;
 use embassy_stm32::rcc::{PllMul, PllPreDiv};
@@ -29,7 +29,7 @@ const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
 pub struct Board {
     config: ActuatorConfig,
     sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
-    params: ParamBlock,
+    boot_state: BootParamState,
     armed: bool,
     boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
     reset_cause: super::ResetCause,
@@ -49,7 +49,12 @@ impl Board {
 
     #[must_use]
     pub const fn params(&self) -> &ParamBlock {
-        &self.params
+        &self.boot_state.active_params
+    }
+
+    #[must_use]
+    pub const fn boot_param_state(&self) -> &BootParamState {
+        &self.boot_state
     }
 
     #[must_use]
@@ -114,10 +119,11 @@ impl Board {
         if !params.is_valid() {
             return Err(ParamStoreError::InvalidParamBlock);
         }
-        let changed = !self.params.payload_eq(params);
-        self.params = *params;
-        let domain = super::decode_vehicle_domain(self.params.vehicle_domain);
+        let changed = !self.boot_state.active_params.payload_eq(params);
+        self.boot_state.active_params = *params;
+        let domain = super::decode_vehicle_domain(self.boot_state.active_params.vehicle_domain);
         let desired = bbcore::domain_actuator_config(domain);
+        self.boot_state.actuator_config = desired;
         if self.config != desired {
             self.config = desired;
         }
@@ -202,11 +208,21 @@ pub fn init() -> Board {
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = ParamBlock::ark_fpv_default();
     let domain = super::decode_vehicle_domain(params.vehicle_domain);
+    let config = bbcore::domain_actuator_config(domain);
+    let boot_state = BootParamState {
+        active_params: params,
+        actuator_config: config,
+        status: BootParamStatus::Loaded {
+            generation: 1,
+            formatted_fresh: false,
+            corrupt_slots_skipped: 0,
+        },
+    };
     defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
     Board {
-        config: bbcore::domain_actuator_config(domain),
+        config,
         sequencer: PreloadArmSequencer::new_disarmed(),
-        params,
+        boot_state,
         armed: false,
         boot_entropy,
         reset_cause,

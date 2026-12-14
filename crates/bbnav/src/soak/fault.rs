@@ -271,7 +271,8 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
             // refresh `note_companion_heartbeat` or delay the `200_000 us` `McuFailsafe` deadline!
             let echoed_telem = McuFrame::Telemetry(McuTelemetry {
                 uptime_us: now_mcu_us,
-                domain: VehicleDomain::Rover,
+                domain: Some(VehicleDomain::Rover),
+                param_status: bbwire::ParamLoadStatus::Loaded,
                 active_authority: prev_authority,
                 armed: true,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],

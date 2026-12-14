@@ -161,8 +161,14 @@ where
     let imu_age_str = snap
         .mcu_imu_sample_age_us
         .map_or_else(|| "none".to_string(), |v| v.to_string());
+    let domain_str = snap
+        .mcu_domain
+        .map_or_else(|| "none".to_string(), |d| format!("{d:?}"));
+    let param_status_str = snap
+        .mcu_param_status
+        .map_or_else(|| "none".to_string(), |s| format!("{s:?}"));
     println!(
-        "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={}",
+        "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_domain={} mcu_param_status={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={}",
         cfg.serial_port,
         cfg.baud_rate,
         cfg.bench_hold,
@@ -178,6 +184,8 @@ where
         snap.tx_pings_sent,
         snap.tx_hellos_sent,
         snap.tx_commands_sent,
+        domain_str,
+        param_status_str,
         snap.mcu_crc_error_count,
         snap.mcu_schema_mismatch_count,
         snap.mcu_failsafe_count,

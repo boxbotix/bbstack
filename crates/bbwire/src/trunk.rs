@@ -621,8 +621,8 @@ mod tests {
         encode_raw_payload_with_header,
     };
     use crate::{
-        CompanionMode, ControlAuthority, ImuTelemetry, VehicleDomain, WIRE_BUILD_ID,
-        WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
+        CompanionMode, ControlAuthority, ImuTelemetry, ParamLoadStatus, VehicleDomain,
+        WIRE_BUILD_ID, WIRE_PROTOCOL_VERSION, WIRE_SCHEMA_HASH, WireDirection,
     };
 
     fn sample_telemetry(
@@ -632,7 +632,8 @@ mod tests {
     ) -> McuTelemetry {
         McuTelemetry {
             uptime_us,
-            domain: VehicleDomain::Quadcopter,
+            domain: Some(VehicleDomain::Quadcopter),
+            param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
@@ -1663,24 +1664,28 @@ mod tests {
 
     // spec: wire-link / Pure `#![no_std]` MCU wire trunk endpoint state machine
     #[test]
-    fn legacy_wire_v2_peer_fails_closed_at_mcu_endpoint_while_wire_v3_interoperates() {
+    fn legacy_wire_v2_and_v3_peers_fail_closed_at_mcu_endpoint_while_wire_v4_interoperates() {
         let mut ep = McuTrunkEndpoint::<4>::new();
         let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
         let _ = ep.encode_hello(0, &mut cbuf).unwrap();
 
-        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) Ping, Hello, and single-timestamp
-        // Command frames must all fail closed before postcard decoding (`schema_mismatch_count += 1`,
-        // zero `valid_frames`, zero `pending_pong_count`, `peer_hello == None`, `latest_command == None`).
-        let legacy_payloads: [&[u8]; 3] = [
-            &[0x01, 0x01, 0xA0, 0x8D, 0x06],       // Wire v2 PingFrame
-            &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B], // Wire v2 HelloFrame prefix
-            &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01], // Wire v2 single-timestamp CompanionCommand(HoldPosition)
+        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`), Wire v3 (`version = 3`,
+        // `schema_hash = 0x0181_faa8`), and Wire v4 (`version = 4`, `schema_hash = 0x1895_2364`)
+        // Ping, Hello, and Command frames must all fail closed before postcard decoding
+        // (`schema_mismatch_count += 1`, zero `valid_frames`, zero `pending_pong_count`,
+        // `peer_hello == None`, `latest_command == None`).
+        let legacy_cases: [(u8, u32, &[u8]); 5] = [
+            (2, 0xa64a_ee57, &[0x01, 0x01, 0xA0, 0x8D, 0x06]), // Wire v2 PingFrame
+            (2, 0xa64a_ee57, &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B]), // Wire v2 HelloFrame prefix
+            (2, 0xa64a_ee57, &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01]), // Wire v2 Command(HoldPosition)
+            (3, 0x0181_faa8, &[0x01, 0x02, 0xA0, 0x8D, 0x06]),       // Wire v3 PingFrame
+            (4, 0x1895_2364, &[0x01, 0x03, 0xA0, 0x8D, 0x06]),       // Wire v4 PingFrame
         ];
-        for (idx, payload) in legacy_payloads.iter().enumerate() {
+        for (idx, (legacy_ver, legacy_hash, payload)) in legacy_cases.iter().enumerate() {
             let wire = encode_raw_payload_with_header(
-                2,
+                *legacy_ver,
                 WireDirection::CompanionToMcu.as_byte(),
-                0xa64a_ee57,
+                *legacy_hash,
                 payload,
                 &mut cbuf,
             )
@@ -1693,12 +1698,13 @@ mod tests {
             assert!(!ep.has_pending_pong());
             assert_eq!(ep.peer_hello(), None);
         }
-        assert_eq!(ep.schema_mismatch_count(), 3);
+        assert_eq!(ep.schema_mismatch_count(), 5);
         assert_eq!(ep.crc_error_count(), 0);
 
-        // Upgraded Wire v4 (`WIRE_PROTOCOL_VERSION == 4`) Command with matching `mcu_session_nonce`
+        // Upgraded Wire v5 (`WIRE_PROTOCOL_VERSION == 5`) Command with matching `mcu_session_nonce`
         // and relative `source_age_us` succeeds.
-        let v4_cmd = CompanionCommand {
+        assert_eq!(WIRE_PROTOCOL_VERSION, 5);
+        let v5_cmd = CompanionCommand {
             seq: 1,
             mcu_session_nonce: ep.session_nonce(),
             producer_mcu_us: 20_000,
@@ -1710,11 +1716,19 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
-        let v4_wire = encode_companion_frame(&CompanionFrame::Command(v4_cmd), &mut cbuf).unwrap();
-        let v4_step = ep.ingest_rx_bytes(20_000, v4_wire);
-        assert_eq!(v4_step.valid_frames, 1);
-        assert_eq!(v4_step.schema_mismatches, 0);
-        assert_eq!(v4_step.latest_command, Some((20_000, v4_cmd)));
+        let v5_wire = encode_companion_frame(&CompanionFrame::Command(v5_cmd), &mut cbuf).unwrap();
+        let v5_step = ep.ingest_rx_bytes(20_000, v5_wire);
+        assert_eq!(v5_step.valid_frames, 1);
+        assert_eq!(v5_step.schema_mismatches, 0);
+        assert_eq!(v5_step.latest_command, Some((20_000, v5_cmd)));
+
+        // McuTrunkEndpoint::encode_telemetry must also reject inconsistent (domain, param_status).
+        let mut bad_telem = sample_telemetry(25_000, 0, 0);
+        bad_telem.param_status = ParamLoadStatus::CorruptUnrecovered;
+        assert_eq!(
+            ep.encode_telemetry(bad_telem, &mut cbuf),
+            Err(EncodeError::SerializeFailure)
+        );
     }
 
     // spec: wire-link / Current-MCU-session command binding across boot, reset, and reseed
