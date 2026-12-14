@@ -422,3 +422,28 @@ Matches standard Pixhawk Debug Mini (`JST-SH` 1.0 mm pitch; pairs directly with 
   * Triggering an authority or trunk-health change (toggling the RC Override switch into/out of `P1` `DirectCrsfOverride`, or pulling the Gate 3 trunk cable into `P4` `McuFailsafe`) emits an immediate `#0 HEARTBEAT` + `#253 STATUSTEXT` transition reflected in `bbops`.
   * On an unsigned LAN bind (`--mavlink-allow-network-bind` without a #95 signing key), the #41 startup warning is logged and `UntrustedNetworkTelemetryOnly` holds: telemetry renders in `bbops`, while any unsigned inbound `#76` command is answered `MAV_RESULT_DENIED` with no state change.
   * *Out of M1 acceptance:* Later `bblink` Reticulum failover (`Phase 4`: severing `:14550` while retaining `bbops` state and `TeleopVelocity` `300 ms` deadman / supervisory authority over Reticulum) and generic-GCS / stock QGroundControl read-only qualification (#108, `M2+`) are not part of M1 Gate 4.
+
+---
+
+## 6. Recovering a Corrupt Bank 2 Parameter Store (SWD)
+
+When `ARK FPV` cannot load a valid parameter record at boot, `bbpilot` keeps `PE6` (`nARMED`) high-Z and all 9 PWM outputs at `0 V` LOW, inhibits RC and network arming in `CommandMux` (holding disarmed `McuFailsafe`), and reports `mcu_domain=none` alongside the exact `mcu_param_status` in `bbnav trunk` telemetry and in the boot `defmt` banner (`param_status=...`). Firmware never auto-formats corrupt storage on boot and never accepts parameter writes over the companion trunk.
+
+Diagnose `mcu_param_status` (and the `ark_h7 param:` boot `defmt` line) **before** taking any action:
+
+- **`UnsupportedNewerVersion` (preserve — do NOT erase):** Bank 2 holds a `CRC-32C`-valid record written by a newer `BBPM` schema. Upgrade `bbpilot` back to the newer firmware instead of erasing; only erase if you explicitly intend to discard the newer calibration and settings.
+- **`FlashReadFailed` (diagnose separately):** Inspect power rails, hardware connections, and boot `defmt` logs before assuming a Flash erase is appropriate. `FlashReadFailed` alone establishes neither permanent ECC damage nor that erasing Flash will fix the fault.
+- **`CorruptUnrecovered` (destructive SWD recovery below):** Non-blank Bank 2 parameter storage (`0x081C_0000..0x0820_0000`, Bank 2 Sectors 6 and 7, `256 KB`) contains zero valid `CRC-32C` records (for example after a power glitch during first-boot formatting).
+
+> **WARNING — Full-Chip Destructive Erase (Firmware & Calibration Loss):**
+> Although the parameter store occupies only Bank 2 Sectors 6–7 (`0x081C_0000..0x0820_0000`), `probe-rs erase` erases **all internal nonvolatile memory** on the `STM32H743IIK6`—both **Bank 1 firmware (`0x0800_0000..0x0810_0000`)** and **Bank 2 parameter storage (`0x081C_0000..0x0820_0000`)**. Any stored vehicle domain, `RcPolicy`, IMU calibration, and controller gains will be permanently lost and must be restored after reflashing. Confirm propellers/actuators are safe and `mcu_param_status=CorruptUnrecovered` before proceeding.
+
+1. **Erase the chip over SWD (`DEBUG` 6-pin JST-SH probe attached, `ARK FPV` powered via `USB-C` or `VBAT`):**
+   ```sh
+   probe-rs erase --chip STM32H743IIKx
+   ```
+2. **Reflash `bbpilot` so first-boot formats blank Bank 2 Sectors 6–7 cleanly:**
+   ```sh
+   (cd firmware/bbpilot && DEFMT_LOG=debug cargo run -- --chip STM32H743IIKx)
+   ```
+3. **Verify recovery and restore required settings before use:** Confirm the boot `defmt` log reports `Bank2 CRC32C v2 store ok (gen=1, fresh=true, ...)` and `param_status=loaded`, and confirm `bbnav trunk` reports `mcu_param_status=Loaded` and the expected `mcu_domain`. First-boot formatting initializes factory defaults (`Quadcopter`, `RcPolicy::Required`, zero biases); if the vehicle is a `Rover`, `SurfaceBoat`, `RcPolicy::Optional`, or uses non-default calibration, re-provision and verify the intended domain and settings before arming or field use.
