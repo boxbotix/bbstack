@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Obtain owner fix-or-disclose ruling on Decision 1 (Option A Wire v4 `mcu_session_nonce` echo vs Option B narrower Wire v3 guarantee + milestone-placed follow-up issue) and approve the design-track proposal (`proposal.md`, `design.md`, and `specs/{crsf-mux,wire-link}/spec.md` digest from `ateam state spec-queue`). Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Owner fix-or-disclose ruling on Decision 1 (Option A Wire v4 `mcu_session_nonce` echo) and design-track proposal approval recorded (`Approved-by: coby (2026-12-14) sha256:9262daf7b9a4`).
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `PR #143#issuecomment-7714677041`, `openspec/changes/reject-future-cmd-ts-88/design.md` Decisions 1–3. Acceptance: owner rules Decision 1 (updating docs to a new digest first if Option B is chosen), `Approved-by:` (or `Judged-by:` after owner decision) carries the current `ateam state spec-queue` digest, this hold is removed in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Failing-First Reset Probe

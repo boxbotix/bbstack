@@ -3,7 +3,7 @@
 Track: `design` (alters authority, liveness, and arming-gate behaviour in safety-path files `crates/bbcore/src/mux.rs`, `crates/bbwire/src/trunk.rs`, and `crates/bbnav/src/trunk.rs`, and modifies two capabilities: `crsf-mux`, `wire-link`)
 Addresses: #88
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-14) sha256:9262daf7b9a4
 
 ## Decisions you are making by approving
 
