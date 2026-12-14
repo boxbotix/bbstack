@@ -1728,6 +1728,11 @@ impl Board {
     }
 
     #[must_use]
+    pub const fn boot_param_state(&self) -> &BootParamState {
+        &self.params.boot_state
+    }
+
+    #[must_use]
     pub const fn param_generation(&self) -> u32 {
         self.params.store.generation()
     }

@@ -2083,6 +2083,21 @@ pub enum BootParamStatus {
     FlashReadFailed,
 }
 
+impl BootParamStatus {
+    /// Projects this boot parameter load status onto the compact [`bbwire::ParamLoadStatus`] wire enum.
+    #[must_use]
+    pub const fn to_wire(&self) -> bbwire::ParamLoadStatus {
+        match *self {
+            Self::Loaded { .. } => bbwire::ParamLoadStatus::Loaded,
+            Self::UnsupportedNewerVersion { .. } => {
+                bbwire::ParamLoadStatus::UnsupportedNewerVersion
+            }
+            Self::CorruptUnrecovered => bbwire::ParamLoadStatus::CorruptUnrecovered,
+            Self::FlashReadFailed => bbwire::ParamLoadStatus::FlashReadFailed,
+        }
+    }
+}
+
 /// Safety-gated boot parameter snapshot pairing `active_params` with the resolved
 /// [`crate::actuator::ActuatorConfig`].
 ///

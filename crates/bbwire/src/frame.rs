@@ -227,15 +227,30 @@ pub fn decode_companion_frame(cobs_frame: &[u8]) -> Result<CompanionFrame, Decod
 
 /// Encodes an MCU-to-companion [`McuFrame`] with the 6-byte pre-deserialize header,
 /// trailing Castagnoli `CRC-32C`, COBS stuffing, and trailing `0x00` delimiter into `out`.
+///
+/// Rejects [`McuFrame::Telemetry`] frames whose `(domain, param_status)` violates
+/// `param_status == Loaded` iff `domain.is_some()`.
 pub fn encode_mcu_frame<'a>(frame: &McuFrame, out: &'a mut [u8]) -> Result<&'a [u8], EncodeError> {
+    if let McuFrame::Telemetry(telem) = frame
+        && !telem.has_consistent_domain_status()
+    {
+        return Err(EncodeError::SerializeFailure);
+    }
     encode_typed_frame(WireDirection::McuToCompanion, frame, out)
 }
 
 /// Decodes a single COBS-encoded MCU-to-companion [`McuFrame`], validating `CRC-32C`,
 /// `WIRE_PROTOCOL_VERSION`, `WIRE_SCHEMA_HASH`, and `WireDirection::McuToCompanion` **before**
-/// `postcard` deserialization.
+/// `postcard` deserialization, and enforcing `param_status == Loaded` iff `domain.is_some()` on
+/// [`McuFrame::Telemetry`].
 pub fn decode_mcu_frame(cobs_frame: &[u8]) -> Result<McuFrame, DecodeError> {
-    decode_typed_frame(cobs_frame, WireDirection::McuToCompanion)
+    let frame: McuFrame = decode_typed_frame(cobs_frame, WireDirection::McuToCompanion)?;
+    if let McuFrame::Telemetry(telem) = &frame
+        && !telem.has_consistent_domain_status()
+    {
+        return Err(DecodeError::IntegrityOrDeserializeFailure);
+    }
+    Ok(frame)
 }
 
 #[derive(Debug)]
