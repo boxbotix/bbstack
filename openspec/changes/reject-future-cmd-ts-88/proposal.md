@@ -4,6 +4,7 @@ Track: `design` (alters authority, liveness, and arming-gate behaviour in safety
 Addresses: #88
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:bbe47f0db823
 
 ## Decisions you are making by approving
 
