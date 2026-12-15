@@ -19,15 +19,16 @@ Defines `bbnav`'s opt-in companion flight recorder and live view: a never-awaiti
 - **THEN** every `Ping` and `CompanionCommand` is still written within its interval, the vehicle receives the same commands as with recording off, and the recorder's drop count equals the items the stalled consumer did not receive
 
 ### Requirement: Recorder clock semantics and vehicle identity metadata
-Each message SHALL carry `log_time` = companion monotonic time at receipt or, for `/companion/command`, at local write completion (ns since trunk start) and `publish_time` = MCU time mapped by the `ClockSync` offset (encode-time offset for commands) when locked, else `log_time`. The file SHALL hold `clock` (wall-clock UNIX + monotonic pair at start) and `vehicle` (`--sysid`, default `1`; domain; MCU build id; wire schema hash; `bbnav` version) metadata.
+Each message SHALL carry `log_time` = companion monotonic time at receipt or, for `/companion/command`, local write completion (ns since trunk start) and `publish_time` = MCU time mapped by `ClockSync` offset (encode-time for commands) when locked and fitting unsigned ns, else `log_time` (raw MCU timestamp and offset kept). The file SHALL hold `clock` (UNIX + monotonic start pair) and `vehicle` (`--sysid`, default `1`; domain; build id; schema hash; `bbnav` version) metadata.
 
 #### Scenario: Recording carries clock anchor and vehicle identity
 - **WHEN** a recording made with `--sysid 7` after `ClockSync` locks is read back
 - **THEN** the `vehicle` metadata names system id `7` and the observed domain, the `clock` metadata holds a wall-clock and monotonic pair, and each `/mcu/telemetry` message's `publish_time` equals its `uptime_us` shifted by the recorded `ClockSync` offset
 
 #### Scenario: Delayed command write records write completion in log_time while keeping producer timestamp
-- **WHEN** a locked trunk sends a `CompanionCommand` through a writer that delays completion inside the bounded write timeout before succeeding, while a subsequent command write exceeds the write timeout
-- **THEN** the accepted `/companion/command` message's `log_time` falls within the independently observed local write-completion window rather than the pre-write encode instant, its `producer_mcu_us` matches the wire command decoded by the peer and its `publish_time` remains anchored to that original producer timestamp via the encode-time `ClockSync` offset, and the timed-out write is excluded from `/companion/command`
+- **WHEN** a locked trunk sends a valid pre-lock startup `CompanionCommand` (whose backdated producer timestamp maps below zero) and a subsequent representable `CompanionCommand` through a delayed writer inside the bounded write timeout, while a later command write exceeds the timeout
+- **THEN** each accepted `/companion/command` message's `log_time` falls within the independently observed local write-completion window rather than the pre-write encode instant, its `producer_mcu_us` matches the peer-decoded wire command, and its `clock_offset_us` keeps the encode-time offset
+- **AND** `publish_time` equals `producer_mcu_us` mapped by that encode-time offset when representable in unsigned nanoseconds or falls back to `log_time` when it falls outside unsigned nanoseconds, while the timed-out write is excluded from `/companion/command`
 
 ### Requirement: Read-only Foxglove WebSocket live telemetry server
 `bbnav` SHALL, when started with `--foxglove-listen <addr>` (no default listener; documented address `127.0.0.1:8765`), serve the recorder's channels and schemas over the Foxglove WebSocket protocol without advertising client publishing, parameters or services, so a connected client cannot send commands to the vehicle.

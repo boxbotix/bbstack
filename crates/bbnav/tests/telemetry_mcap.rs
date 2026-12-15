@@ -1051,7 +1051,11 @@ async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
         stop_rx,
     );
 
-    // Wait for ClockSync lock before staging commands.
+    // Command 1 (staged before ClockSync locks at t = 0, 25 ms delayed write):
+    // once ClockSync locks, its conservatively backdated producer_mcu_us maps below zero on the
+    // companion clock, so publish_time falls back to log_time while raw producer_mcu_us and
+    // clock_offset_us remain intact.
+    assert!(handle.set_command_mode(CompanionMode::HoldPosition));
     let mut health_rx = handle.health_receiver();
     tokio::time::timeout(Duration::from_secs(2), async {
         while !health_rx.borrow_and_update().clock_locked {
@@ -1061,17 +1065,15 @@ async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
     .await
     .expect("clock sync locks");
 
-    // Command 1 (25 ms delayed write)
-    assert!(handle.set_command_mode(CompanionMode::HoldPosition));
     tokio::time::timeout(Duration::from_secs(2), async {
         while health_rx.borrow_and_update().tx_commands_sent < 1 {
             health_rx.changed().await.unwrap();
         }
     })
     .await
-    .expect("first delayed command delivered");
+    .expect("first pre-lock startup delayed command delivered");
 
-    // Command 2 (30 ms delayed write)
+    // Command 2 (staged after ClockSync lock, 30 ms delayed write -> representable publish_time)
     assert!(handle.set_command_mode(CompanionMode::AutonomousVelocity {
         vx_m_s: 1.25,
         vy_m_s: 0.0,
@@ -1084,7 +1086,7 @@ async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
         }
     })
     .await
-    .expect("second delayed command delivered");
+    .expect("second representable delayed command delivered");
 
     // Command 3 (80 ms delay > 50 ms default write timeout -> must time out and stay excluded)
     assert!(handle.set_command_mode(CompanionMode::HoldPosition));
@@ -1139,7 +1141,7 @@ async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
             "cmd {idx}: log_time {log_ns} did not advance past pre-write {entered_ns} + delay {delay_ns}"
         );
 
-        // Original wire producer_mcu_us and publish_time stay anchored to the pre-write producer stamp.
+        // Original wire producer_mcu_us and encode-time clock_offset_us are always preserved.
         assert_eq!(json["seq"].as_u64().unwrap(), u64::from(o.cmd.seq));
         assert_eq!(
             json["producer_mcu_us"].as_u64().unwrap(),
@@ -1150,19 +1152,36 @@ async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
         let offset = json["clock_offset_us"]
             .as_i64()
             .expect("command carries encode-time clock offset");
-        assert_eq!(
-            i128::from(*publish_ns),
-            (i128::from(o.cmd.producer_mcu_us) - i128::from(offset)) * 1_000
-        );
-        assert!(
-            *publish_ns <= entered_ns + 1_000_000,
-            "cmd {idx}: publish_time {publish_ns} shifted past pre-write entry {entered_ns}"
-        );
-        assert!(
-            log_ns.saturating_sub(*publish_ns) >= delay_ns - 1_000_000,
-            "cmd {idx}: log_time - publish_time ({}) understated write delay {delay_ns}",
-            log_ns.saturating_sub(*publish_ns)
-        );
+        let mapped_us = i128::from(o.cmd.producer_mcu_us) - i128::from(offset);
+
+        if idx == 0 {
+            // Pre-lock startup command: backdated producer_mcu_us maps below zero, so publish_time
+            // falls back to log_time while raw producer_mcu_us and clock_offset_us stay intact.
+            assert!(
+                mapped_us < 0,
+                "cmd 0: expected pre-epoch negative mapping, got {mapped_us} us (producer={}, offset={offset})",
+                o.cmd.producer_mcu_us
+            );
+            assert_eq!(
+                *publish_ns, *log_ns,
+                "cmd 0: pre-epoch mapping must fall back to log_time"
+            );
+        } else {
+            // Representable post-lock command: publish_time stays anchored to the pre-write
+            // producer stamp, exposing the 30 ms write delay in log_time - publish_time.
+            let mapped_ns = u64::try_from(mapped_us * 1_000)
+                .expect("post-lock command mapping fits unsigned nanoseconds");
+            assert_eq!(*publish_ns, mapped_ns);
+            assert!(
+                *publish_ns <= entered_ns + 1_000_000,
+                "cmd {idx}: publish_time {publish_ns} shifted past pre-write entry {entered_ns}"
+            );
+            assert!(
+                log_ns.saturating_sub(*publish_ns) >= delay_ns - 1_000_000,
+                "cmd {idx}: log_time - publish_time ({}) understated write delay {delay_ns}",
+                log_ns.saturating_sub(*publish_ns)
+            );
+        }
     }
 
     // Verify timed-out command seq(s) never appear in /companion/command.

@@ -4,14 +4,13 @@ Track: `design` (alters command tap timestamping in safety-path file `crates/bbn
 Addresses: #112
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
-Judged-by: codex (gpt-6.3-astra, medium) sha256:e5a3c28228b0
 
 ## Decisions you are making by approving
 
 Approving accepts the recommended option of each decision unless you name another.
 
 - **When an outbound command waits for serial flow control or buffer space before the local writer accepts it:** the flight recorder stamps the command's send time when the write completes rather than before encoding, while keeping the original command timestamp on the wire unchanged, so bench recordings reflect actual send delay; failed or timed-out writes remain excluded, and wire freshness, authority selection, and physical vehicle behavior do not change (firmware keeps outputs disarmed).
-- **When clock synchronization lapses or resets between encoding a command and local write completion:** the flight recorder maps the command's recorded production time using the clock offset in force when the command was encoded rather than falling back to the later write-completion time or a newer clock session, so bench recordings preserve the command's original production time alongside its write-completion time; wire freshness and physical vehicle behavior do not change.
+- **When clock synchronization lapses or resets between encoding a command and local write completion (or a startup command maps before the companion clock epoch):** the flight recorder maps the command's recorded production time using the clock offset in force when the command was encoded whenever the mapped timestamp fits unsigned nanoseconds, and otherwise falls back to the write-completion time while still retaining the raw producer timestamp and clock offset in the payload; wire freshness and physical vehicle behavior do not change.
 
 ## Why
 
@@ -24,8 +23,8 @@ A successful write delayed by CTS or kernel buffer space can therefore be logged
 - Change `CompanionTrunkCore::note_command_sent(&mut self)` to `note_command_sent(&mut self, sent_companion_us: u64)` (matching `note_hello_sent`), replace `pending_tap_command`'s stored pre-write timestamp with the encode-time `ClockSync` offset (`Option<(CompanionCommand, Option<i64>)>`), and keep the existing pending-slot lifecycle unchanged.
 - In `spawn_companion_trunk_io_with_tx_discard`'s `WriteOutcome::Delivered` branch (`trunk.rs:1675-1681`), sample `let sent_us = elapsed_us(boot);` immediately on `WriteOutcome::Delivered`, before reacquiring the core lock, and pass `sent_us` to `note_command_sent(sent_us)`. Keep `encode_command_staged` wire fields (`producer_mcu_us`, `source_age_us`) untouched.
 - Update in-workspace `note_command_sent` callers (`soak.rs`, `soak/fault.rs`, `mavlink.rs`, `trunk.rs` tests, `tests/closed_loop.rs`) and `mcap_log.rs:8-10` doc comment.
-- Add unit tests in `crates/bbnav/src/trunk.rs` and an independent-oracle delayed-writer integration test in `crates/bbnav/tests/telemetry_mcap.rs` verifying `log_time` falls within the observed completion window, `producer_mcu_us` and `publish_time` stay anchored to the original producer timestamp, and timed-out writes are excluded.
-- Clarify `/companion/command` `log_time`/`publish_time` semantics and add a delayed-write scenario in `openspec/specs/telemetry-mcap/spec.md`.
+- Add unit tests in `crates/bbnav/src/trunk.rs` and an independent-oracle delayed-writer integration test in `crates/bbnav/tests/telemetry_mcap.rs` verifying `log_time` falls within the observed completion window, `producer_mcu_us` and `clock_offset_us` stay intact, `publish_time` maps representable commands to the original producer timestamp and falls back to `log_time` for pre-epoch startup commands, and timed-out writes are excluded.
+- Clarify `/companion/command` `log_time`/`publish_time` semantics (including the unsigned-nanosecond representability condition) and add the delayed-write scenario in `openspec/specs/telemetry-mcap/spec.md`.
 
 Out of scope: modifying `CompanionCommand` wire framing, MCU freshness/failsafe thresholds, `write_frame_bounded` timeout or `tcdrain` behavior, or `bbpilot` firmware.
 

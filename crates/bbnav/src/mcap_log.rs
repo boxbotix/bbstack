@@ -8,7 +8,9 @@
 //! `bbwire` changes. `log_time` is the companion monotonic clock (ns since trunk start, sampled at
 //! receipt or local command write completion); `publish_time` is the MCU clock mapped onto the
 //! companion clock by the `ClockSync` offset in force when the item was published (or when the
-//! command was encoded), or `log_time` when the clock was not locked.
+//! command was encoded) whenever the clock was locked and the mapped value fits in unsigned
+//! nanoseconds (`>= 0` and `<= u64::MAX`), else `log_time` (retaining the raw MCU timestamp and
+//! recorded `clock_offset_us` in the payload).
 
 // shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when `bbnav sitl` gains recording (#107)
 
