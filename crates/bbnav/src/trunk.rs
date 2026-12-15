@@ -5248,6 +5248,8 @@ mod tests {
                 // be rejected because no companion command producer is active!
                 mux.update_crsf(CrsfInput {
                     last_frame_us: now_mcu_us,
+                    last_link_stats_us: now_mcu_us,
+                    link_stats_timeout: bbcore::RcLinkStatsTimeout::Crsf300Ms,
                     link_quality: 100,
                     arm_switch_active: false,
                     override_switch_active: false,
@@ -5258,6 +5260,8 @@ mod tests {
                 });
                 mux.update_crsf(CrsfInput {
                     last_frame_us: now_mcu_us + 1,
+                    last_link_stats_us: now_mcu_us + 1,
+                    link_stats_timeout: bbcore::RcLinkStatsTimeout::Crsf300Ms,
                     link_quality: 100,
                     arm_switch_active: true,
                     override_switch_active: false,

@@ -158,6 +158,9 @@ impl Board {
             || {
                 on_rc_wake();
                 self.enforce_disarmed();
+                let inhibited =
+                    self.is_armed() || !matches!(self.arm_latch_state(), ArmLatchState::Disarmed);
+                crate::rc::set_board_arm_inhibit(inhibited, Instant::now().as_micros());
             },
         )
         .await;

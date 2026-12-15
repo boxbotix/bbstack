@@ -14,9 +14,8 @@ pub use parser::{
 };
 pub use rc_link::{
     CRSF_LINK_STATS_TIMEOUT_US, CRSF_MAX_LINK_QUALITY, CRSF_RC_TIMEOUT_US, CrsfLinkTracker,
-    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RC_MAX_QUEUED_SNAPSHOTS,
-    RC_USART6_DMA_RING_BYTES, RcMuxSnapshot, RcPendingBridge, RcPendingDrain, RcPhysicalBus,
-    RcRxStep, RcWireProtocol,
+    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RC_USART6_DMA_RING_BYTES,
+    RcMuxSnapshot, RcPhysicalBus, RcRxStep, RcWireProtocol,
 };
 pub use telemetry::{
     BatterySensor, EncodeError, FlightMode, GpsTelemetry, MAX_BATTERY_CAPACITY_MAH,
@@ -96,6 +95,284 @@ pub fn ticks_to_unipolar(ticks: u16) -> f32 {
 /// Returns `true` when 11-bit CRSF switch ticks are in the active high position (`>= 1500`).
 pub const fn ticks_to_switch_active(ticks: u16) -> bool {
     ticks >= CRSF_SWITCH_HIGH_TICKS
+}
+
+#[inline]
+pub(crate) const fn is_fresh_age(now_us: u64, stamp_us: u64, timeout_us: u64) -> bool {
+    matches!(now_us.checked_sub(stamp_us), Some(age_us) if age_us <= timeout_us)
+}
+
+/// Shared internal zero-allocation sliding-window DVB-S2 CRC-8 framing engine used by
+/// [`CrsfParser`] (`64` bytes) and [`ghst::GhstParser`] (`18` bytes).
+#[derive(Debug)]
+pub(crate) struct SlidingFrameWindow<const MAX_LEN: usize> {
+    buf: [u8; MAX_LEN],
+    len: usize,
+}
+
+impl<const MAX_LEN: usize> SlidingFrameWindow<MAX_LEN> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0u8; MAX_LEN],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    pub(crate) const fn buffered_len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_byte<P, E>(
+        &mut self,
+        byte: u8,
+        min_len_field: u8,
+        max_len_field: u8,
+        is_sync: fn(u8) -> bool,
+        invalid_len: fn(u8) -> E,
+        crc_mismatch: fn(u8, u8) -> E,
+        is_unsupported: fn(&E) -> bool,
+        decode_body: fn(u8, u8, &[u8]) -> Result<P, E>,
+    ) -> Option<Result<P, E>> {
+        if self.len == 0 && !is_sync(byte) {
+            return None;
+        }
+        debug_assert!(self.len < MAX_LEN);
+        self.buf[self.len] = byte;
+        self.len += 1;
+        self.poll(
+            min_len_field,
+            max_len_field,
+            is_sync,
+            invalid_len,
+            crc_mismatch,
+            is_unsupported,
+            decode_body,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn poll<P, E>(
+        &mut self,
+        min_len_field: u8,
+        max_len_field: u8,
+        is_sync: fn(u8) -> bool,
+        invalid_len: fn(u8) -> E,
+        crc_mismatch: fn(u8, u8) -> E,
+        is_unsupported: fn(&E) -> bool,
+        decode_body: fn(u8, u8, &[u8]) -> Result<P, E>,
+    ) -> Option<Result<P, E>> {
+        self.strip_leading_non_sync(is_sync);
+        if self.len < 2 {
+            return None;
+        }
+
+        let frame_len = self.buf[1];
+        if !(min_len_field..=max_len_field).contains(&frame_len) {
+            self.consume_front(1);
+            self.strip_leading_non_sync(is_sync);
+            return Some(Err(invalid_len(frame_len)));
+        }
+
+        let total_len = usize::from(frame_len) + 2;
+        if self.len < total_len {
+            return None;
+        }
+
+        let expected = self.buf[total_len - 1];
+        let computed = crsf_crc8(&self.buf[2..total_len - 1]);
+        if computed != expected {
+            self.consume_front(1);
+            self.strip_leading_non_sync(is_sync);
+            return Some(Err(crc_mismatch(expected, computed)));
+        }
+
+        match decode_body(self.buf[0], self.buf[2], &self.buf[3..total_len - 1]) {
+            Ok(packet) => {
+                self.consume_front(total_len);
+                self.strip_leading_non_sync(is_sync);
+                Some(Ok(packet))
+            }
+            Err(err) if is_unsupported(&err) => {
+                // Valid CRC-8 on an unhandled packet type: consume the entire frame so interior
+                // payload bytes cannot falsely match sync markers.
+                self.consume_front(total_len);
+                self.strip_leading_non_sync(is_sync);
+                Some(Err(err))
+            }
+            Err(err) => {
+                // Known packet type with mismatched payload length/schema (e.g. 1-in-256 CRC
+                // collision on a false sync byte): slide 1 byte to preserve any real frame inside.
+                self.consume_front(1);
+                self.strip_leading_non_sync(is_sync);
+                Some(Err(err))
+            }
+        }
+    }
+
+    fn strip_leading_non_sync(&mut self, is_sync: fn(u8) -> bool) {
+        let mut idx = 0usize;
+        while idx < self.len && !is_sync(self.buf[idx]) {
+            idx += 1;
+        }
+        if idx > 0 {
+            self.consume_front(idx);
+        }
+    }
+
+    fn consume_front(&mut self, count: usize) {
+        if count >= self.len {
+            self.len = 0;
+            return;
+        }
+        self.buf.copy_within(count..self.len, 0);
+        self.len -= count;
+    }
+}
+
+/// Shared explicit 3-state RC link readiness machine used by [`CrsfLinkTracker`] and
+/// [`ghst::GhstLinkTracker`].
+///
+/// Unrepresentable combinations (channels ready without healthy link statistics, or a ready flag
+/// disagreeing with whether a disconnect is owed to the consumer) are excluded by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkState<S> {
+    /// No healthy link statistics established in the current connection window.
+    WaitingForLinkStats { disconnect_owed: bool },
+    /// Healthy link statistics (`1..=100`) established at `stats_us`; waiting for post-health
+    /// required RC channels (`0x16` for CRSF, `0x10` `Ch 5–8` for GHST).
+    LinkHealthyAwaitingChannels {
+        stats: S,
+        stats_us: u64,
+        disconnect_owed: bool,
+    },
+    /// Both healthy link statistics and post-health required RC channels are fresh; consumer holds
+    /// a healthy snapshot, so a disconnect is implicitly owed on loss or rollback.
+    Ready {
+        stats: S,
+        stats_us: u64,
+        channels_us: u64,
+    },
+}
+
+impl<S: Copy> LinkState<S> {
+    pub(crate) const fn new() -> Self {
+        Self::WaitingForLinkStats {
+            disconnect_owed: false,
+        }
+    }
+
+    pub(crate) const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    pub(crate) const fn has_healthy_link(&self) -> bool {
+        matches!(
+            self,
+            Self::LinkHealthyAwaitingChannels { .. } | Self::Ready { .. }
+        )
+    }
+
+    pub(crate) const fn disconnect_owed(&self) -> bool {
+        match *self {
+            Self::WaitingForLinkStats { disconnect_owed }
+            | Self::LinkHealthyAwaitingChannels {
+                disconnect_owed, ..
+            } => disconnect_owed,
+            Self::Ready { .. } => true,
+        }
+    }
+
+    pub(crate) const fn stats_us(&self) -> Option<u64> {
+        match *self {
+            Self::WaitingForLinkStats { .. } => None,
+            Self::LinkHealthyAwaitingChannels { stats_us, .. } | Self::Ready { stats_us, .. } => {
+                Some(stats_us)
+            }
+        }
+    }
+
+    pub(crate) const fn channels_us(&self) -> Option<u64> {
+        match *self {
+            Self::Ready { channels_us, .. } => Some(channels_us),
+            Self::WaitingForLinkStats { .. } | Self::LinkHealthyAwaitingChannels { .. } => None,
+        }
+    }
+
+    pub(crate) fn clear_readiness_preserving_disconnect(&mut self) {
+        let disconnect_owed = self.disconnect_owed();
+        *self = Self::WaitingForLinkStats { disconnect_owed };
+    }
+
+    pub(crate) fn clear_on_disconnect_emitted(&mut self) {
+        *self = Self::WaitingForLinkStats {
+            disconnect_owed: false,
+        };
+    }
+
+    pub(crate) fn expire_if_stale(
+        &mut self,
+        now_us: u64,
+        stats_timeout_us: u64,
+        channels_timeout_us: u64,
+    ) -> bool {
+        let expired = match *self {
+            Self::WaitingForLinkStats { .. } => false,
+            Self::LinkHealthyAwaitingChannels { stats_us, .. } => {
+                !is_fresh_age(now_us, stats_us, stats_timeout_us)
+            }
+            Self::Ready {
+                stats_us,
+                channels_us,
+                ..
+            } => {
+                !is_fresh_age(now_us, stats_us, stats_timeout_us)
+                    || !is_fresh_age(now_us, channels_us, channels_timeout_us)
+            }
+        };
+        if expired {
+            self.clear_readiness_preserving_disconnect();
+        }
+        expired
+    }
+
+    pub(crate) fn on_healthy_stats(&mut self, stats: S, now_us: u64) {
+        *self = match *self {
+            Self::WaitingForLinkStats { disconnect_owed }
+            | Self::LinkHealthyAwaitingChannels {
+                disconnect_owed, ..
+            } => Self::LinkHealthyAwaitingChannels {
+                stats,
+                stats_us: now_us,
+                disconnect_owed,
+            },
+            Self::Ready { channels_us, .. } => Self::Ready {
+                stats,
+                stats_us: now_us,
+                channels_us,
+            },
+        };
+    }
+
+    pub(crate) fn on_channels(&mut self, now_us: u64) {
+        if let Self::LinkHealthyAwaitingChannels {
+            stats, stats_us, ..
+        }
+        | Self::Ready {
+            stats, stats_us, ..
+        } = *self
+        {
+            *self = Self::Ready {
+                stats,
+                stats_us,
+                channels_us: now_us,
+            };
+        }
+    }
 }
 
 #[cfg(test)]

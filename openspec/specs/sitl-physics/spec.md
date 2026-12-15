@@ -45,7 +45,7 @@ The `bbsim::physics` module SHALL project local-NED `[x, y, z]` (`m`), velocity 
 - **THEN** `dropped_time_us()` reads `0` after the in-cap steps, `150_000` after the `250_000 us` step, saturates at `u64::MAX` after the last, and the over-cap step leaves the same state as a `100_000 us` step
 
 ### Requirement: Firmware-faithful simulated MCU and closed companion-to-vehicle loop
-`bbsim::VirtualReflexNode` SHALL be the workspace's only simulated MCU, built from `McuTrunkEndpoint`, `McuRcEndpoint` with `RcPendingBridge`, the shared per-tick input step and `SitlVehicle`; it SHALL keep only the newest companion command between ticks, stamp outbound frames at the harness-supplied TX time, and queue telemetry every fourth tick. A deterministic test SHALL close the loop from `bbnav::CompanionTrunkCore` to `SitlVehicle` motion and back.
+`bbsim::VirtualReflexNode` SHALL be the workspace's only simulated MCU, built from `McuTrunkEndpoint`, `McuRcEndpoint` applying decoded snapshots directly to `CommandMux::update_crsf` in arrival order, `step_inputs`, and `SitlVehicle`; it SHALL keep only the newest companion command between ticks, stamp outbound frames at the harness TX time, and queue telemetry every fourth tick. A deterministic test SHALL close the loop from `bbnav::CompanionTrunkCore` to `SitlVehicle` motion and back.
 
 #### Scenario: Companion teleop moves the simulated rover and a command blackout brakes it
 - **WHEN** a `Rover` `VirtualReflexNode` with physics is armed by synthetic CRSF with override off, and `CompanionTrunkCore` locks its clock, streams `TeleopVelocity` north `1.0 m/s` for `2 s`, then stops commands while `Ping`s continue

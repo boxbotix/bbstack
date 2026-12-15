@@ -37,6 +37,8 @@ mod tests {
     fn rc(t_us: u64, lq: u8, arm: bool, override_on: bool, throttle: f32) -> CrsfInput {
         CrsfInput {
             last_frame_us: t_us,
+            last_link_stats_us: t_us,
+            link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
             link_quality: lq,
             arm_switch_active: arm,
             override_switch_active: override_on,

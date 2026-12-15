@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Non-blocking shared RC receiver IPC bridge (`RcPendingBridge` + `embassy-sync` `Watch`/`Signal`)
-//! between `ARK FPV` `USART6` (`420,000`-baud 1-wire half-duplex `GHST` / 2-wire `CRSF`) DMA RX
-//! task and the `1 kHz` `CommandMux` reflex loop.
+//! Non-blocking shared RC receiver and `CommandMux` IPC module (`ThreadModeRawMutex` + `embassy-sync`
+//! `Watch`/`Signal`) between `ARK FPV` `USART6` (`420,000`-baud 1-wire half-duplex `GHST` / 2-wire
+//! `CRSF`) DMA RX task and the `1 kHz` `CommandMux` reflex loop.
 //!
 //! Guarantees:
-//! - [`RcSharedState`] pairs [`McuRcEndpoint`] with [`RcPendingBridge`] inside a critical-section
-//!   mutex held only for zero-allocation byte ingest and atomic drain (never across `.await` points),
-//!   preserving any `link_quality == 0` disconnect (or `Auto` bus reset) ahead of a subsequent
-//!   healthy recovery across both single DMA reads and multiple publications between `CommandMux`
-//!   ticks.
+//! - [`RcSharedState`] pairs [`McuRcEndpoint`] directly with [`CommandMux`] inside a
+//!   [`ThreadModeRawMutex`] mutex (single-core cooperative `executor-thread`; never masks hardware
+//!   interrupts and never held across `.await` points), applying every decoded [`RcMuxSnapshot`]
+//!   directly to [`CommandMux::update_crsf`] in wire arrival order with zero intermediate queue or
+//!   overflow ceiling.
+//! - [`poll_rc_bus_switch`] checks `mux.is_armed() || board_arm_inhibit` directly under the same
+//!   lock so `Auto` scan unlock/switching is unconditionally inhibited while armed or staging.
 //! - [`RC_MUX_WAKE`] wakes `main` immediately when an RC update arrives so `CommandMux` arbitrates
 //!   within `< 2 ms` even if the `SPI1` IMU stops generating `PF2` `DRDY` edges.
 //! - [`RC_SNAPSHOT_WATCH`] continues broadcasting the latest [`RcMuxSnapshot`] for auxiliary
@@ -17,12 +19,11 @@
 
 use core::cell::RefCell;
 
-use bbcore::RcReceiverMode;
-use bbcrsf::{
-    McuRcEndpoint, RcMuxSnapshot, RcPendingBridge, RcPendingDrain, RcPhysicalBus, RcRxStep,
-};
+use bbcore::{CommandMux, MuxOutput, RcReceiverMode};
+use bbcrsf::{McuRcEndpoint, RcMuxSnapshot, RcPhysicalBus, RcRxStep};
+use bbwire::{CompanionCommand, VehicleDomain};
 use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex};
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::{Receiver, Watch};
 
@@ -39,38 +40,73 @@ pub static RC_MUX_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 struct RcSharedState {
     endpoint: McuRcEndpoint,
-    bridge: RcPendingBridge,
+    mux: CommandMux,
+    board_arm_inhibit: bool,
     ever_published_healthy: bool,
 }
 
 impl RcSharedState {
     const fn new() -> Self {
         Self {
-            endpoint: McuRcEndpoint::new_auto(),
-            bridge: RcPendingBridge::new(),
+            endpoint: McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc6),
+            mux: CommandMux::new(),
+            board_arm_inhibit: false,
             ever_published_healthy: false,
         }
     }
 }
 
-static RC_STATE: Mutex<CriticalSectionRawMutex, RefCell<RcSharedState>> =
+static RC_STATE: Mutex<ThreadModeRawMutex, RefCell<RcSharedState>> =
     Mutex::new(RefCell::new(RcSharedState::new()));
 
-/// Atomically drains pending RC updates from [`RC_STATE`] in arrival order (invalidating cached
-/// endpoint channel state under the same critical section if bounded storage overflowed).
-pub fn drain_rc() -> RcPendingDrain {
+/// Installs the boot-configured [`CommandMux`] into [`RC_STATE`] before spawning the `USART6`
+/// receiver task so every decoded RC snapshot applies directly to the provisioned domain/policy.
+pub fn install_command_mux(mux: CommandMux) {
     RC_STATE.lock(|cell| {
-        let state = &mut *cell.borrow_mut();
-        let drain = state.bridge.drain(&mut state.endpoint);
-        if drain.overflowed {
-            state.ever_published_healthy = false;
-        }
-        drain
+        cell.borrow_mut().mux = mux;
+    });
+}
+
+/// Publishes the board-level arm/staging inhibit bit (`board.is_armed() || !Disarmed`) into
+/// [`RC_STATE`] and updates `Auto` bus-scan inhibit timing at `now_mcu_us`.
+pub fn set_board_arm_inhibit(inhibited: bool, now_mcu_us: u64) {
+    RC_STATE.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.board_arm_inhibit = inhibited;
+        let total_inhibit = guard.mux.is_armed() || guard.board_arm_inhibit;
+        guard.endpoint.note_scan_inhibit(total_inhibit, now_mcu_us);
+    });
+}
+
+/// Steps [`CommandMux`] via [`bbcore::reflex::step_inputs`] with the newest companion command
+/// (all decoded RC snapshots were already applied in wire arrival order by [`ingest_rc_rx_chunk`]),
+/// returning `(mux_output, configured_domain, to_mcu_failsafe_count)`.
+#[must_use]
+pub fn step_mux(
+    latest_cmd: Option<(u64, CompanionCommand)>,
+    now_mcu_us: u64,
+) -> (MuxOutput, Option<VehicleDomain>, u32) {
+    RC_STATE.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        let out = bbcore::reflex::step_inputs(
+            &mut guard.mux,
+            core::iter::empty(),
+            latest_cmd,
+            now_mcu_us,
+        );
+        let total_inhibit = guard.mux.is_armed() || guard.board_arm_inhibit;
+        guard.endpoint.note_scan_inhibit(total_inhibit, now_mcu_us);
+        (
+            out,
+            guard.mux.domain(),
+            guard.mux.transitions().to_mcu_failsafe,
+        )
     })
 }
 
-/// Configures [`RC_STATE`] from the persisted [`RcReceiverMode`] parameter at boot and returns
-/// the initial [`RcPhysicalBus`] to bring up on `USART6`.
+/// Configures [`RC_STATE`]'s receiver endpoint from the persisted [`RcReceiverMode`] parameter at
+/// boot (preserving the already-installed [`CommandMux`]) and returns the initial [`RcPhysicalBus`]
+/// to bring up on `USART6`.
 pub fn configure_rc_endpoint(mode: RcReceiverMode) -> RcPhysicalBus {
     let endpoint = match mode {
         RcReceiverMode::Auto => McuRcEndpoint::new_auto(),
@@ -86,11 +122,9 @@ pub fn configure_rc_endpoint(mode: RcReceiverMode) -> RcPhysicalBus {
     };
     let initial_bus = endpoint.active_bus();
     RC_STATE.lock(|cell| {
-        *cell.borrow_mut() = RcSharedState {
-            endpoint,
-            bridge: RcPendingBridge::new(),
-            ever_published_healthy: false,
-        };
+        let mut guard = cell.borrow_mut();
+        guard.endpoint = endpoint;
+        guard.ever_published_healthy = false;
     });
     initial_bus
 }
@@ -128,16 +162,20 @@ pub fn record_rc_uart_error() {
     RC_STATE.lock(|cell| cell.borrow_mut().endpoint.note_hardware_rx_error());
 }
 
-/// Evaluates `Auto` bus scan dwell (`250 ms`) and lock-loss silence (`> 1_000 ms`) timers.
+/// Evaluates `Auto` bus scan dwell (`250 ms`) and lock-loss silence (`> 1_000 ms`) timers while
+/// inhibiting unlock/switching whenever `mux.is_armed() || board_arm_inhibit`.
 #[must_use]
 pub fn poll_rc_bus_switch(now_mcu_us: u64) -> Option<RcPhysicalBus> {
     let (switched, wake_mux) = RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();
+        let inhibited = guard.mux.is_armed() || guard.board_arm_inhibit;
         let prev_proto = guard.endpoint.active_bus().protocol();
-        let switched = guard.endpoint.poll_bus_switch(now_mcu_us);
+        let switched = guard.endpoint.poll_bus_switch(now_mcu_us, inhibited);
         let mut wake = false;
         if switched.is_some() && guard.ever_published_healthy {
-            guard.bridge.record_bus_reset(prev_proto, now_mcu_us);
+            guard
+                .mux
+                .update_crsf(RcMuxSnapshot::disconnect(prev_proto, now_mcu_us).to_crsf_input());
             guard.ever_published_healthy = false;
             wake = true;
         }
@@ -149,25 +187,28 @@ pub fn poll_rc_bus_switch(now_mcu_us: u64) -> Option<RcPhysicalBus> {
     switched
 }
 
-/// Ingests received `420,000`-baud `USART6` bytes stamped at `rx_mcu_us`, preserving ordered
-/// pre-arm/disconnect snapshots in [`RcPendingBridge`] and signalling [`RC_MUX_WAKE`].
+/// Ingests received `420,000`-baud `USART6` bytes stamped at `rx_mcu_us`, applying every decoded
+/// [`RcMuxSnapshot`] directly to [`CommandMux::update_crsf`] in wire arrival order and signalling
+/// [`RC_MUX_WAKE`] whenever at least one snapshot was emitted.
 pub fn ingest_rc_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> RcRxStep {
     let (step, wake_mux, watch_snap) = RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();
-        let step = guard.endpoint.ingest_rx_bytes(rx_mcu_us, bytes);
-        let changed = guard.bridge.record_step(&step);
-        let watch_snap = if guard.bridge.is_overflowed() {
-            Some(RcMuxSnapshot::disconnect(
-                guard.endpoint.active_bus().protocol(),
-                rx_mcu_us,
-            ))
-        } else {
-            step.last_snapshot()
-        };
+        let RcSharedState {
+            endpoint,
+            mux,
+            board_arm_inhibit,
+            ever_published_healthy,
+        } = &mut *guard;
+        let step = endpoint.ingest_rx_bytes(rx_mcu_us, bytes, |snap| {
+            mux.update_crsf(snap.to_crsf_input());
+        });
+        let total_inhibit = mux.is_armed() || *board_arm_inhibit;
+        endpoint.note_scan_inhibit(total_inhibit, rx_mcu_us);
+        let watch_snap = step.last_snapshot();
         if let Some(last) = watch_snap {
-            guard.ever_published_healthy = last.link_quality > 0;
+            *ever_published_healthy = last.link_quality > 0;
         }
-        (step, changed, watch_snap)
+        (step, step.emitted_any(), watch_snap)
     });
     if let Some(snapshot) = watch_snap {
         RC_SNAPSHOT_WATCH.sender().send(snapshot);

@@ -1887,6 +1887,9 @@ impl Board {
                     false,
                     &[0.0; ACTUATOR_CHANNELS],
                 );
+                let inhibited =
+                    arm.is_driven_low() || !matches!(sequencer.state(), ArmLatchState::Disarmed);
+                crate::rc::set_board_arm_inhibit(inhibited, Instant::now().as_micros());
             },
         )
         .await

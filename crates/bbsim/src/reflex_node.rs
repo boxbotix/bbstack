@@ -6,8 +6,8 @@
 use crate::physics::{SitlConfig, SitlVehicle};
 use bbcore::{CommandMux, MuxOutput, RcPolicy, SafeEnvelope};
 use bbcrsf::{
-    CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcMuxSnapshot,
-    RcPendingBridge, RcPhysicalBus, encode_rc_channels,
+    CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcPhysicalBus,
+    encode_rc_channels,
 };
 use bbwire::{
     CompanionCommand, DEFAULT_PENDING_PONGS, MAX_WIRE_FRAME_LEN, McuTelemetry, McuTrunkEndpoint,
@@ -41,15 +41,14 @@ impl SplitMix64 {
         }
     }
 }
-/// Virtual 1 kHz STM32 reflex loop: `bbwire::McuTrunkEndpoint`, `bbcrsf::McuRcEndpoint` +
-/// `RcPendingBridge`, `bbcore::reflex::step_inputs` and optional [`SitlVehicle`] physics, fed and
-/// drained as raw byte streams the way `firmware/bbpilot` is.
+/// Virtual 1 kHz STM32 reflex loop: `bbwire::McuTrunkEndpoint`, `bbcrsf::McuRcEndpoint` feeding
+/// `CommandMux::update_crsf` directly in arrival order, `bbcore::reflex::step_inputs` and optional
+/// [`SitlVehicle`] physics, fed and drained as raw byte streams the way `firmware/bbpilot` is.
 #[derive(Debug)]
 pub struct VirtualReflexNode {
     domain: VehicleDomain,
     wire_trunk: McuTrunkEndpoint<DEFAULT_PENDING_PONGS>,
     rc: McuRcEndpoint,
-    rc_bridge: RcPendingBridge,
     /// Newest companion command since the last tick, like the firmware's `COMPANION_CMD_WATCH`.
     latest_cmd: Option<(u64, CompanionCommand)>,
     /// Newest companion command ever decoded, with its MCU receive time.
@@ -75,7 +74,6 @@ impl VirtualReflexNode {
             wire_trunk: McuTrunkEndpoint::new(),
             // A provisioned fixed CRSF bus: the simulator models no receiver auto-scan.
             rc: McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7),
-            rc_bridge: RcPendingBridge::new(),
             latest_cmd: None,
             last_command: None,
             pending_telemetry: None,
@@ -176,10 +174,12 @@ impl VirtualReflexNode {
     }
 
     /// Feeds one RC receiver RX chunk (CRSF on the fixed full-duplex bus) stamped at `rx_us`,
-    /// queueing every resulting snapshot in arrival order as the firmware's `ingest_rc_rx_chunk`.
+    /// applying every decoded snapshot directly to [`CommandMux::update_crsf`] in wire arrival
+    /// order as the firmware's `ingest_rc_rx_chunk` does.
     pub fn feed_rc_bytes(&mut self, rx_us: u64, bytes: &[u8]) {
-        let step = self.rc.ingest_rx_bytes(rx_us, bytes);
-        let _ = self.rc_bridge.record_step(&step);
+        let _ = self.rc.ingest_rx_bytes(rx_us, bytes, |snap| {
+            self.mux.update_crsf(snap.to_crsf_input());
+        });
     }
 
     /// Advances the 1 kHz reflex loop to MCU time `now_us` through the firmware's shared input
@@ -194,10 +194,9 @@ impl VirtualReflexNode {
         self.last_loop_dt_us = dt_u16;
         self.max_loop_dt_us = self.max_loop_dt_us.max(dt_u16);
 
-        let drain = self.rc_bridge.drain(&mut self.rc);
         let out = bbcore::reflex::step_inputs(
             &mut self.mux,
-            drain.snapshots().iter().map(RcMuxSnapshot::to_crsf_input),
+            core::iter::empty(),
             self.latest_cmd.take(),
             now_us,
         );
