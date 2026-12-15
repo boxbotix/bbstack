@@ -952,6 +952,7 @@ mod tests {
             clock_offset_us: Some(420_000),
             command: CompanionCommand {
                 seq: 9,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_020_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {

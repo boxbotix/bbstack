@@ -67,10 +67,10 @@ The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 - **THEN** hardware RX and CRC errors increment `crc_error_count`, version/schema/echoed-MCU frames increment `schema_mismatch_count` / `wrong_direction_count` without incrementing `crc_error_count` and **never** refresh transport or command liveness, replayed/out-of-order commands increment `replayed_commands` without surfacing `latest_command`, `Ping` and `Hello` update transport/session state without surfacing `CommandMux` command liveness (`OPEN-Q-1`), valid advancing `CompanionCommand` frames surface `latest_command` stamped at `rx_mcu_us`, and `encode_next_pong(t3_mcu_tx_us, ...)` emits an `McuFrame::Pong` preserving exact `(ping_seq, t1_companion_tx_us, t2_mcu_rx_us, t3_mcu_tx_us)` ahead of lower-priority telemetry
 
 ### Requirement: Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
-`bbnav::trunk` SHALL configure `8N1` `RTS`/`CTS` (`/dev/ttyAMA3` at `921_600..=3_000_000` bps) and a generic `AsyncRead + AsyncWrite` engine starting staged commands at `None`, exchanging `HelloFrame` and `40 Hz` `Ping`/`Pong` under Wire v4 (`0x18952364`), expiring `ClockSync` lock back to `LinkHealthState::Syncing` past `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us` = `1 s`) without an accepted `Pong` (auto-recovering on the next valid `Pong`), gating commands until `ClockSync` is fresh, scaling `source_age_us` and `producer_mcu_us` for `MAX_CLOCK_SKEW_PPM` (`100 ppm`) crystal skew, and publishing `McuTelemetry` and `LinkHealthState`.
+`bbnav::trunk` SHALL configure `8N1` `RTS`/`CTS` (`/dev/ttyAMA3` at `921_600..=3_000_000` bps) and a generic `AsyncRead + AsyncWrite` engine starting staged commands at `None`, exchanging `HelloFrame` and `40 Hz` `Ping`/`Pong` under Wire v5 (`0xc61c8db9`), expiring `ClockSync` lock back to `LinkHealthState::Syncing` past `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us` = `1 s`) without an accepted `Pong` (auto-recovering on the next valid `Pong`), gating commands until `ClockSync` is fresh, scaling `source_age_us` and `producer_mcu_us` for `MAX_CLOCK_SKEW_PPM` (`100 ppm`) crystal skew, and publishing `McuTelemetry` and `LinkHealthState`.
 
 #### Scenario: Full-duplex loopback converges ClockSync, bounds rejected-Pong drift, and rejects version or echo skew
-- **WHEN** `bbnav::trunk` runs over `tokio::io::duplex` against an MCU peer (including sustained over-RTT `Pong` bursts past `1 s` followed by valid `Pong` recovery), serial echo loopback, or mismatched Wire v2/v3 peer
+- **WHEN** `bbnav::trunk` runs over `tokio::io::duplex` against an MCU peer (including sustained over-RTT `Pong` bursts past `1 s` followed by valid `Pong` recovery), serial echo loopback, or mismatched Wire v2/v3/v4 peer
 - **THEN** a matching peer locks `ClockSync`, expires to `LinkHealthState::Syncing` with zero commands sent past `1 s` of rejected `Pong`s before recovering and re-delivering fresh commands on the next valid `Pong`, and keeps echo/version-skew peers unlocked
 
 #### Scenario: Startup silence, asymmetric delay, crystal skew, pre-reboot sticks, and dead producer preserve deadlines
@@ -110,8 +110,19 @@ The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 - **THEN** only `/dev/ttys005` with `ENOTTY` retries
 
 ### Requirement: Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
-`bbwire` SHALL bump `WIRE_PROTOCOL_VERSION` to `4`, carry `param_status: ParamLoadStatus` (`Loaded`, `UnsupportedNewerVersion`, `CorruptUnrecovered`, `FlashReadFailed`) in `McuTelemetry`, and type `McuTelemetry.domain` as `Option<VehicleDomain>` (`Some(domain)` when `Loaded`, `None` on failure) within `MAX_WIRE_FRAME_LEN` (`256` bytes).
+Introduced in Wire v4 (`WIRE_PROTOCOL_VERSION >= 4`), `bbwire` SHALL carry `param_status: ParamLoadStatus` (`Loaded`, `UnsupportedNewerVersion`, `CorruptUnrecovered`, `FlashReadFailed`) in `McuTelemetry` and type `McuTelemetry.domain` as `Option<VehicleDomain>` (`Some(domain)` when `Loaded`, `None` on failure) within `MAX_WIRE_FRAME_LEN` (`256` bytes).
 
 #### Scenario: Round-trip distinguishes every param load failure state from Loaded and reports unknown domain
-- **WHEN** `McuTelemetry` frames for `ParamLoadStatus::Loaded` (with `Some(VehicleDomain::{Quadcopter, Rover, SurfaceBoat})`) and each failure state (`UnsupportedNewerVersion`, `CorruptUnrecovered`, `FlashReadFailed` with `domain: None`) are COBS+CRC32 encoded into `MAX_WIRE_FRAME_LEN` buffers and decoded, and a Wire v3 frame is fed to the Wire v4 decoder
+- **WHEN** `McuTelemetry` frames for `ParamLoadStatus::Loaded` (with `Some(VehicleDomain::{Quadcopter, Rover, SurfaceBoat})`) and each failure state (`UnsupportedNewerVersion`, `CorruptUnrecovered`, `FlashReadFailed` with `domain: None`) are COBS+CRC32 encoded into `MAX_WIRE_FRAME_LEN` buffers and decoded, and a Wire v3 frame is fed to the current wire decoder
 - **THEN** every frame fits within `256` bytes with no interior `0x00`, decodes losslessly preserving the exact `ParamLoadStatus` variant and `Option<VehicleDomain>`, and the Wire v3 frame fails pre-deserialize with `DecodeError::UnsupportedVersion(3)`
+
+### Requirement: Current-MCU-session command binding across boot, reset, and reseed
+Under Wire v5 (`WIRE_PROTOCOL_VERSION = 5`), `CompanionCommand` SHALL echo `mcu_session_nonce: u32` from the MCU's `HelloFrame`. `McuTrunkEndpoint` SHALL accept `CompanionFrame::Command` only when `cmd.mcu_session_nonce == self.session_nonce`, rejecting mismatches without advancing `last_cmd_seq`, refreshing liveness, or incrementing `rx_frames_ok`. `CompanionTrunkCore::invalidate_clock_session` SHALL clear `peer_hello` and withhold commands until a new MCU `HelloFrame` arrives.
+
+#### Scenario: Old periodic Hello followed by an otherwise-fresh pre-reset command is rejected
+- **WHEN** a freshly reset `McuTrunkEndpoint` (with a new `session_nonce`) and `CommandMux` receive a queued pre-reset `CompanionFrame::Hello` followed by a pre-reset `CompanionCommand` stamped `149_000 us` (with the old `mcu_session_nonce`) at `rx_us = 150_000 us`
+- **THEN** the endpoint rejects the command without advancing `last_cmd_seq` or refreshing liveness, `CommandMux` stays in `McuFailsafe`, and a subsequent command carrying the new `session_nonce` and valid timestamp recovers cleanly
+
+#### Scenario: Pre-reset command with old clock offset cannot hold CompanionAutonomous across MCU reset
+- **WHEN** a command staged and encoded under a pre-reset clock offset (`producer_mcu_us = 601_059_724`, old `mcu_session_nonce`) arrives at post-reset `rx_us = 150_000` on a reset `McuTrunkEndpoint` and `CommandMux`
+- **THEN** both session-nonce validation and the `2_000 us` future-timestamp check reject it, `CommandMux` stays in `McuFailsafe`, and recovery succeeds once the companion ingests the new MCU `Hello`, locks `ClockSync`, and sends a new-session command

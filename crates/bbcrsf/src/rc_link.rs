@@ -1186,6 +1186,7 @@ mod tests {
             253_500,
             bbwire::CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 253_500,
                 source_age_us: 0,
                 mode: bbwire::CompanionMode::AutonomousVelocity {
@@ -2133,6 +2134,7 @@ mod tests {
             50_000,
             bbwire::CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 50_000,
                 source_age_us: 0,
                 mode: bbwire::CompanionMode::AutonomousVelocity {
