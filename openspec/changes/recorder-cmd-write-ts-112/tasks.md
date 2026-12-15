@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval — Re-approve revised `proposal.md`, `design.md`, and `specs/telemetry-mcap/spec.md` at the updated `ateam state spec-queue` digest (incorporating judge ruling `PR #149#issuecomment-7716841272` and round-1 review `PR #149#issuecomment-7719765210` unsigned-nanosecond representability qualification).
+- [x] 1. Re-approve revised `proposal.md`, `design.md`, and `specs/telemetry-mcap/spec.md` at the updated `ateam state spec-queue` digest (incorporating judge ruling `PR #149#issuecomment-7716841272` and round-1 review `PR #149#issuecomment-7719765210` unsigned-nanosecond representability qualification).
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `.agents/skills/design/SKILL.md:28-30`. Acceptance: `Approved-by:` (or judge `Judged-by:` under hold-my-beer) records the live `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification

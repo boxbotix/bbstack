@@ -4,6 +4,7 @@ Track: `design` (alters command tap timestamping in safety-path file `crates/bbn
 Addresses: #112
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:10f1d2893bd1
 
 ## Decisions you are making by approving
 
