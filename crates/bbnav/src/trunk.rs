@@ -891,11 +891,14 @@ impl CompanionTrunkCore {
                             self.rx_hello_frames = self.rx_hello_frames.saturating_add(1);
                             match self.last_boot_hello {
                                 None => {
-                                    // First-ever MCU Hello: discard any unbound ClockSync lock and
-                                    // pre-Hello Ping correlations before installing this peer so a
-                                    // pre-Hello Pong from an earlier boot cannot pair with this
-                                    // boot's session_nonce.
-                                    self.invalidate_clock_session();
+                                    // First-ever MCU Hello: retire any unbound ClockSync lock,
+                                    // pre-Hello Ping correlations, and unbound pre-Hello boot
+                                    // uptime/telemetry history before installing this peer so a
+                                    // pre-Hello Pong or Telemetry from an earlier boot cannot pair
+                                    // with this boot's nonce or trigger a false uptime regression
+                                    // against this boot's first Pong/Telemetry.
+                                    self.invalidate_boot_session();
+                                    chunk_telemetry = None;
                                 }
                                 Some((prev_nonce, prev_build))
                                     if prev_nonce != hello.session_nonce
@@ -10511,10 +10514,156 @@ mod tests {
             assert_eq!(cmd3.mcu_session_nonce, 22);
         }
 
-        // 2. Async `spawn_companion_trunk_io` writer-retry regression test covering the same
-        //    missed-boot-A-Hello -> boot-A-Pong -> stage -> boot-B-Hello wake -> writer retry ->
-        //    boot-B-Pong re-lock -> fresh stage recovery sequence.
-        {
+        // 2. Round-2 literal-time high-uptime (`601_000_000 us`) probe across all 4 combinations
+        //    of unbound boot-A Pong/Telemetry (plus coalesced `[Telemetry(A), Hello(B)]`) and
+        //    boot-B Telemetry-before-Pong vs Pong-first: first-ever Hello from boot B (nonce 22,
+        //    uptime `100_000`) retires unbound boot-A uptime/telemetry history alongside the clock
+        //    lock and pre-Hello pings, so ONE post-Hello Ping/Pong locks at `-60_000` without
+        //    discarding boot B's Hello, the old stage from `51_000` stays withheld, and the first
+        //    fresh command at `166_000` reaches boot B with nonce 22 without waiting for a second
+        //    periodic Hello; genuine post-identification regression still invalidates the boot.
+        for (a_via_telemetry, a_coalesced_with_b_hello, b_telem_before_pong) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut ep_a = McuTrunkEndpoint::<8>::with_session_nonce(11);
+            let mut ep_b = McuTrunkEndpoint::<8>::with_session_nonce(22);
+            let mut mux_b = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut comp_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // Miss boot A's Hello; establish high pre-Hello boot-A uptime (`601_000_000 us`) via
+            // Pong or Telemetry and keep a pre-Hello Ping in flight at 55_000.
+            let ping_a = core.encode_ping(50_000, &mut comp_buf).unwrap();
+            let _ = ep_a.ingest_rx_bytes(601_000_000, ping_a);
+            let pong_a_wire = ep_a
+                .encode_next_pong(601_000_000, &mut mcu_buf)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let telem_a =
+                sample_mcu_telemetry(601_000_000, ControlAuthority::CompanionAutonomous, 0, 0);
+            let telem_a_wire = ep_a
+                .encode_telemetry(telem_a, &mut mcu_buf)
+                .unwrap()
+                .to_vec();
+
+            if !a_via_telemetry {
+                core.ingest_rx_bytes(50_000, &pong_a_wire);
+                assert!(core.snapshot(50_000).clock_locked);
+            } else if !a_coalesced_with_b_hello {
+                assert_eq!(core.ingest_rx_bytes(50_000, &telem_a_wire), Some(telem_a));
+                assert_eq!(
+                    core.snapshot(50_000).mcu_domain,
+                    Some(VehicleDomain::Quadcopter)
+                );
+            }
+
+            let ping_pre = core.encode_ping(55_000, &mut comp_buf).unwrap();
+            let _ = ep_a.ingest_rx_bytes(601_005_000, ping_pre);
+            let pong_pre_wire = ep_a
+                .encode_next_pong(601_005_000, &mut mcu_buf)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+
+            // Reset at companion 60_000; boot B sends its first-ever Hello (nonce 22, uptime
+            // 100_000) at companion 160_000 (< 200_000 stale timeout).
+            let hello_b_wire = ep_b.encode_hello(100_000, &mut mcu_buf).unwrap().to_vec();
+            if a_coalesced_with_b_hello {
+                let mut coalesced = Vec::new();
+                coalesced.extend_from_slice(&telem_a_wire);
+                coalesced.extend_from_slice(&hello_b_wire);
+                assert_eq!(core.ingest_rx_bytes(160_000, &coalesced), None);
+            } else {
+                assert_eq!(core.ingest_rx_bytes(160_000, &hello_b_wire), None);
+            }
+            let s_after_hello = core.snapshot(160_000);
+            assert!(!s_after_hello.clock_locked);
+            assert_eq!(s_after_hello.mcu_domain, None);
+            assert_eq!(s_after_hello.mcu_param_status, None);
+            assert_eq!(core.peer_hello().map(|h| h.session_nonce), Some(22));
+
+            // Delayed Pong for pre-Hello Ping #2 must be rejected as unmatched.
+            core.ingest_rx_bytes(160_500, &pong_pre_wire);
+            assert!(!core.snapshot(160_500).clock_locked);
+            assert_eq!(core.snapshot(160_500).unmatched_pongs, 1);
+
+            if b_telem_before_pong {
+                let telem_b = sample_mcu_telemetry(101_000, ControlAuthority::McuFailsafe, 0, 0);
+                let telem_b_wire = ep_b.encode_telemetry(telem_b, &mut mcu_buf).unwrap();
+                assert_eq!(core.ingest_rx_bytes(161_000, telem_b_wire), Some(telem_b));
+                // Unbound boot-A 601_000_000 uptime was retired, so boot B's 101_000 telemetry
+                // must NOT falsely regress or discard boot B's peer_hello!
+                assert_eq!(core.peer_hello().map(|h| h.session_nonce), Some(22));
+            }
+
+            // ONE post-Hello Ping/Pong at companion 165_000 (boot B uptime 105_000 -> -60_000).
+            let ping_b = core.encode_ping(165_000, &mut comp_buf).unwrap();
+            let _ = ep_b.ingest_rx_bytes(105_000, ping_b);
+            let pong_b = ep_b
+                .encode_next_pong(105_000, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(165_000, pong_b);
+            assert!(core.snapshot(165_000).clock_locked);
+            assert_eq!(core.snapshot(165_000).offset_us, Some(-60_000));
+            assert_eq!(
+                core.peer_hello().map(|h| h.session_nonce),
+                Some(22),
+                "boot B Pong must not falsely regress against retired pre-Hello boot A uptime"
+            );
+
+            // Old stage from 51_000 remains withheld after re-lock.
+            assert_eq!(
+                core.encode_command_staged(
+                    165_000,
+                    51_000,
+                    51_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf,
+                )
+                .unwrap(),
+                None
+            );
+
+            // First fresh HoldPosition at 166_000 reaches boot B with nonce 22 immediately,
+            // without waiting for any second periodic Hello!
+            let fresh_b = core
+                .encode_command(166_000, CompanionMode::HoldPosition, &mut comp_buf)
+                .unwrap()
+                .expect("first fresh command must encode after single post-Hello Ping/Pong");
+            let (rx_b, cmd_b) = ep_b
+                .ingest_rx_bytes(106_000, fresh_b)
+                .latest_command
+                .unwrap();
+            assert_eq!(cmd_b.mcu_session_nonce, 22);
+            mux_b.update_companion_command(rx_b, cmd_b);
+            assert_eq!(
+                mux_b.step(106_000).authority(),
+                ControlAuthority::CompanionAutonomous
+            );
+
+            // Genuine post-identification regression (uptime drops 105_000 -> 1_000) STILL triggers
+            // boot invalidation and clears `peer_hello`.
+            let reg_telem = sample_mcu_telemetry(1_000, ControlAuthority::McuFailsafe, 0, 0);
+            let reg_wire = encode_mcu_frame(&McuFrame::Telemetry(reg_telem), &mut mcu_buf).unwrap();
+            let _ = core.ingest_rx_bytes(170_000, reg_wire);
+            assert_eq!(core.peer_hello(), None);
+            assert!(!core.snapshot(170_000).clock_locked);
+        }
+
+        // 3. Async `spawn_companion_trunk_io` writer-retry regression test covering both low
+        //    (`50_000 us`) and high (`601_000_000 us`) missed-boot-A-Hello -> boot-A-Pong -> stage
+        //    -> boot-B-Hello wake -> writer retry -> single post-Hello boot-B-Pong re-lock ->
+        //    fresh stage recovery without waiting for a second periodic Hello.
+        for boot_a_uptime_us in [50_000_u64, 601_000_000_u64] {
+            let boot = Instant::now();
             let (comp_side, mcu_side) = tokio::io::duplex(4096);
             let (comp_rx, comp_tx) = tokio::io::split(comp_side);
             let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
@@ -10538,10 +10687,10 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let n = mcu_rx.read(&mut rx_buf).await.unwrap();
-            let _ = ep_a.ingest_rx_bytes(50_000, &rx_buf[..n]);
+            let _ = ep_a.ingest_rx_bytes(boot_a_uptime_us, &rx_buf[..n]);
             while ep_a.has_pending_pong() {
                 let len = ep_a
-                    .encode_next_pong(50_000, &mut wire_buf)
+                    .encode_next_pong(boot_a_uptime_us, &mut wire_buf)
                     .unwrap()
                     .unwrap()
                     .len();
@@ -10572,8 +10721,8 @@ mod tests {
             assert!(!handle.latest_health().clock_locked);
             assert_eq!(handle.latest_health().tx_commands_sent, 0);
 
-            // Drain any pre-Hello Pings sitting in the duplex buffer before boot B answers a fresh
-            // post-Hello Ping at companion 175_000 us (boot B uptime 115_000 us, offset -60_000).
+            // Drain any pre-Hello Pings sitting in the duplex buffer, then answer the next fresh
+            // post-Hello Ping using exact paused-clock elapsed time minus 60_000 (offset -60_000).
             while let Ok(Ok(drained)) =
                 tokio::time::timeout(Duration::from_millis(1), mcu_rx.read(&mut rx_buf)).await
             {
@@ -10586,10 +10735,11 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let n2 = mcu_rx.read(&mut rx_buf).await.unwrap();
-            let _ = ep_b.ingest_rx_bytes(115_000, &rx_buf[..n2]);
+            let b_pong_mcu_us = elapsed_us(boot) - 60_000;
+            let _ = ep_b.ingest_rx_bytes(b_pong_mcu_us, &rx_buf[..n2]);
             while ep_b.has_pending_pong() {
                 let len = ep_b
-                    .encode_next_pong(115_000, &mut wire_buf)
+                    .encode_next_pong(b_pong_mcu_us, &mut wire_buf)
                     .unwrap()
                     .unwrap()
                     .len();
@@ -10599,17 +10749,20 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(handle.latest_health().clock_locked);
+            assert_eq!(handle.latest_health().offset_us, Some(-60_000));
             // Old stage from companion 51_000 still stays withheld after re-lock!
             assert_eq!(handle.latest_health().tx_commands_sent, 0);
 
-            // A fresh stage after re-lock delivers cleanly with boot B's session_nonce (22).
+            // A fresh stage after re-lock delivers immediately with boot B's session_nonce (22)
+            // without waiting for another periodic Hello.
             assert!(handle.set_command_mode(CompanionMode::HoldPosition));
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
             assert_eq!(handle.latest_health().tx_commands_sent, 1);
             let n3 = mcu_rx.read(&mut rx_buf).await.unwrap();
-            let step_b = ep_b.ingest_rx_bytes(116_000, &rx_buf[..n3]);
+            let b_cmd_rx_us = elapsed_us(boot) - 60_000;
+            let step_b = ep_b.ingest_rx_bytes(b_cmd_rx_us, &rx_buf[..n3]);
             let (_, delivered_cmd) = step_b
                 .latest_command
                 .expect("fresh stage must reach boot B after re-lock");
