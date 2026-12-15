@@ -4,6 +4,7 @@ Track: `quick` (modifies only host MCAP recorder metadata retention in `crates/b
 Addresses: #114
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:2aa576480635
 
 ## Decisions you are making by approving
 
