@@ -260,7 +260,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
             ) {
                 let cut = (full.len() / 2).max(2);
                 node.feed_companion_bytes(now_mcu_us, &full[..cut]);
-                core.note_command_sent();
+                core.note_command_sent(now_comp_us);
             }
         }
 
@@ -328,6 +328,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                         let mut bad = [0u8; MAX_WIRE_FRAME_LEN];
                         let frame = CompanionFrame::Command(CompanionCommand {
                             seq: 999_999,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: now_mcu_us,
                             source_age_us: 0,
                             mode: CompanionMode::HoldPosition,
@@ -390,7 +391,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     stale_teleop_src_comp_us = Some(now_comp_us);
                     stale_teleop_zeroed = false;
                     node.feed_companion_bytes(now_mcu_us, bytes);
-                    core.note_command_sent();
+                    core.note_command_sent(now_comp_us);
                     last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
                 }
             } else if (3_500..4_150).contains(&phase_tick) {
@@ -410,7 +411,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     stale_teleop_cmd_stamp_us =
                         Some((cmd.producer_mcu_us - cmd.source_age_us).min(now_mcu_us));
                     node.feed_companion_bytes(now_mcu_us, bytes);
-                    core.note_command_sent();
+                    core.note_command_sent(now_comp_us);
                     last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
                 }
             } else if (5_200..5_500).contains(&phase_tick) && tick.is_multiple_of(25) {
@@ -434,7 +435,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                     let bytes = encode_companion_frame(&CompanionFrame::Command(cmd), &mut bad)
                         .expect("encode NaN cmd");
                     node.feed_companion_bytes(now_mcu_us, bytes);
-                    core.note_command_sent();
+                    core.note_command_sent(now_comp_us);
                     last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
                 }
             } else if tick.is_multiple_of(20) {
@@ -459,7 +460,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
                             .expect("encode skewed cmd")
                     };
                     node.feed_companion_bytes(now_mcu_us, bytes);
-                    core.note_command_sent();
+                    core.note_command_sent(now_comp_us);
                     last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
                 }
             }
@@ -685,10 +686,11 @@ mod tests {
         assert!(report_a.failsafe_transitions >= 20);
         assert!(report_a.teleop_deadman_activations >= 10);
         assert!(report_a.override_activations >= 100);
-        // Determinism pins for this seed (re-measured in #47 when the campaign moved onto
-        // `CompanionTrunkCore` and `McuRcEndpoint`), not requirement limits.
-        assert_eq!(report_a.crc_error_count, 867);
-        assert_eq!(report_a.schema_mismatch_count, 2_384);
+        // Determinism pins for this seed (re-measured in #47 on `CompanionTrunkCore` /
+        // `McuRcEndpoint` and in #88 after silence-recovery `Hello` shifted TX ticks), not
+        // requirement limits.
+        assert_eq!(report_a.crc_error_count, 847);
+        assert_eq!(report_a.schema_mismatch_count, 2_393);
         assert!(report_a.wrong_direction_count >= 1_000);
 
         // Second independent seed (20,000 ticks) confirms seed independence

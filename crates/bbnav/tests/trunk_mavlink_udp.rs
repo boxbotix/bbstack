@@ -1041,7 +1041,9 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     };
     mcu_wr.write_all(hello1).await.unwrap();
 
-    let mut mcu_us = 1_004_000u64;
+    let boot1_origin = Instant::now();
+    let boot1_us =
+        || 1_000_000_u64 + u64::try_from(boot1_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
     let lock_deadline = Instant::now() + Duration::from_secs(2);
     while (!handle.latest_health().clock_locked || handle.observe_state().telemetry.is_none())
         && Instant::now() < lock_deadline
@@ -1049,20 +1051,20 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         if let Ok(Ok(n)) = timeout(Duration::from_millis(10), mcu_rd.read(&mut rx_buf)).await
             && n > 0
         {
-            let _ = ep1.ingest_rx_bytes(mcu_us, &rx_buf[..n]);
-            while let Ok(Some(pong)) = ep1.encode_next_pong(mcu_us, &mut wire_buf) {
+            let now = boot1_us();
+            let _ = ep1.ingest_rx_bytes(now, &rx_buf[..n]);
+            while let Ok(Some(pong)) = ep1.encode_next_pong(boot1_us(), &mut wire_buf) {
                 mcu_wr.write_all(pong).await.unwrap();
             }
         }
         let t = make_telemetry(
-            mcu_us,
+            boot1_us(),
             Some(VehicleDomain::Rover),
             ParamLoadStatus::Loaded,
             ControlAuthority::McuFailsafe,
         );
         let wire = encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire_buf).unwrap();
         mcu_wr.write_all(wire).await.unwrap();
-        mcu_us += 4_000;
     }
     assert!(handle.latest_health().clock_locked);
     assert!(handle.observe_state().telemetry.is_some());
@@ -1126,39 +1128,41 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     };
     waker.wake();
 
-    let mut boot2_us = 504_000u64;
+    let boot2_origin = Instant::now();
+    let boot2_us =
+        || 500_000_u64 + u64::try_from(boot2_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
     let mut boot2_old_cmds = 0u64;
     let observe_end = Instant::now() + Duration::from_millis(160);
     while Instant::now() < observe_end {
         if let Ok(Ok(n)) = timeout(Duration::from_millis(10), mcu_rd.read(&mut rx_buf)).await
             && n > 0
         {
-            let rx = ep2.ingest_rx_bytes(boot2_us, &rx_buf[..n]);
+            let rx = ep2.ingest_rx_bytes(boot2_us(), &rx_buf[..n]);
             if let Some((rx_us, cmd)) = rx.latest_command {
                 boot2_old_cmds += 1;
                 mux2.update_companion_command(rx_us, cmd);
             }
-            while let Ok(Some(pong)) = ep2.encode_next_pong(boot2_us, &mut wire_buf) {
+            while let Ok(Some(pong)) = ep2.encode_next_pong(boot2_us(), &mut wire_buf) {
                 mcu_wr.write_all(pong).await.unwrap();
             }
         }
-        let auth = mux2.step(boot2_us).authority();
+        let now = boot2_us();
+        let auth = mux2.step(now).authority();
         let t = make_telemetry(
-            boot2_us,
+            now,
             Some(VehicleDomain::Rover),
             ParamLoadStatus::Loaded,
             auth,
         );
         let wire = encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire_buf).unwrap();
         mcu_wr.write_all(wire).await.unwrap();
-        boot2_us += 4_000;
     }
     assert_eq!(
         boot2_old_cmds, 0,
         "abandoned old HoldPosition must not reach the new Boot 2 endpoint"
     );
     assert_eq!(
-        mux2.step(boot2_us).authority(),
+        mux2.step(boot2_us()).authority(),
         ControlAuthority::McuFailsafe
     );
     assert!(
@@ -1181,35 +1185,35 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     .await;
     let mut boot2_fresh_cmds = 0u64;
     let fresh_deadline = Instant::now() + Duration::from_secs(2);
-    while mux2.step(boot2_us).authority() != ControlAuthority::CompanionAutonomous
+    while mux2.step(boot2_us()).authority() != ControlAuthority::CompanionAutonomous
         && Instant::now() < fresh_deadline
     {
         if let Ok(Ok(n)) = timeout(Duration::from_millis(10), mcu_rd.read(&mut rx_buf)).await
             && n > 0
         {
-            let rx = ep2.ingest_rx_bytes(boot2_us, &rx_buf[..n]);
+            let rx = ep2.ingest_rx_bytes(boot2_us(), &rx_buf[..n]);
             if let Some((rx_us, cmd)) = rx.latest_command {
                 boot2_fresh_cmds += 1;
                 mux2.update_companion_command(rx_us, cmd);
             }
-            while let Ok(Some(pong)) = ep2.encode_next_pong(boot2_us, &mut wire_buf) {
+            while let Ok(Some(pong)) = ep2.encode_next_pong(boot2_us(), &mut wire_buf) {
                 mcu_wr.write_all(pong).await.unwrap();
             }
         }
-        let auth = mux2.step(boot2_us).authority();
+        let now = boot2_us();
+        let auth = mux2.step(now).authority();
         let t = make_telemetry(
-            boot2_us,
+            now,
             Some(VehicleDomain::Rover),
             ParamLoadStatus::Loaded,
             auth,
         );
         let wire = encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire_buf).unwrap();
         mcu_wr.write_all(wire).await.unwrap();
-        boot2_us += 4_000;
     }
     assert!(boot2_fresh_cmds >= 1);
     assert_eq!(
-        mux2.step(boot2_us).authority(),
+        mux2.step(boot2_us()).authority(),
         ControlAuthority::CompanionAutonomous
     );
 
