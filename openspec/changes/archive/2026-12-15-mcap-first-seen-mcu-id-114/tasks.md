@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Approve the proposal (`proposal.md` and `specs/telemetry-mcap/spec.md` digest from `ateam state spec-queue`, updated for Round 1 to scope first-seen to valid domains and non-null build IDs delivered to the recorder).
+- [x] 1. Approve the proposal (`proposal.md` and `specs/telemetry-mcap/spec.md` digest from `ateam state spec-queue`, updated for Round 1 to scope first-seen to valid domains and non-null build IDs delivered to the recorder).
   - Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9-11`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) carries the current `ateam state spec-queue` digest, this hold is removed in the approval commit, and `ateam state spec-check` passes.
 
 ## Implementation and verification
@@ -11,7 +11,7 @@
   - Unit test in `crates/bbnav/src/mcap_log.rs` (after line `1002`) covering `None` -> first identified build ID + domain A -> second identified build ID + domain B -> `None`, asserting `vehicle` metadata retains domain A and build ID 1 while per-event `/mcu/telemetry` and `/trunk/health` messages retain all live values in order.
   - End-to-end duplex trunk recording test in `crates/bbnav/tests/telemetry_mcap.rs` emitting two distinct identified `HelloFrame`s (`session_nonce` 1 and 2, distinct `build_id`s) and distinguishable `VehicleDomain`s over `spawn_companion_trunk_io` + `run_mcap_recorder`, asserting `vehicle` metadata preserves the first-seen domain and first-seen build ID while per-event `/mcu/telemetry` and `/trunk/health` messages record both domains and both build IDs in order.
   - Premise: `crates/bbnav/src/mcap_log.rs:900-1003`, `crates/bbnav/tests/telemetry_mcap.rs:213-374`, `crates/bbnav/src/trunk.rs:894-919`, `.agents/protocol.md:28-33`. Acceptance: `cargo test -p bbnav` and `ateam test-spec` pass, and a non-destructive mutation check (`cargo mutants` or `cp` + `shasum -a 256`) on `McapRecorder::record` shows `detection` (0 `survivor`).
-- [ ] 4. Run full `task verify` (`fmt:check`, `lint`, `test`, `check:nostd`, `check:firmware`, `check:boundary`, `spec:check`, `test:spec`, `doctor`), mark the PR ready once CI starts on the pushed head, complete cross-provider review, and archive `mcap-first-seen-mcu-id-114` under `openspec/changes/archive/` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when the coordinator releases the PR.
+- [x] 4. Run full `task verify` (`fmt:check`, `lint`, `test`, `check:nostd`, `check:firmware`, `check:boundary`, `spec:check`, `test:spec`, `doctor`), mark the PR ready once CI starts on the pushed head, complete cross-provider review, and archive `mcap-first-seen-mcu-id-114` under `openspec/changes/archive/` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when the coordinator releases the PR.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits 0, all required CI checks pass, approving `reviewed-by:` record is posted, and the archive commit passes `ateam state spec-check`.
 
 Evidence (tasks 2–3):
