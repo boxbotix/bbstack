@@ -736,6 +736,10 @@ impl GhstLinkTracker {
         self.last_link_stats
     }
 
+    /// Builds a `link_quality == 0` disconnect snapshot carrying raw channel ticks (`[GHST_TICKS_MID; 16]`
+    /// on backward-clock rollback: bipolar roll/pitch/yaw = `0.0`, switches `Ch 5`/`Ch 6` = `false`,
+    /// unipolar raw midpoint throttle = `0.5`, which never commands motion because `link_quality == 0`
+    /// causes `CommandMux` to treat the snapshot as an immediate RC link loss).
     const fn disconnect_snapshot(
         now_us: u64,
         channels: [u16; GHST_NUM_CHANNELS],
@@ -1699,7 +1703,15 @@ mod tests {
         assert_eq!(rollback_snap.last_frame_us, 380_000);
         assert_eq!(rollback_snap.last_link_stats_us, 380_000);
         assert_eq!(rollback_snap.stats.link_quality, 0);
-        assert_eq!(rollback_snap.channels[4..], [GHST_TICKS_MID; 12]);
+        // Rollback resets all 16 raw channels to `GHST_TICKS_MID` (`992`): bipolar axes = `0.0`,
+        // switches = `false`, unipolar raw midpoint throttle = `0.5`, and `lq == 0` triggers RC loss:
+        assert_eq!(rollback_snap.channels, [GHST_TICKS_MID; GHST_NUM_CHANNELS]);
+        assert!(!rollback_snap.arm_switch_active());
+        assert!(!rollback_snap.override_switch_active());
+        assert!((rollback_snap.roll_norm() - 0.0).abs() <= 1e-5);
+        assert!((rollback_snap.pitch_norm() - 0.0).abs() <= 1e-5);
+        assert!((rollback_snap.yaw_norm() - 0.0).abs() <= 1e-5);
+        assert!((rollback_snap.throttle_norm() - 0.5).abs() <= 1e-5);
         assert!(!tracker.is_ready());
         assert_eq!(tracker.link_statistics(), None);
         assert_eq!(tracker.last_link_stats_us(), None);
@@ -1713,6 +1725,7 @@ mod tests {
             "backward-clock reset must immediately disarm CommandMux"
         );
         assert_eq!(out_rollback.authority(), ControlAuthority::McuFailsafe);
+        assert!(out_rollback.safe_envelope().is_zero_motion());
         assert!(!unstepped_rollback_mux.is_armed());
 
         // Second rollback while already disconnected returns `None`

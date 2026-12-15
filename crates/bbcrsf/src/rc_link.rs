@@ -140,7 +140,11 @@ impl RcMuxSnapshot {
         }
     }
 
-    /// Synthetic `link_quality == 0` disconnect/reset snapshot stamped at `now_us`.
+    /// Synthetic `link_quality == 0` disconnect/reset snapshot stamped at `now_us` (used on disarmed
+    /// bus reconfiguration). Sets raw `channels` to `[CRSF_TICKS_MID; 16]` and normalized demands
+    /// (including `throttle_norm`) to `0.0`. Contrast with tracker rollback snapshots, which project
+    /// reset `[CRSF_TICKS_MID; 16]` raw midpoint ticks (`throttle_norm == 0.5`) alongside
+    /// `link_quality == 0` so `CommandMux` drops to RC loss without commanding motion in either case.
     #[inline]
     #[must_use]
     pub const fn disconnect(protocol: RcWireProtocol, now_us: u64) -> Self {
@@ -278,6 +282,9 @@ impl CrsfLinkTracker {
                 let emit_disconnect = self.state.disconnect_owed();
                 self.reset();
                 self.last_uplink_us = Some(now_us);
+                // Rollback emits reset raw-midpoint channels (`[CRSF_TICKS_MID; 16]`: bipolar axes
+                // `0.0`, switches `false`, unipolar midpoint throttle `0.5`) with `link_quality == 0`
+                // so `CommandMux` treats it as immediate RC link loss and never commands motion.
                 return emit_disconnect
                     .then(|| RcMuxSnapshot::from_crsf_channels(now_us, now_us, 0, self.channels));
             }
@@ -743,11 +750,19 @@ mod tests {
         BatterySensor, CRSF_MAX_PACKET_LEN, CRSF_TICKS_MAX, CRSF_TICKS_MIN, encode_battery_sensor,
         encode_link_statistics, encode_rc_channels,
     };
-    use bbcore::{CommandMux, CrsfInput, RcLinkStatsTimeout};
+    use bbcore::{CommandMux, CrsfInput, FailsafeAction, MuxCommand, RcLinkStatsTimeout};
     use bbwire::ControlAuthority;
 
     fn to_mux_input(snap: &RcMuxSnapshot) -> CrsfInput {
         snap.to_crsf_input()
+    }
+
+    fn new_crsf_ep() -> McuRcEndpoint {
+        McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7)
+    }
+
+    fn new_ghst_ep() -> McuRcEndpoint {
+        McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc6)
     }
 
     fn ingest_to_mux(
@@ -1002,7 +1017,9 @@ mod tests {
             tracker.push_packet(1_100_001, &CrsfPacket::RcChannels(clean_disarm_ch)),
             None
         );
-        // Backward-clock rollback (`1_099_999 < 1_100_001`) emits immediate disconnect:
+        // Backward-clock rollback (`1_099_999 < 1_100_001`) emits immediate disconnect carrying
+        // reset raw-midpoint ticks (`[CRSF_TICKS_MID; 16]` -> bipolar `0.0`, switches `false`,
+        // raw midpoint throttle `0.5`) with `link_quality == 0` so `CommandMux` drops to RC loss:
         let rb_disc = tracker
             .push_packet(
                 1_099_999,
@@ -1012,6 +1029,23 @@ mod tests {
         assert_eq!(rb_disc.link_quality, 0);
         assert_eq!(rb_disc.last_frame_us, 1_099_999);
         assert_eq!(rb_disc.last_link_stats_us, 1_099_999);
+        assert_eq!(rb_disc.channels, [CRSF_TICKS_MID; CRSF_NUM_CHANNELS]);
+        assert!(!rb_disc.arm_switch_active);
+        assert!(!rb_disc.override_switch_active);
+        assert!((rb_disc.roll_norm - 0.0).abs() <= 1e-5);
+        assert!((rb_disc.pitch_norm - 0.0).abs() <= 1e-5);
+        assert!((rb_disc.yaw_norm - 0.0).abs() <= 1e-5);
+        assert!((rb_disc.throttle_norm - 0.5).abs() <= 1e-5);
+        mux.update_crsf(rb_disc.to_crsf_input());
+        let rb_out = mux.step(1_099_999);
+        assert_eq!(rb_out.authority(), ControlAuthority::McuFailsafe);
+        assert!(rb_out.safe_envelope().is_zero_motion());
+        // Synthetic `RcMuxSnapshot::disconnect` carries zeroed normalized demand alongside raw midpoints:
+        let synth_disc = RcMuxSnapshot::disconnect(RcWireProtocol::Crsf, 1_099_999);
+        assert_eq!(synth_disc.link_quality, 0);
+        assert_eq!(synth_disc.channels, [CRSF_TICKS_MID; CRSF_NUM_CHANNELS]);
+        assert_eq!(synth_disc.throttle_norm, 0.0);
+        assert!(!synth_disc.arm_switch_active && !synth_disc.override_switch_active);
         // Second rollback with `disconnect_owed == false` emits `None`:
         assert_eq!(
             tracker.push_packet(
@@ -1495,9 +1529,10 @@ mod tests {
         assert!(!c_armed);
         assert!(!c_clean);
 
-        // 4. `13` alternating Ch 6 override frames over `60 ms` (`1_000 us` .. `60_000 us` stall with
-        //    zero intermediate `mux.step` calls) + `24`-frame (`>= 17`) gapless CRSF burst with
-        //    ZERO overflow disconnect and NO authority loss on `< 150 ms` stalls!
+        // 4. `13` alternating Ch 6 override frames over `60 ms` (`24_000` .. `84_000` stalled without
+        //    intermediate `mux.step` calls vs stepped-every-frame oracle) + `24`-frame (`>= 17`)
+        //    gapless CRSF bursts (both single-chunk AND split-chunk reads) asserting exact callback
+        //    count (`24`) and per-frame ordered values!
         let mut burst_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
         let mut burst_mux = CommandMux::new();
         let mut oracle_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
@@ -1520,55 +1555,134 @@ mod tests {
         burst_mux.update_companion_command(20_000, comp_cmd);
         oracle_mux.update_companion_command(20_000, comp_cmd);
 
-        for i in 0..13u64 {
-            let t = 24_000 + i * 5_000; // spans 60 ms (`24_000` .. `84_000`)
-            let frame = if i % 2 == 0 {
-                rc_ovr_low_slice
-            } else {
+        let mut alt_seen = [false; 13];
+        let mut alt_callbacks = 0usize;
+        for i in 0..13usize {
+            let t = 24_000 + (i as u64) * 5_000; // spans 60 ms (`24_000` .. `84_000`)
+            let expect_ovr = i % 2 == 1;
+            let frame = if expect_ovr {
                 rc_ovr_high_slice
+            } else {
+                rc_ovr_low_slice
             };
-            let st_b = ingest_to_mux(&mut burst_ep, &mut burst_mux, t, frame);
+            // Stalled pipeline: delivers all 13 reads with ZERO intermediate `mux.step` calls:
+            let st_b = burst_ep.ingest_rx_bytes(t, frame, |snap| {
+                alt_seen[alt_callbacks] = snap.override_switch_active;
+                alt_callbacks += 1;
+                burst_mux.update_crsf(snap.to_crsf_input());
+            });
             assert!(!st_b.saw_disconnect());
+
+            // Stepped-per-frame reference oracle: steps `oracle_mux` on EVERY frame and verifies authority:
             let st_o = ingest_to_mux(&mut oracle_ep, &mut oracle_mux, t, frame);
             assert!(!st_o.saw_disconnect());
+            let step_o = oracle_mux.step(t + 500);
+            assert!(step_o.armed);
+            assert_eq!(
+                step_o.authority(),
+                if expect_ovr {
+                    ControlAuthority::DirectCrsfOverride
+                } else {
+                    ControlAuthority::CompanionAutonomous
+                }
+            );
+        }
+        assert_eq!(alt_callbacks, 13);
+        for (i, &ovr) in alt_seen.iter().enumerate() {
+            assert_eq!(ovr, i % 2 == 1, "13-override callback #{i} out of order");
         }
         // Final frame (`i = 12`, even) is `override_high == false`, so authority is `CompanionAutonomous`
         // and armed state stays intact with zero spurious disconnect:
         let alt_out = burst_mux.step(84_500);
         let alt_oracle = oracle_mux.step(84_500);
-        assert_eq!(alt_out.armed, alt_oracle.armed);
-        assert_eq!(alt_out.authority(), alt_oracle.authority());
+        assert_eq!(
+            (
+                alt_out.armed,
+                alt_out.authority(),
+                burst_mux.seen_clean_disarm()
+            ),
+            (
+                alt_oracle.armed,
+                alt_oracle.authority(),
+                oracle_mux.seen_clean_disarm()
+            )
+        );
         assert!(alt_out.armed);
         assert_eq!(alt_out.authority(), ControlAuthority::CompanionAutonomous);
 
-        // Gapless `24`-frame (`>= 17`) single-chunk CRSF burst delivered during a `60 ms` (< 150 ms) stall:
+        // Gapless `24`-frame (`>= 17`) CRSF burst with unique per-frame roll ticks (`200 + i * 60`)
+        // and override toggles at indices `16` (high), `17` (low), `23` (high), tested on BOTH a
+        // single contiguous chunk AND an irregular `19`-byte split read!
         let mut crsf_24 = [0u8; 26 * 24];
-        for i in 0..24 {
-            let src = if i == 23 {
-                rc_ovr_high_slice
-            } else {
-                rc_ovr_low_slice
-            };
-            crsf_24[i * 26..(i + 1) * 26].copy_from_slice(src);
+        for i in 0..24usize {
+            let mut ch = crsf_channels(CRSF_TICKS_MIN, true, i == 16 || i == 23);
+            ch[0] = 200 + (i as u16) * 60;
+            let mut enc = [0u8; CRSF_MAX_PACKET_LEN];
+            let wire = encode_rc_channels(&ch, &mut enc).unwrap();
+            crsf_24[i * 26..(i + 1) * 26].copy_from_slice(wire);
         }
-        let step_24 = ingest_to_mux(&mut burst_ep, &mut burst_mux, 144_000, &crsf_24);
+        let mut crsf_cb_rolls = [0u16; 24];
+        let mut crsf_cb_ovrs = [false; 24];
+        let mut crsf_cb_count = 0usize;
+        let step_24 = burst_ep.ingest_rx_bytes(144_000, &crsf_24, |snap| {
+            assert!(crsf_cb_count < 24);
+            crsf_cb_rolls[crsf_cb_count] = snap.channels[0];
+            crsf_cb_ovrs[crsf_cb_count] = snap.override_switch_active;
+            crsf_cb_count += 1;
+            burst_mux.update_crsf(snap.to_crsf_input());
+        });
         assert!(!step_24.saw_disconnect());
         assert_eq!(step_24.valid_uplink_frames, 24);
+        assert_eq!(crsf_cb_count, 24, "all 24 CRSF callbacks must fire");
+        for i in 0..24usize {
+            assert_eq!(crsf_cb_rolls[i], 200 + (i as u16) * 60);
+            assert_eq!(crsf_cb_ovrs[i], i == 16 || i == 23);
+        }
         let out_24 = burst_mux.step(144_500);
         assert!(out_24.armed);
         assert_eq!(out_24.authority(), ControlAuthority::DirectCrsfOverride);
 
-        // 5. `Required` pre-launch `idle arm -> disconnect -> fresh low` trace:
-        //    A single `CommandMux` tick after `[idle arm, lq=0, healthy stats + fresh low]` MUST
-        //    preserve the `Required` ground-P4 disarm (never staying armed) and leave `seen_clean_disarm == true`
-        //    so only a SUBSEQUENT `arm_high` can arm.
+        // Same `24`-frame CRSF burst delivered across irregular `19`-byte split reads:
+        let mut split_crsf_ep = new_crsf_ep();
+        let mut split_crsf_mux = CommandMux::new();
+        arm_crsf_endpoint_and_mux(&mut split_crsf_ep, &mut split_crsf_mux);
+        let mut split_crsf_rolls = [0u16; 24];
+        let mut split_crsf_ovrs = [false; 24];
+        let mut split_crsf_count = 0usize;
+        for (idx, chunk) in crsf_24.chunks(19).enumerate() {
+            let st = split_crsf_ep.ingest_rx_bytes(24_000 + (idx as u64) * 500, chunk, |snap| {
+                assert!(split_crsf_count < 24);
+                split_crsf_rolls[split_crsf_count] = snap.channels[0];
+                split_crsf_ovrs[split_crsf_count] = snap.override_switch_active;
+                split_crsf_count += 1;
+                split_crsf_mux.update_crsf(snap.to_crsf_input());
+            });
+            assert!(!st.saw_disconnect());
+        }
+        assert_eq!(
+            split_crsf_count, 24,
+            "split-read CRSF must fire all 24 callbacks"
+        );
+        assert_eq!(split_crsf_rolls, crsf_cb_rolls);
+        assert_eq!(split_crsf_ovrs, crsf_cb_ovrs);
+        assert!(split_crsf_mux.step(42_000).armed);
+
+        // 5. `Required` pre-launch `idle arm -> disconnect -> fresh low` trace with the FIRST
+        //    successful arm INSIDE the burst (never armed beforehand!):
+        //    Start clean-low and disarmed (`seen_clean_disarm == true`, `armed == false`), then
+        //    deliver `[idle arm, lq=0, healthy stats, fresh low]` in ONE burst before `step`.
+        //    Because the first arm succeeded inside the burst before `lq=0`, `Required` ground-P4
+        //    MUST fire `MuxCommand::McuFailsafe(FailsafeAction::Disarm)` while preserving
+        //    `seen_clean_disarm == true` from the trailing fresh low.
         let mut req_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7);
         let mut req_mux = CommandMux::new();
         let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 10_000, ls_ok_slice);
         let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 14_000, rc_disarm_idle_slice);
-        let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 18_000, rc_arm_idle_slice);
-        assert!(req_mux.step(18_500).armed);
-        assert!(!req_mux.has_launched());
+        let pre_out = req_mux.step(14_500);
+        assert!(!pre_out.armed);
+        assert!(req_mux.seen_clean_disarm());
+        assert_eq!(pre_out.authority(), ControlAuthority::DirectCrsfOverride);
+        let pre_fs = req_mux.transitions().to_mcu_failsafe;
 
         let mut pre_launch_trace = [0u8; 26 + 14 + 14 + 26];
         pre_launch_trace[0..26].copy_from_slice(rc_arm_idle_slice);
@@ -1581,29 +1695,243 @@ mod tests {
         assert!(!pl_out.armed);
         assert!(!req_mux.has_launched());
         assert!(req_mux.seen_clean_disarm());
+        assert_eq!(
+            pl_out.command,
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm),
+            "first arm inside burst followed by Required disconnect + fresh low must emit ground McuFailsafe(Disarm)"
+        );
+        assert_eq!(req_mux.transitions().to_mcu_failsafe, pre_fs + 1);
 
-        // Launch interruption trace: raise throttle across `150 ms` (`< 200 ms` launch debounce), then
-        // dip throttle to idle and back to raised inside one unstepped window -> MUST interrupt launch!
-        let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 26_000, rc_arm_idle_slice);
-        assert!(req_mux.step(26_500).armed);
-        let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 30_000, rc_arm_raised_slice);
-        let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 150_000, rc_arm_raised_slice);
-        assert!(!req_mux.step(150_000).armed || !req_mux.has_launched());
-        assert!(req_mux.is_armed());
-        assert!(!req_mux.has_launched());
-        // Interrupt throttle with idle frame at `200_000`, then immediately resume raised at `220_000`
-        // BEFORE stepping at `240_000` (`240_000 - 30_000 = 210_000 >= 200_000` if interruption were dropped!):
-        let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 200_000, rc_arm_idle_slice);
-        let _ = ingest_to_mux(&mut req_ep, &mut req_mux, 220_000, rc_arm_raised_slice);
-        let int_out = req_mux.step(240_000);
-        assert!(int_out.armed);
+        // Negative control: omitting the first `idle arm` from the burst leaves the mux disarmed
+        // throughout, so the trailing fresh low returns `DirectCrsfOverride` rather than `McuFailsafe(Disarm)`!
+        let mut no_arm_ep = new_crsf_ep();
+        let mut no_arm_mux = CommandMux::new();
+        let _ = ingest_to_mux(&mut no_arm_ep, &mut no_arm_mux, 10_000, ls_ok_slice);
+        let _ = ingest_to_mux(
+            &mut no_arm_ep,
+            &mut no_arm_mux,
+            14_000,
+            rc_disarm_idle_slice,
+        );
+        assert!(!no_arm_mux.step(14_500).armed);
+        let _ = ingest_to_mux(
+            &mut no_arm_ep,
+            &mut no_arm_mux,
+            22_000,
+            &pre_launch_trace[26..],
+        );
+        let no_arm_out = no_arm_mux.step(22_500);
+        assert!(!no_arm_out.armed);
+        assert!(no_arm_mux.seen_clean_disarm());
+        assert_eq!(no_arm_out.authority(), ControlAuthority::DirectCrsfOverride);
+
+        // 5b. Manual RC `500 ms` (`LAUNCH_DWELL_US = 500_000 us`) launch-dwell interruption across
+        //     fresh stats + channel clocks, contrasted against an uninterrupted control that launches,
+        //     plus single-chunk shared-timestamp equivalence:
+        let mut rc_ctrl_ep = new_crsf_ep();
+        let mut rc_ctrl_mux = CommandMux::new();
+        let mut rc_intr_ep = new_crsf_ep();
+        let mut rc_intr_mux = CommandMux::new();
+        let mut rc_single_ep = new_crsf_ep();
+        let mut rc_single_mux = CommandMux::new();
+        let mut rc_single_oracle_ep = new_crsf_ep();
+        let mut rc_single_oracle_mux = CommandMux::new();
+        for (ep_i, mux_i) in [
+            (&mut rc_ctrl_ep, &mut rc_ctrl_mux),
+            (&mut rc_intr_ep, &mut rc_intr_mux),
+            (&mut rc_single_ep, &mut rc_single_mux),
+            (&mut rc_single_oracle_ep, &mut rc_single_oracle_mux),
+        ] {
+            arm_crsf_endpoint_and_mux(ep_i, mux_i);
+            for k in 0..=11u64 {
+                let t = 20_000 + k * 40_000; // 20_000 ..= 460_000 (`440 ms < 500 ms`)
+                if k % 3 == 0 {
+                    let _ = ingest_to_mux(ep_i, mux_i, t, ls_ok_slice);
+                }
+                let _ = ingest_to_mux(ep_i, mux_i, t, rc_arm_raised_slice);
+                let out = mux_i.step(t + 500);
+                assert!(out.armed);
+                assert!(!mux_i.has_launched());
+            }
+            let _ = ingest_to_mux(ep_i, mux_i, 480_000, ls_ok_slice);
+            let _ = ingest_to_mux(ep_i, mux_i, 480_000, rc_arm_raised_slice);
+            assert!(!mux_i.step(480_500).has_launched);
+        }
+        // Uninterrupted control crosses `500_000 us` (`530_000 - 20_000 = 510_000 >= 500_000`) -> LAUNCHED!
+        let _ = ingest_to_mux(
+            &mut rc_ctrl_ep,
+            &mut rc_ctrl_mux,
+            500_000,
+            rc_arm_raised_slice,
+        );
+        let _ = ingest_to_mux(
+            &mut rc_ctrl_ep,
+            &mut rc_ctrl_mux,
+            510_000,
+            rc_arm_raised_slice,
+        );
         assert!(
-            !req_mux.has_launched(),
-            "idle-throttle interruption inside unstepped window must reset 200 ms launch debounce"
+            rc_ctrl_mux.step(530_000).has_launched,
+            "uninterrupted 510 ms raised-throttle control must launch"
+        );
+        // Interrupted across reads in one unstepped window (`500_000` idle -> `510_000` raised) -> NOT launched!
+        let _ = ingest_to_mux(
+            &mut rc_intr_ep,
+            &mut rc_intr_mux,
+            500_000,
+            rc_arm_idle_slice,
+        );
+        let _ = ingest_to_mux(
+            &mut rc_intr_ep,
+            &mut rc_intr_mux,
+            510_000,
+            rc_arm_raised_slice,
+        );
+        let intr_out = rc_intr_mux.step(530_000);
+        assert!(intr_out.armed);
+        assert!(
+            !intr_out.has_launched,
+            "idle-throttle dip inside unstepped window must reset 500 ms launch dwell"
+        );
+        // Single-chunk `[idle, raised]` delivered at one shared timestamp (`510_000`) matches
+        // per-frame ordered delivery at that same shared timestamp (`510_000`)!
+        let mut dip_52 = [0u8; 52];
+        dip_52[..26].copy_from_slice(rc_arm_idle_slice);
+        dip_52[26..52].copy_from_slice(rc_arm_raised_slice);
+        let _ = ingest_to_mux(&mut rc_single_ep, &mut rc_single_mux, 510_000, &dip_52);
+        let _ = ingest_to_mux(
+            &mut rc_single_oracle_ep,
+            &mut rc_single_oracle_mux,
+            510_000,
+            rc_arm_idle_slice,
+        );
+        let _ = ingest_to_mux(
+            &mut rc_single_oracle_ep,
+            &mut rc_single_oracle_mux,
+            510_000,
+            rc_arm_raised_slice,
+        );
+        let single_out = rc_single_mux.step(530_000);
+        let single_oracle_out = rc_single_oracle_mux.step(530_000);
+        assert_eq!(
+            (
+                single_out.armed,
+                single_out.has_launched,
+                single_out.authority(),
+            ),
+            (
+                single_oracle_out.armed,
+                single_oracle_out.has_launched,
+                single_oracle_out.authority(),
+            ),
+            "single-read delivery must match per-frame ordered delivery at its shared timestamp"
+        );
+
+        // 5c. Design trace: `485 ms` companion launch dwell followed by `[off, on, off, off]` at
+        //     `+5/+10/+15/+20 ms` across reads, then `Required` RC loss (`lq == 0`) -> ground
+        //     `McuFailsafe(Disarm)` (whereas uninterrupted companion launches -> `LevelDescent`)!
+        let mut comp_ctrl_ep = new_crsf_ep();
+        let mut comp_ctrl_mux = CommandMux::new();
+        let mut comp_intr_ep = new_crsf_ep();
+        let mut comp_intr_mux = CommandMux::new();
+        let make_climb_cmd = |seq: u32, t_us: u64| bbwire::CompanionCommand {
+            seq,
+            mcu_session_nonce: 1,
+            producer_mcu_us: t_us,
+            source_age_us: 0,
+            mode: bbwire::CompanionMode::AutonomousVelocity {
+                vx_m_s: 0.0,
+                vy_m_s: 0.0,
+                vz_m_s: -1.5, // upward climb > quad launch threshold
+                yaw_rate_rad_s: 0.0,
+            },
+        };
+        let mut rc_disarm_ovr_low = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_disarm_ovr_low_slice = encode_rc_channels(
+            &crsf_channels(CRSF_TICKS_MIN, false, false),
+            &mut rc_disarm_ovr_low,
+        )
+        .unwrap();
+        for (ep_i, mux_i) in [
+            (&mut comp_ctrl_ep, &mut comp_ctrl_mux),
+            (&mut comp_intr_ep, &mut comp_intr_mux),
+        ] {
+            mux_i.update_companion_command(10_000, make_climb_cmd(1, 10_000));
+            let _ = ingest_to_mux(ep_i, mux_i, 10_000, ls_ok_slice);
+            let _ = ingest_to_mux(ep_i, mux_i, 14_000, rc_disarm_ovr_low_slice);
+            let _ = mux_i.step(14_500);
+            let _ = ingest_to_mux(ep_i, mux_i, 18_000, rc_ovr_low_slice);
+            mux_i.update_companion_command(18_000, make_climb_cmd(2, 18_000));
+            let out0 = mux_i.step(18_000);
+            assert!(out0.armed);
+            assert_eq!(out0.authority(), ControlAuthority::CompanionAutonomous);
+            // Advance 485 ms (`18_000` .. `503_000`):
+            let mut seq = 3u32;
+            for step_t in (68_000u64..=468_000).step_by(50_000) {
+                mux_i.update_companion_command(step_t, make_climb_cmd(seq, step_t));
+                seq += 1;
+                let _ = ingest_to_mux(ep_i, mux_i, step_t, ls_ok_slice);
+                let _ = ingest_to_mux(ep_i, mux_i, step_t, rc_ovr_low_slice);
+                let o = mux_i.step(step_t);
+                assert!(o.armed && !o.has_launched);
+            }
+            mux_i.update_companion_command(503_000, make_climb_cmd(seq, 503_000));
+            let _ = ingest_to_mux(ep_i, mux_i, 503_000, ls_ok_slice);
+            let _ = ingest_to_mux(ep_i, mux_i, 503_000, rc_ovr_low_slice);
+            let at_485 = mux_i.step(503_000);
+            assert!(at_485.armed && !at_485.has_launched);
+        }
+        // Feed `+5/+10/+15/+20 ms` CRSF reads (`[off, on, off, off]` on interrupted vs `[off, off, off, off]`
+        // on control) in chronological order before stepping at `523_000` (`505 ms`):
+        for &(dt_ms, intr_ovr_on) in &[(5u64, false), (10, true), (15, false), (20, false)] {
+            let t = 503_000 + dt_ms * 1_000;
+            if dt_ms == 15 {
+                comp_ctrl_mux.update_companion_command(t, make_climb_cmd(20, t));
+                comp_intr_mux.update_companion_command(t, make_climb_cmd(20, t));
+            }
+            let _ = ingest_to_mux(&mut comp_ctrl_ep, &mut comp_ctrl_mux, t, rc_ovr_low_slice);
+            let intr_frame = if intr_ovr_on {
+                rc_ovr_high_slice // idle throttle + Ch 6 override ON interrupts companion launch dwell
+            } else {
+                rc_ovr_low_slice
+            };
+            let _ = ingest_to_mux(&mut comp_intr_ep, &mut comp_intr_mux, t, intr_frame);
+        }
+        let ctrl_505 = comp_ctrl_mux.step(523_000);
+        let intr_505 = comp_intr_mux.step(523_000);
+        assert!(ctrl_505.armed && ctrl_505.has_launched);
+        assert!(intr_505.armed && !intr_505.has_launched);
+
+        // Next `Required` RC loss (`lq == 0` at `525_000`): interrupted mux executes ground Disarm,
+        // while launched control stays armed in post-launch `LevelDescent`!
+        let _ = ingest_to_mux(
+            &mut comp_ctrl_ep,
+            &mut comp_ctrl_mux,
+            525_000,
+            ls_zero_slice,
+        );
+        let _ = ingest_to_mux(
+            &mut comp_intr_ep,
+            &mut comp_intr_mux,
+            525_000,
+            ls_zero_slice,
+        );
+        let ctrl_loss = comp_ctrl_mux.step(525_500);
+        let intr_loss = comp_intr_mux.step(525_500);
+        assert!(ctrl_loss.armed);
+        assert_eq!(
+            ctrl_loss.command,
+            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+        );
+        assert!(!intr_loss.armed);
+        assert_eq!(
+            intr_loss.command,
+            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
 
         // 6. GHST parity: 42-byte `[0x13 lq=0, 0x13 lq=99, 0x10 arm_high]`, 28-byte `[arm_raised, arm_idle]`,
-        //    and gapless `24`-frame (`>= 17`) GHST burst with ZERO overflow disconnect!
+        //    and gapless `24`-frame (`>= 17`) GHST bursts (both single-chunk AND split-chunk reads)
+        //    asserting exact callback count (`24`) and per-frame ordered values!
         let mut ghst_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc6);
         let mut ghst_mux = CommandMux::new();
         let mut g_ls = [0u8; 14];
@@ -1685,21 +2013,80 @@ mod tests {
         assert!(g_step.latest_healthy_snapshot().is_some());
         assert!(!ghst_mux.step(24_500).armed);
 
-        // Re-arm and deliver a `24`-frame (`>= 17`) gapless GHST burst with ZERO overflow disconnect!
+        // Re-arm and deliver a `24`-frame (`>= 17`) gapless GHST burst with distinct per-frame roll
+        // ticks (`200 + i * 60`) and override toggles at `16`, `17`, `23` across BOTH single-chunk
+        // AND irregular `11`-byte split reads!
         let _ = ingest_to_mux(&mut ghst_ep, &mut ghst_mux, 28_000, &g_disarm_idle);
         let _ = ingest_to_mux(&mut ghst_ep, &mut ghst_mux, 30_000, &g_arm_idle);
         assert!(ghst_mux.step(30_500).armed);
 
         let mut ghst_24 = [0u8; 14 * 24];
-        for i in 0..24 {
-            ghst_24[i * 14..(i + 1) * 14].copy_from_slice(&g_arm_idle);
+        for i in 0..24usize {
+            let roll = 200 + (i as u16) * 60;
+            let ovr = if i == 16 || i == 23 { 1808 } else { 176 };
+            let mut frame = [0u8; 14];
+            encode_ghst_rc_channels(
+                GhstAuxBank::Ch5To8,
+                &[roll, GHST_TICKS_MID, 172, GHST_TICKS_MID],
+                &[1808, ovr, GHST_TICKS_MID, GHST_TICKS_MID],
+                &mut frame,
+            )
+            .unwrap();
+            ghst_24[i * 14..(i + 1) * 14].copy_from_slice(&frame);
         }
-        let g_step_24 = ingest_to_mux(&mut ghst_ep, &mut ghst_mux, 80_000, &ghst_24);
+        let mut ghst_cb_rolls = [0u16; 24];
+        let mut ghst_cb_ovrs = [false; 24];
+        let mut ghst_cb_count = 0usize;
+        let g_step_24 = ghst_ep.ingest_rx_bytes(80_000, &ghst_24, |snap| {
+            assert!(ghst_cb_count < 24);
+            ghst_cb_rolls[ghst_cb_count] = snap.channels[0];
+            ghst_cb_ovrs[ghst_cb_count] = snap.override_switch_active;
+            ghst_cb_count += 1;
+            ghst_mux.update_crsf(snap.to_crsf_input());
+        });
         assert!(!g_step_24.saw_disconnect());
         assert_eq!(g_step_24.valid_uplink_frames, 24);
+        assert_eq!(ghst_cb_count, 24, "all 24 GHST callbacks must fire");
+        for i in 0..24usize {
+            assert_eq!(ghst_cb_rolls[i], 200 + (i as u16) * 60);
+            assert_eq!(ghst_cb_ovrs[i], i == 16 || i == 23);
+        }
         let g_out_24 = ghst_mux.step(80_500);
         assert!(g_out_24.armed);
         assert_eq!(g_out_24.authority(), ControlAuthority::DirectCrsfOverride);
+
+        // Irregular `11`-byte split-read GHST `24`-frame burst:
+        let mut split_ghst_ep = new_ghst_ep();
+        let mut split_ghst_mux = CommandMux::new();
+        let _ = ingest_to_mux(&mut split_ghst_ep, &mut split_ghst_mux, 10_000, &g_ls);
+        let _ = ingest_to_mux(
+            &mut split_ghst_ep,
+            &mut split_ghst_mux,
+            12_000,
+            &g_disarm_idle,
+        );
+        let _ = ingest_to_mux(&mut split_ghst_ep, &mut split_ghst_mux, 14_000, &g_arm_idle);
+        assert!(split_ghst_mux.step(14_500).armed);
+        let mut split_ghst_rolls = [0u16; 24];
+        let mut split_ghst_ovrs = [false; 24];
+        let mut split_ghst_count = 0usize;
+        for (idx, chunk) in ghst_24.chunks(11).enumerate() {
+            let st = split_ghst_ep.ingest_rx_bytes(16_000 + (idx as u64) * 500, chunk, |snap| {
+                assert!(split_ghst_count < 24);
+                split_ghst_rolls[split_ghst_count] = snap.channels[0];
+                split_ghst_ovrs[split_ghst_count] = snap.override_switch_active;
+                split_ghst_count += 1;
+                split_ghst_mux.update_crsf(snap.to_crsf_input());
+            });
+            assert!(!st.saw_disconnect());
+        }
+        assert_eq!(
+            split_ghst_count, 24,
+            "split-read GHST must fire all 24 callbacks"
+        );
+        assert_eq!(split_ghst_rolls, ghst_cb_rolls);
+        assert_eq!(split_ghst_ovrs, ghst_cb_ovrs);
+        assert!(split_ghst_mux.step(34_000).armed);
     }
 
     /// Encodes a CRC-8-valid `CRSF` `0x16` (`RC_CHANNELS_PACKED`) frame of any supported wire length

@@ -1289,7 +1289,11 @@ impl CommandMux {
             return Err(NetworkArmReject::AlreadyArmed);
         }
 
-        let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
+        let eval_now_us = self
+            .last_step_us
+            .unwrap_or(rx_us)
+            .max(rx_us)
+            .max(self.last_valid_crsf.map_or(0, ValidCrsfStamps::latest_us));
         if req.timestamp_us > rx_us.saturating_add(COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US)
             || !is_fresh(
                 eval_now_us,
@@ -7918,5 +7922,228 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn request_network_arm_advances_eval_clock_past_newer_rc_stamps_while_preserving_rx_skew_and_expiry()
+     {
+        let make_rc = |frame_us: u64,
+                       stats_us: u64,
+                       timeout: RcLinkStatsTimeout,
+                       arm: bool,
+                       ovr: bool,
+                       throttle: f32| CrsfInput {
+            last_frame_us: frame_us,
+            last_link_stats_us: stats_us,
+            link_stats_timeout: timeout,
+            link_quality: 99,
+            arm_switch_active: arm,
+            override_switch_active: ovr,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: throttle,
+        };
+        let feed_comp = |mux: &mut CommandMux, seq: u32, t_us: u64, mode: CompanionMode| {
+            mux.update_companion_command(
+                t_us,
+                CompanionCommand {
+                    seq,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: t_us,
+                    source_age_us: 0,
+                    mode,
+                },
+            );
+        };
+        let arm_req = |seq: u32, ts_us: u64| NetworkArmRequest {
+            seq,
+            timestamp_us: ts_us,
+            clock_locked: true,
+            vehicle_stationary: true,
+        };
+
+        for timeout in [
+            RcLinkStatsTimeout::Crsf300Ms,
+            RcLinkStatsTimeout::Standard150Ms,
+        ] {
+            // 1. Exact reproduction for BOTH protocols and BOTH newer-stamp axes (newer stats refresh
+            //    OR newer channel frame at 100_800 before request_network_arm at rx_us = 100_500),
+            //    plus reverse delivery order (request_network_arm at 100_500 before RC refresh at 100_800):
+            for (refresh_frame_us, refresh_stats_us) in [(95_000, 100_800), (100_800, 10_000)] {
+                // Order A: RC refresh (100_800) arrives BEFORE request_network_arm (rx_us = 100_500).
+                let mut mux_a =
+                    CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+                mux_a.update_crsf(make_rc(95_000, 10_000, timeout, true, true, 0.5));
+                feed_comp(&mut mux_a, 1, 96_000, CompanionMode::Disarmed);
+                feed_comp(&mut mux_a, 2, 99_000, CompanionMode::HoldPosition);
+                assert!(!mux_a.step(100_000).armed);
+
+                mux_a.update_crsf(make_rc(
+                    refresh_frame_us,
+                    refresh_stats_us,
+                    timeout,
+                    true,
+                    true,
+                    0.5,
+                ));
+                assert_eq!(
+                    mux_a.request_network_arm(100_500, arm_req(1, 100_500)),
+                    Err(NetworkArmReject::SetpointNotNeutral)
+                );
+                assert!(!mux_a.step(101_000).armed);
+
+                // Order B: request_network_arm (rx_us = 100_500) arrives BEFORE RC refresh (100_800).
+                let mut mux_b =
+                    CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+                mux_b.update_crsf(make_rc(95_000, 10_000, timeout, true, true, 0.5));
+                feed_comp(&mut mux_b, 1, 96_000, CompanionMode::Disarmed);
+                feed_comp(&mut mux_b, 2, 99_000, CompanionMode::HoldPosition);
+                assert!(!mux_b.step(100_000).armed);
+
+                assert_eq!(
+                    mux_b.request_network_arm(100_500, arm_req(1, 100_500)),
+                    Err(NetworkArmReject::SetpointNotNeutral)
+                );
+                mux_b.update_crsf(make_rc(
+                    refresh_frame_us,
+                    refresh_stats_us,
+                    timeout,
+                    true,
+                    true,
+                    0.5,
+                ));
+                assert!(!mux_b.step(101_000).armed);
+            }
+
+            // 2. Low-switch veto (arm_switch_active == false) across BOTH orders, including when
+            //    companion Disarmed + HoldPosition arrive at 100_400/100_450 after a 100_800 RC refresh:
+            for (refresh_frame_us, refresh_stats_us) in [(95_000, 100_800), (100_800, 10_000)] {
+                let mut veto_a =
+                    CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+                veto_a.update_crsf(make_rc(95_000, 10_000, timeout, false, false, 0.0));
+                assert!(!veto_a.step(100_000).armed);
+                veto_a.update_crsf(make_rc(
+                    refresh_frame_us,
+                    refresh_stats_us,
+                    timeout,
+                    false,
+                    false,
+                    0.0,
+                ));
+                feed_comp(&mut veto_a, 1, 100_400, CompanionMode::Disarmed);
+                feed_comp(&mut veto_a, 2, 100_450, CompanionMode::HoldPosition);
+                assert_eq!(
+                    veto_a.request_network_arm(100_500, arm_req(1, 100_500)),
+                    Err(NetworkArmReject::RcSwitchVeto)
+                );
+                assert!(!veto_a.step(101_000).armed);
+
+                // Reverse order: request_network_arm at 100_500 before RC refresh at 100_800:
+                let mut veto_b =
+                    CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+                veto_b.update_crsf(make_rc(95_000, 10_000, timeout, false, false, 0.0));
+                feed_comp(&mut veto_b, 1, 96_000, CompanionMode::Disarmed);
+                feed_comp(&mut veto_b, 2, 99_000, CompanionMode::HoldPosition);
+                assert!(!veto_b.step(100_000).armed);
+                assert_eq!(
+                    veto_b.request_network_arm(100_500, arm_req(1, 100_500)),
+                    Err(NetworkArmReject::RcSwitchVeto)
+                );
+                veto_b.update_crsf(make_rc(
+                    refresh_frame_us,
+                    refresh_stats_us,
+                    timeout,
+                    false,
+                    false,
+                    0.0,
+                ));
+                assert!(!veto_b.step(101_000).armed);
+            }
+
+            // 3. Request skew check stays relative to actual rx_us (NOT the newer RC eval_now_us):
+            //    RC is at 105_000 (idle neutral override), rx_us = 100_500:
+            //    - ts = 102_501 (rx_us + 2_001, even though < 105_000) MUST fail ReplayOrStaleRequest!
+            //    - ts = 102_500 (rx_us + 2_000) passes skew & arms cleanly when RC override is neutral!
+            let mut skew_mux =
+                CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            skew_mux.update_crsf(make_rc(105_000, 105_000, timeout, true, true, 0.0));
+            feed_comp(&mut skew_mux, 1, 100_000, CompanionMode::Disarmed);
+            feed_comp(&mut skew_mux, 2, 100_200, CompanionMode::HoldPosition);
+            assert_eq!(
+                skew_mux.request_network_arm(
+                    100_500,
+                    arm_req(1, 100_500 + COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US + 1),
+                ),
+                Err(NetworkArmReject::ReplayOrStaleRequest)
+            );
+            assert_eq!(
+                skew_mux.request_network_arm(
+                    100_500,
+                    arm_req(2, 100_500 + COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US),
+                ),
+                Ok(())
+            );
+
+            // 4. Advancing eval_now_us to a newer RC stamp ALSO enforces companion heartbeat expiry:
+            //    Companion Disarmed + HoldPosition at 100_000; RC arrives at 300_001 (idle neutral);
+            //    request at rx_us = 299_500 sees eval_now_us = 300_001 (companion age 200_001 > 200_000)!
+            let mut hb_mux =
+                CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            feed_comp(&mut hb_mux, 1, 99_000, CompanionMode::Disarmed);
+            feed_comp(&mut hb_mux, 2, 100_000, CompanionMode::HoldPosition);
+            hb_mux.update_crsf(make_rc(300_001, 300_001, timeout, true, true, 0.0));
+            assert_eq!(
+                hb_mux.request_network_arm(299_500, arm_req(1, 299_500)),
+                Err(NetworkArmReject::CompanionUnhealthyOrUnlocked)
+            );
+
+            // 5. Genuine channel expiry (150_001 us) and genuine link-stats expiry
+            //    (150_001 us for Standard150Ms, 300_001 us for Crsf300Ms) clear non-neutral RC veto:
+            let mut chan_exp =
+                CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            chan_exp.update_crsf(make_rc(100_000, 100_000, timeout, true, true, 0.5));
+            feed_comp(&mut chan_exp, 1, 240_000, CompanionMode::Disarmed);
+            feed_comp(&mut chan_exp, 2, 250_000, CompanionMode::HoldPosition);
+            assert_eq!(
+                chan_exp.request_network_arm(250_000, arm_req(1, 250_000)),
+                Err(NetworkArmReject::SetpointNotNeutral)
+            );
+            assert_eq!(
+                chan_exp.request_network_arm(250_001, arm_req(2, 250_001)),
+                Ok(())
+            );
+
+            let stats_limit = timeout.as_us();
+            let mut stats_exp =
+                CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            stats_exp.update_crsf(make_rc(100_000, 100_000, timeout, true, true, 0.5));
+            // Refresh channels only while keeping stats pinned at 100_000:
+            stats_exp.update_crsf(make_rc(
+                100_000 + stats_limit - 50_000,
+                100_000,
+                timeout,
+                true,
+                true,
+                0.5,
+            ));
+            let at_boundary = 100_000 + stats_limit;
+            feed_comp(
+                &mut stats_exp,
+                1,
+                at_boundary - 10_000,
+                CompanionMode::Disarmed,
+            );
+            feed_comp(&mut stats_exp, 2, at_boundary, CompanionMode::HoldPosition);
+            assert_eq!(
+                stats_exp.request_network_arm(at_boundary, arm_req(1, at_boundary)),
+                Err(NetworkArmReject::SetpointNotNeutral)
+            );
+            assert_eq!(
+                stats_exp.request_network_arm(at_boundary + 1, arm_req(2, at_boundary + 1)),
+                Ok(())
+            );
+        }
     }
 }
