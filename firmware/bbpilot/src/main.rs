@@ -9,9 +9,9 @@ pub mod trunk;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bbcore::imu::ImuVariant;
-use bbcore::{CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
+use bbcore::{ArmLatchState, CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
-use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry};
+use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
 use cortex_m::peripheral::SCB;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
@@ -99,8 +99,12 @@ core::arch::global_asm!(
     ".size HardFault, . - HardFault",
 );
 
+fn publish_board_arm_inhibit(board: &bsp::Board, now_mcu_us: u64) {
+    let inhibited = board.is_armed() || !matches!(board.arm_latch_state(), ArmLatchState::Disarmed);
+    rc::set_board_arm_inhibit(inhibited, now_mcu_us);
+}
+
 fn step_mux_with_inputs(
-    mux: &mut CommandMux,
     cmd_rx: &mut embassy_sync::watch::Receiver<
         'static,
         embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
@@ -108,23 +112,14 @@ fn step_mux_with_inputs(
         { trunk::CMD_WATCH_RECEIVERS },
     >,
     now_mcu_us: u64,
-) -> bbcore::MuxOutput {
-    // RC in arrival order (any intermediate `lq == 0` disconnect BEFORE recovered channels), then
-    // the newest `CompanionCommand` since the last step (`Ping`/`Hello` maintain `ClockSync` only),
-    // then one mux step: the ordering `bbsim` runs too.
-    let drain = rc::drain_rc();
+) -> (bbcore::MuxOutput, Option<VehicleDomain>, u32) {
+    // Decoded RC snapshots were already applied directly to `CommandMux::update_crsf` in wire
+    // arrival order under `RC_STATE`; now apply the newest `CompanionCommand` since the last step
+    // (`Ping`/`Hello` maintain `ClockSync` only) and run one mux step: the ordering `bbsim` runs too.
     let latest_cmd = cmd_rx
         .try_changed()
         .map(|stamped| (stamped.rx_mcu_us, stamped.command));
-    bbcore::reflex::step_inputs(
-        mux,
-        drain
-            .snapshots()
-            .iter()
-            .map(bbcrsf::RcMuxSnapshot::to_crsf_input),
-        latest_cmd,
-        now_mcu_us,
-    )
+    rc::step_mux(latest_cmd, now_mcu_us)
 }
 
 #[embassy_executor::main]
@@ -147,7 +142,11 @@ async fn main(spawner: Spawner) {
         None => "NONE",
     };
 
-    let rc_mode = board.params().rc_receiver_mode;
+    let boot_params = board.boot_param_state();
+    let param_status = boot_params.status.to_wire();
+    let rc_mode = boot_params.active_params.rc_receiver_mode;
+    rc::install_command_mux(CommandMux::from_boot_params(boot_params));
+    publish_board_arm_inhibit(&board, Instant::now().as_micros());
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
 
     let (trunk_online, trunk_nonce) = match board.boot_session_entropy() {
@@ -166,9 +165,6 @@ async fn main(spawner: Spawner) {
     };
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
-    let boot_params = board.boot_param_state();
-    let param_status = boot_params.status.to_wire();
-    let mut mux = CommandMux::from_boot_params(boot_params);
 
     defmt::info!(
         "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_status={}, param_gen={}, reset={}, IWDG1={}us, SAFE_DISARMED)",
@@ -202,7 +198,7 @@ async fn main(spawner: Spawner) {
         let imu_sample = if imu_variant.is_some() {
             board
                 .step_imu_1khz_servicing_rc(|| {
-                    let _ = step_mux_with_inputs(&mut mux, &mut cmd_rx, Instant::now().as_micros());
+                    let _ = step_mux_with_inputs(&mut cmd_rx, Instant::now().as_micros());
                 })
                 .await
         } else {
@@ -210,8 +206,10 @@ async fn main(spawner: Spawner) {
                 Timer::after_millis(1),
                 || rc::RC_MUX_WAKE.wait(),
                 || {
-                    let _ = step_mux_with_inputs(&mut mux, &mut cmd_rx, Instant::now().as_micros());
+                    let wake_us = Instant::now().as_micros();
+                    let _ = step_mux_with_inputs(&mut cmd_rx, wake_us);
                     board.enforce_disarmed();
+                    publish_board_arm_inhibit(&board, wake_us);
                 },
             )
             .await;
@@ -227,10 +225,12 @@ async fn main(spawner: Spawner) {
         last_step_mcu_us = Some(now_mcu_us);
         max_loop_dt_us = max_loop_dt_us.max(loop_dt_us);
 
-        let mux_out = step_mux_with_inputs(&mut mux, &mut cmd_rx, now_mcu_us);
+        let (mux_out, mux_domain, mux_failsafe_count) =
+            step_mux_with_inputs(&mut cmd_rx, now_mcu_us);
         let safe = mux_out.safe_envelope();
         // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire bbcore::mix_safe_envelope -> board.apply_actuators once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
+        publish_board_arm_inhibit(&board, now_mcu_us);
         board.pet_watchdog();
 
         tick_1khz = tick_1khz.wrapping_add(1);
@@ -241,7 +241,7 @@ async fn main(spawner: Spawner) {
                 trunk::trunk_crc_error_count().saturating_add(rc::rc_rx_error_count());
             trunk::publish_mcu_telemetry(McuTelemetry {
                 uptime_us: now_mcu_us,
-                domain: mux.domain(),
+                domain: mux_domain,
                 param_status,
                 active_authority: mux_out.authority(),
                 armed: board.is_armed(),
@@ -250,7 +250,7 @@ async fn main(spawner: Spawner) {
                 imu_fault_count: board.imu_health().total_faults(),
                 loop_dt_us,
                 max_loop_dt_us,
-                failsafe_count: mux.transitions().to_mcu_failsafe,
+                failsafe_count: mux_failsafe_count,
                 crc_error_count: total_crc_errors,
                 schema_mismatch_count: trunk::trunk_schema_mismatch_count(),
             });

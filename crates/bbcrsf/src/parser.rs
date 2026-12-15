@@ -3,7 +3,8 @@
 use crate::{
     CRSF_CHANNEL_MAX_RAW, CRSF_MAX_FRAME_LEN_FIELD, CRSF_MAX_PACKET_LEN, CRSF_MIN_FRAME_LEN_FIELD,
     CRSF_NUM_CHANNELS, PACKET_TYPE_BATTERY_SENSOR, PACKET_TYPE_FLIGHT_MODE, PACKET_TYPE_GPS,
-    PACKET_TYPE_LINK_STATISTICS, PACKET_TYPE_RC_CHANNELS_PACKED, crsf_crc8, is_valid_sync_addr,
+    PACKET_TYPE_LINK_STATISTICS, PACKET_TYPE_RC_CHANNELS_PACKED, SlidingFrameWindow, crsf_crc8,
+    is_valid_sync_addr,
     telemetry::{BatterySensor, FlightMode, GpsTelemetry, MAX_FLIGHT_MODE_STR_LEN},
 };
 
@@ -217,8 +218,7 @@ fn decode_verified_body(packet_type: u8, payload: &[u8]) -> Result<CrsfPacket, C
 /// `self.len < CRSF_MAX_PACKET_LEN` (`<= 63`) before and after every [`CrsfParser::push_byte`].
 #[derive(Debug)]
 pub struct CrsfParser {
-    buf: [u8; CRSF_MAX_PACKET_LEN],
-    len: usize,
+    window: SlidingFrameWindow<CRSF_MAX_PACKET_LEN>,
 }
 
 impl Default for CrsfParser {
@@ -230,17 +230,16 @@ impl Default for CrsfParser {
 impl CrsfParser {
     pub const fn new() -> Self {
         Self {
-            buf: [0u8; CRSF_MAX_PACKET_LEN],
-            len: 0,
+            window: SlidingFrameWindow::new(),
         }
     }
 
     pub fn reset(&mut self) {
-        self.len = 0;
+        self.window.reset();
     }
 
     pub const fn buffered_len(&self) -> usize {
-        self.len
+        self.window.buffered_len()
     }
 
     /// Pushes one raw UART byte into the 64-byte sliding window and polls once.
@@ -250,81 +249,28 @@ impl CrsfParser {
     /// any complete shorter frame already buffered inside the window without waiting for the
     /// next UART byte.
     pub fn push_byte(&mut self, byte: u8) -> Option<Result<CrsfPacket, CrsfError>> {
-        if self.len == 0 && !is_valid_sync_addr(byte) {
-            return None;
-        }
-        debug_assert!(self.len < CRSF_MAX_PACKET_LEN);
-        self.buf[self.len] = byte;
-        self.len += 1;
-        self.poll()
+        self.window.push_byte(
+            byte,
+            CRSF_MIN_FRAME_LEN_FIELD,
+            CRSF_MAX_FRAME_LEN_FIELD,
+            is_valid_sync_addr,
+            CrsfError::InvalidFrameLength,
+            |expected, computed| CrsfError::CrcMismatch { expected, computed },
+            |err| matches!(err, CrsfError::UnsupportedPacketType(_)),
+            |_addr, ty, payload| decode_verified_body(ty, payload),
+        )
     }
 
     /// Attempts to decode or advance the earliest candidate frame in the sliding window.
     pub fn poll(&mut self) -> Option<Result<CrsfPacket, CrsfError>> {
-        self.strip_leading_non_sync();
-        if self.len < 2 {
-            return None;
-        }
-
-        let frame_len = self.buf[1];
-        if !(CRSF_MIN_FRAME_LEN_FIELD..=CRSF_MAX_FRAME_LEN_FIELD).contains(&frame_len) {
-            self.consume_front(1);
-            self.strip_leading_non_sync();
-            return Some(Err(CrsfError::InvalidFrameLength(frame_len)));
-        }
-
-        let total_len = usize::from(frame_len) + 2;
-        if self.len < total_len {
-            return None;
-        }
-
-        let expected = self.buf[total_len - 1];
-        let computed = crsf_crc8(&self.buf[2..total_len - 1]);
-        if computed != expected {
-            self.consume_front(1);
-            self.strip_leading_non_sync();
-            return Some(Err(CrsfError::CrcMismatch { expected, computed }));
-        }
-
-        match decode_verified_body(self.buf[2], &self.buf[3..total_len - 1]) {
-            Ok(packet) => {
-                self.consume_front(total_len);
-                self.strip_leading_non_sync();
-                Some(Ok(packet))
-            }
-            Err(CrsfError::UnsupportedPacketType(ty)) => {
-                // Valid CRC-8 on an unhandled packet type: consume the whole frame so its
-                // interior payload bytes are never mistaken for sync markers.
-                self.consume_front(total_len);
-                self.strip_leading_non_sync();
-                Some(Err(CrsfError::UnsupportedPacketType(ty)))
-            }
-            Err(err) => {
-                // Known packet type with mismatched payload length/schema (e.g. 1-in-256 CRC
-                // collision on a false sync byte): slide 1 byte to preserve any real frame inside.
-                self.consume_front(1);
-                self.strip_leading_non_sync();
-                Some(Err(err))
-            }
-        }
-    }
-
-    fn strip_leading_non_sync(&mut self) {
-        let mut idx = 0usize;
-        while idx < self.len && !is_valid_sync_addr(self.buf[idx]) {
-            idx += 1;
-        }
-        if idx > 0 {
-            self.consume_front(idx);
-        }
-    }
-
-    fn consume_front(&mut self, count: usize) {
-        if count >= self.len {
-            self.len = 0;
-            return;
-        }
-        self.buf.copy_within(count..self.len, 0);
-        self.len -= count;
+        self.window.poll(
+            CRSF_MIN_FRAME_LEN_FIELD,
+            CRSF_MAX_FRAME_LEN_FIELD,
+            is_valid_sync_addr,
+            CrsfError::InvalidFrameLength,
+            |expected, computed| CrsfError::CrcMismatch { expected, computed },
+            |err| matches!(err, CrsfError::UnsupportedPacketType(_)),
+            |_addr, ty, payload| decode_verified_body(ty, payload),
+        )
     }
 }

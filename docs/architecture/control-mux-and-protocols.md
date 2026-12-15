@@ -23,12 +23,12 @@ flowchart LR
         ELRS_HW["ELRS / CRSF 2.4GHz RX (Pin 2 PC7 RX + Pin 3 PC6 TX Full-Duplex)"]
     end
 
-    subgraph Driver ["crates/bbcrsf (Auto-Scan or Fixed ParamBlock Mode)"]
+    subgraph Driver ["crates/bbcrsf (Fixed ParamBlock Default or Opt-In Disarmed Auto-Scan)"]
         GHST_DEC["GhstParser + GhstLinkTracker: 12-bit CH1-4 + Aux, CRC-8 (0xD5), 0x23/0x25-0x26 TX"]
         CRSF_DEC["CrsfParser + CrsfLinkTracker: 11-bit 0x16 16-ch, 0x14 LQ/RSSI, 0x08/0x02/0x21 TX"]
     end
 
-    NORM["RcMuxSnapshot -> bbcore::CrsfInput (roll/pitch/yaw [-1..1], throttle [0..1], arm_sw, override_sw, lq 0..100, last_frame_us)"]
+    NORM["RcMuxSnapshot -> bbcore::CrsfInput (roll/pitch/yaw [-1..1], throttle [0..1], arm_sw, override_sw, lq 0..100, real last_frame_us & last_link_stats_us)"]
 
     GHST_HW <--> GHST_DEC
     ELRS_HW <--> CRSF_DEC
@@ -36,7 +36,7 @@ flowchart LR
     CRSF_DEC --> NORM
 ```
 
-* **Zero GNC Impact on Radio Swap:** Switching a vehicle build between Orqa/Ghost and 2.4 GHz ELRS/Tracer requires zero GNC changes. `RcReceiverMode` (`ParamBlock` byte `40`) defaults to `Auto` (`250 ms` passive scan across `PC6` half-duplex `GHST` and `PC6`/`PC7` full-duplex `CRSF`, or pinned to a fixed bus via modes `1..=3`). All downstream freshness timers (`150 ms` channel timeout, `300 ms` CRSF `0x14` link-stats expiry, immediate `link_quality == 0` disconnect) and normalized channel/switch mappings remain identical. *(Note: `bbcrsf` includes the telemetry encoders today; `USART6` TX injection on `bbpilot` stays passive RX-only until `M2.2` battery/GNSS sources are active.)*
+* **Zero GNC Impact on Radio Swap & Direct Decode-to-Mux Delivery:** Switching a vehicle build between Orqa/Ghost and 2.4 GHz ELRS/Tracer requires zero GNC changes. `RcReceiverMode` (`ParamBlock` byte `40`) defaults to fixed `GhstHalfDuplexPc6` (`raw = 1`); modes `2` (`CrsfFullDuplexPc6Pc7`) and `3` (`GhstHalfDuplexPc7`) pin the alternate physical buses, while legacy/opt-in `Auto` (`raw = 0`, preserved for `BBPM` v1/v2 compatibility and Gate 2 bench swaps) passively scans `PC6` half-duplex `GHST` and `PC6`/`PC7` full-duplex `CRSF` (`250 ms` dwell, `> 1,000 ms` silence unlock) **only while disarmed**. `McuRcEndpoint::ingest_rx_bytes` delivers every decoded `RcMuxSnapshot` directly to `CommandMux::update_crsf` in wire arrival order via a caller-supplied sink shared by `firmware/bbpilot` (under `ThreadModeRawMutex`) and `bbsim::VirtualReflexNode`—with zero intermediate pending queue or overflow ceiling. Single-source freshness constants live in `bbcore::mux` (`150 ms` channel timeout, `150 ms` GHST / `300 ms` CRSF link-stats timeout, immediate `link_quality == 0` disconnect), evaluated inclusively on real `last_frame_us` and `last_link_stats_us` timestamps. *(Note: `bbcrsf` includes the telemetry encoders today; `USART6` TX injection on `bbpilot` stays passive RX-only until `M2.2` battery/GNSS sources are active.)*
 
 ---
 

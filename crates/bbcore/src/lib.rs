@@ -39,12 +39,13 @@ pub use mixer::{
 
 pub use mux::{
     AutonomousAction, BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US, BoatManualControl,
-    COMPANION_LAUNCH_MIN_M_S, COMPANION_TIMEOUT_US, CRSF_TIMEOUT_US, CommandMux, CrsfInput,
-    DomainManualControl, FailsafeAction, GROUND_IDLE_DISARM_US, IDLE_THROTTLE_MAX_NORM,
-    LAUNCH_DWELL_US, MuxCommand, MuxOutput, MuxTransitions, NetworkArmReject, NetworkArmRequest,
-    QUAD_FAILSAFE_DESCENT_TIMEOUT_US, QUAD_LAUNCH_THROTTLE_MIN_NORM, QuadManualControl,
-    ROVER_FAILSAFE_BRAKE_TIMEOUT_US, RoverManualControl, SafeAutonomousDemand, SafeDemand,
-    SafeEnvelope, SanitizedRcSticks, TELEOP_DEADMAN_US, VelocitySetpoint, await_step_servicing_rc,
+    COMPANION_LAUNCH_MIN_M_S, COMPANION_TIMEOUT_US, CRSF_LINK_STATS_TIMEOUT_US, CRSF_TIMEOUT_US,
+    CommandMux, CrsfInput, DomainManualControl, FailsafeAction, GROUND_IDLE_DISARM_US,
+    IDLE_THROTTLE_MAX_NORM, LAUNCH_DWELL_US, MuxCommand, MuxOutput, MuxTransitions,
+    NetworkArmReject, NetworkArmRequest, QUAD_FAILSAFE_DESCENT_TIMEOUT_US,
+    QUAD_LAUNCH_THROTTLE_MIN_NORM, QuadManualControl, ROVER_FAILSAFE_BRAKE_TIMEOUT_US,
+    RcLinkStatsTimeout, RoverManualControl, SafeAutonomousDemand, SafeDemand, SafeEnvelope,
+    SanitizedRcSticks, TELEOP_DEADMAN_US, VelocitySetpoint, await_step_servicing_rc,
     mode_is_finite,
 };
 
@@ -77,6 +78,8 @@ mod tests {
         let mut mux = CommandMux::new();
         let crsf = CrsfInput {
             last_frame_us: 950_000,
+            last_link_stats_us: 950_000,
+            link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,

@@ -73,12 +73,13 @@ const _: () = {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RcReceiverMode {
     /// Passively alternates `250 ms` listen windows across 1-wire `GHST` (`PC6` Pin 3) and 2-wire
-    /// `CRSF` (`PC6`/`PC7` Pins 2–3), locking onto whichever physical bus delivers a valid CRC-8
-    /// uplink frame and re-scanning only after `> 1_000 ms` of silence (`0x00` default, binary-compatible
-    /// with existing `BBPM` v1 Flash records).
-    #[default]
+    /// `CRSF` (`PC6`/`PC7` Pins 2–3) while disarmed, locking onto whichever physical bus delivers a
+    /// valid CRC-8 uplink frame and re-scanning only after `> 1_000 ms` of disarmed silence (`0x00`,
+    /// preserved for binary compatibility with existing `BBPM` v1 Flash records and bench swaps).
     Auto,
-    /// Dedicated 1-wire half-duplex `GHST` on Pin 3 (`PC6` `USART6_TX`, Orqa / ImmersionRC Ghost Atto).
+    /// Dedicated 1-wire half-duplex `GHST` on Pin 3 (`PC6` `USART6_TX`, Orqa / ImmersionRC Ghost Atto;
+    /// `0x01` factory default).
+    #[default]
     GhstHalfDuplexPc6,
     /// Dedicated 2-wire full-duplex `CRSF` on Pin 3 (`PC6` `USART6_TX`) + Pin 2 (`PC7` `USART6_RX`).
     CrsfFullDuplexPc6Pc7,
@@ -167,7 +168,7 @@ pub struct ParamBlock {
     pub actuator_pwm_hz: u16,
     /// Configured vehicle airframe / domain ID (`0` = Quad, `1` = Rover, `2` = USV Boat).
     pub vehicle_domain: u8,
-    /// Configured `USART6` RC receiver topology (`Auto` = `0` default, backwards-compatible with v1).
+    /// Configured `USART6` RC receiver topology (`GhstHalfDuplexPc6` = `1` factory default; `Auto` = `0` preserved for v1 compatibility).
     pub rc_receiver_mode: RcReceiverMode,
     /// Provisioning-only RC link policy (`Required` = `0` default, backwards-compatible with v1).
     pub rc_policy: RcPolicy,
@@ -182,7 +183,7 @@ impl Default for ParamBlock {
 }
 
 impl ParamBlock {
-    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, `Auto` RC, seed gains).
+    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplexPc6` RC, seed gains).
     #[must_use]
     pub const fn ark_fpv_default() -> Self {
         Self {
@@ -192,7 +193,7 @@ impl ParamBlock {
             imu_rotation: BoardRotation::Roll180Yaw270,
             actuator_pwm_hz: 400,
             vehicle_domain: 0,
-            rc_receiver_mode: RcReceiverMode::Auto,
+            rc_receiver_mode: RcReceiverMode::GhstHalfDuplexPc6,
             rc_policy: RcPolicy::Required,
             gains: DomainGains::SEED_DEFAULTS,
         }
@@ -3671,10 +3672,15 @@ mod tests {
         assert_eq!(fmt_out.generation, 1);
     }
 
+    // spec: param-store / Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
     // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and `< 2 ms` `1 kHz` `CommandMux` bridge
     #[test]
     fn rc_receiver_mode_roundtrip_and_bbpm_v1_zero_byte_compatibility() {
-        assert_eq!(RcReceiverMode::default(), RcReceiverMode::Auto);
+        let factory_mode = RcReceiverMode::GhstHalfDuplexPc6;
+        let factory = ParamBlock::default();
+        assert_eq!(RcReceiverMode::default(), factory_mode);
+        assert_eq!(factory.rc_receiver_mode, factory_mode);
+        assert_eq!(ParamBlock::ark_fpv_default(), factory);
         for (raw, expected) in [
             (0_u8, RcReceiverMode::Auto),
             (1_u8, RcReceiverMode::GhstHalfDuplexPc6),
@@ -3686,15 +3692,30 @@ mod tests {
 
             let block = ParamBlock {
                 rc_receiver_mode: expected,
-                ..ParamBlock::ark_fpv_default()
+                ..factory
             };
             let rec = encode_record(7, &block);
             assert_eq!(rec[PAYLOAD_OFFSET + 40], raw);
             assert_eq!(decode_record(&rec), Ok((7, block)));
         }
 
-        // Legacy BBPM v1 prefix (payload byte 40 == 0, bytes 41..48 == 0) decodes identically to Auto:
-        let legacy_rec = encode_record(1, &ParamBlock::ark_fpv_default());
+        // Factory defaults encode byte 40 == 1 and bytes 41..48 == 0:
+        let default_rec = encode_record(1, &factory);
+        assert_eq!(default_rec[PAYLOAD_OFFSET + 40], 1);
+        assert_eq!(
+            &default_rec[PAYLOAD_OFFSET + 41..PAYLOAD_OFFSET + 48],
+            &[0u8; 7]
+        );
+        let (_, decoded_default) = decode_record(&default_rec).unwrap();
+        assert_eq!(decoded_default.rc_receiver_mode, factory_mode);
+        assert_eq!(decoded_default.rc_policy, RcPolicy::Required);
+
+        // Legacy BBPM v1 prefix (payload byte 40 == 0, bytes 41..48 == 0) still decodes as Auto:
+        let legacy_auto_block = ParamBlock {
+            rc_receiver_mode: RcReceiverMode::Auto,
+            ..factory
+        };
+        let legacy_rec = encode_record(1, &legacy_auto_block);
         assert_eq!(
             &legacy_rec[PAYLOAD_OFFSET + 40..PAYLOAD_OFFSET + 48],
             &[0u8; 8]
