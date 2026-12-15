@@ -611,8 +611,8 @@ impl<W: Write + Seek> McapRecorder<W> {
                 }
             }
             TrunkTapEvent::Health { health, .. } => {
-                if health.peer_build_id.is_some() {
-                    self.peer_build_id = health.peer_build_id;
+                if let Some(id) = health.peer_build_id {
+                    self.peer_build_id.get_or_insert(id);
                 }
             }
             TrunkTapEvent::CommandSent { .. } => {}
@@ -1095,5 +1095,100 @@ mod tests {
         let vehicle = metadata(&buf, "vehicle");
         assert_eq!(vehicle["sysid"], "9");
         assert!(!vehicle.contains_key("domain"));
+    }
+
+    // spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+    #[test]
+    fn recorder_preserves_first_seen_domain_and_build_id_across_identity_change() {
+        const FIRST_BUILD_ID: u64 = 0x1111_2222_3333_4444;
+        const SECOND_BUILD_ID: u64 = 0x5555_6666_7777_8888;
+
+        let mut rec =
+            McapRecorder::new(Cursor::new(Vec::new()), 7, 1_700_000_000_123, 500_000).unwrap();
+        let base_health = crate::trunk::CompanionTrunkCore::new(200_000, 20_000, 500).snapshot(0);
+
+        // Unidentified health before first Hello must not lock peer_build_id to None.
+        let mut h0 = base_health;
+        h0.peer_build_id = None;
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 510_000,
+            health: h0,
+        })
+        .unwrap();
+
+        // First identified peer: build ID 1 + Rover.
+        let mut h1 = base_health;
+        h1.peer_build_id = Some(FIRST_BUILD_ID);
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 520_000,
+            health: h1,
+        })
+        .unwrap();
+        rec.record(&TrunkTapEvent::Telemetry {
+            rx_companion_us: 530_000,
+            clock_offset_us: None,
+            telemetry: telemetry(1_000_000, VehicleDomain::Rover),
+        })
+        .unwrap();
+
+        // Second identified peer after reboot/reflash: build ID 2 + Quadcopter.
+        let mut h2 = base_health;
+        h2.peer_build_id = Some(SECOND_BUILD_ID);
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 600_000,
+            health: h2,
+        })
+        .unwrap();
+        rec.record(&TrunkTapEvent::Telemetry {
+            rx_companion_us: 610_000,
+            clock_offset_us: None,
+            telemetry: telemetry(100_000, VehicleDomain::Quadcopter),
+        })
+        .unwrap();
+
+        // Later unidentified health must also leave the first-seen build ID intact.
+        let mut h3 = base_health;
+        h3.peer_build_id = None;
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 620_000,
+            health: h3,
+        })
+        .unwrap();
+
+        let (cursor, summary) = rec.finish().unwrap();
+        assert_eq!(
+            summary,
+            RecorderSummary {
+                messages: 6,
+                dropped: 0
+            }
+        );
+        let buf = cursor.into_inner();
+
+        let vehicle = metadata(&buf, "vehicle");
+        assert_eq!(vehicle["domain"], "Rover");
+        assert_eq!(vehicle["peer_build_id"], "1111222233334444");
+
+        let msgs = recorded(&buf);
+        let health_ids: Vec<Option<&str>> = msgs
+            .iter()
+            .filter(|(topic, ..)| topic == TOPIC_HEALTH)
+            .map(|(_, _, _, v)| v["peer_build_id"].as_str())
+            .collect();
+        assert_eq!(
+            health_ids,
+            [
+                None,
+                Some("1111222233334444"),
+                Some("5555666677778888"),
+                None,
+            ]
+        );
+        let domains: Vec<&str> = msgs
+            .iter()
+            .filter(|(topic, ..)| topic == TOPIC_TELEMETRY)
+            .map(|(_, _, _, v)| v["domain"].as_str().unwrap())
+            .collect();
+        assert_eq!(domains, ["Rover", "Quadcopter"]);
     }
 }
