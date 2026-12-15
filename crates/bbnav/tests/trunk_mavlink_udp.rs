@@ -17,8 +17,9 @@ use bbnav::{
     start_trunk_mavlink_udp,
 };
 use bbwire::{
-    CompanionMode, ControlAuthority, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry,
-    McuTrunkEndpoint, ParamLoadStatus, VehicleDomain, encode_mcu_frame,
+    CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority, HelloFrame,
+    ImuTelemetry, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry, McuTrunkEndpoint,
+    ParamLoadStatus, VehicleDomain, decode_companion_frame, encode_mcu_frame,
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -211,6 +212,7 @@ struct McuSimControl {
 #[derive(Debug, Clone, Default)]
 struct McuSimObserved {
     boot_id: u64,
+    raw_commands_in_boot: u64,
     commands_in_boot: u64,
     last_command_mode: Option<CompanionMode>,
     authority: Option<ControlAuthority>,
@@ -230,6 +232,7 @@ fn spawn_mcu_peer(
         let (mut rd, mut wr) = tokio::io::split(mcu_io);
         let mut ep = McuTrunkEndpoint::<8>::new();
         ep.reseed_session_nonce(initial_nonce);
+        let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
         let mut boot_origin = Instant::now();
         let mcu_base_offset_us: u64 = 1_000_000;
@@ -252,6 +255,11 @@ fn spawn_mcu_peer(
                     }
                     let now_mcu_us = mcu_base_offset_us
                         + u64::try_from(boot_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    for &byte in &rx_buf[..n] {
+                        if let Some(Ok(CompanionFrame::Command(_))) = raw_dec.push_byte(byte) {
+                            obs.lock().unwrap().raw_commands_in_boot += 1;
+                        }
+                    }
                     let rx = ep.ingest_rx_bytes(now_mcu_us, &rx_buf[..n]);
                     if let Some((rx_us, cmd)) = rx.latest_command {
                         mux.update_companion_command(rx_us, cmd);
@@ -277,11 +285,13 @@ fn spawn_mcu_peer(
                     if let Some(new_nonce) = reboot_to {
                         ep = McuTrunkEndpoint::<8>::new();
                         ep.reseed_session_nonce(new_nonce);
+                        raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
                         mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
                         boot_origin = Instant::now();
                         {
                             let mut g = obs.lock().unwrap();
                             g.boot_id += 1;
+                            g.raw_commands_in_boot = 0;
                             g.commands_in_boot = 0;
                             g.last_command_mode = None;
                             g.authority = Some(ControlAuthority::McuFailsafe);
@@ -922,6 +932,10 @@ async fn pre_tick_mcu_reboot_and_clock_relock_never_replays_old_staged_hold_whil
         let snap = mcu_obs.lock().unwrap().clone();
         assert_eq!(snap.boot_id, 1);
         assert_eq!(
+            snap.raw_commands_in_boot, 0,
+            "zero raw CompanionCommand frames may reach rebooted MCU before fresh command"
+        );
+        assert_eq!(
             snap.commands_in_boot, 0,
             "zero old staged Hold commands may reach rebooted MCU"
         );
@@ -959,13 +973,16 @@ async fn pre_tick_mcu_reboot_and_clock_relock_never_replays_old_staged_hold_whil
     let _ = mcu_task.await;
 }
 
-/// AsyncWrite wrapper around the companion TX duplex half that can deterministically block
-/// writes before their first byte, notify tests when parked inside `PurgeGuardedWriter::poll_write`,
-/// and release writes before `write_timeout`.
+/// AsyncWrite wrapper around the companion TX duplex half that deterministically blocks ONLY
+/// decoded `CompanionFrame::Command(HoldPosition)` frames before their first byte (letting Ping
+/// and Hello pass unobstructed), notifies tests when parked inside `PurgeGuardedWriter::poll_write`,
+/// and records `parked_at` so tests verify release strictly before `write_timeout`.
 #[derive(Default)]
 struct TxGateState {
-    blocked: bool,
+    block_hold_command: bool,
     parked_polls: usize,
+    parked_at: Option<Instant>,
+    parked_nonce: Option<u32>,
     waker: Option<Waker>,
 }
 
@@ -982,8 +999,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TxGateWriter<W> {
     ) -> Poll<std::io::Result<usize>> {
         {
             let mut g = self.state.lock().unwrap();
-            if g.blocked {
+            if g.block_hold_command
+                && let Ok(CompanionFrame::Command(cmd)) = decode_companion_frame(buf)
+                && cmd.mode == CompanionMode::HoldPosition
+            {
                 g.parked_polls += 1;
+                if g.parked_at.is_none() {
+                    g.parked_at = Some(Instant::now());
+                    g.parked_nonce = Some(cmd.mcu_session_nonce);
+                }
                 g.waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -1011,11 +1035,10 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         state: Arc::clone(&tx_gate),
     };
 
-    // Long ping/command intervals and 250 ms write timeout ensure that when we arm the gate and
-    // send DO_SET_MODE, the writer parks on the encoded HoldPosition (not a Ping) and releases
-    // well before write_timeout after the reboot Hello arrives.
+    // 250 ms write timeout ensures releasing TX after observing Boot 2 Hello happens strictly
+    // before write_timeout (asserted below alongside tx_write_timeouts == 0).
     let cfg = TrunkConfig {
-        ping_interval_us: 100_000,
+        ping_interval_us: 25_000,
         command_interval_us: 100_000,
         write_timeout_us: 250_000,
         mavlink_udp: Some("127.0.0.1:0".to_string()),
@@ -1070,14 +1093,16 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     assert!(handle.observe_state().telemetry.is_some());
     let epoch_boot1 = handle.observe_state().boot_session_epoch;
 
-    // Step 2: Block companion TX before first byte, then send loopback DO_SET_MODE Rover Hold so
-    //         the writer passes the pre-encode boot_session_epoch check, encodes HoldPosition,
-    //         and parks inside PurgeGuardedWriter::poll_write.
+    // Step 2: Arm TxGateWriter to park ONLY on an encoded CompanionFrame::Command(HoldPosition),
+    //         then send loopback DO_SET_MODE Rover Hold so the writer passes the pre-encode check,
+    //         encodes HoldPosition (nonce 0xDD01_0001), and parks inside PurgeGuardedWriter::poll_write.
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     {
         let mut g = tx_gate.lock().unwrap();
-        g.blocked = true;
+        g.block_hold_command = true;
         g.parked_polls = 0;
+        g.parked_at = None;
+        g.parked_nonce = None;
     }
     send_and_expect_ack(
         &client,
@@ -1092,15 +1117,33 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     while tx_gate.lock().unwrap().parked_polls == 0 && Instant::now() < park_deadline {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(
-        tx_gate.lock().unwrap().parked_polls >= 1,
-        "encoded boot-tagged Hold must be parked in PurgeGuardedWriter::poll_write"
-    );
+    let parked_at = {
+        let g = tx_gate.lock().unwrap();
+        assert!(
+            g.parked_polls >= 1,
+            "encoded boot-tagged Hold must be parked in PurgeGuardedWriter::poll_write"
+        );
+        assert_eq!(
+            g.parked_nonce,
+            Some(0xDD01_0001),
+            "parked frame must specifically be Boot 1's encoded HoldPosition command"
+        );
+        g.parked_at.expect("parked_at recorded")
+    };
 
-    // Step 3: While TX stays blocked, switch to a fresh Boot 2 McuTrunkEndpoint (changed Hello
-    //         nonce) and deliver Boot 2 Hello on RX so invalidate_boot_session increments the epoch.
+    // Drain any pre-reboot Ping/Hello bytes already sitting in the duplex buffer before Boot 2 starts.
+    while let Ok(Ok(n)) = timeout(Duration::from_millis(2), mcu_rd.read(&mut rx_buf)).await {
+        if n == 0 {
+            break;
+        }
+    }
+
+    // Step 3: While the Boot 1 Hold stays blocked before its first byte, switch to Boot 2
+    //         (changed Hello nonce 0xDD02_0002) and deliver Boot 2 Hello on RX so
+    //         invalidate_boot_session increments boot_session_epoch.
     let mut ep2 = McuTrunkEndpoint::<8>::new();
     ep2.reseed_session_nonce(0xDD02_0002);
+    let mut raw_dec2 = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
     let mut mux2 = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
     let (Some(hello2), _) = ep2
         .encode_next_outbound(500_000, None, &mut wire_buf)
@@ -1119,11 +1162,16 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     let epoch_boot2 = handle.observe_state().boot_session_epoch;
     assert!(epoch_boot2 > epoch_boot1);
 
-    // Step 4: Release TX well before the 250 ms write timeout and run Boot 2 Pong + Loaded
-    //         telemetry. Verify zero old HoldPosition frames reach ep2 and trunk stays running.
+    // Step 4: Release TX strictly before the 250 ms write timeout and inspect the RAW wire stream
+    //         with CompanionFrameDecoder BEFORE ep2.ingest_rx_bytes filtering.
+    let release_elapsed = parked_at.elapsed();
+    assert!(
+        release_elapsed < Duration::from_millis(200),
+        "must release blocked Hold strictly before 250 ms write_timeout (elapsed={release_elapsed:?})"
+    );
     let waker = {
         let mut g = tx_gate.lock().unwrap();
-        g.blocked = false;
+        g.block_hold_command = false;
         g.waker.take().expect("parked writer waker")
     };
     waker.wake();
@@ -1131,12 +1179,18 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
     let boot2_origin = Instant::now();
     let boot2_us =
         || 500_000_u64 + u64::try_from(boot2_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let mut raw_boot2_old_cmds = Vec::new();
     let mut boot2_old_cmds = 0u64;
     let observe_end = Instant::now() + Duration::from_millis(160);
     while Instant::now() < observe_end {
         if let Ok(Ok(n)) = timeout(Duration::from_millis(10), mcu_rd.read(&mut rx_buf)).await
             && n > 0
         {
+            for &byte in &rx_buf[..n] {
+                if let Some(Ok(CompanionFrame::Command(cmd))) = raw_dec2.push_byte(byte) {
+                    raw_boot2_old_cmds.push(cmd);
+                }
+            }
             let rx = ep2.ingest_rx_bytes(boot2_us(), &rx_buf[..n]);
             if let Some((rx_us, cmd)) = rx.latest_command {
                 boot2_old_cmds += 1;
@@ -1157,9 +1211,18 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         let wire = encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire_buf).unwrap();
         mcu_wr.write_all(wire).await.unwrap();
     }
+    assert!(
+        raw_boot2_old_cmds.is_empty(),
+        "raw wire stream before ep2 filtering must carry ZERO abandoned Boot 1 Hold commands, got {raw_boot2_old_cmds:?}"
+    );
     assert_eq!(
         boot2_old_cmds, 0,
         "abandoned old HoldPosition must not reach the new Boot 2 endpoint"
+    );
+    assert_eq!(
+        handle.latest_health().tx_write_timeouts,
+        0,
+        "blocked Hold must abort on BootEpochMismatch rather than hitting write_timeout"
     );
     assert_eq!(
         mux2.step(boot2_us()).authority(),
@@ -1174,7 +1237,8 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         "trunk must relock ClockSync cleanly on Boot 2"
     );
 
-    // Step 5: Issue a fresh current-boot DO_SET_MODE Rover Hold -> delivered to ep2 -> CompanionAutonomous.
+    // Step 5: Issue a fresh current-boot DO_SET_MODE Rover Hold -> delivered on raw wire with
+    //         Boot 2's nonce and reaches CompanionAutonomous on mux2.
     send_and_expect_ack(
         &client,
         edge_addr,
@@ -1183,6 +1247,7 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         MAV_RESULT_ACCEPTED,
     )
     .await;
+    let mut raw_boot2_fresh_cmds = Vec::new();
     let mut boot2_fresh_cmds = 0u64;
     let fresh_deadline = Instant::now() + Duration::from_secs(2);
     while mux2.step(boot2_us()).authority() != ControlAuthority::CompanionAutonomous
@@ -1191,6 +1256,11 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         if let Ok(Ok(n)) = timeout(Duration::from_millis(10), mcu_rd.read(&mut rx_buf)).await
             && n > 0
         {
+            for &byte in &rx_buf[..n] {
+                if let Some(Ok(CompanionFrame::Command(cmd))) = raw_dec2.push_byte(byte) {
+                    raw_boot2_fresh_cmds.push(cmd);
+                }
+            }
             let rx = ep2.ingest_rx_bytes(boot2_us(), &rx_buf[..n]);
             if let Some((rx_us, cmd)) = rx.latest_command {
                 boot2_fresh_cmds += 1;
@@ -1212,11 +1282,365 @@ async fn encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stal
         mcu_wr.write_all(wire).await.unwrap();
     }
     assert!(boot2_fresh_cmds >= 1);
+    assert!(
+        raw_boot2_fresh_cmds
+            .iter()
+            .all(|cmd| cmd.mcu_session_nonce == 0xDD02_0002),
+        "every raw Boot 2 command must carry Boot 2's nonce: {raw_boot2_fresh_cmds:?}"
+    );
     assert_eq!(
         mux2.step(boot2_us()).authority(),
         ControlAuthority::CompanionAutonomous
     );
 
     edge.stop().await;
+    let _ = handle.shutdown().await;
+}
+
+// spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
+#[tokio::test(start_paused = true)]
+async fn pre_tick_reboot_relock_consumes_zero_command_seq_before_edge_ticks() {
+    // Deterministic paused-time test controlling edge ticks explicitly: verifies that when the
+    // old boot's staged HoldPosition revision remains pending across MCU reboot + ClockSync relock
+    // (before any edge tick clears it), the pre-encode epoch check prevents encoding entirely
+    // (zero raw wire commands AND zero consumed `next_cmd_seq` sequence numbers), while same-boot
+    // clock recovery still delivers and a fresh current-boot stage carries exact `last_seq + 1`.
+    let (comp_io, mcu_io) = tokio::io::duplex(16_384);
+    let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+    let (mut mcu_rd, mut mcu_wr) = tokio::io::split(mcu_io);
+    let cfg = TrunkConfig {
+        ping_interval_us: 25_000,
+        command_interval_us: 20_000,
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rd, comp_wr, cfg).unwrap();
+
+    let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut rx_buf = [0u8; 512];
+    let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+
+    // Helper: drain pending companion bytes, decode raw frames, feed `ep`, and reply with Pong.
+    async fn pump_mcu(
+        mcu_rd: &mut tokio::io::ReadHalf<DuplexStream>,
+        mcu_wr: &mut tokio::io::WriteHalf<DuplexStream>,
+        ep: &mut McuTrunkEndpoint<8>,
+        raw_dec: &mut CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+        mcu_us: u64,
+        wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN],
+        rx_buf: &mut [u8; 512],
+    ) -> (
+        Vec<bbwire::CompanionCommand>,
+        Option<(u64, bbwire::CompanionCommand)>,
+    ) {
+        let mut raw_cmds = Vec::new();
+        let mut ep_cmd = None;
+        while let Ok(Ok(n)) = timeout(Duration::from_millis(1), mcu_rd.read(rx_buf)).await {
+            if n == 0 {
+                break;
+            }
+            for &byte in &rx_buf[..n] {
+                if let Some(Ok(CompanionFrame::Command(cmd))) = raw_dec.push_byte(byte) {
+                    raw_cmds.push(cmd);
+                }
+            }
+            let rx = ep.ingest_rx_bytes(mcu_us, &rx_buf[..n]);
+            if rx.latest_command.is_some() {
+                ep_cmd = rx.latest_command;
+            }
+            while let Ok(Some(pong)) = ep.encode_next_pong(mcu_us, wire_buf) {
+                mcu_wr.write_all(pong).await.unwrap();
+            }
+        }
+        (raw_cmds, ep_cmd)
+    }
+
+    // 1. Bring up Boot 1 (nonce 0xEE01_0001): Hello + Ping/Pong lock + Loaded Rover telemetry.
+    let mut ep1 = McuTrunkEndpoint::<8>::with_session_nonce(0xEE01_0001);
+    let mut mux1 = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+    let h1 = encode_mcu_frame(
+        &McuFrame::Hello(HelloFrame::current(0xEE01_0001)),
+        &mut wire_buf,
+    )
+    .unwrap()
+    .to_vec();
+    mcu_wr.write_all(&h1).await.unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(25)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let boot1_base_us = 1_000_000u64;
+    let boot1_us = boot1_base_us + handle.now_companion_us();
+    let _ = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep1,
+        &mut raw_dec,
+        boot1_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    let t1 = encode_mcu_frame(
+        &McuFrame::Telemetry(make_telemetry(
+            boot1_us,
+            Some(VehicleDomain::Rover),
+            ParamLoadStatus::Loaded,
+            ControlAuthority::McuFailsafe,
+        )),
+        &mut wire_buf,
+    )
+    .unwrap()
+    .to_vec();
+    mcu_wr.write_all(&t1).await.unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let obs1 = handle.observe_state();
+    assert!(obs1.health.clock_locked);
+    let epoch1 = obs1.boot_session_epoch;
+
+    // 2. Stage Boot 1 HoldPosition tagged with `epoch1` -> delivered with seq == 1.
+    let now1 = handle.now_companion_us();
+    assert!(handle.set_command_mode_for_boot(epoch1, now1, CompanionMode::HoldPosition));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let boot1_us = boot1_base_us + handle.now_companion_us();
+    let (raw1, ep_cmd1) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep1,
+        &mut raw_dec,
+        boot1_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    assert_eq!(raw1.len(), 1);
+    assert_eq!(raw1[0].seq, 1);
+    assert_eq!(raw1[0].mcu_session_nonce, 0xEE01_0001);
+    let (rx_us, cmd) = ep_cmd1.expect("Boot 1 Hold delivered");
+    mux1.update_companion_command(rx_us, cmd);
+    assert_eq!(
+        mux1.step(boot1_us).authority(),
+        ControlAuthority::CompanionAutonomous
+    );
+
+    // 3. Same-boot clock loss (> 200 ms silence -> Stale) + same-boot relock (same nonce 0xEE01_0001):
+    //    existing staged revision re-delivers with seq == 2 and restores CompanionAutonomous.
+    tokio::time::advance(Duration::from_millis(220)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let obs_stale = handle.observe_state();
+    assert_eq!(obs_stale.health.state, LinkHealthState::Stale);
+    assert!(!obs_stale.health.clock_locked);
+    // Drain any unanswered Pings queued during the blackout before starting same-boot recovery.
+    let mut drain_buf = [0u8; 512];
+    while let Ok(Ok(n)) = timeout(Duration::from_millis(1), mcu_rd.read(&mut drain_buf)).await {
+        if n == 0 {
+            break;
+        }
+        for &byte in &drain_buf[..n] {
+            let _ = raw_dec.push_byte(byte);
+        }
+    }
+    let h1_same = encode_mcu_frame(
+        &McuFrame::Hello(HelloFrame::current(0xEE01_0001)),
+        &mut wire_buf,
+    )
+    .unwrap()
+    .to_vec();
+    mcu_wr.write_all(&h1_same).await.unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    // Restage fresh same-boot Hold while ClockSync is unlocked, then answer a fresh Ping so
+    // ClockSync relocks on the SAME boot_session_epoch and delivers the already-staged revision.
+    let now1_relock = handle.now_companion_us();
+    assert!(handle.set_command_mode_for_boot(epoch1, now1_relock, CompanionMode::HoldPosition));
+    tokio::time::advance(Duration::from_millis(25)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let boot1_us = boot1_base_us + handle.now_companion_us();
+    let (mut raw_recover, mut ep_cmd_recover) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep1,
+        &mut raw_dec,
+        boot1_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        handle.observe_state().health.clock_locked,
+        "same-boot Pong must relock ClockSync"
+    );
+    assert_eq!(handle.observe_state().boot_session_epoch, epoch1);
+    tokio::time::advance(Duration::from_millis(25)).await;
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+    let boot1_us = boot1_base_us + handle.now_companion_us();
+    let (raw_recover_b, ep_cmd_recover_b) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep1,
+        &mut raw_dec,
+        boot1_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    raw_recover.extend(raw_recover_b);
+    if ep_cmd_recover_b.is_some() {
+        ep_cmd_recover = ep_cmd_recover_b;
+    }
+    assert_eq!(
+        raw_recover.len(),
+        1,
+        "same-boot relock must deliver refreshed Hold"
+    );
+    let last_boot1_seq = raw_recover[0].seq;
+    assert_eq!(last_boot1_seq, 2);
+    let (rx_us, cmd) = ep_cmd_recover.expect("same-boot Hold delivered");
+    mux1.update_companion_command(rx_us, cmd);
+    assert_eq!(
+        mux1.step(boot1_us).authority(),
+        ControlAuthority::CompanionAutonomous
+    );
+
+    // 4. PRE-TICK REBOOT + CLOCK RELOCK WITH OLD `epoch1` HOLD STILL PENDING IN `mode_tx`:
+    //    Do NOT call `clear_command_mode()` (simulating no edge tick before relock!).
+    //    Stage a fresh `epoch1` Hold right before reboot so it is within the 200 ms producer window
+    //    when Boot 2 relocks (ensuring `encode_command_staged` WOULD encode and increment `next_cmd_seq`
+    //    if the pre-encode epoch comparison at trunk.rs were removed!).
+    let pre_reboot_now = handle.now_companion_us();
+    assert!(handle.set_command_mode_for_boot(epoch1, pre_reboot_now, CompanionMode::HoldPosition));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let boot1_us = boot1_base_us + handle.now_companion_us();
+    let (raw_pre, _) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep1,
+        &mut raw_dec,
+        boot1_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    let last_boot1_seq = raw_pre.last().map_or(last_boot1_seq, |c| c.seq);
+
+    // Switch MCU to Boot 2 (nonce 0xEE02_0002), send Hello 2, advance 25 ms for Ping, answer Pong 2
+    // so Boot 2 relocks ClockSync while the old `epoch1` revision is STILL pending in `mode_tx`!
+    let mut ep2 = McuTrunkEndpoint::<8>::with_session_nonce(0xEE02_0002);
+    let mut mux2 = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+    let boot2_base_us = 500_000u64;
+    let h2 = encode_mcu_frame(
+        &McuFrame::Hello(HelloFrame::current(0xEE02_0002)),
+        &mut wire_buf,
+    )
+    .unwrap()
+    .to_vec();
+    mcu_wr.write_all(&h2).await.unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(25)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let boot2_us = boot2_base_us + handle.now_companion_us();
+    let (raw_b2_a, ep_cmd_b2_a) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep2,
+        &mut raw_dec,
+        boot2_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+    // Atomically verify new boot_session_epoch AND clock_locked TOGETHER while old revision is still pending!
+    let obs2 = handle.observe_state();
+    assert!(obs2.boot_session_epoch > epoch1);
+    assert!(
+        obs2.health.clock_locked,
+        "Boot 2 must have relocked ClockSync while old epoch1 revision is still pending"
+    );
+    let epoch2 = obs2.boot_session_epoch;
+
+    // Advance across a command_interval tick so cmd_ticker also runs while old revision is pending.
+    tokio::time::advance(Duration::from_millis(25)).await;
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+    let boot2_us = boot2_base_us + handle.now_companion_us();
+    let (raw_b2_b, ep_cmd_b2_b) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep2,
+        &mut raw_dec,
+        boot2_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    assert!(
+        raw_b2_a.is_empty() && raw_b2_b.is_empty(),
+        "zero raw CompanionCommand frames may be emitted on Boot 2 before fresh stage: a={raw_b2_a:?}, b={raw_b2_b:?}"
+    );
+    assert!(ep_cmd_b2_a.is_none() && ep_cmd_b2_b.is_none());
+    assert_eq!(
+        mux2.step(boot2_us).authority(),
+        ControlAuthority::McuFailsafe
+    );
+
+    // 5. Now stage a FRESH current-boot command tagged with `epoch2`: verify its wire `seq` is
+    //    EXACTLY `last_boot1_seq + 1` (proving the pre-encode check skipped `encode_command_staged`
+    //    and consumed ZERO command sequence numbers across the pre-tick reboot + relock!).
+    let now2 = handle.now_companion_us();
+    assert!(handle.set_command_mode_for_boot(epoch2, now2, CompanionMode::HoldPosition));
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+    let boot2_us = boot2_base_us + handle.now_companion_us();
+    let (raw_fresh, ep_cmd_fresh) = pump_mcu(
+        &mut mcu_rd,
+        &mut mcu_wr,
+        &mut ep2,
+        &mut raw_dec,
+        boot2_us,
+        &mut wire_buf,
+        &mut rx_buf,
+    )
+    .await;
+    assert_eq!(raw_fresh.len(), 1);
+    assert_eq!(raw_fresh[0].mcu_session_nonce, 0xEE02_0002);
+    assert_eq!(
+        raw_fresh[0].seq,
+        last_boot1_seq.wrapping_add(1),
+        "pre-tick reboot + relock must not consume any command sequence number before fresh stage"
+    );
+    let (rx_us, cmd) = ep_cmd_fresh.expect("fresh Boot 2 Hold delivered");
+    mux2.update_companion_command(rx_us, cmd);
+    assert_eq!(
+        mux2.step(boot2_us).authority(),
+        ControlAuthority::CompanionAutonomous
+    );
+
     let _ = handle.shutdown().await;
 }

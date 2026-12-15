@@ -212,9 +212,10 @@ impl TrunkConfig {
                         return Err("--mavlink-peer port must be > 0".to_string());
                     }
                     let ip = peer.ip();
-                    if ip.is_unspecified()
-                        || ip.is_multicast()
-                        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+                    let canonical = ip.to_canonical();
+                    if canonical.is_unspecified()
+                        || canonical.is_multicast()
+                        || matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast())
                     {
                         return Err(format!(
                             "--mavlink-peer '{peer}' must be a unicast non-unspecified IP address"
@@ -400,11 +401,13 @@ struct StagedCommand {
     mode: CompanionMode,
 }
 
-/// Atomic point-in-time observation of the trunk's current MCU boot session, newest telemetry
-/// sample (with its companion monotonic receive timestamp), and link health snapshot.
+/// Atomic point-in-time observation of the trunk's current MCU boot session, first `Loaded`
+/// known-domain confirmation timestamp for that boot, newest telemetry sample (with its companion
+/// monotonic receive timestamp), and link health snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrunkStateObservation {
     pub boot_session_epoch: u64,
+    pub boot_loaded_confirmed_us: Option<u64>,
     pub telemetry: Option<(McuTelemetry, u64)>,
     pub health: TrunkHealthSnapshot,
 }
@@ -463,6 +466,7 @@ pub struct CompanionTrunkCore {
     stream_closed: bool,
     latest_telemetry: Option<McuTelemetry>,
     latest_telemetry_rx_companion_us: Option<u64>,
+    current_boot_loaded_confirmed_us: Option<u64>,
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
     rx_pong_frames: u64,
@@ -520,6 +524,7 @@ impl CompanionTrunkCore {
             stream_closed: false,
             latest_telemetry: None,
             latest_telemetry_rx_companion_us: None,
+            current_boot_loaded_confirmed_us: None,
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
             rx_pong_frames: 0,
@@ -630,6 +635,7 @@ impl CompanionTrunkCore {
         self.last_pong_mcu_t3_us = None;
         self.latest_telemetry = None;
         self.latest_telemetry_rx_companion_us = None;
+        self.current_boot_loaded_confirmed_us = None;
         self.boot_session_epoch = self.boot_session_epoch.wrapping_add(1);
     }
 
@@ -979,6 +985,12 @@ impl CompanionTrunkCore {
                             self.last_mcu_telem_uptime_us = Some(telem.uptime_us);
                             self.latest_telemetry = Some(telem);
                             self.latest_telemetry_rx_companion_us = Some(rx_companion_us);
+                            if telem.param_status == ParamLoadStatus::Loaded
+                                && telem.domain.is_some()
+                                && self.current_boot_loaded_confirmed_us.is_none()
+                            {
+                                self.current_boot_loaded_confirmed_us = Some(rx_companion_us);
+                            }
                             chunk_telemetry = Some(telem);
                             self.publish_tap(TrunkTapEvent::Telemetry {
                                 rx_companion_us,
@@ -1182,11 +1194,13 @@ impl CompanionTrunkCore {
     }
 
     /// Synthesizes an atomic [`TrunkStateObservation`] pairing the current `boot_session_epoch`,
-    /// newest telemetry frame with its companion receive timestamp, and [`TrunkHealthSnapshot`].
+    /// first `Loaded` known-domain confirmation timestamp for that boot, newest telemetry frame
+    /// with its companion receive timestamp, and [`TrunkHealthSnapshot`].
     #[must_use]
     pub fn observe_state(&self, now_companion_us: u64) -> TrunkStateObservation {
         TrunkStateObservation {
             boot_session_epoch: self.boot_session_epoch,
+            boot_loaded_confirmed_us: self.current_boot_loaded_confirmed_us,
             telemetry: self
                 .latest_telemetry
                 .zip(self.latest_telemetry_rx_companion_us),
@@ -10520,6 +10534,20 @@ mod tests {
         .expect("allowed IPv6 LAN bind with unicast peer must parse");
         assert_eq!(lan6.mavlink_peer, Some("[fe80::1]:14550".parse().unwrap()));
 
+        // Valid IPv4-mapped unicast peer on dual-stack IPv6 network bind.
+        let lan6_mapped = parse_trunk_args(&argv(&[
+            "--mavlink-udp",
+            "[::]:14550",
+            "--mavlink-allow-network-bind",
+            "--mavlink-peer",
+            "[::ffff:192.168.1.50]:14550",
+        ]))
+        .expect("allowed IPv6 LAN bind with IPv4-mapped unicast peer must parse");
+        assert_eq!(
+            lan6_mapped.mavlink_peer,
+            Some("[::ffff:192.168.1.50]:14550".parse().unwrap())
+        );
+
         // sysid 255 remains valid when --mavlink-udp is NOT set.
         assert!(parse_trunk_args(&argv(&["--sysid", "255"])).is_ok());
 
@@ -10603,6 +10631,36 @@ mod tests {
                     "--mavlink-allow-network-bind",
                     "--mavlink-peer",
                     "255.255.255.255:14550",
+                ],
+            ),
+            (
+                "peer v4-mapped multicast on v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::ffff:224.0.0.1]:14550",
+                ],
+            ),
+            (
+                "peer v4-mapped unspecified on v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::ffff:0.0.0.0]:14550",
+                ],
+            ),
+            (
+                "peer v4-mapped broadcast on v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::ffff:255.255.255.255]:14550",
                 ],
             ),
             (

@@ -19,3 +19,14 @@
 
 - [ ] 6. Mark PR ready after push lands and CI passes required checks, complete independent cross-provider review (`Verdict: APPROVE`), and archive `openspec/changes/mavlink-udp-trunk-106/` to `openspec/changes/archive/<date>-mavlink-udp-trunk-106/` in one docs-only commit before waiting on coordinator auto-merge instruction.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits 0, `ateam review gate` passes, archived change has all tasks checked and passes `ateam state spec-check`.
+
+## Round 1 review fixes
+
+- [x] 7. Bind `DirectBench` command eligibility to datagram receipt time (`rx_at`) against the current boot's first `Loaded` known-domain confirmation timestamp (`boot_loaded_confirmed_us` in `TrunkStateObservation`, reset on `invalidate_boot_session`) so delayed or multi-frame `#76` (`DO_SET_MODE`, `NAV_LOITER_UNLIM`) and `#84` datagrams received before current-boot confirmation are denied/dropped before mutating `MavlinkEdgeAdapter`, while preserving same-boot recovery and `Sitl`.
+  - Premise: `crates/bbnav/src/trunk.rs:647-652,985-994,1076-1097`, `crates/bbnav/src/mavlink_udp.rs:145-191,341-370`. Acceptance: paused-time unit test `direct_bench_delayed_and_multiframe_datagrams_before_boot_confirmation_are_denied` passes and catches removing the `rx >= confirmed_us` guard (`0` survivors).
+
+- [x] 8. Apply `--mavlink-peer` unspecified/multicast/broadcast exclusions to `ip.to_canonical()` in `TrunkConfig::validate()` while keeping original socket-family matching and strict loopback checks.
+  - Premise: `crates/bbnav/src/trunk.rs:210-238`. Acceptance: `trunk_mavlink_cli_validation_matrix` rejects `[::ffff:224.0.0.1]:14550`, `[::ffff:0.0.0.0]:14550`, and `[::ffff:255.255.255.255]:14550`, accepts valid IPv4-mapped unicast `[::ffff:192.168.1.50]:14550`, and catches removing `.to_canonical()` (`0` survivors).
+
+- [x] 9. Strengthen reboot writer tests in `crates/bbnav/tests/trunk_mavlink_udp.rs` to decode raw wire streams with `CompanionFrameDecoder` before `McuTrunkEndpoint` nonce filtering, park `TxGateWriter` specifically on decoded `HoldPosition` with bounded release before `write_timeout`, and deterministically assert zero consumed command sequence numbers across pre-tick reboot + `ClockSync` relock.
+  - Premise: `crates/bbnav/src/trunk.rs:1925-1965`, `crates/bbnav/tests/trunk_mavlink_udp.rs:1080-1565`. Acceptance: `encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stalling_trunk` catches passing `None` to `write_frame_bounded` and `pre_tick_reboot_relock_consumes_zero_command_seq_before_edge_ticks` catches removing the pre-encode `boot_session_epoch` check (`0` survivors).
