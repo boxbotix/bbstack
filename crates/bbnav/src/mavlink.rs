@@ -2345,6 +2345,7 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = Some(mode);
         CompanionCommand {
             seq: self.cmd_seq,
+            mcu_session_nonce: 1,
             producer_mcu_us: now_us,
             source_age_us: 0,
             mode,
@@ -6163,7 +6164,8 @@ mod tests {
         use bbcore::{AutonomousAction, CommandMux, CrsfInput, FailsafeAction, MuxCommand};
         use bbwire::{
             CompanionFrame, CompanionFrameDecoder, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US,
-            MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, PongFrame, encode_mcu_frame,
+            HelloFrame, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, PongFrame,
+            encode_mcu_frame,
         };
 
         let mut mux = CommandMux::for_domain(VehicleDomain::Quadcopter);
@@ -6258,7 +6260,10 @@ mod tests {
         .expect("adapter");
         assert_eq!(adapter.current_companion_mode(550_000), None);
 
-        // Lock trunk ClockSync via Ping -> MCU Pong:
+        // Identify MCU boot via Hello before locking trunk ClockSync via Ping -> MCU Pong:
+        let hello_wire = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut wire_buf)
+            .expect("hello");
+        trunk.ingest_rx_bytes(550_000, hello_wire);
         let ping_wire = trunk.encode_ping(550_000, &mut wire_buf).expect("ping");
         let rx_frames = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 550_000, ping_wire);
         trunk.note_ping_sent();
@@ -6432,7 +6437,7 @@ mod tests {
             .expect("encode_command ok")
             .expect("clock locked");
         let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 615_000, cmd_wire);
-        trunk.note_command_sent();
+        trunk.note_command_sent(615_000);
         feed_crsf(&mut mux, 620_000, true, false, 0.45);
         let auto_out = mux.step(620_000);
         assert!(auto_out.armed);

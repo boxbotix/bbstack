@@ -6,6 +6,10 @@ use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, VehicleDomain};
 pub const CRSF_TIMEOUT_US: u64 = 150_000;
 pub const COMPANION_TIMEOUT_US: u64 = 200_000;
 pub const TELEOP_DEADMAN_US: u64 = 300_000;
+/// Maximum positive future-timestamp skew (`2_000 us` = `2 ms`) clamped to `rx_us` on inbound
+/// companion commands and network-arm requests; timestamps strictly beyond `rx_us + 2_000 us`
+/// are rejected rather than clamped to receive time.
+const COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US: u64 = 2_000;
 pub const IDLE_THROTTLE_MAX_NORM: f32 = 0.05;
 
 /// Sustained launch-intent dwell (`500 ms`) required to latch `has_launched = true`.
@@ -1204,11 +1208,13 @@ impl CommandMux {
         }
 
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
-        if !is_fresh(
-            eval_now_us,
-            req.timestamp_us.min(rx_us),
-            COMPANION_TIMEOUT_US,
-        ) {
+        if req.timestamp_us > rx_us.saturating_add(COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US)
+            || !is_fresh(
+                eval_now_us,
+                req.timestamp_us.min(rx_us),
+                COMPANION_TIMEOUT_US,
+            )
+        {
             return Err(NetworkArmReject::ReplayOrStaleRequest);
         }
 
@@ -1389,9 +1395,11 @@ impl CommandMux {
 
     /// Converts inbound wire `CompanionCommand` into `bbcore`'s internal command representation at
     /// MCU monotonic timestamp `rx_us`, preserving the producer's `200_000 us`
-    /// (`COMPANION_TIMEOUT_US`) expiry timestamp (`producer_mcu_us`, clamped to `rx_us` on
-    /// positive `ClockSync` residual skew) and adding relative `source_age_us` so pre-reboot and
-    /// relayed stick samples expire at exact `300_000 us` (`TELEOP_DEADMAN_US`) stick age.
+    /// (`COMPANION_TIMEOUT_US`) expiry timestamp (`producer_mcu_us`, clamping only up to
+    /// `COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US` = `2_000 us` past `rx_us` and dropping any
+    /// timestamp beyond that tolerance without refreshing companion state) and adding relative
+    /// `source_age_us` so pre-reboot and relayed stick samples expire at exact `300_000 us`
+    /// (`TELEOP_DEADMAN_US`) stick age.
     pub fn update_companion_command(&mut self, rx_us: u64, cmd: CompanionCommand) {
         let Some((domain, _)) = self.config else {
             self.disarm_now();
@@ -1400,6 +1408,10 @@ impl CommandMux {
         };
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
         self.expire_stale_launch_sources(eval_now_us);
+        if cmd.producer_mcu_us > rx_us.saturating_add(COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US) {
+            self.reconcile_launch_after_input(eval_now_us);
+            return;
+        }
         let producer_ts = cmd.producer_mcu_us.min(rx_us);
         let intent = CompanionIntent::from_wire(cmd.mode);
         let stored_cmd = StampedCompanionCmd {
@@ -1749,6 +1761,7 @@ mod tests {
         };
         let teleop_cmd = CompanionCommand {
             seq: 1,
+            mcu_session_nonce: 1,
             producer_mcu_us: 1_000_000,
             source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
@@ -1808,6 +1821,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 7,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: live_teleop,
@@ -1880,6 +1894,7 @@ mod tests {
             2_000_000,
             CompanionCommand {
                 seq: 8,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 2_000_000,
                 source_age_us: 0,
                 mode: auto_mode,
@@ -1901,11 +1916,12 @@ mod tests {
             MuxCommand::McuFailsafe(FailsafeAction::Disarm)
         );
 
-        // Future / corrupted timestamps fail safe or clamp to rx_us rather than becoming immortal
+        // Future / corrupted timestamps beyond tolerance are rejected rather than clamped fresh
         mux.update_companion_command(
             3_000_000,
             CompanionCommand {
                 seq: 9,
+                mcu_session_nonce: 1,
                 producer_mcu_us: u64::MAX,
                 source_age_us: 0,
                 mode: auto_mode,
@@ -1913,7 +1929,7 @@ mod tests {
         );
         assert_eq!(
             mux.step(3_000_000).authority(),
-            ControlAuthority::CompanionAutonomous
+            ControlAuthority::McuFailsafe
         );
         assert_eq!(
             mux.step(3_200_001).authority(),
@@ -1924,6 +1940,246 @@ mod tests {
             mux.step(3_200_100).authority(),
             ControlAuthority::McuFailsafe
         );
+    }
+
+    // spec: crsf-mux / Bounded future-timestamp tolerance and rejection on CommandMux
+    #[test]
+    fn future_stamped_commands_and_arm_requests_obey_2ms_tolerance_and_ignore_policy() {
+        let auto_vel = CompanionMode::AutonomousVelocity {
+            vx_m_s: 1.5,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+
+        // 1. Reset mux: exact +2_001 us and literal #88 pre-reset (601_059_724 vs 150_000) are
+        //    rejected without refreshing companion liveness or setting seen_companion_disarm.
+        let mut reset_mux =
+            CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+        reset_mux.update_companion_command(
+            150_000,
+            CompanionCommand {
+                seq: 1,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 601_059_724,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            reset_mux.step(150_000).authority(),
+            ControlAuthority::McuFailsafe
+        );
+
+        reset_mux.update_companion_command(
+            150_000,
+            CompanionCommand {
+                seq: 2,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 152_001,
+                source_age_us: 0,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        assert_eq!(
+            reset_mux.step(150_000).authority(),
+            ControlAuthority::McuFailsafe
+        );
+
+        // Exact +2_000 us boundary clamps to rx_us (150_000) and obeys normal 200_000 us expiry.
+        reset_mux.update_companion_command(
+            150_000,
+            CompanionCommand {
+                seq: 3,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 152_000,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            reset_mux.step(150_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(
+            reset_mux.step(350_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(
+            reset_mux.step(350_001).authority(),
+            ControlAuthority::McuFailsafe
+        );
+        // Prior rejected Disarmed at seq 2 must NOT have set seen_companion_disarm!
+        reset_mux.update_companion_command(
+            400_000,
+            CompanionCommand {
+                seq: 4,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 400_000,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            reset_mux.request_network_arm(
+                400_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 400_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            ),
+            Err(NetworkArmReject::MissingPriorDisarmCommand)
+        );
+
+        // 2. Mid-session ignore policy: a previously fresh command at t = 1_000_000 receives a
+        //    future-stamped command (+2_001 us) at rx_us = 1_150_000. It neither aborts immediately
+        //    nor refreshes liveness: authority stays active through 1_200_000 and enters failsafe
+        //    at exact 1_200_001 (200_001 us after the last accepted stamp).
+        let mut mid_mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        mid_mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 10,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 1_000_000,
+                source_age_us: 0,
+                mode: auto_vel,
+            },
+        );
+        assert_eq!(
+            mid_mux.step(1_000_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+        mid_mux.update_companion_command(
+            1_150_000,
+            CompanionCommand {
+                seq: 11,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 1_152_001,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            mid_mux.step(1_150_000).command,
+            MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(VelocitySetpoint {
+                vx_m_s: 1.5,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            }))
+        );
+        assert_eq!(
+            mid_mux.step(1_200_000).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(
+            mid_mux.step(1_200_001).authority(),
+            ControlAuthority::McuFailsafe
+        );
+
+        // 3. Overflow-safe saturating_add check near u64::MAX:
+        let mut max_mux = CommandMux::new();
+        max_mux.update_companion_command(
+            u64::MAX - 500,
+            CompanionCommand {
+                seq: 1,
+                mcu_session_nonce: 1,
+                producer_mcu_us: u64::MAX,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        assert_eq!(
+            max_mux.step(u64::MAX - 500).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+
+        // 4. request_network_arm: exact +2_001 us rejected with ReplayOrStaleRequest, exact +2_000 us accepted.
+        let mut arm_mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        arm_mux.update_companion_command(
+            1_000_000,
+            CompanionCommand {
+                seq: 1,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 1_000_000,
+                source_age_us: 0,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        let _ = arm_mux.step(1_000_000);
+        arm_mux.update_companion_command(
+            1_010_000,
+            CompanionCommand {
+                seq: 2,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 1_010_000,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        let _ = arm_mux.step(1_010_000);
+        assert_eq!(
+            arm_mux.request_network_arm(
+                1_010_000,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 1_012_001,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            ),
+            Err(NetworkArmReject::ReplayOrStaleRequest)
+        );
+        assert!(!arm_mux.is_armed());
+        assert_eq!(
+            arm_mux.request_network_arm(
+                1_010_000,
+                NetworkArmRequest {
+                    seq: 2,
+                    timestamp_us: 1_012_000,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            ),
+            Ok(())
+        );
+        assert!(arm_mux.is_armed());
+        assert!(!arm_mux.has_launched());
+
+        // 5. Rejected future-stamped velocity commands must NOT start launch demand!
+        for step in 0..8_u64 {
+            let rx_t = 1_020_000 + step * 100_000;
+            // Keep valid neutral HoldPosition alive while injecting future-stamped launch velocity.
+            arm_mux.update_companion_command(
+                rx_t,
+                CompanionCommand {
+                    seq: 10 + (step as u32) * 2,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: rx_t,
+                    source_age_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                },
+            );
+            arm_mux.update_companion_command(
+                rx_t,
+                CompanionCommand {
+                    seq: 11 + (step as u32) * 2,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: rx_t + 2_001,
+                    source_age_us: 0,
+                    mode: auto_vel,
+                },
+            );
+            let out = arm_mux.step(rx_t);
+            assert_eq!(
+                out.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+            );
+            assert!(!out.has_launched);
+        }
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
@@ -1971,6 +2227,7 @@ mod tests {
             290_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 290_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -2006,6 +2263,7 @@ mod tests {
             0,
             CompanionCommand {
                 seq: 0,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 0,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -2022,6 +2280,7 @@ mod tests {
             2_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 2_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -2081,6 +2340,7 @@ mod tests {
             235_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 235_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -2322,6 +2582,7 @@ mod tests {
                             let prod_ts = now_us.saturating_sub(prod_age_back);
                             let cmd = CompanionCommand {
                                 seq: step_idx,
+                                mcu_session_nonce: 1,
                                 producer_mcu_us: prod_ts,
                                 source_age_us: source_age,
                                 mode: CompanionMode::TeleopVelocity {
@@ -2356,6 +2617,7 @@ mod tests {
                             };
                             let cmd = CompanionCommand {
                                 seq: step_idx,
+                                mcu_session_nonce: 1,
                                 producer_mcu_us: now_us,
                                 source_age_us: auto_age,
                                 mode,
@@ -2672,6 +2934,7 @@ mod tests {
 
                     let bad_cmd = CompanionCommand {
                         seq: 2,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: 100_000,
                         source_age_us: 0,
                         mode: bad_mode,
@@ -2684,6 +2947,7 @@ mod tests {
                         95_000,
                         CompanionCommand {
                             seq: 1,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: 95_000,
                             source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
@@ -2796,6 +3060,7 @@ mod tests {
             20_000,
             CompanionCommand {
                 seq: 10,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 20_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -2943,6 +3208,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -3750,6 +4016,7 @@ mod tests {
             540_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 540_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -3772,6 +4039,7 @@ mod tests {
             690_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 690_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -3815,6 +4083,7 @@ mod tests {
             720_000,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 720_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -3846,6 +4115,7 @@ mod tests {
             540_000,
             CompanionCommand {
                 seq: 10,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 540_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -3866,6 +4136,7 @@ mod tests {
             1_540_000,
             CompanionCommand {
                 seq: 11,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_540_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -3908,6 +4179,7 @@ mod tests {
             2_500,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 2_500,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -4028,6 +4300,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -4051,6 +4324,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -4097,6 +4371,7 @@ mod tests {
                 1_000_000,
                 CompanionCommand {
                     seq: 3,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 1_000_000,
                     source_age_us: 0,
                     mode: bad_mode,
@@ -4119,6 +4394,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 4,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 200_001,
                 mode: CompanionMode::HoldPosition,
@@ -4143,6 +4419,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 5,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 800_000,
                 source_age_us: 0, // exact 200_000 us neutral cmd boundary
                 mode: CompanionMode::HoldPosition,
@@ -4166,6 +4443,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 6,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -4175,6 +4453,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 7,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4205,6 +4484,7 @@ mod tests {
             1_150_001,
             CompanionCommand {
                 seq: 8,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_150_001,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -4214,6 +4494,7 @@ mod tests {
             1_150_001,
             CompanionCommand {
                 seq: 9,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_150_001,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -4272,6 +4553,7 @@ mod tests {
             1_320_000,
             CompanionCommand {
                 seq: 10,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_320_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -4282,7 +4564,7 @@ mod tests {
                 1_320_000,
                 NetworkArmRequest {
                     seq: 17,
-                    timestamp_us: u64::MAX,
+                    timestamp_us: 1_320_000,
                     clock_locked: true,
                     vehicle_stationary: true,
                 }
@@ -4296,6 +4578,7 @@ mod tests {
             1_320_000,
             CompanionCommand {
                 seq: 11,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_320_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -4305,6 +4588,7 @@ mod tests {
             1_320_000,
             CompanionCommand {
                 seq: 12,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_320_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -4424,6 +4708,7 @@ mod tests {
                 100_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: cmd_ts,
                     source_age_us: 0,
                     mode,
@@ -4448,6 +4733,7 @@ mod tests {
             100_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 100_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4480,6 +4766,7 @@ mod tests {
             100_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 100_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -4498,6 +4785,7 @@ mod tests {
                 t,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -4515,6 +4803,7 @@ mod tests {
             10_300_001,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_300_001,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -4578,6 +4867,7 @@ mod tests {
             20_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 20_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4594,6 +4884,7 @@ mod tests {
             200_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 200_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4611,6 +4902,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 3,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: c_t,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -4636,6 +4928,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: c_t,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -4653,6 +4946,7 @@ mod tests {
             750_000,
             CompanionCommand {
                 seq: 4,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 750_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4673,6 +4967,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: c_t,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -4689,6 +4984,7 @@ mod tests {
             1_030_000,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_030_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4719,6 +5015,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: c_t,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -4737,6 +5034,7 @@ mod tests {
             900_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 900_000,
                 source_age_us: 300_001,
                 mode: CompanionMode::TeleopVelocity {
@@ -4753,6 +5051,7 @@ mod tests {
             1_000_000,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4769,6 +5068,7 @@ mod tests {
             1_200_001,
             CompanionCommand {
                 seq: 4,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_200_001,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4788,6 +5088,7 @@ mod tests {
             1_500_002,
             CompanionCommand {
                 seq: 5,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_500_002,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4803,6 +5104,7 @@ mod tests {
             1_650_002,
             CompanionCommand {
                 seq: 6,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_650_002,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4822,6 +5124,7 @@ mod tests {
                 c_t,
                 CompanionCommand {
                     seq: 7,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: c_t,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -4839,6 +5142,7 @@ mod tests {
             2_000_002,
             CompanionCommand {
                 seq: 8,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 2_000_002,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -4873,6 +5177,7 @@ mod tests {
             0,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 0,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -4890,6 +5195,7 @@ mod tests {
                 t_climb,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t_climb,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -4906,6 +5212,7 @@ mod tests {
             510_000,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 510_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -4924,6 +5231,7 @@ mod tests {
                 t_dis,
                 CompanionCommand {
                     seq: 10,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t_dis,
                     source_age_us: 0,
                     mode: CompanionMode::Disarmed,
@@ -4940,6 +5248,7 @@ mod tests {
             31_000_001,
             CompanionCommand {
                 seq: 11,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 31_000_001,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -4956,6 +5265,7 @@ mod tests {
             31_010_000,
             CompanionCommand {
                 seq: 12,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 31_010_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -5005,6 +5315,7 @@ mod tests {
                 10_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 10_000,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -5022,6 +5333,7 @@ mod tests {
                     t_idle,
                     CompanionCommand {
                         seq: 2,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: t_idle,
                         source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
@@ -5039,6 +5351,7 @@ mod tests {
                     t_go,
                     CompanionCommand {
                         seq: 3,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: t_go,
                         source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
@@ -5055,6 +5368,7 @@ mod tests {
                 1_250_000,
                 CompanionCommand {
                     seq: 4,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 1_250_000,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -5448,6 +5762,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -5466,6 +5781,7 @@ mod tests {
             30_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 30_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -5496,6 +5812,7 @@ mod tests {
             170_001,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 170_001,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -5558,6 +5875,7 @@ mod tests {
                 10_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 10_000,
                     source_age_us: 0,
                     mode: CompanionMode::Disarmed,
@@ -5567,6 +5885,7 @@ mod tests {
                 11_000,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 11_000,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -5593,6 +5912,7 @@ mod tests {
             50_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 50_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -5650,6 +5970,7 @@ mod tests {
                 let t = tick * 1_000;
                 let climb = CompanionCommand {
                     seq: tick as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -5679,6 +6000,7 @@ mod tests {
             }
             let loss_climb = CompanionCommand {
                 seq: 601,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 601_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -5712,6 +6034,7 @@ mod tests {
                 0,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 0,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -5725,6 +6048,7 @@ mod tests {
                 let t = tick * 1_000;
                 let climb = CompanionCommand {
                     seq: (tick + 1) as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -5746,6 +6070,7 @@ mod tests {
                 let t = tick * 1_000;
                 let hold = CompanionCommand {
                     seq: (tick + 1) as u32,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -5798,6 +6123,7 @@ mod tests {
                 rc_frame(401_000, 99, true, false, 0.0),
                 Some(CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 401_000,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -5812,6 +6138,7 @@ mod tests {
                     rc_frame(t, 99, true, false, 0.0),
                     Some(CompanionCommand {
                         seq: 2,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: t,
                         source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
@@ -5830,6 +6157,7 @@ mod tests {
                 rc_frame(902_000, 99, true, false, 0.0),
                 Some(CompanionCommand {
                     seq: 3,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 902_000,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -5858,6 +6186,7 @@ mod tests {
                 10_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 10_000,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -5893,6 +6222,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -5907,6 +6237,7 @@ mod tests {
             170_001,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 170_001,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -5958,6 +6289,7 @@ mod tests {
                     450_000,
                     CompanionCommand {
                         seq: 1,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: 450_000,
                         source_age_us: 0,
                         mode: comp_mode,
@@ -5971,6 +6303,7 @@ mod tests {
                     400_000,
                     CompanionCommand {
                         seq: 1,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: 400_000,
                         source_age_us: 0,
                         mode: comp_mode,
@@ -5983,6 +6316,7 @@ mod tests {
                 500_000,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 500_000,
                     source_age_us: 0,
                     mode: comp_mode,
@@ -6014,6 +6348,7 @@ mod tests {
                     0,
                     CompanionCommand {
                         seq: 1,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: 0,
                         source_age_us: 0,
                         mode: CompanionMode::TeleopVelocity {
@@ -6033,6 +6368,7 @@ mod tests {
                         100_000,
                         CompanionCommand {
                             seq: 1,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: 100_000,
                             source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
@@ -6049,6 +6385,7 @@ mod tests {
                         199_000,
                         CompanionCommand {
                             seq: 1,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: 199_000,
                             source_age_us: 0,
                             mode: CompanionMode::TeleopVelocity {
@@ -6072,6 +6409,7 @@ mod tests {
                         350_000,
                         CompanionCommand {
                             seq: 1,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: 350_000,
                             source_age_us: 0,
                             mode: CompanionMode::HoldPosition,
@@ -6093,6 +6431,7 @@ mod tests {
                         401_500,
                         CompanionCommand {
                             seq: 2,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: 401_500,
                             source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
@@ -6107,6 +6446,7 @@ mod tests {
                         500_000,
                         CompanionCommand {
                             seq: 3,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: 500_000,
                             source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
@@ -6150,6 +6490,7 @@ mod tests {
             402_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 402_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -6160,6 +6501,7 @@ mod tests {
             450_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 450_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6194,6 +6536,7 @@ mod tests {
                         t,
                         CompanionCommand {
                             seq: 1,
+                            mcu_session_nonce: 1,
                             producer_mcu_us: t,
                             source_age_us: 0,
                             mode: CompanionMode::AutonomousVelocity {
@@ -6219,6 +6562,7 @@ mod tests {
                     460_000,
                     CompanionCommand {
                         seq: 2,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: 460_000,
                         source_age_us: 0,
                         mode: CompanionMode::HoldPosition,
@@ -6229,6 +6573,7 @@ mod tests {
                 460_500,
                 CompanionCommand {
                     seq: 3,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 460_500,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -6243,6 +6588,7 @@ mod tests {
                 500_000,
                 CompanionCommand {
                     seq: 4,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 500_000,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -6275,6 +6621,7 @@ mod tests {
             }
             let climb_460 = CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 460_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6296,6 +6643,7 @@ mod tests {
                 500_000,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 500_000,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -6315,6 +6663,7 @@ mod tests {
                 0,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 0,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -6329,6 +6678,7 @@ mod tests {
                     t,
                     CompanionCommand {
                         seq: 2,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: t,
                         source_age_us: 0,
                         mode: CompanionMode::AutonomousVelocity {
@@ -6345,6 +6695,7 @@ mod tests {
             post_comp_stale.update_crsf(rc_frame(350_000, 99, true, false, 0.0));
             let hold_460 = CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 460_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -6379,6 +6730,7 @@ mod tests {
             400_500,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 400_500,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6408,6 +6760,7 @@ mod tests {
             400_800,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 400_700,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6424,6 +6777,7 @@ mod tests {
             500_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 500_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6450,6 +6804,7 @@ mod tests {
             300_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 300_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6467,6 +6822,7 @@ mod tests {
             400_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 400_000,
                 source_age_us: 0,
                 mode: CompanionMode::AutonomousVelocity {
@@ -6486,6 +6842,7 @@ mod tests {
                 t,
                 CompanionCommand {
                     seq: 3,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t,
                     source_age_us: 0,
                     mode: CompanionMode::AutonomousVelocity {
@@ -6528,6 +6885,7 @@ mod tests {
             1_200_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_000_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -6569,6 +6927,7 @@ mod tests {
             1_350_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_300_000,
                 source_age_us: 250_000,
                 mode: CompanionMode::TeleopVelocity {
@@ -6609,6 +6968,7 @@ mod tests {
             1_650_000,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_600_000,
                 source_age_us: u64::MAX,
                 mode: CompanionMode::TeleopVelocity {
@@ -6641,6 +7001,7 @@ mod tests {
             8_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 8_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -6650,6 +7011,7 @@ mod tests {
             9_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 9_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,
@@ -6670,6 +7032,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 3,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 295_000,
                 mode: CompanionMode::TeleopVelocity {
@@ -6730,6 +7093,7 @@ mod tests {
             900_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 699_999,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -6748,6 +7112,7 @@ mod tests {
                 t,
                 CompanionCommand {
                     seq: 2 + (idx as u32),
+                    mcu_session_nonce: 1,
                     producer_mcu_us: t,
                     source_age_us: 0,
                     mode: CompanionMode::TeleopVelocity {
@@ -6767,6 +7132,7 @@ mod tests {
             1_500_000,
             CompanionCommand {
                 seq: 10,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_500_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -6857,6 +7223,7 @@ mod tests {
                 21_000,
                 CompanionCommand {
                     seq: 1,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 21_000,
                     source_age_us: 0,
                     mode: CompanionMode::Disarmed,
@@ -6866,6 +7233,7 @@ mod tests {
                 22_000,
                 CompanionCommand {
                     seq: 2,
+                    mcu_session_nonce: 1,
                     producer_mcu_us: 22_000,
                     source_age_us: 0,
                     mode: CompanionMode::HoldPosition,
@@ -6914,6 +7282,7 @@ mod tests {
                     t,
                     CompanionCommand {
                         seq: (t / 1_000) as u32,
+                        mcu_session_nonce: 1,
                         producer_mcu_us: t,
                         source_age_us: 0,
                         mode: CompanionMode::TeleopVelocity {
@@ -7009,6 +7378,7 @@ mod tests {
             10_000,
             CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 10_000,
                 source_age_us: 0,
                 mode: CompanionMode::Disarmed,
@@ -7018,6 +7388,7 @@ mod tests {
             20_000,
             CompanionCommand {
                 seq: 2,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 20_000,
                 source_age_us: 0,
                 mode: CompanionMode::HoldPosition,

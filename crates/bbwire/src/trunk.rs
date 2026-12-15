@@ -435,10 +435,16 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
 
             match outcome {
                 Ok(frame) => {
+                    if let CompanionFrame::Command(cmd) = frame
+                        && cmd.mcu_session_nonce != self.session_nonce
+                    {
+                        continue;
+                    }
                     if self.last_companion_rx_mcu_us.is_some_and(|prev_rx| {
                         rx_mcu_us.saturating_sub(prev_rx) > SESSION_SEQ_RESET_US
                     }) {
                         self.last_cmd_seq = None;
+                        self.hello_pending = true;
                     }
                     self.last_companion_rx_mcu_us = Some(rx_mcu_us);
 
@@ -681,6 +687,7 @@ mod tests {
 
         let cmd_a = CompanionCommand {
             seq: 11,
+            mcu_session_nonce: 1,
             producer_mcu_us: 500_000,
             source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
@@ -692,6 +699,7 @@ mod tests {
         };
         let cmd_b = CompanionCommand {
             seq: 12,
+            mcu_session_nonce: 1,
             producer_mcu_us: 520_000,
             source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
@@ -1036,6 +1044,7 @@ mod tests {
 
         let mk_cmd = |seq: u32, mode: CompanionMode| CompanionCommand {
             seq,
+            mcu_session_nonce: u32::MAX,
             producer_mcu_us: 60_000,
             source_age_us: 0,
             mode,
@@ -1210,6 +1219,7 @@ mod tests {
 
         let cmd_50 = CompanionCommand {
             seq: 50,
+            mcu_session_nonce: 1,
             producer_mcu_us: 2_000,
             source_age_us: 0,
             mode: CompanionMode::HoldPosition,
@@ -1233,6 +1243,7 @@ mod tests {
 
         let cmd_1 = CompanionCommand {
             seq: 1,
+            mcu_session_nonce: seeded,
             producer_mcu_us: 4_000,
             source_age_us: 0,
             mode: CompanionMode::Disarmed,
@@ -1658,15 +1669,17 @@ mod tests {
         let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
         let _ = ep.encode_hello(0, &mut cbuf).unwrap();
 
-        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`) and Wire v3 (`version = 3`,
-        // `schema_hash = 0x0181_faa8`) Ping, Hello, and Command frames must all fail closed before
-        // postcard decoding (`schema_mismatch_count += 1`, zero `valid_frames`, zero
-        // `pending_pong_count`, `peer_hello == None`, `latest_command == None`).
-        let legacy_cases: [(u8, u32, &[u8]); 4] = [
+        // Legacy Wire v2 (`version = 2`, `schema_hash = 0xa64a_ee57`), Wire v3 (`version = 3`,
+        // `schema_hash = 0x0181_faa8`), and Wire v4 (`version = 4`, `schema_hash = 0x1895_2364`)
+        // Ping, Hello, and Command frames must all fail closed before postcard decoding
+        // (`schema_mismatch_count += 1`, zero `valid_frames`, zero `pending_pong_count`,
+        // `peer_hello == None`, `latest_command == None`).
+        let legacy_cases: [(u8, u32, &[u8]); 5] = [
             (2, 0xa64a_ee57, &[0x01, 0x01, 0xA0, 0x8D, 0x06]), // Wire v2 PingFrame
             (2, 0xa64a_ee57, &[0x02, 0x02, 0xD7, 0xDC, 0xAA, 0x9B]), // Wire v2 HelloFrame prefix
             (2, 0xa64a_ee57, &[0x00, 0x01, 0xA0, 0x8D, 0x06, 0x01]), // Wire v2 Command(HoldPosition)
             (3, 0x0181_faa8, &[0x01, 0x02, 0xA0, 0x8D, 0x06]),       // Wire v3 PingFrame
+            (4, 0x1895_2364, &[0x01, 0x03, 0xA0, 0x8D, 0x06]),       // Wire v4 PingFrame
         ];
         for (idx, (legacy_ver, legacy_hash, payload)) in legacy_cases.iter().enumerate() {
             let wire = encode_raw_payload_with_header(
@@ -1685,13 +1698,15 @@ mod tests {
             assert!(!ep.has_pending_pong());
             assert_eq!(ep.peer_hello(), None);
         }
-        assert_eq!(ep.schema_mismatch_count(), 4);
+        assert_eq!(ep.schema_mismatch_count(), 5);
         assert_eq!(ep.crc_error_count(), 0);
 
-        // Upgraded Wire v4 (`WIRE_PROTOCOL_VERSION == 4`) Command with relative `source_age_us` succeeds.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 4);
-        let v4_cmd = CompanionCommand {
+        // Upgraded Wire v5 (`WIRE_PROTOCOL_VERSION == 5`) Command with matching `mcu_session_nonce`
+        // and relative `source_age_us` succeeds.
+        assert_eq!(WIRE_PROTOCOL_VERSION, 5);
+        let v5_cmd = CompanionCommand {
             seq: 1,
+            mcu_session_nonce: ep.session_nonce(),
             producer_mcu_us: 20_000,
             source_age_us: 295_000,
             mode: CompanionMode::TeleopVelocity {
@@ -1701,11 +1716,11 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
-        let v4_wire = encode_companion_frame(&CompanionFrame::Command(v4_cmd), &mut cbuf).unwrap();
-        let v4_step = ep.ingest_rx_bytes(20_000, v4_wire);
-        assert_eq!(v4_step.valid_frames, 1);
-        assert_eq!(v4_step.schema_mismatches, 0);
-        assert_eq!(v4_step.latest_command, Some((20_000, v4_cmd)));
+        let v5_wire = encode_companion_frame(&CompanionFrame::Command(v5_cmd), &mut cbuf).unwrap();
+        let v5_step = ep.ingest_rx_bytes(20_000, v5_wire);
+        assert_eq!(v5_step.valid_frames, 1);
+        assert_eq!(v5_step.schema_mismatches, 0);
+        assert_eq!(v5_step.latest_command, Some((20_000, v5_cmd)));
 
         // McuTrunkEndpoint::encode_telemetry must also reject inconsistent (domain, param_status).
         let mut bad_telem = sample_telemetry(25_000, 0, 0);
@@ -1714,5 +1729,118 @@ mod tests {
             ep.encode_telemetry(bad_telem, &mut cbuf),
             Err(EncodeError::SerializeFailure)
         );
+    }
+
+    // spec: wire-link / Current-MCU-session command binding across boot, reset, and reseed
+    #[test]
+    fn mismatched_mcu_session_nonce_rejected_after_boot_reset_reseed_and_old_hello() {
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0x1111_0001);
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. After boot: old-session command (wrong nonce) is ignored without advancing seq or
+        //    refreshing liveness/rx_frames_ok, even when preceded by a queued companion Hello.
+        let old_hello = HelloFrame::current(0xCAFE_0001);
+        let h_step = ep.ingest_rx_bytes(
+            10_000,
+            encode_companion_frame(&CompanionFrame::Hello(old_hello), &mut cbuf).unwrap(),
+        );
+        assert_eq!(h_step.hellos_received, 1);
+        assert_eq!(ep.rx_frames_ok(), 1);
+
+        let wrong_boot_cmd = CompanionCommand {
+            seq: 500,
+            mcu_session_nonce: 0xDEAD_BEEF,
+            producer_mcu_us: 149_000,
+            source_age_us: 0,
+            mode: CompanionMode::HoldPosition,
+        };
+        let wrong_step = ep.ingest_rx_bytes(
+            150_000,
+            encode_companion_frame(&CompanionFrame::Command(wrong_boot_cmd), &mut cbuf).unwrap(),
+        );
+        assert_eq!(wrong_step, TrunkRxStep::default());
+        assert_eq!(ep.rx_frames_ok(), 1);
+        assert_eq!(ep.replayed_commands(), 0);
+
+        // A valid current-session command with seq = 1 (smaller than rejected seq = 500!) succeeds,
+        // proving the rejected command did NOT advance `last_cmd_seq`.
+        let valid_cmd = CompanionCommand {
+            seq: 1,
+            mcu_session_nonce: 0x1111_0001,
+            producer_mcu_us: 151_000,
+            source_age_us: 0,
+            mode: CompanionMode::HoldPosition,
+        };
+        let ok_step = ep.ingest_rx_bytes(
+            151_000,
+            encode_companion_frame(&CompanionFrame::Command(valid_cmd), &mut cbuf).unwrap(),
+        );
+        assert_eq!(ok_step.valid_frames, 1);
+        assert_eq!(ok_step.latest_command, Some((151_000, valid_cmd)));
+        assert_eq!(ok_step.latest_transport_rx_mcu_us, Some(151_000));
+
+        // 2. After `reset()`: nonce advances to 0x1111_0002; old 0x1111_0001 command is rejected
+        //    even after another companion Hello, and new 0x1111_0002 seq = 1 succeeds.
+        ep.reset();
+        assert_eq!(ep.session_nonce(), 0x1111_0002);
+        let _ = ep.ingest_rx_bytes(
+            149_500,
+            encode_companion_frame(&CompanionFrame::Hello(old_hello), &mut cbuf).unwrap(),
+        );
+        let stale_after_reset = CompanionCommand {
+            seq: 99,
+            mcu_session_nonce: 0x1111_0001,
+            producer_mcu_us: 149_000,
+            source_age_us: 0,
+            mode: CompanionMode::HoldPosition,
+        };
+        assert_eq!(
+            ep.ingest_rx_bytes(
+                150_000,
+                encode_companion_frame(&CompanionFrame::Command(stale_after_reset), &mut cbuf)
+                    .unwrap(),
+            ),
+            TrunkRxStep::default()
+        );
+        let recovered_after_reset = CompanionCommand {
+            seq: 1,
+            mcu_session_nonce: 0x1111_0002,
+            producer_mcu_us: 160_000,
+            source_age_us: 0,
+            mode: CompanionMode::HoldPosition,
+        };
+        let rec_step = ep.ingest_rx_bytes(
+            160_000,
+            encode_companion_frame(&CompanionFrame::Command(recovered_after_reset), &mut cbuf)
+                .unwrap(),
+        );
+        assert_eq!(
+            rec_step.latest_command,
+            Some((160_000, recovered_after_reset))
+        );
+
+        // 3. After `reseed_session_nonce(0x3333_0003)`: previous 0x1111_0002 is rejected and
+        //    0x3333_0003 seq = 1 is accepted.
+        ep.reseed_session_nonce(0x3333_0003);
+        assert_eq!(
+            ep.ingest_rx_bytes(
+                170_000,
+                encode_companion_frame(&CompanionFrame::Command(recovered_after_reset), &mut cbuf)
+                    .unwrap(),
+            ),
+            TrunkRxStep::default()
+        );
+        let reseeded_cmd = CompanionCommand {
+            seq: 1,
+            mcu_session_nonce: 0x3333_0003,
+            producer_mcu_us: 171_000,
+            source_age_us: 0,
+            mode: CompanionMode::Disarmed,
+        };
+        let reseeded_step = ep.ingest_rx_bytes(
+            171_000,
+            encode_companion_frame(&CompanionFrame::Command(reseeded_cmd), &mut cbuf).unwrap(),
+        );
+        assert_eq!(reseeded_step.latest_command, Some((171_000, reseeded_cmd)));
     }
 }

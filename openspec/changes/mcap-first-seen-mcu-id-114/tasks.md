@@ -1,6 +1,6 @@
 ## Approval
 
-- [x] 1. Approve the proposal (`proposal.md` and `specs/telemetry-mcap/spec.md` digest from `ateam state spec-queue`).
+- [ ] 1. Approve the proposal (`proposal.md` and `specs/telemetry-mcap/spec.md` digest from `ateam state spec-queue`, updated to preserve #112's landed wording and scenario). Hold: OPEN-Q proposal awaits owner approval
   - Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9-11`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) carries the current `ateam state spec-queue` digest, this hold is removed in the approval commit, and `ateam state spec-check` passes.
 
 ## Implementation and verification

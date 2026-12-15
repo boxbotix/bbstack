@@ -87,6 +87,7 @@ mod tests {
         };
         let cmd = CompanionCommand {
             seq: 1,
+            mcu_session_nonce: 1,
             producer_mcu_us: 990_000,
             source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
@@ -119,6 +120,7 @@ mod tests {
         let mut mux = CommandMux::new();
         let cmd = CompanionCommand {
             seq: 2,
+            mcu_session_nonce: 1,
             producer_mcu_us: 500_000,
             source_age_us: 0,
             mode: CompanionMode::AutonomousVelocity {
@@ -138,6 +140,7 @@ mod tests {
 
         let teleop_cmd = CompanionCommand {
             seq: 3,
+            mcu_session_nonce: 1,
             producer_mcu_us: 800_000,
             source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {
