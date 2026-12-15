@@ -3,7 +3,7 @@
 Track: `design` (alters RC receiver bus-scan, snapshot delivery, and link-stats freshness behaviour in safety-path files `crates/bbcrsf/src/{rc_link.rs,ghst.rs}`, `crates/bbcore/src/{mux.rs,param.rs}`, and `firmware/bbpilot/src/{rc.rs,main.rs,bsp/ark_h7.rs}`, and modifies capabilities `crsf-mux`, `param-store`, `firmware-bsp`, and `sitl-physics`)
 Addresses: #51
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-14) sha256:f41c47b824f6
 
 ## Decisions you are making by approving
 

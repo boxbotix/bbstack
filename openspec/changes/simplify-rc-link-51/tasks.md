@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval — Owner approval of `proposal.md`, `design.md` (adopting architect R2 in `§ Round-limit read`), and spec deltas at the `ateam state spec-queue` digest.
+- [x] 1. Proposal approval — Owner approved `proposal.md`, `design.md` (adopting architect R2 in `§ Round-limit read`), and spec deltas at `sha256:f41c47b824f6` (`Approve #51 at sha256:f41c47b824f6` in coordinator conversation `t19f`, 2026-12-14).
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/simplify-rc-link-51/design.md:90-119`. Acceptance: `Approved-by:` carries the owner's approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification
