@@ -474,15 +474,6 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         pre_blackout_max_loop_dt_us,
                     ));
                 }
-                if !first_blackout_failsafe_seen {
-                    if max_seen_telem_mcu_us.is_some_and(|max_us| t.uptime_us < max_us) {
-                        last_pre_failsafe_obs = None;
-                    } else {
-                        max_seen_telem_mcu_us = Some(t.uptime_us);
-                        last_pre_failsafe_obs =
-                            Some((t.uptime_us, t.active_authority, t.failsafe_count));
-                    }
-                }
             }
 
             let before_legitimate_resume =
@@ -501,27 +492,21 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         // later report can replace it; award timing only when baseline, fresh
                         // increment, and ordered immediate predecessor all hold on this report.
                         first_blackout_failsafe_seen = true;
-                        let regressed =
-                            max_seen_telem_mcu_us.is_some_and(|max_us| t.uptime_us < max_us);
-                        if !regressed {
-                            max_seen_telem_mcu_us = Some(t.uptime_us);
-                        }
                         if pre_confirmed && t.failsafe_count > pre_fs_cnt {
                             failsafe_transition_mcu_us = Some(t.uptime_us);
                             let transition_window_us =
                                 MCU_TELEMETRY_TICKS * u64::from(max_loop_dt_us);
-                            let bracketed = !regressed
-                                && last_pre_failsafe_obs.is_some_and(
-                                    |(prev_us, prev_auth, prev_fs_cnt)| {
-                                        matches!(
-                                            prev_auth,
-                                            ControlAuthority::CompanionAutonomous
-                                                | ControlAuthority::CompanionTeleop
-                                        ) && prev_fs_cnt == 0
-                                            && t.uptime_us > prev_us
-                                            && t.uptime_us - prev_us <= transition_window_us
-                                    },
-                                );
+                            let bracketed = last_pre_failsafe_obs.is_some_and(
+                                |(prev_us, prev_auth, prev_fs_cnt)| {
+                                    matches!(
+                                        prev_auth,
+                                        ControlAuthority::CompanionAutonomous
+                                            | ControlAuthority::CompanionTeleop
+                                    ) && prev_fs_cnt == 0
+                                        && t.uptime_us > prev_us
+                                        && t.uptime_us - prev_us <= transition_window_us
+                                },
+                            );
                             if bracketed
                                 && let Some(anchor_mcu_us) = last_pre_blackout_expiry_anchor_mcu_us
                             {
@@ -529,26 +514,31 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                                     Some(t.uptime_us.saturating_sub(anchor_mcu_us));
                             }
                         }
-                    } else {
-                        if max_seen_telem_mcu_us.is_some_and(|max_us| t.uptime_us < max_us) {
-                            last_pre_failsafe_obs = None;
-                        } else {
-                            max_seen_telem_mcu_us = Some(t.uptime_us);
-                            last_pre_failsafe_obs =
-                                Some((t.uptime_us, t.active_authority, t.failsafe_count));
-                        }
-                        if pre_confirmed && t.failsafe_count > pre_fs_cnt {
-                            // Failsafe counter incremented and left McuFailsafe before any
-                            // resumed command could legitimately arrive across the link.
-                            first_blackout_failsafe_seen = true;
-                            failsafe_transition_mcu_us = Some(t.uptime_us);
-                            envelope_violations += 1;
-                        }
+                    } else if pre_confirmed && t.failsafe_count > pre_fs_cnt {
+                        // Failsafe counter incremented and left McuFailsafe before any
+                        // resumed command could legitimately arrive across the link.
+                        first_blackout_failsafe_seen = true;
+                        failsafe_transition_mcu_us = Some(t.uptime_us);
+                        envelope_violations += 1;
                     }
                 } else if t.active_authority != ControlAuthority::McuFailsafe {
                     // MCU left McuFailsafe during blackout before recovery command could
                     // legitimately arrive across the link.
                     envelope_violations += 1;
+                }
+            }
+
+            // Track the greatest MCU timestamp and immediately preceding telemetry across EVERY
+            // decoded telemetry frame while waiting for the first blackout report (pre-blackout,
+            // unlocked-clock, blackout non-failsafe, and post-resume frames alike) so a post-resume
+            // sample decoded before a delayed blackout McuFailsafe invalidates ordering.
+            if !first_blackout_failsafe_seen {
+                if max_seen_telem_mcu_us.is_some_and(|max_us| t.uptime_us < max_us) {
+                    last_pre_failsafe_obs = None;
+                } else {
+                    max_seen_telem_mcu_us = Some(t.uptime_us);
+                    last_pre_failsafe_obs =
+                        Some((t.uptime_us, t.active_authority, t.failsafe_count));
                 }
             }
 
@@ -1688,12 +1678,19 @@ mod tests {
         // (a) blackout chunk at exchange 1192 delayed by 5_000 us -> released on exchange 1197
         //     (`11_616_520 -> 11_612_520 -> 11_620_520`, 8_000 us immediate gap > 5_240 us);
         // (b) pre-blackout chunk at exchange 996 delayed by 201_000 us -> released on exchange
-        //     1197 (`11_616_520 -> T_995 -> 11_620_520`, pre-blackout update path regression).
+        //     1197 (`11_616_520 -> T_995 -> 11_620_520`, pre-blackout update path regression);
+        // (c) recovery-boundary delayed blackout McuFailsafe with `blackout_ms: 201`:
+        //     exchange 1200 delayed by 5_000 us or 9_000 us (separate chunks) and 4_000 us
+        //     (coalesced recovery-first on exchange 1204) delivers `11_624_520` (post-resume
+        //     `CompanionAutonomous/1`) BEFORE `11_620_520` (`McuFailsafe/1`) -> `None`, `!passed()`;
+        // (d) ordered-delay control with `blackout_ms: 201` and `(1_200, 3_000)` delivers
+        //     `11_620_520` on exchange 1203 BEFORE `11_624_520` on 1204 -> passes cleanly.
         struct DelayedTelemetryChunkTransport {
             inner: SimulatedLink,
             call_tick: u64,
             delay_tick: u64,
             extra_delay_us: u64,
+            coalesce_recovery_first: bool,
             delayed_chunks: Vec<SoakRxChunk>,
             delayed_count: u32,
             released_count: u32,
@@ -1731,34 +1728,61 @@ mod tests {
                 let mut idx = 0usize;
                 while idx < self.delayed_chunks.len() {
                     if self.delayed_chunks[idx].rx_companion_us <= companion_now_us {
-                        rx_out.push(self.delayed_chunks.remove(idx));
+                        let delayed = self.delayed_chunks.remove(idx);
+                        if self.coalesce_recovery_first
+                            && let Some(last) = rx_out.last_mut()
+                        {
+                            last.bytes.extend_from_slice(&delayed.bytes);
+                        } else {
+                            rx_out.push(delayed);
+                        }
                         self.released_count += 1;
                     } else {
                         idx += 1;
                     }
                 }
-                rx_out.sort_by_key(|c| c.rx_companion_us);
+                if !self.coalesce_recovery_first {
+                    rx_out.sort_by_key(|c| c.rx_companion_us);
+                }
             }
         }
-        for (delay_tick, extra_delay_us) in [(1_192, 5_000), (996, 201_000)] {
+        for (blackout_ms, delay_tick, extra_delay_us, coalesce_recovery_first, expect_pass) in [
+            (cfg.blackout_ms, 1_192, 5_000, false, false),
+            (cfg.blackout_ms, 996, 201_000, false, false),
+            (201, 1_200, 5_000, false, false),
+            (201, 1_200, 9_000, false, false),
+            (201, 1_200, 4_000, true, false),
+            (201, 1_200, 3_000, false, true),
+        ] {
+            let run_cfg = SoakConfig { blackout_ms, ..cfg };
             let mut delayed_tx = DelayedTelemetryChunkTransport {
                 inner: SimulatedLink::new(420_000, 180),
                 call_tick: 0,
                 delay_tick,
                 extra_delay_us,
+                coalesce_recovery_first,
                 delayed_chunks: Vec::new(),
                 delayed_count: 0,
                 released_count: 0,
             };
-            let delayed_sum = run_soak(&cfg, &mut delayed_tx);
+            let delayed_sum = run_soak(&run_cfg, &mut delayed_tx);
             assert_eq!(delayed_tx.delayed_count, 1);
             assert_eq!(delayed_tx.released_count, 1);
             assert!(delayed_sum.pre_blackout_authority_confirmed);
-            assert_eq!(delayed_sum.observed_blackout_to_failsafe_us, None);
-            assert!(
-                !delayed_sum.passed(),
-                "delayed telemetry chunk from tick {delay_tick} (+{extra_delay_us} us) must invalidate transition bracket: {delayed_sum:?}"
-            );
+            if expect_pass {
+                assert_failsafe_seen_within_one_telemetry_period(&delayed_sum);
+                assert!(delayed_sum.recovered_after_blackout);
+                assert!(
+                    delayed_sum.passed(),
+                    "ordered delayed chunk (blackout_ms={blackout_ms}, tick={delay_tick}, +{extra_delay_us} us) must pass: {delayed_sum:?}"
+                );
+            } else {
+                assert_eq!(delayed_sum.observed_blackout_to_failsafe_us, None);
+                assert!(
+                    !delayed_sum.passed(),
+                    "out-of-order delayed chunk (blackout_ms={blackout_ms}, tick={delay_tick}, +{extra_delay_us} us, coalesce={coalesce_recovery_first}) must fail soak: {delayed_sum:?}"
+                );
+            }
         }
     }
 }

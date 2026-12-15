@@ -29,3 +29,12 @@ Evidence (tasks 1–3):
 Evidence (tasks 5–7):
 - Final formatted `crates/bbnav/src/soak.rs` SHA-256 (verified before and after restore via `cp` + `shasum -a 256`): `be5fee8068ddd27a9381f69459ee30103b2afdeca9d67be2c1fbdfd658b2ebcb`.
 - Non-destructive mutation checks on `crates/bbnav/src/soak.rs` (`cargo-mutants` absent on host): 7 `detection`, 0 `survivor`, 0 `invalid`, 0 `inconclusive` (`drop_pre_blackout_recency`, `drop_transition_spacing`, `drop_predecessor_authority`, `move_failsafe_latch_inside_bracketed`, `gate_first_failsafe_on_count`, `ignore_blackout_regression`, `ignore_pre_blackout_regression`).
+
+## Round 2 (codex gpt-6.3-astra high, REQUEST CHANGES at 81e6ea1)
+
+- [x] 8. Unify `max_seen_telem_mcu_us` and `last_pre_failsafe_obs` tracking in `crates/bbnav/src/soak.rs` across EVERY decoded telemetry frame while `!first_blackout_failsafe_seen` (including pre-blackout, unlocked-clock, blackout non-failsafe, and post-resume frames at or beyond `first_resumed_cmd_mcu_us`, keeping monotonic pre-blackout baseline and blackout-window eligibility separate); extend Case 8 in `soak_rejects_failsafe_timing_claims_across_missing_telemetry` with `blackout_ms: 201` delayed blackout `McuFailsafe` cases (`(1_200, 5_000)` and `(1_200, 9_000)` separate chunks, plus `(1_200, 4_000)` coalesced recovery-first chunk) expecting `observed_blackout_to_failsafe_us == None` and `!passed()`, alongside the ordered-delay control `(1_200, 3_000)` expecting `passed() == true`, and refresh exact SHA-256 mutation evidence.
+  - Premise: PR #148 comment `7718298870`, `crates/bbnav/src/soak.rs:463-544`, `openspec/specs/fault-soak/spec.md:27-28`. Acceptance: all recovery-boundary out-of-order cases return `None` and `!passed()`, the `(1_200, 3_000)` ordered-delay control passes, `skip_post_resume_predecessor_update` and `ignore_timestamp_regression` mutants are detected, and full `task verify` passes.
+
+Evidence (task 8):
+- Final formatted `crates/bbnav/src/soak.rs` SHA-256 (verified before and after restore via `cp` + `shasum -a 256`): `3e393796d9a7da92f45a371dc84024cb4e43cb99a11f68043733f3e94c012bfa`.
+- Non-destructive mutation checks on `crates/bbnav/src/soak.rs` (`cargo-mutants` absent on host): 7 `detection`, 0 `survivor`, 0 `invalid`, 0 `inconclusive` (`drop_pre_blackout_recency`, `drop_transition_spacing`, `drop_predecessor_authority`, `move_failsafe_latch_inside_bracketed`, `gate_first_failsafe_on_count`, `ignore_timestamp_regression`, `skip_post_resume_predecessor_update`).
