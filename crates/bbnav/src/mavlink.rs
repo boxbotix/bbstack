@@ -6260,7 +6260,10 @@ mod tests {
         .expect("adapter");
         assert_eq!(adapter.current_companion_mode(550_000), None);
 
-        // Lock trunk ClockSync via Ping -> MCU Pong:
+        // Identify MCU boot via Hello before locking trunk ClockSync via Ping -> MCU Pong:
+        let hello_wire = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut wire_buf)
+            .expect("hello");
+        trunk.ingest_rx_bytes(550_000, hello_wire);
         let ping_wire = trunk.encode_ping(550_000, &mut wire_buf).expect("ping");
         let rx_frames = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 550_000, ping_wire);
         trunk.note_ping_sent();
@@ -6275,9 +6278,6 @@ mod tests {
         });
         let pong_wire = encode_mcu_frame(&pong_frame, &mut wire_buf).expect("pong");
         trunk.ingest_rx_bytes(550_020, pong_wire);
-        let hello_wire = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut wire_buf)
-            .expect("hello");
-        trunk.ingest_rx_bytes(550_020, hello_wire);
 
         let mut state = sample_edge_input(LinkTier::SitlLocal);
         state.telemetry.domain = Some(VehicleDomain::Quadcopter);

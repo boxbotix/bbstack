@@ -889,16 +889,23 @@ impl CompanionTrunkCore {
                         }
                         McuFrame::Hello(hello) => {
                             self.rx_hello_frames = self.rx_hello_frames.saturating_add(1);
-                            if self
-                                .last_boot_hello
-                                .is_some_and(|(prev_nonce, prev_build)| {
-                                    prev_nonce != hello.session_nonce
-                                        || prev_build != hello.build_id
-                                })
-                            {
-                                self.invalidate_boot_session();
-                                chunk_telemetry = None;
-                                self.last_hello_tx_companion_us = None;
+                            match self.last_boot_hello {
+                                None => {
+                                    // First-ever MCU Hello: discard any unbound ClockSync lock and
+                                    // pre-Hello Ping correlations before installing this peer so a
+                                    // pre-Hello Pong from an earlier boot cannot pair with this
+                                    // boot's session_nonce.
+                                    self.invalidate_clock_session();
+                                }
+                                Some((prev_nonce, prev_build))
+                                    if prev_nonce != hello.session_nonce
+                                        || prev_build != hello.build_id =>
+                                {
+                                    self.invalidate_boot_session();
+                                    chunk_telemetry = None;
+                                    self.last_hello_tx_companion_us = None;
+                                }
+                                Some(_) => {}
                             }
                             self.peer_hello = Some(hello);
                             self.last_boot_hello = Some((hello.session_nonce, hello.build_id));
@@ -2497,6 +2504,11 @@ mod tests {
         assert_eq!(s_sync.mcu_crc_error_count, 3);
         assert_eq!(s_sync.mcu_max_loop_dt_us, 1_042);
 
+        // Identify MCU boot via Hello before Ping #1 so ClockSync lock binds to this boot session.
+        let hello_wire =
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut tbuf).unwrap();
+        assert_eq!(core.ingest_rx_bytes(15_000, hello_wire), None);
+
         // Emit Ping #1 at t1 = 20_000: encoding stages correlation slot without counting wire delivery yet.
         let pwire = core.encode_ping(20_000, &mut out).unwrap();
         assert_eq!(core.snapshot(20_000).tx_pings_sent, 0);
@@ -2588,9 +2600,6 @@ mod tests {
         // 5. Non-finite CompanionMode (NaN) is rejected without incrementing tx_commands_sent;
         //    valid CompanionMode encodes with exact translated MCU timestamp (now + 500_000) and
         //    increments tx_commands_sent only when note_command_sent() confirms wire delivery.
-        let hello_wire =
-            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
-        core.ingest_rx_bytes(20_250, hello_wire);
         let nan_mode = CompanionMode::AutonomousVelocity {
             vx_m_s: f32::NAN,
             vy_m_s: 0.0,
@@ -3040,7 +3049,10 @@ mod tests {
             let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut pong_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
-            // Lock with offset = -1 us (t1=100, t2=99, t3=109, t4=110 -> rtt=0, offset=-1).
+            // Identify MCU boot via Hello, then lock with offset = -1 us (t1=100, t2=99, t3=109, t4=110 -> rtt=0, offset=-1).
+            let mcu_hello =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(100, mcu_hello);
             let _ = core.encode_ping(100, &mut buf).unwrap();
             let pong = encode_mcu_frame(
                 &McuFrame::Pong(PongFrame {
@@ -3053,9 +3065,6 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(110, pong);
-            let mcu_hello =
-                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
-            core.ingest_rx_bytes(110, mcu_hello);
             assert_eq!(core.snapshot(110).offset_us, Some(-1));
 
             let teleop = CompanionMode::TeleopVelocity {
@@ -3758,6 +3767,9 @@ mod tests {
             let mut out = [0u8; MAX_WIRE_FRAME_LEN];
             let mut rx_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let mcu_hello =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut rx_buf).unwrap();
+            core.ingest_rx_bytes(10_000, mcu_hello);
             let _ = core.encode_ping(10_000, &mut out).unwrap();
             let pong = encode_mcu_frame(
                 &McuFrame::Pong(PongFrame {
@@ -3770,9 +3782,6 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(10_100, pong);
-            let mcu_hello =
-                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut rx_buf).unwrap();
-            core.ingest_rx_bytes(10_100, mcu_hello);
 
             let teleop = CompanionMode::TeleopVelocity {
                 vx_m_s: 1.0,
@@ -4034,27 +4043,34 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             }));
 
-            // Exchange one Ping/Pong so 50 Hz commands are actively transmitting before drop.
+            // Deliver startup MCU Hello first, then exchange Ping/Pong so 50 Hz commands are actively transmitting before drop.
             let mut rx_buf = [0u8; 256];
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut ep = McuTrunkEndpoint::<8>::new();
-            let n = tokio::time::timeout(Duration::from_millis(10), mcu_rx.read(&mut rx_buf))
-                .await
-                .unwrap()
-                .unwrap();
-            let now_us = elapsed_us(boot);
-            let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
-            while ep.has_pending_pong() {
-                let len = ep
-                    .encode_next_pong(now_us, &mut wire_buf)
-                    .unwrap()
-                    .unwrap()
-                    .len();
-                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+            let hlen = ep.encode_hello(0, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+            for _ in 0..8 {
+                if handle.latest_health().rx_hello_frames >= 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            if ep.has_pending_hello() {
-                let hlen = ep.encode_hello(now_us, &mut wire_buf).unwrap().len();
-                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+            while !handle.latest_health().clock_locked {
+                let n = tokio::time::timeout(Duration::from_millis(40), mcu_rx.read(&mut rx_buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let now_us = elapsed_us(boot);
+                let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+                while ep.has_pending_pong() {
+                    let len = ep
+                        .encode_next_pong(now_us, &mut wire_buf)
+                        .unwrap()
+                        .unwrap()
+                        .len();
+                    mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+                }
+                tokio::task::yield_now().await;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
             tokio::task::yield_now().await;
@@ -4138,29 +4154,40 @@ mod tests {
             let mut ep = McuTrunkEndpoint::<8>::new();
             let mut rx_buf = [0u8; 256];
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
-            let n = tokio::time::timeout(Duration::from_millis(200), mcu_rx.read(&mut rx_buf))
-                .await
-                .unwrap()
-                .unwrap();
+            let hlen = ep.encode_hello(0, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+            let mut health_rx = handle.health_receiver();
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while health_rx.borrow_and_update().rx_hello_frames == 0 {
+                    health_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("companion must ingest startup Hello before Pong");
+
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while !health_rx.borrow_and_update().clock_locked {
+                    let n = mcu_rx.read(&mut rx_buf).await.unwrap();
+                    let now_us = elapsed_us(boot);
+                    let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+                    while ep.has_pending_pong() {
+                        let len = ep
+                            .encode_next_pong(now_us, &mut wire_buf)
+                            .unwrap()
+                            .unwrap()
+                            .len();
+                        mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("link must lock ClockSync after startup Hello");
             let now_us = elapsed_us(boot);
-            let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
-            while ep.has_pending_pong() {
-                let len = ep
-                    .encode_next_pong(now_us, &mut wire_buf)
-                    .unwrap()
-                    .unwrap()
-                    .len();
-                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
-            }
-            if ep.has_pending_hello() {
-                let hlen = ep.encode_hello(now_us, &mut wire_buf).unwrap().len();
-                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
-            }
             let telem1 = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
             let len1 = ep.encode_telemetry(telem1, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..len1]).await.unwrap();
 
-            let mut health_rx = handle.health_receiver();
             tokio::time::timeout(Duration::from_millis(200), async {
                 while health_rx.borrow_and_update().state != LinkHealthState::Healthy {
                     health_rx.changed().await.unwrap();
@@ -4341,7 +4368,13 @@ mod tests {
             assert_eq!(s_hash.rx_decode_errors, 0);
             assert_eq!(s_hash.last_rx_age_us, None);
 
-            // Lock ClockSync + ingest MCU HelloFrame with `session_nonce = 0x1111_2222`.
+            // Ingest MCU HelloFrame with `session_nonce = 0x1111_2222`, then lock ClockSync.
+            let hello_boot1 = encode_mcu_frame(
+                &McuFrame::Hello(HelloFrame::current(0x1111_2222)),
+                &mut wire_buf,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(9_500, hello_boot1);
             let _ = core.encode_ping(10_000, &mut wire_buf).unwrap();
             let pong = encode_mcu_frame(
                 &McuFrame::Pong(PongFrame {
@@ -4354,13 +4387,6 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(10_110, pong);
-
-            let hello_boot1 = encode_mcu_frame(
-                &McuFrame::Hello(HelloFrame::current(0x1111_2222)),
-                &mut wire_buf,
-            )
-            .unwrap();
-            core.ingest_rx_bytes(10_200, hello_boot1);
             let s_boot1 = core.snapshot(10_200);
             assert_eq!(s_boot1.state, LinkHealthState::Healthy);
             assert!(s_boot1.clock_locked);
@@ -5050,6 +5076,18 @@ mod tests {
                             if n == 0 { break; }
                             let now_us = elapsed_us(boot);
                             if now_us < first_pong_ms * 1_000 {
+                                // Deliver boot Hello one ping period before `first_pong_ms` so the
+                                // boot session is identified without locking ClockSync early.
+                                if ep.has_pending_hello()
+                                    && now_us >= (first_pong_ms - 25) * 1_000
+                                {
+                                    let mcu_hello_us = compute_mcu_us(boot, true_mcu_offset_us);
+                                    let hlen = ep
+                                        .encode_hello(mcu_hello_us, &mut wire_buf)
+                                        .unwrap()
+                                        .len();
+                                    mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+                                }
                                 continue;
                             }
                             let mcu_now_us = compute_mcu_us(boot, true_mcu_offset_us);
@@ -5179,10 +5217,17 @@ mod tests {
                 let mut ep = McuTrunkEndpoint::<8>::new();
                 let mut rx_buf = [0u8; 128];
                 let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+                let mcu_boot_hello_at = boot + Duration::from_micros(mcu_reboot_comp_us);
+                let mut hello_sent = false;
                 loop {
                     tokio::select! {
                         biased;
                         _ = mcu_stop_rx.changed() => break,
+                        _ = tokio::time::sleep_until(mcu_boot_hello_at), if !hello_sent => {
+                            hello_sent = true;
+                            let hlen = ep.encode_hello(0, &mut wire_buf).unwrap().len();
+                            mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+                        }
                         read_res = mcu_rx.read(&mut rx_buf) => {
                             let Ok(n) = read_res else { break; };
                             if n == 0 { break; }
@@ -5206,14 +5251,6 @@ mod tests {
                                     .unwrap()
                                     .len();
                                 mcu_tx.write_all(&wire_buf[..wire_len]).await.unwrap();
-                            }
-                            if ep.has_pending_hello() {
-                                let mcu_hello_us = elapsed_us(boot) - mcu_reboot_comp_us;
-                                let hlen = ep
-                                    .encode_hello(mcu_hello_us, &mut wire_buf)
-                                    .unwrap()
-                                    .len();
-                                mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
                             }
                         }
                     }
@@ -5280,7 +5317,10 @@ mod tests {
             let mut pong_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
             // MCU rebooted at companion t = 100_000 us (`offset_us == -100_000`):
-            // Ping @ t1 = 110_000, t2 = 10_000, t3 = 10_000, t4 = 110_000 -> mcu_uptime = 10_000 us.
+            // Identify MCU boot via Hello, then Ping @ t1 = 110_000, t2 = 10_000, t3 = 10_000, t4 = 110_000 -> mcu_uptime = 10_000 us.
+            let mcu_hello =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
+            core.ingest_rx_bytes(105_000, mcu_hello);
             let _ = core.encode_ping(110_000, &mut buf).unwrap();
             let pong = encode_mcu_frame(
                 &McuFrame::Pong(PongFrame {
@@ -5293,9 +5333,6 @@ mod tests {
             )
             .unwrap();
             core.ingest_rx_bytes(110_000, pong);
-            let mcu_hello =
-                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut pong_buf).unwrap();
-            core.ingest_rx_bytes(110_000, mcu_hello);
             assert_eq!(core.snapshot(110_000).offset_us, Some(-100_000));
 
             // Keep RX fresh through t = 310_000 us (`mcu_uptime = 210_000 us`).
@@ -6855,10 +6892,6 @@ mod tests {
                        comp_t: u64,
                        mcu_t: u64| {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
-            if core.peer_hello().is_none() {
-                let hello = mcu_ep.encode_hello(mcu_t, &mut wire_buf).unwrap();
-                let _ = core.ingest_rx_bytes(comp_t, hello);
-            }
             for (dt, mode) in [
                 (0_u64, CompanionMode::Disarmed),
                 (1_000, CompanionMode::HoldPosition),
@@ -6931,6 +6964,8 @@ mod tests {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let hello = mcu_ep.encode_hello(1_000_000, &mut mcu_buf).unwrap();
+            core.ingest_rx_bytes(1_000_000, hello);
             let ping = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(1_000_001, ping);
             let pong = mcu_ep
@@ -7000,6 +7035,8 @@ mod tests {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let hello = mcu_ep.encode_hello(1_005_100, &mut mcu_buf).unwrap();
+            core.ingest_rx_bytes(1_005_000, hello);
             let ping = core.encode_ping(1_005_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(1_005_100, ping);
             let pong = mcu_ep
@@ -7063,6 +7100,8 @@ mod tests {
             let mut core_t =
                 CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
             let mut mcu_t_ep = McuTrunkEndpoint::<8>::new();
+            let hello_t = mcu_t_ep.encode_hello(1_005_100, &mut mcu_buf).unwrap();
+            core_t.ingest_rx_bytes(1_005_000, hello_t);
             let ping_t = core_t.encode_ping(1_005_000, &mut wire_buf).unwrap();
             let _ = mcu_t_ep.ingest_rx_bytes(1_005_100, ping_t);
             let pong_t = mcu_t_ep
@@ -7144,6 +7183,8 @@ mod tests {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let hello = mcu_ep.encode_hello(1_000_000, &mut mcu_buf).unwrap();
+            core.ingest_rx_bytes(1_000_000, hello);
             let ping = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(999_900, ping);
             let pong = mcu_ep
@@ -7202,6 +7243,8 @@ mod tests {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let hello = mcu_ep.encode_hello(100_010, &mut mcu_buf).unwrap();
+            core.ingest_rx_bytes(100_000, hello);
             let p1 = core.encode_ping(100_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(100_010, p1);
             let pong1 = mcu_ep
@@ -7262,6 +7305,8 @@ mod tests {
             let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
+            let hello = mcu_ep.encode_hello(1_000_200, &mut mcu_buf).unwrap();
+            core.ingest_rx_bytes(1_000_000, hello);
             let p1 = core.encode_ping(1_000_000, &mut wire_buf).unwrap();
             let _ = mcu_ep.ingest_rx_bytes(1_000_200, p1);
             let pong1 = mcu_ep
@@ -8044,20 +8089,36 @@ mod tests {
         let mut rx_buf = [0u8; 512];
         let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
 
-        // 1. Exchange Ping/Pong + Telemetry so trunk reaches `Healthy` (`clock_locked == true`).
-        tokio::task::yield_now().await;
-        let n = mcu_rx.read(&mut rx_buf).await.unwrap();
-        let now_us = compute_mcu_us(boot, 0);
-        let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
-        while ep.has_pending_pong() {
-            let tx_us = compute_mcu_us(boot, 0);
-            let len = ep
-                .encode_next_pong(tx_us, &mut wire_buf)
-                .unwrap()
-                .unwrap()
-                .len();
-            mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+        // 1. Deliver startup MCU Hello first, then exchange Ping/Pong + Telemetry so trunk reaches `Healthy` (`clock_locked == true`).
+        let hlen = ep.encode_hello(0, &mut wire_buf).unwrap().len();
+        mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+        for _ in 0..8 {
+            if handle.latest_health().rx_hello_frames >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
+        for _ in 0..8 {
+            if handle.latest_health().clock_locked {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
+            let n = mcu_rx.read(&mut rx_buf).await.unwrap();
+            let now_us = compute_mcu_us(boot, 0);
+            let _ = ep.ingest_rx_bytes(now_us, &rx_buf[..n]);
+            while ep.has_pending_pong() {
+                let tx_us = compute_mcu_us(boot, 0);
+                let len = ep
+                    .encode_next_pong(tx_us, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                    .len();
+                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+        let now_us = compute_mcu_us(boot, 0);
         let telem = sample_mcu_telemetry(now_us, ControlAuthority::McuFailsafe, 0, 0);
         if let (Some(slice), _) = ep
             .encode_next_outbound(now_us, Some(telem), &mut wire_buf)
@@ -8927,7 +8988,16 @@ mod tests {
             )
             .unwrap();
 
-            // Yield so initial Ping is emitted at `t = 0`, decode it, and lock ClockSync with Pong:
+            // Identify MCU boot via Hello first, then advance one ping period and lock ClockSync with Pong:
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let init_hello = McuFrame::Hello(HelloFrame::current(0xCAFE_2020));
+            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let _ = tty.take_wire_bytes();
+            tokio::time::advance(Duration::from_millis(25)).await;
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -8936,13 +9006,13 @@ mod tests {
             assert_eq!(init_errs, 0);
             let first_ping = init_frames
                 .iter()
+                .rev()
                 .find_map(|f| match f {
                     CompanionFrame::Ping(p) => Some(*p),
                     _ => None,
                 })
-                .expect("expected initial Ping");
+                .expect("expected post-Hello Ping");
 
-            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             tokio::time::advance(Duration::from_millis(1)).await;
             let pong = McuFrame::Pong(PongFrame {
                 ping_seq: first_ping.ping_seq,
@@ -8952,9 +9022,6 @@ mod tests {
             });
             let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
-            let init_hello = McuFrame::Hello(HelloFrame::current(0xCAFE_2020));
-            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
-            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -9100,19 +9167,28 @@ mod tests {
             )
             .unwrap();
 
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let init_hello = McuFrame::Hello(HelloFrame::current(0x1111_0002));
+            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let _ = tty.take_wire_bytes();
+            tokio::time::advance(Duration::from_millis(25)).await;
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
             let (init_frames, _) = decode_outbound_companion_frames(&tty.take_wire_bytes());
             let first_ping = init_frames
                 .iter()
+                .rev()
                 .find_map(|f| match f {
                     CompanionFrame::Ping(p) => Some(*p),
                     _ => None,
                 })
                 .unwrap();
 
-            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             tokio::time::advance(Duration::from_millis(1)).await;
             let pong = McuFrame::Pong(PongFrame {
                 ping_seq: first_ping.ping_seq,
@@ -9122,9 +9198,6 @@ mod tests {
             });
             let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
-            let init_hello = McuFrame::Hello(HelloFrame::current(0x1111_0002));
-            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
-            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -9354,18 +9427,27 @@ mod tests {
                 || Err(std::io::Error::other("discard error on Command StalePurge")),
             )
             .unwrap();
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let init_hello = McuFrame::Hello(HelloFrame::current(0xCAFE_2020));
+            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let _ = tty.take_wire_bytes();
+            tokio::time::advance(Duration::from_millis(25)).await;
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
             let (init_frames, _) = decode_outbound_companion_frames(&tty.take_wire_bytes());
             let first_ping = init_frames
                 .iter()
+                .rev()
                 .find_map(|f| match f {
                     CompanionFrame::Ping(p) => Some(*p),
                     _ => None,
                 })
                 .unwrap();
-            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
             tokio::time::advance(Duration::from_millis(1)).await;
             let pong = McuFrame::Pong(PongFrame {
                 ping_seq: first_ping.ping_seq,
@@ -9375,9 +9457,6 @@ mod tests {
             });
             let pong_len = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
             mcu_tx.write_all(&wire_buf[..pong_len]).await.unwrap();
-            let init_hello = McuFrame::Hello(HelloFrame::current(0xCAFE_2020));
-            let init_hello_len = encode_mcu_frame(&init_hello, &mut wire_buf).unwrap().len();
-            mcu_tx.write_all(&wire_buf[..init_hello_len]).await.unwrap();
             for _ in 0..6 {
                 tokio::task::yield_now().await;
             }
@@ -10242,5 +10321,301 @@ mod tests {
             panic!("expected CompanionCommand");
         };
         assert_eq!(resumed_cmd.mcu_session_nonce, 0xCCCC_0003);
+    }
+
+    // spec: wire-link / Current-MCU-session command binding across boot, reset, and reseed
+    // spec: wire-link / Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
+    #[tokio::test(start_paused = true)]
+    async fn pre_hello_pong_cannot_pair_with_first_hello_boot_nonce_including_writer_retry() {
+        // 1. Literal-time unit probe matching PR #143 round-1 review finding:
+        //    boot A's Hello is missed, boot A answers Ping/Pong at 50_000 (offset 0), HoldPosition
+        //    is staged at 51_000 and producer stops; MCU resets at companion 60_000 to boot B
+        //    (nonce 22); boot B's first-ever Hello arrives at companion 160_000 (boot B uptime
+        //    100_000, < 200_000 stale timeout) before any boot B Pong.
+        {
+            let mut core =
+                CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+            let mut ep_a = McuTrunkEndpoint::<8>::with_session_nonce(11);
+            let mut ep_b = McuTrunkEndpoint::<8>::with_session_nonce(22);
+            let mut mux_b = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+            let mut comp_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // Miss boot A's Hello; accept boot A Pong with all four timestamps at 50_000.
+            let ping_a = core.encode_ping(50_000, &mut comp_buf).unwrap();
+            let _ = ep_a.ingest_rx_bytes(50_000, ping_a);
+            let pong_a = ep_a
+                .encode_next_pong(50_000, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(50_000, pong_a);
+            assert!(core.snapshot(50_000).clock_locked);
+
+            // Also leave a pre-Hello Ping #2 in flight at 55_000 so we verify first-Hello clears
+            // pre-Hello ping correlations too.
+            let ping_pre_hello = core.encode_ping(55_000, &mut comp_buf).unwrap();
+            let _ = ep_a.ingest_rx_bytes(55_000, ping_pre_hello);
+            let pong_pre_hello_wire = ep_a
+                .encode_next_pong(55_000, &mut mcu_buf)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+
+            // Stage HoldPosition at 51_000: withheld across all 3 encoding entry points because no
+            // MCU Hello has arrived yet.
+            assert_eq!(
+                core.encode_command_staged(
+                    51_000,
+                    51_000,
+                    51_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                core.encode_command(51_000, CompanionMode::HoldPosition, &mut comp_buf)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                core.encode_command_with_source(
+                    51_000,
+                    51_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf
+                )
+                .unwrap(),
+                None
+            );
+
+            // Reset at companion 60_000; first-ever Hello from boot B (nonce 22, uptime 100_000)
+            // arrives at companion 160_000 (gap 110_000 < 200_000 stale timeout).
+            let hello_b = ep_b.encode_hello(100_000, &mut mcu_buf).unwrap();
+            core.ingest_rx_bytes(160_000, hello_b);
+            assert!(!core.snapshot(160_000).clock_locked);
+            assert_eq!(core.peer_hello().map(|h| h.session_nonce), Some(22));
+
+            // All 3 encoding entry points MUST withhold before a boot-B Pong locks ClockSync.
+            assert_eq!(
+                core.encode_command_staged(
+                    160_000,
+                    51_000,
+                    51_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf,
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                core.encode_command(160_000, CompanionMode::HoldPosition, &mut comp_buf)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                core.encode_command_with_source(
+                    160_000,
+                    51_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf,
+                )
+                .unwrap(),
+                None
+            );
+
+            // A delayed Pong replying to pre-Hello Ping #2 must be rejected as unmatched and keep
+            // ClockSync unlocked.
+            core.ingest_rx_bytes(160_500, &pong_pre_hello_wire);
+            assert!(!core.snapshot(160_500).clock_locked);
+            assert_eq!(core.snapshot(160_500).unmatched_pongs, 1);
+
+            // Now correlate a fresh Ping/Pong with boot B at companion 165_000 (boot B uptime
+            // 105_000 -> offset -60_000).
+            let ping_b = core.encode_ping(165_000, &mut comp_buf).unwrap();
+            let _ = ep_b.ingest_rx_bytes(105_000, ping_b);
+            let pong_b = ep_b
+                .encode_next_pong(105_000, &mut mcu_buf)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(165_000, pong_b);
+            assert!(core.snapshot(165_000).clock_locked);
+            assert_eq!(core.snapshot(165_000).offset_us, Some(-60_000));
+
+            // Even after re-lock, the old pre-boot-B stage at 51_000 stays withheld (lower-bound
+            // timestamp under boot B's -60_000 offset is negative), so boot B stays in McuFailsafe
+            // at uptime 191_001.
+            assert_eq!(
+                core.encode_command_staged(
+                    165_000,
+                    51_000,
+                    51_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf,
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                mux_b.step(191_001).authority(),
+                ControlAuthority::McuFailsafe
+            );
+
+            // Fresh post-lock commands succeed across all 3 encoding entry points with boot B's
+            // nonce (22) and are accepted by ep_b + mux_b.
+            let fresh_staged = core
+                .encode_command_staged(
+                    166_000,
+                    166_000,
+                    166_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf,
+                )
+                .unwrap()
+                .expect("fresh encode_command_staged succeeds after boot-B Hello + Pong");
+            let step_staged = ep_b.ingest_rx_bytes(106_000, fresh_staged);
+            let (rx1, cmd1) = step_staged.latest_command.unwrap();
+            assert_eq!(cmd1.mcu_session_nonce, 22);
+            mux_b.update_companion_command(rx1, cmd1);
+            assert_eq!(
+                mux_b.step(106_000).authority(),
+                ControlAuthority::CompanionAutonomous
+            );
+
+            let fresh_cmd = core
+                .encode_command(167_000, CompanionMode::HoldPosition, &mut comp_buf)
+                .unwrap()
+                .expect("fresh encode_command succeeds after boot-B Hello + Pong");
+            let cmd2 = ep_b
+                .ingest_rx_bytes(107_000, fresh_cmd)
+                .latest_command
+                .unwrap()
+                .1;
+            assert_eq!(cmd2.mcu_session_nonce, 22);
+
+            let fresh_src = core
+                .encode_command_with_source(
+                    168_000,
+                    168_000,
+                    CompanionMode::HoldPosition,
+                    &mut comp_buf,
+                )
+                .unwrap()
+                .expect("fresh encode_command_with_source succeeds after boot-B Hello + Pong");
+            let cmd3 = ep_b
+                .ingest_rx_bytes(108_000, fresh_src)
+                .latest_command
+                .unwrap()
+                .1;
+            assert_eq!(cmd3.mcu_session_nonce, 22);
+        }
+
+        // 2. Async `spawn_companion_trunk_io` writer-retry regression test covering the same
+        //    missed-boot-A-Hello -> boot-A-Pong -> stage -> boot-B-Hello wake -> writer retry ->
+        //    boot-B-Pong re-lock -> fresh stage recovery sequence.
+        {
+            let (comp_side, mcu_side) = tokio::io::duplex(4096);
+            let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+            let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+
+            let cfg = TrunkConfig {
+                ping_interval_us: 25_000,
+                command_interval_us: 20_000,
+                stale_timeout_us: 200_000,
+                ..TrunkConfig::default()
+            };
+            let handle = spawn_companion_trunk_io(comp_rx, comp_tx, cfg).unwrap();
+
+            let mut ep_a = McuTrunkEndpoint::<8>::with_session_nonce(11);
+            let mut ep_b = McuTrunkEndpoint::<8>::with_session_nonce(22);
+            let mut rx_buf = [0u8; 512];
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // Advance to companion 50_000 us and answer boot A's Ping WITHOUT sending boot A's Hello.
+            tokio::time::advance(Duration::from_millis(50)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let n = mcu_rx.read(&mut rx_buf).await.unwrap();
+            let _ = ep_a.ingest_rx_bytes(50_000, &rx_buf[..n]);
+            while ep_a.has_pending_pong() {
+                let len = ep_a
+                    .encode_next_pong(50_000, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                    .len();
+                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+            }
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert!(handle.latest_health().clock_locked);
+
+            // Stage HoldPosition at 51_000 us and stop producing: withheld because no Hello yet.
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.latest_health().tx_commands_sent, 0);
+
+            // Advance to companion 160_000 us (< 200_000 stale timeout from 50_000) and deliver
+            // boot B's first-ever Hello (nonce 22, uptime 100_000): wakes writer_task retry, which
+            // MUST NOT emit the old stage paired with boot A's clock!
+            tokio::time::advance(Duration::from_millis(109)).await;
+            let hlen = ep_b.encode_hello(100_000, &mut wire_buf).unwrap().len();
+            mcu_tx.write_all(&wire_buf[..hlen]).await.unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!handle.latest_health().clock_locked);
+            assert_eq!(handle.latest_health().tx_commands_sent, 0);
+
+            // Drain any pre-Hello Pings sitting in the duplex buffer before boot B answers a fresh
+            // post-Hello Ping at companion 175_000 us (boot B uptime 115_000 us, offset -60_000).
+            while let Ok(Ok(drained)) =
+                tokio::time::timeout(Duration::from_millis(1), mcu_rx.read(&mut rx_buf)).await
+            {
+                if drained == 0 {
+                    break;
+                }
+            }
+            tokio::time::advance(Duration::from_millis(25)).await;
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+            }
+            let n2 = mcu_rx.read(&mut rx_buf).await.unwrap();
+            let _ = ep_b.ingest_rx_bytes(115_000, &rx_buf[..n2]);
+            while ep_b.has_pending_pong() {
+                let len = ep_b
+                    .encode_next_pong(115_000, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                    .len();
+                mcu_tx.write_all(&wire_buf[..len]).await.unwrap();
+            }
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(handle.latest_health().clock_locked);
+            // Old stage from companion 51_000 still stays withheld after re-lock!
+            assert_eq!(handle.latest_health().tx_commands_sent, 0);
+
+            // A fresh stage after re-lock delivers cleanly with boot B's session_nonce (22).
+            assert!(handle.set_command_mode(CompanionMode::HoldPosition));
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.latest_health().tx_commands_sent, 1);
+            let n3 = mcu_rx.read(&mut rx_buf).await.unwrap();
+            let step_b = ep_b.ingest_rx_bytes(116_000, &rx_buf[..n3]);
+            let (_, delivered_cmd) = step_b
+                .latest_command
+                .expect("fresh stage must reach boot B after re-lock");
+            assert_eq!(delivered_cmd.mcu_session_nonce, 22);
+
+            let _ = handle.shutdown().await;
+        }
     }
 }
