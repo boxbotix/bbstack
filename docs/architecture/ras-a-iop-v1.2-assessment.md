@@ -184,6 +184,18 @@ Harness. Scripted-peer tests can run today against `MavlinkEdgeAdapter`, with no
 bbops or the RAS-A GCS exchanges UDP datagrams, so it also depends on #24's live runner, or a named harness, before
 it can produce an observation.
 
+M1 scope and M2+ deferral (2026-11-28 ruling on #108). The peer availability and test statuses in this section
+preserve the 2026-11-27 assessment baseline (updated for #101); no live `bbops`, stock-QGC, or RAS-A GCS UDP run
+has been executed here, and all live bench and UDP checks remain **pending** until run and recorded with a pinned
+peer commit or build version. Under the 2026-11-28 ruling on #108, **`bbops` is the sole supported GCS for M1**:
+while #24 has since landed the `SitlLocal` UDP runner (`bbnav sitl`), M1 bench acceptance
+(`docs/hardware/bench-wiring.md` Gate 4) narrows to live `bbops` `0xB1` telemetry over `:14550` at
+`LinkTier::DirectBench` via #106 (`bbnav trunk --mavlink-udp` / `--mavlink-peer`) and remains **pending** until
+#106 lands and the bench run executes (with later `bblink` Reticulum failover in Phase 4 also out of M1
+acceptance). Prospective generic-GCS read-only interoperability rows and black-box **stock QGroundControl**
+qualification (pinned build/version against the SITL UDP edge, separate from the RAS-A QGC Government Edition
+peer below) are deferred to **#108 in M2+**.
+
 | ID | Peer / version | Stimulus | Expected vehicle outcome |
 | --- | --- | --- | --- |
 | T-REJ-1 | Scripted peer | MAVLink v1 (`0xFE`) frames, `#70 RC_CHANNELS_OVERRIDE`, `PARAM_*`, `MISSION_*`, a signed v2 frame (`incompat_flags = 0x01`), and frames from a RAS-A-only dialect ID (51000) | Each is dropped or answered with no state change. The signed frame is dropped, which is what p.22 requires of a library without signing |
@@ -237,6 +249,16 @@ made (flight termination, forced in-air disarm, failsafe selection over MAVLink)
   and the applicable OpenSpec approval.
 - Follow-up: the C7 aliasing finding was tracked as #101 (`bug`, `area:safety-path`) and fixed on the design track
   (`openspec/changes/archive/2026-11-27-mavlink-set-mode-101/`).
+- [x] Owner M1 GCS scope ruling, 2026-11-28: **`bbops` is the sole supported GCS for M1**, recorded on #108
+  ([comment 7239116959](https://github.com/boxbotix/bbstack/issues/108#issuecomment-7239116959)). Option A (no RAS-A
+  adoption) stands unchanged. M1 bench Gate 4 (`docs/hardware/bench-wiring.md`) narrows to live `bbops` `0xB1`
+  telemetry over `:14550` via #106 (`DirectBench`, pending until #106 lands and the bench run executes); later
+  `bblink` Reticulum failover (`Phase 4`) and stock-QGC qualification stay out of M1 acceptance.
+- Follow-up (M2+): prospective generic-GCS read-only discovery, telemetry, and mode-advertisement rows (the B1
+  candidate set plus `common.xml` `AVAILABLE_MODES` / `CURRENT_MODE` — MIT `common.xml` / `standard.xml` only,
+  no `ras_a` definitions and no RAS-A conformance claim) and black-box **stock QGroundControl** qualification are
+  tracked in #108 (`M2+`), where `status:needs-decision` remains open for selecting the M2 row cut and resolving
+  its design questions.
 
 ## 8. Not checked
 
