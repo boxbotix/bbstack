@@ -109,7 +109,7 @@ fn companion_teleop_moves_the_simulated_rover_and_a_command_blackout_brakes_it()
                 }
             }
             node.feed_companion_bytes(now_m, cmd_bytes);
-            core.note_command_sent();
+            core.note_command_sent(now_c);
             first_cmd_ms.get_or_insert(ms);
         }
 

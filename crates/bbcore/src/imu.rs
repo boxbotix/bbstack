@@ -2878,7 +2878,7 @@ mod tests {
     fn imu_telemetry_tracker_and_fault_count_wire_round_trip() {
         use bbwire::{
             ControlAuthority, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry,
-            VehicleDomain, decode_mcu_frame, encode_mcu_frame,
+            ParamLoadStatus, VehicleDomain, decode_mcu_frame, encode_mcu_frame,
         };
 
         let mut bus = MockImuBus::new(MockChip::Iim42653, 0);
@@ -2896,7 +2896,8 @@ mod tests {
         let encode_and_decode = |uptime_us: u64, imu: ImuTelemetry, imu_fault_count: u32| {
             let frame = McuFrame::Telemetry(McuTelemetry {
                 uptime_us,
-                domain: VehicleDomain::Quadcopter,
+                domain: Some(VehicleDomain::Quadcopter),
+                param_status: ParamLoadStatus::Loaded,
                 active_authority: ControlAuthority::McuFailsafe,
                 armed: false,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],

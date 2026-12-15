@@ -5,9 +5,12 @@
 //!
 //! Every channel is `json` with an embedded `jsonschema` schema derived from the `bbnav`-owned
 //! record types below, so a reader needs only the file, and old recordings stay readable after
-//! `bbwire` changes. `log_time` is the companion monotonic clock (ns since trunk start);
-//! `publish_time` is the MCU clock mapped onto the companion clock by the `ClockSync` offset in
-//! force when the item was published, or `log_time` when the clock was not locked.
+//! `bbwire` changes. `log_time` is the companion monotonic clock (ns since trunk start, sampled at
+//! receipt or local command write completion); `publish_time` is the MCU clock mapped onto the
+//! companion clock by the `ClockSync` offset in force when the item was published (or when the
+//! command was encoded) whenever the clock was locked and the mapped value fits in unsigned
+//! nanoseconds (`>= 0` and `<= u64::MAX`), else `log_time` (retaining the raw MCU timestamp and
+//! recorded `clock_offset_us` in the payload).
 
 // shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when `bbnav sitl` gains recording (#107)
 
@@ -17,8 +20,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, McuTelemetry, VehicleDomain,
-    WIRE_SCHEMA_HASH,
+    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, McuTelemetry, ParamLoadStatus,
+    VehicleDomain, WIRE_SCHEMA_HASH,
 };
 use foxglove::{
     Context, FoxgloveError, PartialMetadata, RawChannel, Schema, WebSocketServer,
@@ -65,6 +68,25 @@ impl From<VehicleDomain> for DomainRecord {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub enum ParamLoadStatusRecord {
+    Loaded,
+    UnsupportedNewerVersion,
+    CorruptUnrecovered,
+    FlashReadFailed,
+}
+
+impl From<ParamLoadStatus> for ParamLoadStatusRecord {
+    fn from(s: ParamLoadStatus) -> Self {
+        match s {
+            ParamLoadStatus::Loaded => Self::Loaded,
+            ParamLoadStatus::UnsupportedNewerVersion => Self::UnsupportedNewerVersion,
+            ParamLoadStatus::CorruptUnrecovered => Self::CorruptUnrecovered,
+            ParamLoadStatus::FlashReadFailed => Self::FlashReadFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 pub enum AuthorityRecord {
     DirectCrsfOverride,
     CompanionTeleop,
@@ -94,7 +116,8 @@ fn finite(v: f32) -> Option<f32> {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct McuTelemetryRecord {
     pub uptime_us: u64,
-    pub domain: DomainRecord,
+    pub domain: Option<DomainRecord>,
+    pub param_status: ParamLoadStatusRecord,
     pub active_authority: AuthorityRecord,
     pub armed: bool,
     pub quat_wxyz: [Option<f32>; 4],
@@ -138,7 +161,12 @@ impl McuTelemetryRecord {
         };
         Self {
             uptime_us: t.uptime_us,
-            domain: t.domain.into(),
+            domain: if t.param_status == ParamLoadStatus::Loaded {
+                t.domain.map(Into::into)
+            } else {
+                None
+            },
+            param_status: t.param_status.into(),
             active_authority: t.active_authority.into(),
             armed: t.armed,
             quat_wxyz: t.quat_wxyz.map(finite),
@@ -265,6 +293,8 @@ pub struct TrunkHealthRecord {
     pub tx_write_timeouts: u64,
     pub last_rx_age_us: Option<u64>,
     pub peer_build_id: Option<String>,
+    pub mcu_domain: Option<DomainRecord>,
+    pub mcu_param_status: Option<ParamLoadStatusRecord>,
     pub mcu_crc_error_count: u32,
     pub mcu_schema_mismatch_count: u32,
     pub mcu_failsafe_count: u32,
@@ -299,6 +329,12 @@ impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
             tx_write_timeouts: h.tx_write_timeouts,
             last_rx_age_us: h.last_rx_age_us,
             peer_build_id: h.peer_build_id.map(|id| format!("{id:016x}")),
+            mcu_domain: if h.mcu_param_status == Some(ParamLoadStatus::Loaded) {
+                h.mcu_domain.map(Into::into)
+            } else {
+                None
+            },
+            mcu_param_status: h.mcu_param_status.map(Into::into),
             mcu_crc_error_count: h.mcu_crc_error_count,
             mcu_schema_mismatch_count: h.mcu_schema_mismatch_count,
             mcu_failsafe_count: h.mcu_failsafe_count,
@@ -568,7 +604,11 @@ impl<W: Write + Seek> McapRecorder<W> {
     pub fn record(&mut self, event: &TrunkTapEvent) -> Result<(), McapError> {
         match event {
             TrunkTapEvent::Telemetry { telemetry, .. } => {
-                self.domain.get_or_insert(telemetry.domain);
+                if telemetry.param_status == ParamLoadStatus::Loaded
+                    && let Some(domain) = telemetry.domain
+                {
+                    self.domain.get_or_insert(domain);
+                }
             }
             TrunkTapEvent::Health { health, .. } => {
                 if health.peer_build_id.is_some() {
@@ -788,7 +828,8 @@ mod tests {
     fn telemetry(uptime_us: u64, domain: VehicleDomain) -> McuTelemetry {
         McuTelemetry {
             uptime_us,
-            domain,
+            domain: Some(domain),
+            param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
@@ -914,6 +955,7 @@ mod tests {
             clock_offset_us: Some(420_000),
             command: CompanionCommand {
                 seq: 9,
+                mcu_session_nonce: 1,
                 producer_mcu_us: 1_020_000,
                 source_age_us: 0,
                 mode: CompanionMode::TeleopVelocity {
@@ -999,5 +1041,59 @@ mod tests {
             vehicle["wire_schema_hash"],
             format!("{WIRE_SCHEMA_HASH:08x}")
         );
+    }
+
+    // spec: wire-link / Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
+    // spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+    #[test]
+    fn faulted_param_telemetry_records_null_domain_and_omits_observed_vehicle_domain_metadata() {
+        let mut rec = McapRecorder::new(Cursor::new(Vec::new()), 9, 1_700_000_000_000, 100_000)
+            .expect("create recorder");
+        let mut fault_telem = telemetry(104_000, VehicleDomain::Quadcopter);
+        fault_telem.domain = None;
+        fault_telem.param_status = ParamLoadStatus::CorruptUnrecovered;
+        rec.record(&TrunkTapEvent::Telemetry {
+            rx_companion_us: 104_000,
+            clock_offset_us: None,
+            telemetry: fault_telem,
+        })
+        .unwrap();
+
+        // Even a malformed frame claiming Some(Quadcopter) while faulted must record null domain
+        // in both `/mcu/telemetry` JSON and observed `vehicle.domain` metadata.
+        let mut bad_fault_telem = telemetry(108_000, VehicleDomain::Quadcopter);
+        bad_fault_telem.param_status = ParamLoadStatus::FlashReadFailed;
+        rec.record(&TrunkTapEvent::Telemetry {
+            rx_companion_us: 108_000,
+            clock_offset_us: None,
+            telemetry: bad_fault_telem,
+        })
+        .unwrap();
+
+        // Direct faulted `/trunk/health` snapshots with a leaked domain also strip `mcu_domain` to null.
+        let mut bad_health =
+            crate::trunk::CompanionTrunkCore::new(200_000, 5_000, 500).snapshot(112_000);
+        bad_health.mcu_domain = Some(VehicleDomain::Quadcopter);
+        bad_health.mcu_param_status = Some(ParamLoadStatus::UnsupportedNewerVersion);
+        rec.record(&TrunkTapEvent::Health {
+            companion_us: 112_000,
+            health: bad_health,
+        })
+        .unwrap();
+
+        let (cursor, summary) = rec.finish().unwrap();
+        assert_eq!(summary.messages, 3);
+        let buf = cursor.into_inner();
+        let msgs = recorded(&buf);
+        assert!(msgs[0].3["domain"].is_null());
+        assert_eq!(msgs[0].3["param_status"], "CorruptUnrecovered");
+        assert!(msgs[1].3["domain"].is_null());
+        assert_eq!(msgs[1].3["param_status"], "FlashReadFailed");
+        assert!(msgs[2].3["mcu_domain"].is_null());
+        assert_eq!(msgs[2].3["mcu_param_status"], "UnsupportedNewerVersion");
+
+        let vehicle = metadata(&buf, "vehicle");
+        assert_eq!(vehicle["sysid"], "9");
+        assert!(!vehicle.contains_key("domain"));
     }
 }

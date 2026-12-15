@@ -20,3 +20,11 @@ The `bbcore::param` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 #### Scenario: `v1` calibration upgrades losslessly to `v2` while `version > 2` records stay intact
 - **WHEN** `ParamStore` loads a sector containing `64`-byte `BBPM` `v1` records (followed by `v2` saves and A/B compaction), or encounters a `CRC-32C`-valid record stamped with `version = 3`
 - **THEN** `v1` calibration, domain, PWM rate, `RcReceiverMode`, and `RcPolicy` load verbatim alongside default `DomainGains` with zero boot writes, subsequent saves append `256`-byte `v2` records, and a `version = 3` store returns `UnsupportedNewerVersion` and refuses `save` or `format_with_defaults` while holding `BootParamState` at `all_zero_safe()`
+
+### Requirement: Bench SWD recovery procedure for corrupt Bank 2 parameter storage
+`docs/hardware/bench-wiring.md` (linked once from `docs/BOOTSTRAP.md`) SHALL document destructive SWD erase and reflash recovery for `CorruptUnrecovered` (distinguishing Bank 2 `0x081C_0000..0x0820_0000` from full-chip erase scope, warning of firmware and calibration loss first, and verifying `Loaded`, intended domain, and restored settings), preserve `UnsupportedNewerVersion`, and diagnose `FlashReadFailed` separately.
+
+#### Scenario: Bench documentation covers CorruptUnrecovered SWD recovery while preserving UnsupportedNewerVersion and diagnosing FlashReadFailed separately
+- **WHEN** an operator consults `docs/hardware/bench-wiring.md` after observing `CorruptUnrecovered`, `UnsupportedNewerVersion`, or `FlashReadFailed` in telemetry or `defmt`
+- **THEN** the guide distinguishes Bank 2 (`0x081C_0000..0x0820_0000`) from the full-chip scope of `probe-rs erase --chip STM32H743IIKx`, warns of firmware and calibration loss before the command, and requires reflashing, verifying `Loaded` and intended domain, and restoring required settings before use
+- **AND** it preserves `UnsupportedNewerVersion` (upgrade instead of erase) and diagnoses `FlashReadFailed` separately without assuming permanent ECC damage or that erasing fixes it

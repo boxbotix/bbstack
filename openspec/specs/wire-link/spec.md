@@ -30,7 +30,7 @@ The streaming frame decoder SHALL accept arbitrary byte chunks (from 1 byte at a
 - **THEN** the decoder discards the oversized burst until its terminating `0x00`, reports `FrameOverflow` once, and decodes the subsequent valid frame intact
 
 ### Requirement: Four-timestamp ping-pong microsecond clock synchronization
-`ClockSync` SHALL compute integer `rtt_us`, midpoint `offset_us`, causal bounds `[t3 - t4, t2 - t1]`, and latest accepted `t4_companion_rx_us`, reject `rtt_us > max_rtt_us` or non-monotonic timestamps, clamp post-lock midpoint steps to `max_slew_us`, and expose conservative lower-bound timestamp (`min(offset_us, t3 - t4) - (CLOCK_DRIFT_GUARD_US + skew_bound_us(|companion_us - t4|))`, floored at `t3` for `companion_us >= t4`) and interval-age scaling (`scale_interval_upper_bound_us`) accounting for propagation asymmetry and `MAX_CLOCK_SKEW_PPM` (`100 ppm`) crystal skew.
+`ClockSync` SHALL compute integer `rtt_us`, midpoint `offset_us`, causal bounds `[t3 - t4, t2 - t1]`, and latest accepted `t4_companion_rx_us`, reject `rtt_us > max_rtt_us` or non-monotonic timestamps, clamp post-lock steps to `max_slew_us`, and expose lower-bound translation (`min(offset_us, t3 - t4) - (25 + skew_bound_us(|c - t4|))`, `t3`-floored for `c >= t4`) and `scale_interval_upper_bound_us` (`100 ppm`); under the default trunk lock model, modelled early expiry is `<= 5.285 ms`.
 
 #### Scenario: Convergence to true clock offset under bounded jitter
 - **WHEN** valid four-timestamp ping-pong samples `(t1, t2, t3, t4)` with `|d_fwd - d_rev| <= 100 us` and `rtt_us <= max_rtt_us` are observed
@@ -43,6 +43,10 @@ The streaming frame decoder SHALL accept arbitrary byte chunks (from 1 byte at a
 #### Scenario: Causal lower bound and interval skew scaling hold under asymmetry and both skew signs
 - **WHEN** `ClockSync` translates timestamps and intervals across asymmetric delays (`d_fwd >> d_rev` or `d_rev == 1 us` at `t4`), `max_slew_us` lag, and `±MAX_CLOCK_SKEW_PPM` crystal skew
 - **THEN** lower-bound translation never exceeds true MCU time, scaled interval age never undercounts true MCU stick age, and negative lower-bound MCU timestamps return `None`
+
+#### Scenario: Modelled single-packet early-expiry bound accounts for return delay, slew lag, deductions, and relative oscillator gain
+- **WHEN** the trunk clears `ClockSync` lock on `> 1_000_000 us` gaps before the next `Pong` and stages at `c >= t4` within `1_000_000 us` (`rtt_us <= 5_000 us`, `max_slew_us = 500 us`, turnaround `<= 1_000 us`, no unreset clock step, `±100 ppm` skew)
+- **THEN** staging shortfall is `<= d_rev_mcu + max(0, (t3 - t4) - offset_us) + 25 + skew_bound_us(sync_age) + delta_sync` (reduced by the `t3` floor; lag zero when `sample_min` controls), and adding `source_age_us` scaling plus hold gain over the remaining freshness window keeps modelled early expiry `<= 5_285 us` alongside the `200_001 us` / `300_001 us` late bounds
 
 ### Requirement: MCU health and watchdog telemetry diagnostics
 Every outbound `McuTelemetry` payload SHALL carry `max_loop_dt_us: u16` (monotonic peak reflex-loop period since MCU boot/reset), `failsafe_count: u32` (cumulative transitions into `ControlAuthority::McuFailsafe`), `crc_error_count: u32` (cumulative wire/RC checksum, COBS, overflow, or UART hardware RX errors), and `schema_mismatch_count: u32` (cumulative pre-deserialize version/schema/direction rejections, tracked distinctly from `crc_error_count`) alongside `uptime_us`, `domain`, `active_authority`, `armed`, IMU state arrays, and instantaneous `loop_dt_us`, encoding within `MAX_WIRE_FRAME_LEN` (`256` bytes) with zero heap allocation.
@@ -63,10 +67,10 @@ The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 - **THEN** hardware RX and CRC errors increment `crc_error_count`, version/schema/echoed-MCU frames increment `schema_mismatch_count` / `wrong_direction_count` without incrementing `crc_error_count` and **never** refresh transport or command liveness, replayed/out-of-order commands increment `replayed_commands` without surfacing `latest_command`, `Ping` and `Hello` update transport/session state without surfacing `CommandMux` command liveness (`OPEN-Q-1`), valid advancing `CompanionCommand` frames surface `latest_command` stamped at `rx_mcu_us`, and `encode_next_pong(t3_mcu_tx_us, ...)` emits an `McuFrame::Pong` preserving exact `(ping_seq, t1_companion_tx_us, t2_mcu_rx_us, t3_mcu_tx_us)` ahead of lower-priority telemetry
 
 ### Requirement: Async Tokio companion serial trunk with `RTS`/`CTS`, `ClockSync` scheduler, and link-health reporting
-`bbnav::trunk` SHALL configure `8N1` `RTS`/`CTS` (`/dev/ttyAMA3` at `921_600..=3_000_000` bps) and a generic `AsyncRead + AsyncWrite` engine starting staged commands at `None`, exchanging `HelloFrame` and `40 Hz` `Ping`/`Pong` under Wire v3 (`0xc35071fb`), expiring `ClockSync` lock back to `LinkHealthState::Syncing` past `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us` = `1 s`) without an accepted `Pong` (auto-recovering on the next valid `Pong`), gating commands until `ClockSync` is fresh, scaling `source_age_us` and `producer_mcu_us` for `MAX_CLOCK_SKEW_PPM` (`100 ppm`) crystal skew, and publishing `McuTelemetry` and `LinkHealthState`.
+`bbnav::trunk` SHALL configure `8N1` `RTS`/`CTS` (`/dev/ttyAMA3` at `921_600..=3_000_000` bps) and a generic `AsyncRead + AsyncWrite` engine starting staged commands at `None`, exchanging `HelloFrame` and `40 Hz` `Ping`/`Pong` under Wire v5 (`0xc61c8db9`), expiring `ClockSync` lock back to `LinkHealthState::Syncing` past `DEFAULT_MAX_SYNC_AGE_US` (`1_000_000 us` = `1 s`) without an accepted `Pong` (auto-recovering on the next valid `Pong`), gating commands until `ClockSync` is fresh, scaling `source_age_us` and `producer_mcu_us` for `MAX_CLOCK_SKEW_PPM` (`100 ppm`) crystal skew, and publishing `McuTelemetry` and `LinkHealthState`.
 
 #### Scenario: Full-duplex loopback converges ClockSync, bounds rejected-Pong drift, and rejects version or echo skew
-- **WHEN** `bbnav::trunk` runs over `tokio::io::duplex` against an MCU peer (including sustained over-RTT `Pong` bursts past `1 s` followed by valid `Pong` recovery), serial echo loopback, or mismatched Wire v2/v3 peer
+- **WHEN** `bbnav::trunk` runs over `tokio::io::duplex` against an MCU peer (including sustained over-RTT `Pong` bursts past `1 s` followed by valid `Pong` recovery), serial echo loopback, or mismatched Wire v2/v3/v4 peer
 - **THEN** a matching peer locks `ClockSync`, expires to `LinkHealthState::Syncing` with zero commands sent past `1 s` of rejected `Pong`s before recovering and re-delivering fresh commands on the next valid `Pong`, and keeps echo/version-skew peers unlocked
 
 #### Scenario: Startup silence, asymmetric delay, crystal skew, pre-reboot sticks, and dead producer preserve deadlines
@@ -104,3 +108,21 @@ The `bbwire::trunk` module SHALL compile under `#![no_std]`, `#![forbid(unsafe_c
 #### Scenario: The macOS retry is limited to pseudo-terminal paths
 - **WHEN** the retry predicate is evaluated for `/dev/ttys005`, `/dev/ttys`, `/dev/ttysa1`, `/dev/tty.usbserial-A1`, `/dev/cu.usbserial-A1` and `/dev/ttyAMA3`, each with an `ENOTTY` error, and for `/dev/ttys005` with a non-`ENOTTY` error
 - **THEN** only `/dev/ttys005` with `ENOTTY` retries
+
+### Requirement: Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
+Introduced in Wire v4 (`WIRE_PROTOCOL_VERSION >= 4`), `bbwire` SHALL carry `param_status: ParamLoadStatus` (`Loaded`, `UnsupportedNewerVersion`, `CorruptUnrecovered`, `FlashReadFailed`) in `McuTelemetry` and type `McuTelemetry.domain` as `Option<VehicleDomain>` (`Some(domain)` when `Loaded`, `None` on failure) within `MAX_WIRE_FRAME_LEN` (`256` bytes).
+
+#### Scenario: Round-trip distinguishes every param load failure state from Loaded and reports unknown domain
+- **WHEN** `McuTelemetry` frames for `ParamLoadStatus::Loaded` (with `Some(VehicleDomain::{Quadcopter, Rover, SurfaceBoat})`) and each failure state (`UnsupportedNewerVersion`, `CorruptUnrecovered`, `FlashReadFailed` with `domain: None`) are COBS+CRC32 encoded into `MAX_WIRE_FRAME_LEN` buffers and decoded, and a Wire v3 frame is fed to the current wire decoder
+- **THEN** every frame fits within `256` bytes with no interior `0x00`, decodes losslessly preserving the exact `ParamLoadStatus` variant and `Option<VehicleDomain>`, and the Wire v3 frame fails pre-deserialize with `DecodeError::UnsupportedVersion(3)`
+
+### Requirement: Current-MCU-session command binding across boot, reset, and reseed
+Under Wire v5 (`WIRE_PROTOCOL_VERSION = 5`), `CompanionCommand` SHALL echo `mcu_session_nonce: u32` from the MCU's `HelloFrame`. `McuTrunkEndpoint` SHALL accept `CompanionFrame::Command` only when `cmd.mcu_session_nonce == self.session_nonce`, rejecting mismatches without advancing `last_cmd_seq`, refreshing liveness, or incrementing `rx_frames_ok`. `CompanionTrunkCore::invalidate_clock_session` SHALL clear `peer_hello` and withhold commands until a new MCU `HelloFrame` arrives.
+
+#### Scenario: Old periodic Hello followed by an otherwise-fresh pre-reset command is rejected
+- **WHEN** a freshly reset `McuTrunkEndpoint` (with a new `session_nonce`) and `CommandMux` receive a queued pre-reset `CompanionFrame::Hello` followed by a pre-reset `CompanionCommand` stamped `149_000 us` (with the old `mcu_session_nonce`) at `rx_us = 150_000 us`
+- **THEN** the endpoint rejects the command without advancing `last_cmd_seq` or refreshing liveness, `CommandMux` stays in `McuFailsafe`, and a subsequent command carrying the new `session_nonce` and valid timestamp recovers cleanly
+
+#### Scenario: Pre-reset command with old clock offset cannot hold CompanionAutonomous across MCU reset
+- **WHEN** a command staged and encoded under a pre-reset clock offset (`producer_mcu_us = 601_059_724`, old `mcu_session_nonce`) arrives at post-reset `rx_us = 150_000` on a reset `McuTrunkEndpoint` and `CommandMux`
+- **THEN** both session-nonce validation and the `2_000 us` future-timestamp check reject it, `CommandMux` stays in `McuFailsafe`, and recovery succeeds once the companion ingests the new MCU `Hello`, locks `ClockSync`, and sends a new-session command

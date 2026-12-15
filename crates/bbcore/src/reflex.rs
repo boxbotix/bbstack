@@ -104,6 +104,7 @@ mod tests {
         step_inputs(&mut mux, [rc(t, 99, false, false, 0.0)], None, t);
         let cmd = CompanionCommand {
             seq: 1,
+            mcu_session_nonce: 1,
             producer_mcu_us: t + 1_000,
             source_age_us: 0,
             mode: CompanionMode::TeleopVelocity {

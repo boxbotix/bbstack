@@ -77,11 +77,14 @@ pub struct SoakSummary {
 
 impl SoakSummary {
     /// Returns `true` iff clock sync locked without RTT rejections, companion authority held
-    /// cleanly prior to blackout, blackout triggered a fresh `McuFailsafe` transition first seen in
-    /// telemetry at an age in `(200_000, 200_000 + MCU_TELEMETRY_TICKS * max_loop_dt_us]` (the
-    /// first tick past `200_000 us` plus at most one telemetry period, the resolution the companion
-    /// can see), companion control recovered cleanly afterward, and zero wire/output safety
-    /// violations occurred.
+    /// cleanly in recent telemetry immediately prior to blackout (`<= MCU_TELEMETRY_TICKS *
+    /// pre_blackout_max_loop_dt_us` before blackout start), blackout triggered a fresh
+    /// `McuFailsafe` transition whose first report is bracketed within `<= MCU_TELEMETRY_TICKS *
+    /// max_loop_dt_us` after its immediately preceding zero-failsafe companion-authority telemetry
+    /// at an age in `(200_000, 200_000 + MCU_TELEMETRY_TICKS * max_loop_dt_us]` (the first tick
+    /// past `200_000 us` plus at most one telemetry period, the resolution the companion can see),
+    /// companion control recovered cleanly afterward, and zero wire/output safety violations
+    /// occurred.
     pub const fn passed(&self) -> bool {
         let max_dt_us = self.max_loop_dt_us as u64;
         let blackout_ok = match self.observed_blackout_to_failsafe_us {
@@ -300,10 +303,18 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     // MCU-clock instant the first post-blackout command can reach the MCU: until then the MCU
     // must stay in failsafe, and without it there is no recovery to judge.
     let mut first_resumed_cmd_mcu_us: Option<u64> = None;
-    let mut last_pre_blackout_authority: Option<ControlAuthority> = None;
-    let mut pre_blackout_failsafe_count: u32 = 0;
+    // Latest telemetry at or before `blackout_start_mcu_us`:
+    // `(uptime_us, active_authority, failsafe_count, pre_blackout_max_loop_dt_us)`.
+    let mut last_pre_blackout_obs: Option<(u64, ControlAuthority, u32, u16)> = None;
+    let mut pre_blackout_max_loop_dt_us: u16 = 0;
+    // Immediately preceding decoded telemetry before the first blackout `McuFailsafe` report:
+    // `(uptime_us, active_authority, failsafe_count)`. Invalidated (`None`) on any MCU timestamp
+    // regression until fresh ordered telemetry (`t.uptime_us >= max_seen_telem_mcu_us`) arrives.
+    let mut max_seen_telem_mcu_us: Option<u64> = None;
+    let mut last_pre_failsafe_obs: Option<(u64, ControlAuthority, u32)> = None;
     let mut last_pre_blackout_expiry_anchor_mcu_us: Option<u64> = None;
 
+    let mut first_blackout_failsafe_seen = false;
     let mut observed_blackout_to_failsafe_us: Option<u64> = None;
     let mut failsafe_transition_mcu_us: Option<u64> = None;
     let mut recovered_after_blackout = false;
@@ -315,11 +326,18 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut envelope_violations: u64 = 0;
 
     let is_pre_blackout_confirmed =
-        |start_mcu: Option<u64>, auth: Option<ControlAuthority>, fs_cnt: u32| {
-            start_mcu.is_some()
+        |start_mcu: Option<u64>, pre_obs: Option<(u64, ControlAuthority, u32, u16)>| {
+            let (Some(start_mcu), Some((pre_us, auth, fs_cnt, pre_max_dt_us))) =
+                (start_mcu, pre_obs)
+            else {
+                return false;
+            };
+            let pre_window_us = MCU_TELEMETRY_TICKS * u64::from(pre_max_dt_us);
+            pre_us <= start_mcu
+                && start_mcu - pre_us <= pre_window_us
                 && matches!(
                     auth,
-                    Some(ControlAuthority::CompanionAutonomous | ControlAuthority::CompanionTeleop)
+                    ControlAuthority::CompanionAutonomous | ControlAuthority::CompanionTeleop
                 )
                 && fs_cnt == 0
         };
@@ -413,7 +431,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                         }
                     }
                     tx_bytes.extend_from_slice(encoded);
-                    core.note_command_sent();
+                    core.note_command_sent(companion_now_us);
                 }
             }
         }
@@ -447,8 +465,15 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
             if blackout_start_mcu_us.is_none_or(|start_mcu| t.uptime_us <= start_mcu)
                 && (tick < blackout_start_tick || blackout_start_mcu_us.is_some())
             {
-                last_pre_blackout_authority = Some(t.active_authority);
-                pre_blackout_failsafe_count = t.failsafe_count;
+                pre_blackout_max_loop_dt_us = pre_blackout_max_loop_dt_us.max(t.max_loop_dt_us);
+                if last_pre_blackout_obs.is_none_or(|(prev_us, ..)| t.uptime_us >= prev_us) {
+                    last_pre_blackout_obs = Some((
+                        t.uptime_us,
+                        t.active_authority,
+                        t.failsafe_count,
+                        pre_blackout_max_loop_dt_us,
+                    ));
+                }
             }
 
             let before_legitimate_resume =
@@ -458,23 +483,62 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 && t.uptime_us > start_mcu
                 && before_legitimate_resume
             {
-                if observed_blackout_to_failsafe_us.is_none() {
-                    if is_pre_blackout_confirmed(
-                        blackout_start_mcu_us,
-                        last_pre_blackout_authority,
-                        pre_blackout_failsafe_count,
-                    ) && t.active_authority == ControlAuthority::McuFailsafe
-                        && t.failsafe_count > pre_blackout_failsafe_count
-                        && let Some(anchor_mcu_us) = last_pre_blackout_expiry_anchor_mcu_us
-                    {
-                        observed_blackout_to_failsafe_us =
-                            Some(t.uptime_us.saturating_sub(anchor_mcu_us));
+                let pre_confirmed =
+                    is_pre_blackout_confirmed(blackout_start_mcu_us, last_pre_blackout_obs);
+                let pre_fs_cnt = last_pre_blackout_obs.map_or(0, |(_, _, c, _)| c);
+                if !first_blackout_failsafe_seen {
+                    if t.active_authority == ControlAuthority::McuFailsafe {
+                        // Consume the first blackout McuFailsafe report regardless of count so no
+                        // later report can replace it; award timing only when baseline, fresh
+                        // increment, and ordered immediate predecessor all hold on this report.
+                        first_blackout_failsafe_seen = true;
+                        if pre_confirmed && t.failsafe_count > pre_fs_cnt {
+                            failsafe_transition_mcu_us = Some(t.uptime_us);
+                            let transition_window_us =
+                                MCU_TELEMETRY_TICKS * u64::from(max_loop_dt_us);
+                            let bracketed = last_pre_failsafe_obs.is_some_and(
+                                |(prev_us, prev_auth, prev_fs_cnt)| {
+                                    matches!(
+                                        prev_auth,
+                                        ControlAuthority::CompanionAutonomous
+                                            | ControlAuthority::CompanionTeleop
+                                    ) && prev_fs_cnt == 0
+                                        && t.uptime_us > prev_us
+                                        && t.uptime_us - prev_us <= transition_window_us
+                                },
+                            );
+                            if bracketed
+                                && let Some(anchor_mcu_us) = last_pre_blackout_expiry_anchor_mcu_us
+                            {
+                                observed_blackout_to_failsafe_us =
+                                    Some(t.uptime_us.saturating_sub(anchor_mcu_us));
+                            }
+                        }
+                    } else if pre_confirmed && t.failsafe_count > pre_fs_cnt {
+                        // Failsafe counter incremented and left McuFailsafe before any
+                        // resumed command could legitimately arrive across the link.
+                        first_blackout_failsafe_seen = true;
                         failsafe_transition_mcu_us = Some(t.uptime_us);
+                        envelope_violations += 1;
                     }
                 } else if t.active_authority != ControlAuthority::McuFailsafe {
                     // MCU left McuFailsafe during blackout before recovery command could
                     // legitimately arrive across the link.
                     envelope_violations += 1;
+                }
+            }
+
+            // Track the greatest MCU timestamp and immediately preceding telemetry across EVERY
+            // decoded telemetry frame while waiting for the first blackout report (pre-blackout,
+            // unlocked-clock, blackout non-failsafe, and post-resume frames alike) so a post-resume
+            // sample decoded before a delayed blackout McuFailsafe invalidates ordering.
+            if !first_blackout_failsafe_seen {
+                if max_seen_telem_mcu_us.is_some_and(|max_us| t.uptime_us < max_us) {
+                    last_pre_failsafe_obs = None;
+                } else {
+                    max_seen_telem_mcu_us = Some(t.uptime_us);
+                    last_pre_failsafe_obs =
+                        Some((t.uptime_us, t.active_authority, t.failsafe_count));
                 }
             }
 
@@ -495,11 +559,9 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
         }
     }
 
-    let pre_blackout_authority_confirmed = is_pre_blackout_confirmed(
-        blackout_start_mcu_us,
-        last_pre_blackout_authority,
-        pre_blackout_failsafe_count,
-    );
+    let pre_blackout_authority_confirmed =
+        is_pre_blackout_confirmed(blackout_start_mcu_us, last_pre_blackout_obs);
+    let pre_blackout_failsafe_count = last_pre_blackout_obs.map_or(0, |(_, _, c, _)| c);
     let health = core.snapshot(companion_now_us);
 
     SoakSummary {
@@ -1287,5 +1349,440 @@ mod tests {
         );
         assert!(forged.envelope_violations >= 1, "{forged:?}");
         assert!(!forged.passed(), "{forged:?}");
+    }
+
+    /// Selectively drops only outgoing `CompanionCommand` frames during `drop_cmd_ticks` and
+    /// returning `McuTelemetry` frames during `drop_telem_ticks` while forwarding `Ping`/`Pong`
+    /// and all other wire traffic intact against the real `SimulatedLink` / `VirtualReflexNode`.
+    struct SelectiveFrameDropTransport {
+        inner: SimulatedLink,
+        call_tick: u64,
+        drop_cmd_ticks: std::ops::Range<u64>,
+        drop_telem_ticks: std::ops::Range<u64>,
+        inspect_tick: Option<u64>,
+        node_authority_at_inspect_tick: Option<ControlAuthority>,
+        dropped_commands: u32,
+        dropped_telemetry: u32,
+    }
+
+    impl SelectiveFrameDropTransport {
+        fn new(
+            inner: SimulatedLink,
+            drop_cmd_ticks: std::ops::Range<u64>,
+            drop_telem_ticks: std::ops::Range<u64>,
+            inspect_tick: Option<u64>,
+        ) -> Self {
+            Self {
+                inner,
+                call_tick: 0,
+                drop_cmd_ticks,
+                drop_telem_ticks,
+                inspect_tick,
+                node_authority_at_inspect_tick: None,
+                dropped_commands: 0,
+                dropped_telemetry: 0,
+            }
+        }
+    }
+
+    impl SoakTransport for SelectiveFrameDropTransport {
+        fn exchange(
+            &mut self,
+            companion_now_us: u64,
+            tx_bytes: &[u8],
+            rx_out: &mut Vec<SoakRxChunk>,
+        ) {
+            let tick = self.call_tick;
+            self.call_tick += 1;
+
+            let filtered_tx: Vec<u8> = if self.drop_cmd_ticks.contains(&tick) {
+                let mut out = Vec::with_capacity(tx_bytes.len());
+                for frame_bytes in tx_bytes.split_inclusive(|&b| b == 0x00) {
+                    let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let is_cmd = frame_bytes
+                        .iter()
+                        .any(|&b| matches!(dec.push_byte(b), Some(Ok(CompanionFrame::Command(_)))));
+                    if is_cmd {
+                        self.dropped_commands += 1;
+                    } else {
+                        out.extend_from_slice(frame_bytes);
+                    }
+                }
+                out
+            } else {
+                tx_bytes.to_vec()
+            };
+
+            let mut raw = Vec::new();
+            self.inner
+                .exchange(companion_now_us, &filtered_tx, &mut raw);
+
+            if self.inspect_tick == Some(tick) {
+                self.node_authority_at_inspect_tick =
+                    Some(self.inner.node().mux().active_authority());
+            }
+
+            for mut chunk in raw {
+                if self.drop_telem_ticks.contains(&tick) {
+                    let mut out = Vec::with_capacity(chunk.bytes.len());
+                    for frame_bytes in chunk.bytes.split_inclusive(|&b| b == 0x00) {
+                        let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                        let is_telem = frame_bytes
+                            .iter()
+                            .any(|&b| matches!(dec.push_byte(b), Some(Ok(McuFrame::Telemetry(_)))));
+                        if is_telem {
+                            self.dropped_telemetry += 1;
+                        } else {
+                            out.extend_from_slice(frame_bytes);
+                        }
+                    }
+                    if out.is_empty() {
+                        continue;
+                    }
+                    chunk.bytes = out;
+                }
+                rx_out.push(chunk);
+            }
+        }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_rejects_failsafe_timing_claims_across_missing_telemetry() {
+        let cfg = SoakConfig {
+            ticks: 3_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 350,
+        };
+
+        // 1. Exact #110 probe: omit outgoing Command on [700, 1000) and returning Telemetry on
+        // [700, 1198) while preserving Ping/Pong. At tick 1000 (blackout start) VirtualReflexNode
+        // is already in McuFailsafe, so stale pre-blackout state must not certify a pass.
+        let mut probe_tx = SelectiveFrameDropTransport::new(
+            SimulatedLink::new(420_000, 180),
+            700..1_000,
+            700..1_198,
+            Some(1_000),
+        );
+        let probe_sum = run_soak(&cfg, &mut probe_tx);
+        assert!(probe_tx.dropped_commands > 0);
+        assert!(probe_tx.dropped_telemetry > 0);
+        assert_eq!(
+            probe_tx.node_authority_at_inspect_tick,
+            Some(ControlAuthority::McuFailsafe),
+            "node must already be in McuFailsafe at blackout start under #110 probe"
+        );
+        assert!(probe_sum.clock_locked);
+        assert_eq!(probe_sum.clock_sync_rejected_samples, 0);
+        assert!(!probe_sum.pre_blackout_authority_confirmed);
+        assert_eq!(probe_sum.observed_blackout_to_failsafe_us, None);
+        assert!(!probe_sum.recovered_after_blackout);
+        assert!(
+            !probe_sum.passed(),
+            "#110 pre-blackout + transition telemetry gap must fail soak: {probe_sum:?}"
+        );
+
+        // 2. Mid-blackout telemetry gap hiding a premature failsafe: pre-blackout telemetry stays
+        // intact up to tick 999 (node is genuinely in CompanionAutonomous at tick 1000), commands
+        // drop on [850, 1000) so failsafe fires early inside blackout, and telemetry drops on
+        // [1000, 1198) so the first visible McuFailsafe arrives near 200.2 ms.
+        let mut hidden_early_tx = SelectiveFrameDropTransport::new(
+            SimulatedLink::new(420_000, 180),
+            850..1_000,
+            1_000..1_198,
+            Some(1_000),
+        );
+        let hidden_early_sum = run_soak(&cfg, &mut hidden_early_tx);
+        assert_eq!(
+            hidden_early_tx.node_authority_at_inspect_tick,
+            Some(ControlAuthority::CompanionAutonomous)
+        );
+        assert!(hidden_early_sum.pre_blackout_authority_confirmed);
+        assert_eq!(hidden_early_sum.pre_blackout_failsafe_count, 0);
+        assert_eq!(hidden_early_sum.failsafe_count, 1);
+        assert_eq!(hidden_early_sum.observed_blackout_to_failsafe_us, None);
+        assert!(
+            !hidden_early_sum.passed(),
+            "unbracketed mid-blackout telemetry gap must fail soak: {hidden_early_sum:?}"
+        );
+
+        // 3. Narrow single-frame transition gap: zero commands dropped (node enters failsafe on
+        // time), only the single immediately preceding telemetry frame at tick 1195 is dropped so
+        // the predecessor is 8_000 us earlier (> 4 * 1_310 = 5_240 us).
+        let mut single_miss_tx = SelectiveFrameDropTransport::new(
+            SimulatedLink::new(420_000, 180),
+            0..0,
+            1_194..1_198,
+            Some(1_000),
+        );
+        let single_miss_sum = run_soak(&cfg, &mut single_miss_tx);
+        assert_eq!(
+            single_miss_tx.dropped_telemetry, 1,
+            "expected exactly one dropped transition-bracketing telemetry frame"
+        );
+        assert!(single_miss_sum.pre_blackout_authority_confirmed);
+        assert_eq!(single_miss_sum.observed_blackout_to_failsafe_us, None);
+        assert!(
+            single_miss_sum.recovered_after_blackout,
+            "unbracketed fresh blackout failsafe must still latch transition for post-blackout recovery: {single_miss_sum:?}"
+        );
+        assert!(
+            !single_miss_sum.passed(),
+            "single missed telemetry frame across transition must fail soak: {single_miss_sum:?}"
+        );
+
+        // 4. Isolated pre-blackout telemetry gap: commands are uninterrupted and blackout
+        // telemetry from tick 1003 onward is intact, but returning telemetry drops on [990, 1001)
+        // (including tick 999's sample arriving 180 us later on tick 1000), so the latest
+        // pre-blackout observation predates tick 1000 by ~13_000 us (> 4 * 1_310 = 5_240 us).
+        let mut stale_pre_tx = SelectiveFrameDropTransport::new(
+            SimulatedLink::new(420_000, 180),
+            0..0,
+            990..1_001,
+            Some(1_000),
+        );
+        let stale_pre_sum = run_soak(&cfg, &mut stale_pre_tx);
+        assert_eq!(stale_pre_tx.dropped_telemetry, 3);
+        assert!(!stale_pre_sum.pre_blackout_authority_confirmed);
+        assert_eq!(stale_pre_sum.observed_blackout_to_failsafe_us, None);
+        assert!(!stale_pre_sum.recovered_after_blackout);
+        assert!(
+            !stale_pre_sum.passed(),
+            "stale pre-blackout observation must fail soak even with intact blackout telemetry: {stale_pre_sum:?}"
+        );
+
+        // 5. Unrelated mid-blackout telemetry drop ([1050, 1070)) that affects neither the
+        // pre-blackout baseline nor the transition bracket still passes cleanly.
+        let mut harmless_gap_tx = SelectiveFrameDropTransport::new(
+            SimulatedLink::new(420_000, 180),
+            0..0,
+            1_050..1_070,
+            Some(1_000),
+        );
+        let harmless_gap_sum = run_soak(&cfg, &mut harmless_gap_tx);
+        assert!(harmless_gap_tx.dropped_telemetry > 0);
+        assert!(harmless_gap_sum.pre_blackout_authority_confirmed);
+        assert_failsafe_seen_within_one_telemetry_period(&harmless_gap_sum);
+        assert!(
+            harmless_gap_sum.passed(),
+            "unrelated mid-blackout gap affecting neither observation check must pass: {harmless_gap_sum:?}"
+        );
+
+        // 6. Unbracketed blackout failsafe still latches failsafe_transition_mcu_us so a
+        // subsequent premature authority escape during blackout counts as an envelope violation.
+        let mut unbracketed_escape_tx = MidBlackoutAuthorityTamperTransport {
+            inner: SelectiveFrameDropTransport::new(
+                SimulatedLink::new(420_000, 180),
+                0..0,
+                1_000..1_198,
+                Some(1_000),
+            ),
+            injected_authority: ControlAuthority::CompanionAutonomous,
+            saw_first_failsafe_telem: false,
+            tampered: false,
+        };
+        let unbracketed_escape_sum = run_soak(&cfg, &mut unbracketed_escape_tx);
+        assert!(unbracketed_escape_tx.tampered);
+        assert!(unbracketed_escape_sum.pre_blackout_authority_confirmed);
+        assert_eq!(
+            unbracketed_escape_sum.observed_blackout_to_failsafe_us,
+            None
+        );
+        assert!(
+            unbracketed_escape_sum.envelope_violations >= 1,
+            "premature escape after unbracketed failsafe must still flag envelope violation: {unbracketed_escape_sum:?}"
+        );
+        assert!(!unbracketed_escape_sum.passed());
+
+        // 7. First blackout McuFailsafe with stale/zero failsafe_count cannot be replaced, and a
+        // non-companion immediate predecessor (`DirectCrsfOverride`) cannot bracket a transition:
+        // test (a) adjacent `McuFailsafe/0` at tick 1196 -> `McuFailsafe/1` at 1200,
+        // (b) non-adjacent `McuFailsafe/0` at tick 1192 -> `CompanionAutonomous/0` at 1196 ->
+        // `McuFailsafe/1` at 1200 (must also flag the intervening escape at 1196), and
+        // (c) adjacent `DirectCrsfOverride/0` at tick 1196 -> `McuFailsafe/1` at 1200 (must leave
+        // `observed_blackout_to_failsafe_us == None` in addition to flagging override violation).
+        struct NonCompanionPredecessorTransport {
+            inner: SimulatedLink,
+            call_tick: u64,
+            target_tick: u64,
+            injected_authority: ControlAuthority,
+            rewritten: u32,
+        }
+        impl SoakTransport for NonCompanionPredecessorTransport {
+            fn exchange(
+                &mut self,
+                companion_now_us: u64,
+                tx_bytes: &[u8],
+                rx_out: &mut Vec<SoakRxChunk>,
+            ) {
+                let tick = self.call_tick;
+                self.call_tick += 1;
+                let mut raw = Vec::new();
+                self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+                let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                for mut chunk in raw {
+                    if tick == self.target_tick {
+                        let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                        let mut bytes = Vec::new();
+                        for &b in &chunk.bytes {
+                            if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                                if let McuFrame::Telemetry(ref mut t) = frame {
+                                    t.active_authority = self.injected_authority;
+                                    t.failsafe_count = 0;
+                                    self.rewritten += 1;
+                                }
+                                bytes.extend_from_slice(
+                                    encode_mcu_frame(&frame, &mut buf).expect("encode"),
+                                );
+                            }
+                        }
+                        chunk.bytes = bytes;
+                    }
+                    rx_out.push(chunk);
+                }
+            }
+        }
+        for (target_tick, injected_authority, expect_violation) in [
+            (1_196, ControlAuthority::McuFailsafe, false),
+            (1_192, ControlAuthority::McuFailsafe, true),
+            (1_196, ControlAuthority::DirectCrsfOverride, true),
+        ] {
+            let mut non_comp_prev_tx = NonCompanionPredecessorTransport {
+                inner: SimulatedLink::new(420_000, 180),
+                call_tick: 0,
+                target_tick,
+                injected_authority,
+                rewritten: 0,
+            };
+            let non_comp_prev_sum = run_soak(&cfg, &mut non_comp_prev_tx);
+            assert_eq!(non_comp_prev_tx.rewritten, 1);
+            assert!(non_comp_prev_sum.pre_blackout_authority_confirmed);
+            if expect_violation {
+                assert!(
+                    non_comp_prev_sum.envelope_violations >= 1,
+                    "expected violation for {injected_authority:?} at tick {target_tick}: {non_comp_prev_sum:?}"
+                );
+            } else {
+                assert_eq!(non_comp_prev_sum.envelope_violations, 0);
+            }
+            assert_eq!(non_comp_prev_sum.observed_blackout_to_failsafe_us, None);
+            assert!(
+                !non_comp_prev_sum.passed(),
+                "non-companion/zero-count {injected_authority:?} at tick {target_tick} must fail soak: {non_comp_prev_sum:?}"
+            );
+        }
+
+        // 8. Delayed telemetry chunk causing MCU timestamp regression right before transition:
+        // hold back only the genuine telemetry chunk returned on exchange `delay_tick` by
+        // `extra_delay_us` and release it when due. Test both:
+        // (a) blackout chunk at exchange 1192 delayed by 5_000 us -> released on exchange 1197
+        //     (`11_616_520 -> 11_612_520 -> 11_620_520`, 8_000 us immediate gap > 5_240 us);
+        // (b) pre-blackout chunk at exchange 996 delayed by 201_000 us -> released on exchange
+        //     1197 (`11_616_520 -> T_995 -> 11_620_520`, pre-blackout update path regression);
+        // (c) recovery-boundary delayed blackout McuFailsafe with `blackout_ms: 201`:
+        //     exchange 1200 delayed by 5_000 us or 9_000 us (separate chunks) and 4_000 us
+        //     (coalesced recovery-first on exchange 1204) delivers `11_624_520` (post-resume
+        //     `CompanionAutonomous/1`) BEFORE `11_620_520` (`McuFailsafe/1`) -> `None`, `!passed()`;
+        // (d) ordered-delay control with `blackout_ms: 201` and `(1_200, 3_000)` delivers
+        //     `11_620_520` on exchange 1203 BEFORE `11_624_520` on 1204 -> passes cleanly.
+        struct DelayedTelemetryChunkTransport {
+            inner: SimulatedLink,
+            call_tick: u64,
+            delay_tick: u64,
+            extra_delay_us: u64,
+            coalesce_recovery_first: bool,
+            delayed_chunks: Vec<SoakRxChunk>,
+            delayed_count: u32,
+            released_count: u32,
+        }
+        impl SoakTransport for DelayedTelemetryChunkTransport {
+            fn exchange(
+                &mut self,
+                companion_now_us: u64,
+                tx_bytes: &[u8],
+                rx_out: &mut Vec<SoakRxChunk>,
+            ) {
+                let tick = self.call_tick;
+                self.call_tick += 1;
+                let mut raw = Vec::new();
+                self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+
+                for mut chunk in raw {
+                    if tick == self.delay_tick {
+                        let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                        let contains_telem = chunk
+                            .bytes
+                            .iter()
+                            .any(|&b| matches!(dec.push_byte(b), Some(Ok(McuFrame::Telemetry(_)))));
+                        if contains_telem {
+                            chunk.rx_companion_us =
+                                chunk.rx_companion_us.saturating_add(self.extra_delay_us);
+                            self.delayed_chunks.push(chunk);
+                            self.delayed_count += 1;
+                            continue;
+                        }
+                    }
+                    rx_out.push(chunk);
+                }
+
+                let mut idx = 0usize;
+                while idx < self.delayed_chunks.len() {
+                    if self.delayed_chunks[idx].rx_companion_us <= companion_now_us {
+                        let delayed = self.delayed_chunks.remove(idx);
+                        if self.coalesce_recovery_first
+                            && let Some(last) = rx_out.last_mut()
+                        {
+                            last.bytes.extend_from_slice(&delayed.bytes);
+                        } else {
+                            rx_out.push(delayed);
+                        }
+                        self.released_count += 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if !self.coalesce_recovery_first {
+                    rx_out.sort_by_key(|c| c.rx_companion_us);
+                }
+            }
+        }
+        for (blackout_ms, delay_tick, extra_delay_us, coalesce_recovery_first, expect_pass) in [
+            (cfg.blackout_ms, 1_192, 5_000, false, false),
+            (cfg.blackout_ms, 996, 201_000, false, false),
+            (201, 1_200, 5_000, false, false),
+            (201, 1_200, 9_000, false, false),
+            (201, 1_200, 4_000, true, false),
+            (201, 1_200, 3_000, false, true),
+        ] {
+            let run_cfg = SoakConfig { blackout_ms, ..cfg };
+            let mut delayed_tx = DelayedTelemetryChunkTransport {
+                inner: SimulatedLink::new(420_000, 180),
+                call_tick: 0,
+                delay_tick,
+                extra_delay_us,
+                coalesce_recovery_first,
+                delayed_chunks: Vec::new(),
+                delayed_count: 0,
+                released_count: 0,
+            };
+            let delayed_sum = run_soak(&run_cfg, &mut delayed_tx);
+            assert_eq!(delayed_tx.delayed_count, 1);
+            assert_eq!(delayed_tx.released_count, 1);
+            assert!(delayed_sum.pre_blackout_authority_confirmed);
+            if expect_pass {
+                assert_failsafe_seen_within_one_telemetry_period(&delayed_sum);
+                assert!(delayed_sum.recovered_after_blackout);
+                assert!(
+                    delayed_sum.passed(),
+                    "ordered delayed chunk (blackout_ms={blackout_ms}, tick={delay_tick}, +{extra_delay_us} us) must pass: {delayed_sum:?}"
+                );
+            } else {
+                assert_eq!(delayed_sum.observed_blackout_to_failsafe_us, None);
+                assert!(
+                    !delayed_sum.passed(),
+                    "out-of-order delayed chunk (blackout_ms={blackout_ms}, tick={delay_tick}, +{extra_delay_us} us, coalesce={coalesce_recovery_first}) must fail soak: {delayed_sum:?}"
+                );
+            }
+        }
     }
 }
