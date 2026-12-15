@@ -6437,7 +6437,7 @@ mod tests {
             .expect("encode_command ok")
             .expect("clock locked");
         let _ = deliver_companion_bytes_to_mux(&mut mux, &mut mcu_rx, 615_000, cmd_wire);
-        trunk.note_command_sent();
+        trunk.note_command_sent(615_000);
         feed_crsf(&mut mux, 620_000, true, false, 0.45);
         let auto_out = mux.step(620_000);
         assert!(auto_out.armed);
