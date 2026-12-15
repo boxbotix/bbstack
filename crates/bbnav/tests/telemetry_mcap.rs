@@ -1062,6 +1062,111 @@ async fn multi_boot_recording_preserves_first_seen_domain_and_build_id() {
     assert!(domains[5..].iter().all(|d| *d == "SurfaceBoat"));
 }
 
+// spec: telemetry-mcap / Recorder clock semantics and vehicle identity metadata
+#[tokio::test(start_paused = true)]
+async fn coalesced_two_hello_write_records_first_non_null_build_id_delivered_to_recorder() {
+    const FIRST_BUILD_ID: u64 = 0x1111_2222_3333_4444;
+    const SECOND_BUILD_ID: u64 = 0x5555_6666_7777_8888;
+
+    let (handle, mcu_side) = spawn_trunk(Some(4096));
+    let rx = handle.tap_receiver().unwrap();
+    let recorder =
+        McapRecorder::new(Cursor::new(Vec::new()), 10, 1_700_000_000_000_000_000, 0).unwrap();
+    let recorder = std::thread::spawn(move || run_mcap_recorder(rx, recorder));
+
+    // Let at least one writer tick publish an unidentified health snapshot before any Hello.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(handle.latest_health().peer_build_id, None);
+
+    let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+    let drain = tokio::spawn(async move {
+        let mut sink = [0u8; 256];
+        while let Ok(n) = mcu_rx.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+
+    // Pack Hello #1, Rover telemetry, Hello #2, and SurfaceBoat telemetry into a single write so
+    // the trunk reader ingests all four frames under one lock before any health tick publishes.
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut coalesced = Vec::new();
+    for frame in [
+        McuFrame::Hello(HelloFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            schema_hash: WIRE_SCHEMA_HASH,
+            build_id: FIRST_BUILD_ID,
+            session_nonce: 1,
+        }),
+        McuFrame::Telemetry(telemetry(100_000, VehicleDomain::Rover)),
+        McuFrame::Hello(HelloFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            schema_hash: WIRE_SCHEMA_HASH,
+            build_id: SECOND_BUILD_ID,
+            session_nonce: 2,
+        }),
+        McuFrame::Telemetry(telemetry(50_000, VehicleDomain::SurfaceBoat)),
+    ] {
+        coalesced.extend_from_slice(encode_mcu_frame(&frame, &mut wire).unwrap());
+    }
+    assert!(
+        coalesced.len() <= 512,
+        "coalesced frames ({} B) must fit in one trunk reader read",
+        coalesced.len()
+    );
+    mcu_tx.write_all(&coalesced).await.unwrap();
+
+    // Advance past multiple 20 ms writer ticks so the tap receives health snapshots.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let snapshot = handle.shutdown().await;
+    assert_eq!(snapshot.rx_hello_frames, 2);
+    assert_eq!(snapshot.rx_telemetry_frames, 2);
+    assert_eq!(snapshot.peer_build_id, Some(SECOND_BUILD_ID));
+    drop(mcu_tx);
+    drain.await.unwrap();
+
+    let (cursor, summary) = recorder.join().unwrap().unwrap();
+    assert_eq!(summary.dropped, 0);
+    let rb = read_back(&cursor.into_inner());
+
+    // Both valid telemetry frames reach /mcu/telemetry in order; vehicle.domain keeps the first.
+    let domains: Vec<&str> = rb.by_topic[TOPIC_TELEMETRY]
+        .iter()
+        .map(|(_, _, v)| v["domain"].as_str().unwrap())
+        .collect();
+    assert_eq!(domains, ["Rover", "SurfaceBoat"]);
+
+    // Because both Hellos were ingested before any health tick ran, the tap delivered nulls
+    // followed only by SECOND_BUILD_ID; vehicle.peer_build_id matches that first delivered ID.
+    let health_ids: Vec<Option<&str>> = rb.by_topic[TOPIC_HEALTH]
+        .iter()
+        .map(|(_, _, v)| v["peer_build_id"].as_str())
+        .collect();
+    let first_null = health_ids
+        .iter()
+        .position(Option::is_none)
+        .expect("unidentified health before coalesced write");
+    let first_non_null_pos = health_ids
+        .iter()
+        .position(Option::is_some)
+        .expect("identified health after coalesced write");
+    assert!(first_null < first_non_null_pos);
+    let first_delivered_id = health_ids[first_non_null_pos].unwrap();
+    assert_eq!(first_delivered_id, "5555666677778888");
+    assert!(
+        health_ids[first_non_null_pos..]
+            .iter()
+            .all(|id| *id == Some("5555666677778888"))
+    );
+
+    let vehicle = &rb.metadata["vehicle"];
+    assert_eq!(vehicle["sysid"], "10");
+    assert_eq!(vehicle["domain"], "Rover");
+    assert_eq!(vehicle["peer_build_id"], first_delivered_id);
+}
+
 struct DelayedWriteObservation {
     cmd: CompanionCommand,
     entered: Instant,
