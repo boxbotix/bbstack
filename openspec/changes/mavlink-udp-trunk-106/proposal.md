@@ -4,6 +4,7 @@ Track: `design` (alters command-forwarding and authority-facing behaviour on saf
 Addresses: #106
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:0805bd866335
 
 ## Decisions you are making by approving
 
