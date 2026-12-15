@@ -154,13 +154,15 @@ impl EdgeVehicle {
             EdgeVehicleSource::DirectBench { .. } => {
                 let (obs, boot_confirmed) = self.sync_direct_bench();
                 // Command eligibility is bound to datagram receipt time against the current boot's
-                // first Loaded known-domain confirmation timestamp, so a delayed or multi-frame
-                // datagram received before confirmation (or before a reboot) is denied/dropped
-                // without mutating adapter state.
+                // first Loaded known-domain confirmation timestamp. Both timestamps are truncated
+                // to whole companion microseconds by `TrunkCommandHandle`, so require strict
+                // `rx > confirmed_us` to decline ambiguous same-microsecond ties (e.g. a
+                // pre-confirmation datagram received sub-microsecond before confirmation) without
+                // mutating adapter state.
                 let eligible_at_rx = boot_confirmed
                     && matches!(
                         (rx_us, obs.boot_loaded_confirmed_us),
-                        (Some(rx), Some(confirmed_us)) if rx >= confirmed_us
+                        (Some(rx), Some(confirmed_us)) if rx > confirmed_us
                     );
                 if !eligible_at_rx {
                     // On `LoopbackTrusted` before current-boot `Loaded` confirmation (or for a
@@ -839,6 +841,302 @@ mod tests {
         }
 
         let (_, sp_replies) = dispatch_datagram(&mut vehicles, &local_ned, post_confirm_rx_at);
+        assert!(sp_replies.is_empty());
+        assert!(matches!(
+            vehicles[0]
+                .adapter
+                .current_companion_mode(handle.now_companion_us()),
+            Some(CompanionMode::TeleopVelocity { vx_m_s, .. }) if (vx_m_s - 1.25).abs() < 1e-6
+        ));
+
+        let _ = handle.shutdown().await;
+    }
+
+    // spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
+    #[tokio::test(start_paused = true)]
+    async fn direct_bench_same_microsecond_tie_before_boot_confirmation_is_denied() {
+        use crate::mavlink::{
+            CommandLongMsg, MAV_CMD_DO_SET_MODE, MAV_CMD_NAV_LOITER_UNLIM, MAV_FRAME_LOCAL_NED,
+            MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
+            POSITION_TARGET_VELOCITY_YAW_RATE_MASK, SetPositionTargetLocalNedMsg,
+        };
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbcore::{CommandMux, RcPolicy};
+        use bbwire::{
+            CompanionFrame, CompanionFrameDecoder, HelloFrame, MAX_COBS_BODY_LEN,
+            MAX_WIRE_FRAME_LEN, McuFrame, McuTrunkEndpoint, encode_mcu_frame,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const ROVER_HOLD_WORD: f32 = 0xB100_1300_u32 as f32;
+
+        let gcs_bytes = |msg: MavlinkMessage| -> Vec<u8> {
+            encode_frame(&MavlinkFrame {
+                sequence: 0,
+                system_id: 255,
+                component_id: 190,
+                message: msg,
+            })
+            .unwrap()
+        };
+        let do_set_mode = gcs_bytes(MavlinkMessage::CommandLong(CommandLongMsg {
+            target_system: 1,
+            target_component: MAV_COMP_ID_AUTOPILOT1,
+            command: MAV_CMD_DO_SET_MODE,
+            confirmation: 0,
+            param1: f32::from(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+            param2: ROVER_HOLD_WORD,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        }));
+        let nav_loiter = gcs_bytes(MavlinkMessage::CommandLong(CommandLongMsg {
+            target_system: 1,
+            target_component: MAV_COMP_ID_AUTOPILOT1,
+            command: MAV_CMD_NAV_LOITER_UNLIM,
+            confirmation: 0,
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        }));
+        let local_ned = gcs_bytes(MavlinkMessage::SetPositionTargetLocalNed(
+            SetPositionTargetLocalNedMsg {
+                time_boot_ms: 0,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.25,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            },
+        ));
+        let mut multiframe = Vec::new();
+        multiframe.extend_from_slice(&do_set_mode);
+        multiframe.extend_from_slice(&nav_loiter);
+        multiframe.extend_from_slice(&local_ned);
+
+        let rover_telem = |uptime_us: u64| McuTelemetry {
+            uptime_us,
+            domain: Some(VehicleDomain::Rover),
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_020,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+
+        let (comp_io, mcu_io) = tokio::io::duplex(16_384);
+        let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+        let (mut mcu_rd, mut mcu_wr) = tokio::io::split(mcu_io);
+        let cfg = TrunkConfig {
+            ping_interval_us: 25_000,
+            command_interval_us: 20_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rd, comp_wr, cfg).unwrap();
+        let adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Quadcopter,
+            LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+        let mut vehicles = vec![EdgeVehicle::new_direct_bench(
+            adapter,
+            handle.command_handle(),
+        )];
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rx_buf = [0u8; 512];
+
+        // 1. Bring up Boot 1 (nonce 1) at t = 1_000 us.
+        tokio::time::advance(Duration::from_micros(1_000)).await;
+        let h1 = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        let t1 = encode_mcu_frame(&McuFrame::Telemetry(rover_telem(1_000_000)), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_wr.write_all(&h1).await.unwrap();
+        mcu_wr.write_all(&t1).await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let obs1 = handle.observe_state();
+        assert_eq!(obs1.boot_loaded_confirmed_us, Some(1_000));
+        let _ = vehicles[0].tick();
+
+        // 2. Capture a pre-reboot datagram at t = 1_500.0 us, then advance ONLY 500 ns
+        //    (1_500.5 us -> still truncates to 1_500 us!) and confirm Boot 2 (Hello 2 + Loaded).
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let tie_rx_at = Instant::now();
+        assert_eq!(handle.companion_us_at(tie_rx_at), Some(1_500));
+
+        tokio::time::advance(Duration::from_nanos(500)).await;
+        let mut ep2 = McuTrunkEndpoint::<8>::with_session_nonce(2);
+        let mut mux2 = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        let h2 = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(2)), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        let t2 = encode_mcu_frame(&McuFrame::Telemetry(rover_telem(500_000)), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_wr.write_all(&h2).await.unwrap();
+        mcu_wr.write_all(&t2).await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let obs2 = handle.observe_state();
+        assert!(obs2.boot_session_epoch > obs1.boot_session_epoch);
+        assert_eq!(
+            obs2.boot_loaded_confirmed_us,
+            Some(1_500),
+            "500 ns later truncates to the exact same 1_500 us microsecond"
+        );
+
+        // Lock ClockSync on Boot 2 so any mistakenly staged command would emit on the wire.
+        tokio::time::advance(Duration::from_millis(25)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut boot2_raw_cmds = 0u64;
+        let boot2_base_us = 500_000u64;
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(1), mcu_rd.read(&mut rx_buf)).await
+        {
+            if n == 0 {
+                break;
+            }
+            let mcu_us = boot2_base_us + handle.now_companion_us();
+            for &b in &rx_buf[..n] {
+                if let Some(Ok(CompanionFrame::Command(_))) = raw_dec.push_byte(b) {
+                    boot2_raw_cmds += 1;
+                }
+            }
+            let _ = ep2.ingest_rx_bytes(mcu_us, &rx_buf[..n]);
+            while let Ok(Some(pong)) = ep2.encode_next_pong(mcu_us, &mut wire_buf) {
+                mcu_wr.write_all(pong).await.unwrap();
+            }
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(handle.observe_state().health.clock_locked);
+
+        // 3. Dispatch every command variant (DO_SET_MODE, NAV_LOITER_UNLIM, LOCAL_NED #84, and
+        //    multi-frame combined) stamped with the 500 ns earlier `tie_rx_at` (1_500 us == 1_500 us):
+        //    every #76 must return DENIED, #84 must drop, zero commands emitted, mux stays failsafe.
+        for datagram in [&do_set_mode, &nav_loiter, &local_ned, &multiframe] {
+            let (decoded, replies) = dispatch_datagram(&mut vehicles, datagram, tie_rx_at);
+            assert!(decoded);
+            for reply in &replies {
+                match &reply.message {
+                    MavlinkMessage::CommandAck(ack) => assert_eq!(
+                        ack.result, MAV_RESULT_DENIED,
+                        "same-microsecond tie must fail closed with DENIED"
+                    ),
+                    other => panic!("expected COMMAND_ACK(DENIED), got {other:?}"),
+                }
+            }
+            assert_eq!(
+                vehicles[0]
+                    .adapter
+                    .current_companion_mode(handle.now_companion_us()),
+                None
+            );
+            assert_eq!(vehicles[0].last_teleop_rx_us(), None);
+        }
+        let _ = vehicles[0].tick();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let mcu_us_after_tie = boot2_base_us + handle.now_companion_us();
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(1), mcu_rd.read(&mut rx_buf)).await
+        {
+            if n == 0 {
+                break;
+            }
+            for &b in &rx_buf[..n] {
+                if let Some(Ok(CompanionFrame::Command(_))) = raw_dec.push_byte(b) {
+                    boot2_raw_cmds += 1;
+                }
+            }
+            let rx = ep2.ingest_rx_bytes(mcu_us_after_tie, &rx_buf[..n]);
+            assert!(rx.latest_command.is_none());
+        }
+        assert_eq!(boot2_raw_cmds, 0);
+        assert_eq!(handle.observe_state().health.tx_commands_sent, 0);
+        assert_eq!(
+            mux2.step(mcu_us_after_tie).authority(),
+            ControlAuthority::McuFailsafe
+        );
+
+        // 4. Positive control: a later post-confirmation command (`rx > confirmed_us`) on Boot 2
+        //    is accepted, transmitted with Boot 2's nonce and seq == 1, and drives CommandMux.
+        let post_rx_at = Instant::now();
+        assert!(handle.companion_us_at(post_rx_at).unwrap() > 1_500);
+        let (_, mode_replies) = dispatch_datagram(&mut vehicles, &do_set_mode, post_rx_at);
+        assert_eq!(mode_replies.len(), 1);
+        match &mode_replies[0].message {
+            MavlinkMessage::CommandAck(ack) => assert_eq!(ack.result, MAV_RESULT_ACCEPTED),
+            other => panic!("expected ACCEPTED for post-confirm DO_SET_MODE, got {other:?}"),
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let mcu_us_post = boot2_base_us + handle.now_companion_us();
+        let mut delivered = None;
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(1), mcu_rd.read(&mut rx_buf)).await
+        {
+            if n == 0 {
+                break;
+            }
+            let rx = ep2.ingest_rx_bytes(mcu_us_post, &rx_buf[..n]);
+            if rx.latest_command.is_some() {
+                delivered = rx.latest_command;
+            }
+        }
+        let (rx_us, cmd) = delivered.expect("post-confirm Boot 2 Hold must be delivered");
+        assert_eq!(cmd.mcu_session_nonce, 2);
+        assert_eq!(cmd.seq, 1);
+        assert_eq!(cmd.mode, CompanionMode::HoldPosition);
+        mux2.update_companion_command(rx_us, cmd);
+        assert_eq!(
+            mux2.step(mcu_us_post).authority(),
+            ControlAuthority::CompanionAutonomous
+        );
+
+        let (_, loiter_replies) = dispatch_datagram(&mut vehicles, &nav_loiter, post_rx_at);
+        assert_eq!(loiter_replies.len(), 1);
+        match &loiter_replies[0].message {
+            MavlinkMessage::CommandAck(ack) => assert_eq!(ack.result, MAV_RESULT_ACCEPTED),
+            other => panic!("expected ACCEPTED for post-confirm NAV_LOITER_UNLIM, got {other:?}"),
+        }
+        let (_, sp_replies) = dispatch_datagram(&mut vehicles, &local_ned, post_rx_at);
         assert!(sp_replies.is_empty());
         assert!(matches!(
             vehicles[0]

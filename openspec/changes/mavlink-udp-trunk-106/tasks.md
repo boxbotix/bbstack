@@ -30,3 +30,8 @@
 
 - [x] 9. Strengthen reboot writer tests in `crates/bbnav/tests/trunk_mavlink_udp.rs` to decode raw wire streams with `CompanionFrameDecoder` before `McuTrunkEndpoint` nonce filtering, park `TxGateWriter` specifically on decoded `HoldPosition` with bounded release before `write_timeout`, and deterministically assert zero consumed command sequence numbers across pre-tick reboot + `ClockSync` relock.
   - Premise: `crates/bbnav/src/trunk.rs:1925-1965`, `crates/bbnav/tests/trunk_mavlink_udp.rs:1080-1565`. Acceptance: `encoded_boot_tagged_hold_blocked_in_tx_abandoned_on_reboot_without_stalling_trunk` catches passing `None` to `write_frame_bounded` and `pre_tick_reboot_relock_consumes_zero_command_seq_before_edge_ticks` catches removing the pre-encode `boot_session_epoch` check (`0` survivors).
+
+## Round 2 review fixes
+
+- [x] 10. Require strict `rx > confirmed_us` in `crates/bbnav/src/mavlink_udp.rs` so ambiguous sub-microsecond same-microsecond ties between datagram receipt and current-boot `Loaded` confirmation fail closed (denying `#76` `DO_SET_MODE` / `NAV_LOITER_UNLIM` and dropping `#84` `LOCAL_NED` before mutating `MavlinkEdgeAdapter`), and add a 500 ns tie regression test plus later post-confirmation positive control.
+  - Premise: `crates/bbnav/src/mavlink_udp.rs:156-168,855-1145`. Acceptance: `direct_bench_same_microsecond_tie_before_boot_confirmation_is_denied` passes, `direct_bench_delayed_and_multiframe_datagrams_before_boot_confirmation_are_denied` remains green, and mutating `rx > confirmed_us` to `rx >= confirmed_us` is caught (`0` survivors).
