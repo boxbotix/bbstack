@@ -1900,14 +1900,18 @@ impl MavlinkUdpBind {
     }
 }
 
-/// Trust for a socket bound to `ip`: loopback only for `127.0.0.0/8` and exactly `::1`.
-const fn ingress_for_bound_ip(ip: IpAddr) -> EdgeIngress {
-    let loopback = match ip {
+/// Returns `true` strictly for `127.0.0.0/8` and exact `::1` (rejecting IPv4-mapped `::ffff:127.0.0.1`).
+pub(crate) const fn is_strict_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         // Exact `::1` match: IPv4-mapped `::ffff:127.0.0.1` is deliberately a network bind.
         IpAddr::V6(v6) => v6.to_bits() == Ipv6Addr::LOCALHOST.to_bits(),
-    };
-    if loopback {
+    }
+}
+
+/// Trust for a socket bound to `ip`: loopback only for `127.0.0.0/8` and exactly `::1`.
+const fn ingress_for_bound_ip(ip: IpAddr) -> EdgeIngress {
+    if is_strict_loopback_ip(ip) {
         EdgeIngress::LoopbackTrusted
     } else {
         EdgeIngress::UntrustedNetworkTelemetryOnly
@@ -2257,6 +2261,20 @@ impl MavlinkEdgeAdapter {
         self.link_tier = tier;
     }
 
+    /// Updates the adapter's vehicle domain (e.g. from a current-boot `Loaded` `McuTelemetry`
+    /// observation on `LinkTier::DirectBench` before dispatching inbound commands).
+    pub const fn set_domain(&mut self, domain: VehicleDomain) {
+        self.domain = domain;
+    }
+
+    /// Clears any staged companion mode and teleop deadman latch (e.g. on an MCU boot-session
+    /// change) so stale pre-reboot modes are never restaged onto a freshly booted MCU.
+    pub fn clear_staged_mode(&mut self) {
+        self.staged_mode = None;
+        self.last_teleop_rx_us = None;
+        self.teleop_deadman_clamped = false;
+    }
+
     #[must_use]
     pub const fn ingress(&self) -> EdgeIngress {
         self.ingress
@@ -2584,26 +2602,33 @@ impl MavlinkEdgeAdapter {
         }
         self.expire_teleop_deadman(now_us);
         if self.ingress == EdgeIngress::UntrustedNetworkTelemetryOnly {
-            if let MavlinkMessage::CommandLong(cmd) = &frame.message
-                && self.targets_this_node(cmd.target_system, cmd.target_component)
-            {
-                let ack = self.next_frame(MavlinkMessage::CommandAck(CommandAckMsg {
-                    command: cmd.command,
-                    result: MAV_RESULT_DENIED,
-                    progress: 0,
-                    result_param2: 0,
-                    target_system: frame.system_id,
-                    target_component: frame.component_id,
-                }));
-                return InboundOutcome {
-                    command: None,
-                    outbound_frames: vec![ack],
-                    sitl_fault: None,
-                };
-            }
-            return InboundOutcome::none();
+            return self.deny_if_addressed(frame);
         }
         self.evaluate_trusted(now_us, frame)
+    }
+
+    /// Denies an addressed `#76 COMMAND_LONG` with `MAV_RESULT_DENIED` and drops every other
+    /// frame without mutating staged mode (used on `UntrustedNetworkTelemetryOnly` and while
+    /// `DirectBench` has not yet confirmed a current-boot `Loaded` domain).
+    pub(crate) fn deny_if_addressed(&mut self, frame: &MavlinkFrame) -> InboundOutcome {
+        if let MavlinkMessage::CommandLong(cmd) = &frame.message
+            && self.targets_this_node(cmd.target_system, cmd.target_component)
+        {
+            let ack = self.next_frame(MavlinkMessage::CommandAck(CommandAckMsg {
+                command: cmd.command,
+                result: MAV_RESULT_DENIED,
+                progress: 0,
+                result_param2: 0,
+                target_system: frame.system_id,
+                target_component: frame.component_id,
+            }));
+            return InboundOutcome {
+                command: None,
+                outbound_frames: vec![ack],
+                sitl_fault: None,
+            };
+        }
+        InboundOutcome::none()
     }
 
     /// Processes a received frame, signed or not, at monotonic `now_us` and local signing time
