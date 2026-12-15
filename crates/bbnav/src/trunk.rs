@@ -9,7 +9,7 @@
 //! (e.g. `/dev/ttyTHS0` on `ARK Just A Jetson`) and `--baud` (`921_600..=3_000_000`).
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -114,8 +114,15 @@ pub struct TrunkConfig {
     pub mcap_out: Option<PathBuf>,
     /// `--foxglove-listen`: serve the tap read-only over the Foxglove WebSocket protocol.
     pub foxglove_listen: Option<SocketAddr>,
-    /// `--sysid`: MAVLink system id (`1..=255`) recorded as vehicle identity.
+    /// `--sysid`: MAVLink system id (`1..=255`, restricted to `1..=254` when `--mavlink-udp` is set).
     pub sysid: u8,
+    /// `--mavlink-udp`: optional local bind `ip:port` for the `LinkTier::DirectBench` MAVLink v2 UDP edge.
+    pub mavlink_udp: Option<String>,
+    /// `--mavlink-allow-network-bind`: explicit opt-in required to bind `--mavlink-udp` on a
+    /// non-loopback address (`#41`, telemetry-only).
+    pub mavlink_allow_network_bind: bool,
+    /// `--mavlink-peer`: optional initial outbound destination `ip:port` for `--mavlink-udp` telemetry.
+    pub mavlink_peer: Option<SocketAddr>,
 }
 
 impl Default for TrunkConfig {
@@ -135,12 +142,16 @@ impl Default for TrunkConfig {
             mcap_out: None,
             foxglove_listen: None,
             sysid: DEFAULT_SYSID,
+            mavlink_udp: None,
+            mavlink_allow_network_bind: false,
+            mavlink_peer: None,
         }
     }
 }
 
 impl TrunkConfig {
-    /// Validates serial path, baud bounds (`921_600..=3_000_000`), and non-zero scheduler intervals.
+    /// Validates serial path, baud bounds (`921_600..=3_000_000`), non-zero scheduler intervals,
+    /// and any `--mavlink-udp` / `--mavlink-allow-network-bind` / `--mavlink-peer` policy bounds.
     pub fn validate(&self) -> Result<(), String> {
         if self.serial_port.trim().is_empty() {
             return Err("serial_port must not be empty".to_string());
@@ -175,13 +186,66 @@ impl TrunkConfig {
         if self.sysid == 0 {
             return Err("sysid must be in 1..=255".to_string());
         }
+        match self.mavlink_udp.as_deref() {
+            None => {
+                if self.mavlink_allow_network_bind {
+                    return Err("--mavlink-allow-network-bind requires --mavlink-udp".to_string());
+                }
+                if self.mavlink_peer.is_some() {
+                    return Err("--mavlink-peer requires --mavlink-udp".to_string());
+                }
+            }
+            Some(udp_addr) => {
+                if self.bench_hold {
+                    return Err("--bench-hold cannot be combined with --mavlink-udp".to_string());
+                }
+                if self.sysid == u8::MAX {
+                    return Err("sysid must be in 1..=254 when --mavlink-udp is set".to_string());
+                }
+                let bind = crate::mavlink::MavlinkUdpBind::resolve(
+                    udp_addr,
+                    self.mavlink_allow_network_bind,
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(peer) = self.mavlink_peer {
+                    if peer.port() == 0 {
+                        return Err("--mavlink-peer port must be > 0".to_string());
+                    }
+                    let ip = peer.ip();
+                    let canonical = ip.to_canonical();
+                    if canonical.is_unspecified()
+                        || canonical.is_multicast()
+                        || matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast())
+                    {
+                        return Err(format!(
+                            "--mavlink-peer '{peer}' must be a unicast non-unspecified IP address"
+                        ));
+                    }
+                    if bind.addr().is_ipv4() != peer.is_ipv4() {
+                        return Err(format!(
+                            "--mavlink-peer '{peer}' IP family does not match --mavlink-udp '{}'",
+                            bind.addr()
+                        ));
+                    }
+                    if bind.ingress() == crate::mavlink::EdgeIngress::LoopbackTrusted
+                        && !crate::mavlink::is_strict_loopback_ip(ip)
+                    {
+                        return Err(format!(
+                            "--mavlink-peer '{peer}' must be loopback when --mavlink-udp '{}' is loopback",
+                            bind.addr()
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
 
 /// Parses CLI arguments for
 /// `bbnav trunk [--serial-port <path>] [--baud <bps>] [--duration-ms <N>] [--bench-hold]
-/// [--mcap-out <path>] [--foxglove-listen <ip:port>] [--sysid <1..=255>]`.
+/// [--mcap-out <path>] [--foxglove-listen <ip:port>] [--sysid <1..=255>]
+/// [--mavlink-udp <ip:port>] [--mavlink-allow-network-bind] [--mavlink-peer <ip:port>]`.
 pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
     let mut cfg = TrunkConfig::default();
     let mut iter = args.iter();
@@ -235,6 +299,24 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
                 cfg.sysid = val
                     .parse::<u8>()
                     .map_err(|e| format!("invalid --sysid '{val}': {e}"))?;
+            }
+            "--mavlink-udp" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --mavlink-udp".to_string());
+                };
+                cfg.mavlink_udp = Some(val.clone());
+            }
+            crate::mavlink::MAVLINK_NETWORK_BIND_FLAG => {
+                cfg.mavlink_allow_network_bind = true;
+            }
+            "--mavlink-peer" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --mavlink-peer".to_string());
+                };
+                cfg.mavlink_peer = Some(
+                    val.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --mavlink-peer '{val}': {e}"))?,
+                );
             }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
@@ -315,7 +397,19 @@ struct StagedCommand {
     revision: u64,
     staged_at_companion_us: u64,
     source_companion_us: u64,
+    boot_session_epoch: Option<u64>,
     mode: CompanionMode,
+}
+
+/// Atomic point-in-time observation of the trunk's current MCU boot session, first `Loaded`
+/// known-domain confirmation timestamp for that boot, newest telemetry sample (with its companion
+/// monotonic receive timestamp), and link health snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrunkStateObservation {
+    pub boot_session_epoch: u64,
+    pub boot_loaded_confirmed_us: Option<u64>,
+    pub telemetry: Option<(McuTelemetry, u64)>,
+    pub health: TrunkHealthSnapshot,
 }
 
 /// Deterministic companion-side wire protocol & `ClockSync` state machine.
@@ -371,6 +465,8 @@ pub struct CompanionTrunkCore {
     last_pong_mcu_t3_us: Option<u64>,
     stream_closed: bool,
     latest_telemetry: Option<McuTelemetry>,
+    latest_telemetry_rx_companion_us: Option<u64>,
+    current_boot_loaded_confirmed_us: Option<u64>,
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
     rx_pong_frames: u64,
@@ -427,6 +523,8 @@ impl CompanionTrunkCore {
             last_pong_mcu_t3_us: None,
             stream_closed: false,
             latest_telemetry: None,
+            latest_telemetry_rx_companion_us: None,
+            current_boot_loaded_confirmed_us: None,
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
             rx_pong_frames: 0,
@@ -536,6 +634,8 @@ impl CompanionTrunkCore {
         self.last_mcu_telem_uptime_us = None;
         self.last_pong_mcu_t3_us = None;
         self.latest_telemetry = None;
+        self.latest_telemetry_rx_companion_us = None;
+        self.current_boot_loaded_confirmed_us = None;
         self.boot_session_epoch = self.boot_session_epoch.wrapping_add(1);
     }
 
@@ -884,6 +984,13 @@ impl CompanionTrunkCore {
                             }
                             self.last_mcu_telem_uptime_us = Some(telem.uptime_us);
                             self.latest_telemetry = Some(telem);
+                            self.latest_telemetry_rx_companion_us = Some(rx_companion_us);
+                            if telem.param_status == ParamLoadStatus::Loaded
+                                && telem.domain.is_some()
+                                && self.current_boot_loaded_confirmed_us.is_none()
+                            {
+                                self.current_boot_loaded_confirmed_us = Some(rx_companion_us);
+                            }
                             chunk_telemetry = Some(telem);
                             self.publish_tap(TrunkTapEvent::Telemetry {
                                 rx_companion_us,
@@ -1086,6 +1193,21 @@ impl CompanionTrunkCore {
         }
     }
 
+    /// Synthesizes an atomic [`TrunkStateObservation`] pairing the current `boot_session_epoch`,
+    /// first `Loaded` known-domain confirmation timestamp for that boot, newest telemetry frame
+    /// with its companion receive timestamp, and [`TrunkHealthSnapshot`].
+    #[must_use]
+    pub fn observe_state(&self, now_companion_us: u64) -> TrunkStateObservation {
+        TrunkStateObservation {
+            boot_session_epoch: self.boot_session_epoch,
+            boot_loaded_confirmed_us: self.current_boot_loaded_confirmed_us,
+            telemetry: self
+                .latest_telemetry
+                .zip(self.latest_telemetry_rx_companion_us),
+            health: self.snapshot(now_companion_us),
+        }
+    }
+
     const fn rx_unmatched_pongs(&self) -> u64 {
         self.unmatched_pongs
     }
@@ -1159,28 +1281,18 @@ impl Drop for ShutdownOnDrop {
     }
 }
 
-/// Handle to the running companion trunk reader and writer tasks.
-///
-/// Dropping this handle automatically signals both background tasks to stop and release the
-/// underlying serial stream; call [`Self::shutdown`] to also await task completion and inspect the
-/// final [`TrunkHealthSnapshot`].
-pub struct CompanionTrunkHandle {
+/// Cloneable command & observation handle sharing the running trunk's clock, core lock, and
+/// command channel while [`CompanionTrunkHandle`] retains exclusive task/shutdown ownership.
+#[derive(Clone)]
+pub struct TrunkCommandHandle {
     boot: Instant,
-    bench_hold: bool,
-    command_interval_us: u64,
-    next_cmd_revision: AtomicU64,
+    core: Arc<Mutex<CompanionTrunkCore>>,
+    next_cmd_revision: Arc<AtomicU64>,
     mode_tx: watch::Sender<Option<StagedCommand>>,
-    telemetry_rx: watch::Receiver<Option<McuTelemetry>>,
-    health_rx: watch::Receiver<TrunkHealthSnapshot>,
-    tap: Option<TrunkTap>,
-    shutdown_guard: ShutdownOnDrop,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
 }
 
-impl CompanionTrunkHandle {
-    /// Returns the current timestamp in this trunk's companion monotonic microsecond domain (the
-    /// time origin expected by [`Self::set_command_mode_at`]).
+impl TrunkCommandHandle {
+    /// Returns the current timestamp in this trunk's companion monotonic microsecond domain.
     #[must_use]
     pub fn now_companion_us(&self) -> u64 {
         elapsed_us(self.boot)
@@ -1196,6 +1308,112 @@ impl CompanionTrunkHandle {
             .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
     }
 
+    /// Atomically reads the trunk's current `boot_session_epoch`, newest telemetry frame (with its
+    /// companion receive timestamp), and [`TrunkHealthSnapshot`] under one trunk lock.
+    #[must_use]
+    pub fn observe_state(&self) -> TrunkStateObservation {
+        let guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.observe_state(elapsed_us(self.boot))
+    }
+
+    /// Stages one fresh [`CompanionMode`] producer update with an explicit trunk-domain packet
+    /// origin timestamp `source_companion_us` and no boot-session epoch tag.
+    pub fn set_command_mode_at(&self, source_companion_us: u64, mode: CompanionMode) -> bool {
+        let now_us = self.now_companion_us();
+        self.stage_command(now_us, source_companion_us, None, mode)
+    }
+
+    /// Stages one fresh [`CompanionMode`] update bound to `boot_session_epoch`; the trunk writer
+    /// rejects any mismatched epoch under the core lock before encoding and at each guarded
+    /// nonblocking write poll.
+    pub fn set_command_mode_for_boot(
+        &self,
+        boot_session_epoch: u64,
+        source_companion_us: u64,
+        mode: CompanionMode,
+    ) -> bool {
+        let now_us = self.now_companion_us();
+        self.stage_command(now_us, source_companion_us, Some(boot_session_epoch), mode)
+    }
+
+    fn stage_command(
+        &self,
+        now_us: u64,
+        source_companion_us: u64,
+        boot_session_epoch: Option<u64>,
+        mode: CompanionMode,
+    ) -> bool {
+        if !mode_is_finite(&mode) || source_companion_us > now_us {
+            return false;
+        }
+        let revision = self.next_cmd_revision.fetch_add(1, Ordering::Relaxed);
+        let _ = self.mode_tx.send(Some(StagedCommand {
+            revision,
+            staged_at_companion_us: now_us,
+            source_companion_us,
+            boot_session_epoch,
+            mode,
+        }));
+        true
+    }
+
+    /// Clears any staged [`CompanionMode`] so zero `CompanionCommand` frames are emitted while
+    /// keeping `40 Hz` `Ping` `ClockSync` traffic active.
+    pub fn clear_command_mode(&self) {
+        let _ = self.mode_tx.send(None);
+    }
+}
+
+/// Handle to the running companion trunk reader and writer tasks.
+///
+/// Dropping this handle automatically signals both background tasks to stop and release the
+/// underlying serial stream; call [`Self::shutdown`] to also await task completion and inspect the
+/// final [`TrunkHealthSnapshot`].
+pub struct CompanionTrunkHandle {
+    cmd: TrunkCommandHandle,
+    bench_hold: bool,
+    command_interval_us: u64,
+    telemetry_rx: watch::Receiver<Option<McuTelemetry>>,
+    health_rx: watch::Receiver<TrunkHealthSnapshot>,
+    tap: Option<TrunkTap>,
+    shutdown_guard: ShutdownOnDrop,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl CompanionTrunkHandle {
+    /// Returns a cloneable [`TrunkCommandHandle`] for concurrent observers and command producers
+    /// (such as `bbnav trunk --mavlink-udp`) while this handle retains task/shutdown ownership.
+    #[must_use]
+    pub fn command_handle(&self) -> TrunkCommandHandle {
+        self.cmd.clone()
+    }
+
+    /// Returns the current timestamp in this trunk's companion monotonic microsecond domain (the
+    /// time origin expected by [`Self::set_command_mode_at`]).
+    #[must_use]
+    pub fn now_companion_us(&self) -> u64 {
+        self.cmd.now_companion_us()
+    }
+
+    /// Converts a Tokio [`Instant`] captured at or after trunk creation into this trunk's
+    /// companion monotonic microsecond domain, returning `None` if `instant` precedes trunk
+    /// creation.
+    #[must_use]
+    pub fn companion_us_at(&self, instant: Instant) -> Option<u64> {
+        self.cmd.companion_us_at(instant)
+    }
+
+    /// Atomically reads the trunk's current `boot_session_epoch`, newest telemetry frame (with its
+    /// companion receive timestamp), and [`TrunkHealthSnapshot`] under one trunk lock.
+    #[must_use]
+    pub fn observe_state(&self) -> TrunkStateObservation {
+        self.cmd.observe_state()
+    }
+
     /// Stages one fresh [`CompanionMode`] producer update for transmission once
     /// `ClockSync::is_locked()`, stamping both `staged_at_companion_us` and `source_companion_us`
     /// at [`Self::now_companion_us`].
@@ -1208,7 +1426,7 @@ impl CompanionTrunkHandle {
     /// `false` without overwriting the previous valid setpoint.
     pub fn set_command_mode(&self, mode: CompanionMode) -> bool {
         let now_us = self.now_companion_us();
-        self.stage_command(now_us, now_us, mode)
+        self.cmd.stage_command(now_us, now_us, None, mode)
     }
 
     /// Stages one fresh [`CompanionMode`] producer update with an explicit trunk-domain packet
@@ -1224,28 +1442,24 @@ impl CompanionTrunkHandle {
     /// (`source_companion_us > self.now_companion_us()`), returning `false` without overwriting
     /// the previous valid setpoint.
     pub fn set_command_mode_at(&self, source_companion_us: u64, mode: CompanionMode) -> bool {
-        let now_us = self.now_companion_us();
-        self.stage_command(now_us, source_companion_us, mode)
+        self.cmd.set_command_mode_at(source_companion_us, mode)
     }
 
-    fn stage_command(&self, now_us: u64, source_companion_us: u64, mode: CompanionMode) -> bool {
-        if !mode_is_finite(&mode) || source_companion_us > now_us {
-            return false;
-        }
-        let revision = self.next_cmd_revision.fetch_add(1, Ordering::Relaxed);
-        let _ = self.mode_tx.send(Some(StagedCommand {
-            revision,
-            staged_at_companion_us: now_us,
-            source_companion_us,
-            mode,
-        }));
-        true
+    /// Stages one fresh [`CompanionMode`] update bound to `boot_session_epoch`.
+    pub fn set_command_mode_for_boot(
+        &self,
+        boot_session_epoch: u64,
+        source_companion_us: u64,
+        mode: CompanionMode,
+    ) -> bool {
+        self.cmd
+            .set_command_mode_for_boot(boot_session_epoch, source_companion_us, mode)
     }
 
     /// Clears any staged [`CompanionMode`] so zero `CompanionCommand` frames are emitted while
     /// keeping `40 Hz` `Ping` `ClockSync` traffic active.
     pub fn clear_command_mode(&self) {
-        let _ = self.mode_tx.send(None);
+        self.cmd.clear_command_mode();
     }
 
     /// Subscribes to decoded `250 Hz` [`McuTelemetry`] frames.
@@ -1297,11 +1511,9 @@ impl CompanionTrunkHandle {
     /// final [`TrunkHealthSnapshot`].
     pub async fn shutdown(self) -> TrunkHealthSnapshot {
         let Self {
-            boot: _,
+            cmd: _,
             bench_hold: _,
             command_interval_us: _,
-            next_cmd_revision: _,
-            mode_tx: _,
             telemetry_rx: _,
             health_rx,
             tap: _,
@@ -1474,6 +1686,7 @@ where
         }
     });
 
+    let handle_core = Arc::clone(&core);
     let writer_core = Arc::clone(&core);
     let writer_stop_tx = shutdown_tx.clone();
     let mut writer_shutdown = shutdown_rx;
@@ -1564,6 +1777,7 @@ where
                         &mut writer_purge_rx,
                         &mut writer_shutdown,
                         &mut need_resync_delimiter,
+                        None,
                     )
                     .await;
                     match outcome {
@@ -1592,6 +1806,7 @@ where
                                 break;
                             }
                         }
+                        WriteOutcome::BootEpochMismatch => {}
                         WriteOutcome::TimedOut => {
                             {
                                 let mut guard = writer_core
@@ -1654,6 +1869,7 @@ where
                         &mut writer_purge_rx,
                         &mut writer_shutdown,
                         &mut need_resync_delimiter,
+                        None,
                     )
                     .await;
                     match outcome {
@@ -1675,6 +1891,7 @@ where
                                 break;
                             }
                         }
+                        WriteOutcome::BootEpochMismatch => {}
                         WriteOutcome::TimedOut => {
                             writer_core
                                 .lock()
@@ -1712,7 +1929,11 @@ where
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let lock_epoch = guard.clock_lock_epoch();
-                            if last_delivered_cmd == Some((staged_cmd.revision, lock_epoch)) {
+                            if staged_cmd
+                                .boot_session_epoch
+                                .is_some_and(|expected| expected != guard.boot_session_epoch())
+                                || last_delivered_cmd == Some((staged_cmd.revision, lock_epoch))
+                            {
                                 None
                             } else {
                                 guard
@@ -1738,6 +1959,7 @@ where
                                 &mut writer_purge_rx,
                                 &mut writer_shutdown,
                                 &mut need_resync_delimiter,
+                                staged_cmd.boot_session_epoch,
                             )
                             .await;
                             match outcome {
@@ -1749,6 +1971,7 @@ where
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .note_command_sent(sent_us);
                                 }
+                                WriteOutcome::BootEpochMismatch => {}
                                 WriteOutcome::StalePurge => {
                                     if !drain_pending_stale_purge(
                                         boot,
@@ -1807,11 +2030,14 @@ where
     });
 
     Ok(CompanionTrunkHandle {
-        boot,
+        cmd: TrunkCommandHandle {
+            boot,
+            core: handle_core,
+            next_cmd_revision: Arc::new(AtomicU64::new(1)),
+            mode_tx,
+        },
         bench_hold,
         command_interval_us,
-        next_cmd_revision: AtomicU64::new(1),
-        mode_tx,
         telemetry_rx,
         health_rx,
         tap,
@@ -1874,28 +2100,26 @@ where
 enum WriteOutcome {
     Delivered,
     StalePurge,
+    BootEpochMismatch,
     TimedOut,
     FatalIo,
     Shutdown,
 }
 
+/// Nonblocking write guard serialized with [`CompanionTrunkCore`] invalidation under `core.lock()`.
+///
+/// Transport boundary: bytes already accepted by the underlying OS transport buffer before reboot
+/// detection cannot be recalled by an epoch check; any remaining bytes not yet handed to the inner
+/// writer are abandoned on epoch mismatch, and a partial write requests a leading `0x00` COBS
+/// resynchronization delimiter before the next frame while keeping the trunk running.
 struct PurgeGuardedWriter<'a, W> {
     inner: &'a mut W,
     boot: Instant,
     core: &'a Mutex<CompanionTrunkCore>,
+    expected_boot_epoch: Option<u64>,
     aborted_for_stale_purge: bool,
-}
-
-impl<W: AsyncWrite + Unpin> PurgeGuardedWriter<'_, W> {
-    fn stale_purge_due(&self) -> bool {
-        let now_us = elapsed_us(self.boot);
-        let mut guard = self
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.expire_if_stale(now_us);
-        guard.has_pending_stale_tx_purge()
-    }
+    aborted_for_boot_epoch: bool,
+    wrote_any_bytes: bool,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for PurgeGuardedWriter<'_, W> {
@@ -1904,11 +2128,36 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PurgeGuardedWriter<'_, W> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.stale_purge_due() {
+        let now_us = elapsed_us(self.boot);
+        let mut guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.expire_if_stale(now_us);
+        if guard.has_pending_stale_tx_purge() {
+            drop(guard);
             self.aborted_for_stale_purge = true;
             return Poll::Ready(Err(std::io::Error::other("stale tx purge due")));
         }
-        Pin::new(&mut *self.inner).poll_write(cx, buf)
+        if self
+            .expected_boot_epoch
+            .is_some_and(|expected| expected != guard.boot_session_epoch())
+        {
+            drop(guard);
+            self.aborted_for_boot_epoch = true;
+            return Poll::Ready(Err(std::io::Error::other("boot session epoch changed")));
+        }
+        // Keep `core` locked across the synchronous nonblocking `poll_write` (released before
+        // returning `Poll`, never held across an `.await`) so a concurrent reader boot
+        // invalidation cannot slip between the epoch check and submitting bytes to the transport.
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        drop(guard);
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            self.wrote_any_bytes = true;
+        }
+        poll
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -1930,6 +2179,7 @@ async fn write_frame_bounded<W: AsyncWrite + Unpin>(
     purge_rx: &mut watch::Receiver<u64>,
     shutdown_rx: &mut watch::Receiver<bool>,
     need_resync_delimiter: &mut bool,
+    expected_boot_epoch: Option<u64>,
 ) -> WriteOutcome {
     if *shutdown_rx.borrow_and_update() {
         return WriteOutcome::Shutdown;
@@ -1939,7 +2189,10 @@ async fn write_frame_bounded<W: AsyncWrite + Unpin>(
         inner: writer,
         boot,
         core,
+        expected_boot_epoch,
         aborted_for_stale_purge: false,
+        aborted_for_boot_epoch: false,
+        wrote_any_bytes: false,
     };
     let stale_due = async {
         loop {
@@ -1987,6 +2240,12 @@ async fn write_frame_bounded<W: AsyncWrite + Unpin>(
                     WriteOutcome::Delivered
                 }
                 Ok(Err(_)) if guarded.aborted_for_stale_purge => WriteOutcome::StalePurge,
+                Ok(Err(_)) if guarded.aborted_for_boot_epoch => {
+                    if guarded.wrote_any_bytes {
+                        *need_resync_delimiter = true;
+                    }
+                    WriteOutcome::BootEpochMismatch
+                }
                 Ok(Err(err))
                     if matches!(
                         err.kind(),
@@ -8658,7 +8917,7 @@ mod tests {
                 ..TrunkConfig::default()
             };
             let hold_handle = spawn_companion_trunk_io(comp_rx, comp_tx, hold_cfg.clone()).unwrap();
-            let mode_spy = hold_handle.mode_tx.subscribe();
+            let mode_spy = hold_handle.cmd.mode_tx.subscribe();
 
             let mcu_peer = tokio::spawn(async move {
                 let mut ep = McuTrunkEndpoint::<8>::new();
@@ -9959,7 +10218,10 @@ mod tests {
                 inner: &mut raw_writer,
                 boot,
                 core: &shared_core,
+                expected_boot_epoch: None,
                 aborted_for_stale_purge: false,
+                aborted_for_boot_epoch: false,
+                wrote_any_bytes: false,
             };
             guarded.flush().await.unwrap();
             guarded.shutdown().await.unwrap();
@@ -9989,6 +10251,7 @@ mod tests {
                 &mut task_purge_rx,
                 &mut task_stop_rx,
                 &mut need_resync,
+                None,
             )
             .await
         });
@@ -10033,6 +10296,7 @@ mod tests {
                 &mut purge_rx2,
                 &mut stop_rx2,
                 &mut need_resync,
+                None,
             )
             .await
         });
@@ -10219,6 +10483,428 @@ mod tests {
             opened,
             Err(TrunkError::SerialOpen(ref e)) if e.description == "Not a typewriter"
         ));
+    }
+
+    // spec: mavlink-edge / Trunk MAVLink CLI validation and pre-EKF DirectBench inputs
+    #[test]
+    fn trunk_mavlink_cli_validation_matrix() {
+        let argv = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Valid loopback bind + loopback peer + sysid 254; tap_capacity stays None (no tap needed solely for DirectBench).
+        let lb = parse_trunk_args(&argv(&[
+            "--mavlink-udp",
+            "127.0.0.1:14550",
+            "--mavlink-peer",
+            "127.0.0.1:14551",
+            "--sysid",
+            "254",
+        ]))
+        .expect("loopback with loopback peer must parse");
+        assert_eq!(lb.mavlink_udp.as_deref(), Some("127.0.0.1:14550"));
+        assert!(!lb.mavlink_allow_network_bind);
+        assert_eq!(lb.mavlink_peer, Some("127.0.0.1:14551".parse().unwrap()));
+        assert_eq!(lb.sysid, 254);
+        assert_eq!(lb.tap_capacity, None);
+
+        // Valid IPv6 loopback bind + IPv6 loopback peer.
+        let lb6 = parse_trunk_args(&argv(&[
+            "--mavlink-udp",
+            "[::1]:14550",
+            "--mavlink-peer",
+            "[::1]:14551",
+        ]))
+        .expect("IPv6 loopback pair must parse");
+        assert_eq!(lb6.mavlink_peer, Some("[::1]:14551".parse().unwrap()));
+
+        // Valid network bind with explicit override + LAN peer (IPv4 and IPv6).
+        let lan = parse_trunk_args(&argv(&[
+            "--mavlink-udp",
+            "0.0.0.0:14550",
+            "--mavlink-allow-network-bind",
+            "--mavlink-peer",
+            "192.168.1.50:14550",
+        ]))
+        .expect("allowed LAN bind with unicast peer must parse");
+        assert!(lan.mavlink_allow_network_bind);
+        assert_eq!(lan.tap_capacity, None);
+
+        let lan6 = parse_trunk_args(&argv(&[
+            "--mavlink-udp",
+            "[::]:14550",
+            "--mavlink-allow-network-bind",
+            "--mavlink-peer",
+            "[fe80::1]:14550",
+        ]))
+        .expect("allowed IPv6 LAN bind with unicast peer must parse");
+        assert_eq!(lan6.mavlink_peer, Some("[fe80::1]:14550".parse().unwrap()));
+
+        // Valid IPv4-mapped unicast peer on dual-stack IPv6 network bind.
+        let lan6_mapped = parse_trunk_args(&argv(&[
+            "--mavlink-udp",
+            "[::]:14550",
+            "--mavlink-allow-network-bind",
+            "--mavlink-peer",
+            "[::ffff:192.168.1.50]:14550",
+        ]))
+        .expect("allowed IPv6 LAN bind with IPv4-mapped unicast peer must parse");
+        assert_eq!(
+            lan6_mapped.mavlink_peer,
+            Some("[::ffff:192.168.1.50]:14550".parse().unwrap())
+        );
+
+        // sysid 255 remains valid when --mavlink-udp is NOT set.
+        assert!(parse_trunk_args(&argv(&["--sysid", "255"])).is_ok());
+
+        // Rejected invalid combinations.
+        let rejected: &[(&str, &[&str])] = &[
+            (
+                "network bind without override",
+                &["--mavlink-udp", "0.0.0.0:14550"],
+            ),
+            ("hostname bind", &["--mavlink-udp", "localhost:14550"]),
+            ("orphan network override", &["--mavlink-allow-network-bind"]),
+            ("orphan peer", &["--mavlink-peer", "127.0.0.1:14551"]),
+            ("missing --mavlink-udp value", &["--mavlink-udp"]),
+            (
+                "missing --mavlink-peer value",
+                &["--mavlink-udp", "127.0.0.1:14550", "--mavlink-peer"],
+            ),
+            (
+                "hostname peer",
+                &[
+                    "--mavlink-udp",
+                    "127.0.0.1:14550",
+                    "--mavlink-peer",
+                    "localhost:14551",
+                ],
+            ),
+            (
+                "peer port 0",
+                &[
+                    "--mavlink-udp",
+                    "127.0.0.1:14550",
+                    "--mavlink-peer",
+                    "127.0.0.1:0",
+                ],
+            ),
+            (
+                "peer unspecified v4",
+                &[
+                    "--mavlink-udp",
+                    "0.0.0.0:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "0.0.0.0:14550",
+                ],
+            ),
+            (
+                "peer unspecified v6",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::]:14550",
+                ],
+            ),
+            (
+                "peer multicast v4",
+                &[
+                    "--mavlink-udp",
+                    "0.0.0.0:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "224.0.0.1:14550",
+                ],
+            ),
+            (
+                "peer multicast v6",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[ff02::1]:14550",
+                ],
+            ),
+            (
+                "peer broadcast v4",
+                &[
+                    "--mavlink-udp",
+                    "0.0.0.0:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "255.255.255.255:14550",
+                ],
+            ),
+            (
+                "peer v4-mapped multicast on v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::ffff:224.0.0.1]:14550",
+                ],
+            ),
+            (
+                "peer v4-mapped unspecified on v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::ffff:0.0.0.0]:14550",
+                ],
+            ),
+            (
+                "peer v4-mapped broadcast on v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::]:14550",
+                    "--mavlink-allow-network-bind",
+                    "--mavlink-peer",
+                    "[::ffff:255.255.255.255]:14550",
+                ],
+            ),
+            (
+                "family mismatch v4 bind v6 peer",
+                &[
+                    "--mavlink-udp",
+                    "127.0.0.1:14550",
+                    "--mavlink-peer",
+                    "[::1]:14551",
+                ],
+            ),
+            (
+                "family mismatch v6 bind v4 peer",
+                &[
+                    "--mavlink-udp",
+                    "[::1]:14550",
+                    "--mavlink-peer",
+                    "127.0.0.1:14551",
+                ],
+            ),
+            (
+                "non-loopback peer on loopback v4 bind",
+                &[
+                    "--mavlink-udp",
+                    "127.0.0.1:14550",
+                    "--mavlink-peer",
+                    "192.168.1.50:14550",
+                ],
+            ),
+            (
+                "v4-mapped loopback peer on loopback v6 bind",
+                &[
+                    "--mavlink-udp",
+                    "[::1]:14550",
+                    "--mavlink-peer",
+                    "[::ffff:127.0.0.1]:14550",
+                ],
+            ),
+            (
+                "bench-hold with mavlink-udp",
+                &["--bench-hold", "--mavlink-udp", "127.0.0.1:14550"],
+            ),
+            (
+                "sysid 255 with mavlink-udp",
+                &["--sysid", "255", "--mavlink-udp", "127.0.0.1:14550"],
+            ),
+        ];
+        for (label, case) in rejected {
+            assert!(
+                parse_trunk_args(&argv(case)).is_err(),
+                "expected rejection for {label}: {case:?}"
+            );
+        }
+    }
+
+    // spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
+    #[tokio::test(start_paused = true)]
+    async fn guarded_write_boot_epoch_mismatch_abandons_and_resyncs_partial_write() {
+        #[derive(Default)]
+        struct GatedWriterState {
+            /// `None` = allow full write, `Some(0)` = return Pending, `Some(k)` = write `k` bytes then return `Some(0)`.
+            allow_bytes: Option<usize>,
+            written: Vec<u8>,
+            waker: Option<std::task::Waker>,
+        }
+
+        #[derive(Clone, Default)]
+        struct GatedWriter(Arc<Mutex<GatedWriterState>>);
+
+        impl AsyncWrite for GatedWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut g = self.0.lock().unwrap();
+                match g.allow_bytes {
+                    Some(0) => {
+                        g.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                    Some(k) => {
+                        let n = k.min(buf.len());
+                        g.written.extend_from_slice(&buf[..n]);
+                        g.allow_bytes = Some(0);
+                        Poll::Ready(Ok(n))
+                    }
+                    None => {
+                        g.written.extend_from_slice(buf);
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                }
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let boot = Instant::now();
+        let core = Arc::new(Mutex::new(CompanionTrunkCore::new(
+            200_000,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        )));
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let hello1 = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame::current(0x1111_0001)),
+            &mut wire_buf,
+        )
+        .unwrap()
+        .to_vec();
+        let hello2 = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame::current(0x2222_0002)),
+            &mut wire_buf,
+        )
+        .unwrap()
+        .to_vec();
+        let hello3 = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame::current(0x3333_0003)),
+            &mut wire_buf,
+        )
+        .unwrap()
+        .to_vec();
+        core.lock().unwrap().ingest_rx_bytes(0, &hello1);
+        let epoch0 = core.lock().unwrap().boot_session_epoch();
+
+        // Case 1: Blocked before first byte; reboot arrives before TX opens -> BootEpochMismatch, 0 bytes written, resync stays false.
+        let writer1 = GatedWriter::default();
+        writer1.0.lock().unwrap().allow_bytes = Some(0);
+        let (_purge_tx, mut purge_rx) = watch::channel(0u64);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let core_clone = Arc::clone(&core);
+        let mut w1 = writer1.clone();
+        let h1 = tokio::spawn(async move {
+            let mut need_resync = false;
+            let outcome = write_frame_bounded(
+                &mut w1,
+                &[0x11, 0x22, 0x33, 0x00],
+                Duration::from_millis(50),
+                boot,
+                &core_clone,
+                &mut purge_rx,
+                &mut stop_rx,
+                &mut need_resync,
+                Some(epoch0),
+            )
+            .await;
+            (outcome, need_resync)
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!h1.is_finished());
+        core.lock().unwrap().ingest_rx_bytes(1_000, &hello2);
+        let epoch1 = core.lock().unwrap().boot_session_epoch();
+        assert_ne!(epoch1, epoch0);
+        let waker = {
+            let mut g = writer1.0.lock().unwrap();
+            g.allow_bytes = None;
+            g.waker.take().expect("blocked writer waker")
+        };
+        waker.wake();
+        let (outcome1, resync1) = h1.await.unwrap();
+        assert_eq!(outcome1, WriteOutcome::BootEpochMismatch);
+        assert!(!resync1, "no resync needed when zero bytes were written");
+        assert!(writer1.0.lock().unwrap().written.is_empty());
+
+        // Case 2: Partial write (2 bytes written before TX stalls), then reboot -> BootEpochMismatch, remaining bytes abandoned, resync = true.
+        let writer2 = GatedWriter::default();
+        writer2.0.lock().unwrap().allow_bytes = Some(2);
+        let (_purge_tx2, mut purge_rx2) = watch::channel(0u64);
+        let (_stop_tx2, mut stop_rx2) = watch::channel(false);
+        let core_clone2 = Arc::clone(&core);
+        let mut w2 = writer2.clone();
+        let h2 = tokio::spawn(async move {
+            let mut need_resync = false;
+            let outcome = write_frame_bounded(
+                &mut w2,
+                &[0x44, 0x55, 0x66, 0x77, 0x00],
+                Duration::from_millis(50),
+                boot,
+                &core_clone2,
+                &mut purge_rx2,
+                &mut stop_rx2,
+                &mut need_resync,
+                Some(epoch1),
+            )
+            .await;
+            (outcome, need_resync)
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!h2.is_finished());
+        assert_eq!(writer2.0.lock().unwrap().written, vec![0x44, 0x55]);
+        core.lock().unwrap().ingest_rx_bytes(2_000, &hello3);
+        let epoch2 = core.lock().unwrap().boot_session_epoch();
+        assert_ne!(epoch2, epoch1);
+        let waker2 = {
+            let mut g = writer2.0.lock().unwrap();
+            g.allow_bytes = None;
+            g.waker.take().expect("partial writer waker")
+        };
+        waker2.wake();
+        let (outcome2, resync2) = h2.await.unwrap();
+        assert_eq!(outcome2, WriteOutcome::BootEpochMismatch);
+        assert!(resync2, "partial write must request 0x00 resync delimiter");
+        assert_eq!(writer2.0.lock().unwrap().written, vec![0x44, 0x55]);
+
+        // Case 3: Next write with matching epoch2 prepends 0x00 resync delimiter and succeeds.
+        let (_purge_tx3, mut purge_rx3) = watch::channel(0u64);
+        let (_stop_tx3, mut stop_rx3) = watch::channel(false);
+        let mut w3 = writer2.clone();
+        let mut need_resync = resync2;
+        let outcome3 = write_frame_bounded(
+            &mut w3,
+            &[0xAA, 0xBB, 0x00],
+            Duration::from_millis(50),
+            boot,
+            &core,
+            &mut purge_rx3,
+            &mut stop_rx3,
+            &mut need_resync,
+            Some(epoch2),
+        )
+        .await;
+        assert_eq!(outcome3, WriteOutcome::Delivered);
+        assert!(!need_resync);
+        assert_eq!(
+            writer2.0.lock().unwrap().written,
+            vec![0x44, 0x55, 0x00, 0xAA, 0xBB, 0x00]
+        );
     }
 
     // spec: wire-link / Current-MCU-session command binding across boot, reset, and reseed

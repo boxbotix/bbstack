@@ -11,31 +11,31 @@
 use crate::mavlink::{
     AttitudeObservation, EdgeIngress, EdgeStateInput, GlobalPositionSample, GroundContact,
     LinkTier, LocalPositionSample, MAV_COMP_ID_AUTOPILOT1, MainloopLoad, MavlinkEdgeAdapter,
-    MavlinkFrame, MavlinkStreamParser, MavlinkUdpBind, SitlFaultDirective, bind_mavlink_udp,
-    encode_frame,
+    MavlinkUdpBind, SitlFaultDirective, bind_mavlink_udp,
 };
+use crate::mavlink_udp::{EdgeVehicle, MAVLINK_EDGE_PERIOD_US, run_mavlink_udp_edge};
 use crate::trunk::{
-    CompanionTrunkHandle, DEFAULT_TAP_CAPACITY, LinkHealthState, TrunkConfig, TrunkHealthSnapshot,
-    TrunkTapEvent, spawn_companion_trunk_io,
+    DEFAULT_TAP_CAPACITY, LinkHealthState, TrunkConfig, TrunkHealthSnapshot,
+    spawn_companion_trunk_io,
 };
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics, encode_link_statistics,
 };
 use bbsim::{SitlConfig, SitlVehicle, VehicleState, VirtualReflexNode, Wgs84Pose, crsf_rc_frame};
-use bbwire::{CompanionMode, ControlAuthority, McuTelemetry, VehicleDomain};
+use bbwire::{ControlAuthority, McuTelemetry, VehicleDomain};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// Synthetic CRSF receiver burst period (link statistics + channels every `2_000 us`).
 pub const SITL_RC_PERIOD_US: u64 = 2_000;
 /// Edge loop period: adapter modes are restaged and telemetry scheduled every `20 ms`.
-pub const SITL_EDGE_PERIOD_US: u64 = 20_000;
+pub const SITL_EDGE_PERIOD_US: u64 = MAVLINK_EDGE_PERIOD_US;
 /// MCU clock offset step: vehicle `i` runs its MCU clock `(i + 1) s` ahead of the companion.
 pub const SITL_MCU_OFFSET_STEP_US: u64 = 1_000_000;
 
@@ -532,85 +532,7 @@ fn ground_contact(domain: VehicleDomain, state: &VehicleState, now_us: u64) -> G
     }
 }
 
-/// One vehicle as the edge loop sees it.
-struct EdgeVehicle {
-    adapter: MavlinkEdgeAdapter,
-    trunk: CompanionTrunkHandle,
-    faults_tx: mpsc::UnboundedSender<(Instant, SitlFaultDirective)>,
-    truth: watch::Receiver<SimObservation>,
-    tap: broadcast::Receiver<TrunkTapEvent>,
-    /// Newest MCU telemetry with the companion time the trunk received it.
-    latest_telemetry: Option<(McuTelemetry, u64)>,
-    last_teleop_rx_us: Option<u64>,
-}
-
-impl EdgeVehicle {
-    fn new(
-        adapter: MavlinkEdgeAdapter,
-        trunk: CompanionTrunkHandle,
-        faults_tx: mpsc::UnboundedSender<(Instant, SitlFaultDirective)>,
-        truth: watch::Receiver<SimObservation>,
-    ) -> Self {
-        let tap = trunk
-            .tap_receiver()
-            .expect("SITL trunks are spawned with a tap");
-        Self {
-            adapter,
-            trunk,
-            faults_tx,
-            truth,
-            tap,
-            latest_telemetry: None,
-            last_teleop_rx_us: None,
-        }
-    }
-
-    /// Stages the adapter's current mode on the trunk; teleop carries its setpoint's receive time
-    /// as source time so the simulated MCU enforces the `300 ms` deadman too.
-    fn stage(&mut self, now_us: u64) {
-        let Some(mode) = self.adapter.current_companion_mode(now_us) else {
-            return;
-        };
-        let source_us = match mode {
-            CompanionMode::TeleopVelocity { .. } => self.last_teleop_rx_us.unwrap_or(now_us),
-            _ => now_us,
-        };
-        let _ = self.trunk.set_command_mode_at(source_us.min(now_us), mode);
-    }
-
-    fn edge_input(&mut self, now_us: u64, health: &TrunkHealthSnapshot) -> Option<EdgeStateInput> {
-        drain_telemetry_tap(&mut self.tap, &mut self.latest_telemetry);
-        let (telemetry, rx_us) = self.latest_telemetry?;
-        Some(edge_state_input(
-            telemetry,
-            rx_us,
-            health,
-            &self.truth.borrow(),
-            now_us,
-        ))
-    }
-}
-
-/// Keeps the newest telemetry from the trunk tap together with the trunk's own receive time, so a
-/// late consumer never makes a sample look younger than it is. A lagged tap skips ahead.
-fn drain_telemetry_tap(
-    tap: &mut broadcast::Receiver<TrunkTapEvent>,
-    latest: &mut Option<(McuTelemetry, u64)>,
-) {
-    loop {
-        match tap.try_recv() {
-            Ok(TrunkTapEvent::Telemetry {
-                rx_companion_us,
-                telemetry,
-                ..
-            }) => *latest = Some((telemetry, rx_companion_us)),
-            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(_) => break,
-        }
-    }
-}
-
-fn edge_state_input(
+pub(crate) fn sitl_edge_state_input(
     telemetry: McuTelemetry,
     telemetry_rx_us: u64,
     health: &TrunkHealthSnapshot,
@@ -651,93 +573,6 @@ fn edge_state_input(
             vel_ned_m_s: s.vel_ned_m_s,
             hdg_cdeg: truth.pose.hdg_cdeg,
         }),
-    }
-}
-
-/// Offers every frame of one datagram to every vehicle, stamping inbound frames and teleop source
-/// time with the datagram's arrival `rx_at`, never with dispatch time. Returns whether any frame
-/// decoded and the replies to send back to the sender.
-fn dispatch_datagram(
-    vehicles: &mut [EdgeVehicle],
-    datagram: &[u8],
-    rx_at: Instant,
-) -> (bool, Vec<MavlinkFrame>) {
-    // UDP datagrams are self-contained: a fresh parser per datagram keeps a corrupt tail from
-    // prefixing the next sender's frame.
-    let frames = MavlinkStreamParser::new().push_bytes(datagram);
-    let rx_us: Vec<u64> = vehicles
-        .iter()
-        .map(|v| v.trunk.companion_us_at(rx_at).unwrap_or(0))
-        .collect();
-    let mut decoded = false;
-    let mut replies = Vec::new();
-    for frame in frames.into_iter().flatten() {
-        decoded = true;
-        for (v, &rx_us) in vehicles.iter_mut().zip(&rx_us) {
-            let out = v.adapter.handle_inbound_frame(rx_us, &frame);
-            replies.extend(out.outbound_frames);
-            if let Some(directive) = out.sitl_fault {
-                let _ = v.faults_tx.send((rx_at, directive));
-            }
-            if let Some(cmd) = out.command {
-                if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
-                    v.last_teleop_rx_us = Some(rx_us);
-                }
-                let now = v.trunk.now_companion_us();
-                v.stage(now);
-            }
-        }
-    }
-    (decoded, replies)
-}
-
-async fn send_frames(socket: &UdpSocket, peer: SocketAddr, frames: &[MavlinkFrame]) {
-    for frame in frames {
-        if let Ok(bytes) = encode_frame(frame) {
-            let _ = socket.send_to(&bytes, peer).await;
-        }
-    }
-}
-
-/// The edge loop: inbound frames go to every vehicle's adapter; outbound telemetry goes to the
-/// source address of the most recent decoded inbound frame.
-async fn run_edge(
-    socket: UdpSocket,
-    mut vehicles: Vec<EdgeVehicle>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut last_peer: Option<SocketAddr> = None;
-    let mut buf = vec![0u8; 65_536];
-    let mut tick = tokio::time::interval(Duration::from_micros(SITL_EDGE_PERIOD_US));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = stop.changed() => break,
-            recv = socket.recv_from(&mut buf) => {
-                let Ok((n, src)) = recv else { continue };
-                let rx_at = Instant::now();
-                let (decoded, replies) = dispatch_datagram(&mut vehicles, &buf[..n], rx_at);
-                if decoded {
-                    last_peer = Some(src);
-                }
-                send_frames(&socket, src, &replies).await;
-            }
-            _ = tick.tick() => {
-                for v in &mut vehicles {
-                    let now = v.trunk.now_companion_us();
-                    v.stage(now);
-                    if let Some(input) = v.edge_input(now, &v.trunk.latest_health()) {
-                        let frames = v.adapter.poll_outbound(now, &input);
-                        if let Some(peer) = last_peer {
-                            send_frames(&socket, peer, &frames).await;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for v in vehicles {
-        let _ = v.trunk.shutdown().await;
     }
 }
 
@@ -847,17 +682,25 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         runner.sysids.push(sysid);
         runner.observations.push(obs_rx.clone());
         runner.health.push(trunk.health_receiver());
-        edge_vehicles.push(EdgeVehicle::new(adapter, trunk, faults_tx, obs_rx));
+        edge_vehicles.push(EdgeVehicle::new_sitl(adapter, trunk, faults_tx, obs_rx));
     }
-    runner
-        .tasks
-        .push(tokio::spawn(run_edge(socket, edge_vehicles, stop_rx)));
+    runner.tasks.push(tokio::spawn(run_mavlink_udp_edge(
+        socket,
+        ingress,
+        None,
+        edge_vehicles,
+        stop_rx,
+    )));
     Ok(runner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mavlink::{MavlinkFrame, encode_frame};
+    use crate::trunk::{CompanionTrunkHandle, TrunkTapEvent};
+    use bbwire::CompanionMode;
+    use tokio::sync::broadcast;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
@@ -1341,7 +1184,7 @@ mod tests {
         let (faults_tx, _) = mpsc::unbounded_channel();
         let (_, truth) = watch::channel(rover_truth());
         (
-            EdgeVehicle::new(adapter(sysid), trunk, faults_tx, truth),
+            EdgeVehicle::new_sitl(adapter(sysid), trunk, faults_tx, truth),
             mcu,
         )
     }
@@ -1375,7 +1218,7 @@ mod tests {
             CompanionTrunkCore::new(200_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US).snapshot(0);
         let (mut v, _mcu) = edge_vehicle(1);
         let (tap_tx, tap_rx) = broadcast::channel(8);
-        v.tap = tap_rx;
+        v.replace_sitl_tap(tap_rx);
         tap_tx
             .send(TrunkTapEvent::Telemetry {
                 rx_companion_us: 1_000,
@@ -1396,7 +1239,7 @@ mod tests {
         // 50 ms age limit is measured from the trunk's 1_000 us receipt, not from the drain.
         for (now_us, sent) in [(51_000, true), (51_001, false)] {
             v.adapter = adapter(1);
-            let input = v.edge_input(now_us, &health).unwrap();
+            let input = v.sitl_edge_input(now_us, &health).unwrap();
             assert_eq!(input.telemetry_rx_us, 1_000);
             let has_31 = v
                 .adapter
@@ -1409,14 +1252,14 @@ mod tests {
         // Faulted parameter status must report GroundContact::Unknown even if domain were populated.
         let mut fault_telem = telemetry;
         fault_telem.param_status = bbwire::ParamLoadStatus::CorruptUnrecovered;
-        let truth = *v.truth.borrow();
+        let truth = v.sitl_truth().unwrap();
         assert_eq!(
-            edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
+            sitl_edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
             GroundContact::Unknown
         );
         fault_telem.domain = None;
         assert_eq!(
-            edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
+            sitl_edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
             GroundContact::Unknown
         );
     }
@@ -1475,14 +1318,15 @@ mod tests {
         // The datagram arrives, then dispatch is delayed by 30 ms.
         let rx_at = Instant::now();
         tokio::time::advance(Duration::from_millis(30)).await;
-        let (decoded, replies) = dispatch_datagram(&mut vehicles, &datagram, rx_at);
+        let (decoded, replies) =
+            crate::mavlink_udp::dispatch_datagram(&mut vehicles, &datagram, rx_at);
         assert!(decoded);
         assert_eq!(replies.len(), 1, "one COMMAND_ACK for vehicle 1");
 
         let v = &mut vehicles[1];
-        let arrival_us = v.trunk.companion_us_at(rx_at).unwrap();
-        assert!(v.trunk.now_companion_us() >= arrival_us + 30_000);
-        assert_eq!(v.last_teleop_rx_us, Some(arrival_us));
+        let arrival_us = v.cmd().companion_us_at(rx_at).unwrap();
+        assert!(v.cmd().now_companion_us() >= arrival_us + 30_000);
+        assert_eq!(v.last_teleop_rx_us(), Some(arrival_us));
         let vx_at = |v: &mut EdgeVehicle, t: u64| match v.adapter.current_companion_mode(t) {
             Some(CompanionMode::TeleopVelocity { vx_m_s, .. }) => vx_m_s,
             other => panic!("expected teleop, got {other:?}"),
@@ -1493,7 +1337,7 @@ mod tests {
             0.0,
             "deadman runs from arrival"
         );
-        assert_eq!(vehicles[0].last_teleop_rx_us, None);
+        assert_eq!(vehicles[0].last_teleop_rx_us(), None);
     }
 
     // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner

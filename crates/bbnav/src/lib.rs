@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod mavlink;
+pub mod mavlink_udp;
 pub mod mcap_log;
 pub mod sitl;
 pub mod soak;
@@ -23,6 +24,7 @@ pub use mavlink::{
     decode_frame, decode_received, decode_vehicle_heartbeat, encode_custom_mode, encode_frame,
     encode_vehicle_heartbeat, signing_timestamp_from_unix_us,
 };
+pub use mavlink_udp::{MAVLINK_EDGE_PERIOD_US, TrunkMavlinkEdge, start_trunk_mavlink_udp};
 pub use soak::{
     CampaignReport, MCU_TELEMETRY_TICKS, SimulatedLink, SoakConfig, SoakRxChunk, SoakSummary,
     SoakTransport, parse_soak_args, run_fault_campaign, run_soak,
@@ -30,9 +32,9 @@ pub use soak::{
 pub use trunk::{
     CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
     DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY,
-    DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, TrunkConfig, TrunkError,
-    TrunkHealthSnapshot, TrunkRunOutcome, TrunkTapEvent, build_serial_port_builder,
-    drive_trunk_until_exit, drive_trunk_until_exit_or, open_serial_trunk, parse_trunk_args,
-    spawn_companion_trunk_io, spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk,
-    spawn_serial_trunk_stream,
+    DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, TrunkCommandHandle, TrunkConfig,
+    TrunkError, TrunkHealthSnapshot, TrunkRunOutcome, TrunkStateObservation, TrunkTapEvent,
+    build_serial_port_builder, drive_trunk_until_exit, drive_trunk_until_exit_or,
+    open_serial_trunk, parse_trunk_args, spawn_companion_trunk_io,
+    spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk, spawn_serial_trunk_stream,
 };

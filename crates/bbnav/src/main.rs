@@ -4,7 +4,7 @@ use bbnav::mcap_log::{McapRecorder, spawn_mcap_recorder, start_foxglove_live};
 use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
     CompanionTrunkHandle, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or, parse_soak_args,
-    parse_trunk_args, run_fault_campaign, run_soak, spawn_serial_trunk,
+    parse_trunk_args, run_fault_campaign, run_soak, spawn_serial_trunk, start_trunk_mavlink_udp,
 };
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
@@ -97,12 +97,32 @@ where
             }
         }
     };
+    let mavlink_edge = if cfg.mavlink_udp.is_some() {
+        match start_trunk_mavlink_udp(cfg, &handle).await {
+            Ok(edge) => Some(edge),
+            Err(err) => {
+                eprintln!("bbnav trunk --mavlink-udp error: {err}");
+                if let Some(live) = live {
+                    let _ = live.stop().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let recorder_task = match (&cfg.mcap_out, recorder_rx) {
         (Some(path), Some(rx)) => {
             let file = match create_recording(path) {
                 Ok(f) => BufWriter::new(f),
                 Err(err) => {
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
+                    if let Some(edge) = mavlink_edge {
+                        edge.stop().await;
+                    }
+                    if let Some(live) = live {
+                        let _ = live.stop().await;
+                    }
                     return ExitCode::FAILURE;
                 }
             };
@@ -120,6 +140,12 @@ where
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
                     // This run created the file; remove it so the path can be retried.
                     let _ = std::fs::remove_file(path);
+                    if let Some(edge) = mavlink_edge {
+                        edge.stop().await;
+                    }
+                    if let Some(live) = live {
+                        let _ = live.stop().await;
+                    }
                     return ExitCode::FAILURE;
                 }
             };
@@ -131,6 +157,9 @@ where
     };
 
     let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, stop).await;
+    if let Some(edge) = mavlink_edge {
+        edge.stop().await;
+    }
     let mut recording_ok = true;
     if let Some(thread) = recorder_task {
         match tokio::task::spawn_blocking(move || thread.join()).await {
@@ -415,5 +444,44 @@ mod tests {
             ..TrunkConfig::default()
         };
         assert_eq!(run_trunk_cli(cfg), ExitCode::FAILURE);
+    }
+
+    // spec: mavlink-edge / Trunk MAVLink CLI validation and pre-EKF DirectBench inputs
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn occupied_mavlink_udp_port_fails_before_recording_and_path_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("bbnav-mavlink-udp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flight.mcap");
+        let _ = std::fs::remove_file(&path);
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+
+        let mut cfg = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            mavlink_udp: Some(occupied_addr),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        assert_eq!(
+            run_trunk_session(&cfg, handle, std::future::pending()).await,
+            ExitCode::FAILURE
+        );
+        assert!(!path.exists(), "failed UDP bind left {}", path.display());
+
+        // Retry with an available ephemeral port at the same path: recording succeeds and finalizes.
+        cfg.mavlink_udp = Some("127.0.0.1:0".to_string());
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        assert_eq!(
+            run_trunk_session(&cfg, handle, std::future::pending()).await,
+            ExitCode::FAILURE
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\x89MCAP0\r\n"));
+        assert!(bytes.ends_with(b"\x89MCAP0\r\n"), "recording not finalized");
+
+        drop(occupied);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
