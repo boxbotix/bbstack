@@ -66,7 +66,8 @@ fn mcu_us(boot: Instant) -> u64 {
 fn telemetry(now_mcu_us: u64, domain: VehicleDomain) -> McuTelemetry {
     McuTelemetry {
         uptime_us: now_mcu_us,
-        domain,
+        domain: Some(domain),
+        param_status: bbwire::ParamLoadStatus::Loaded,
         active_authority: ControlAuthority::McuFailsafe,
         armed: false,
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
