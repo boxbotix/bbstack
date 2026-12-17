@@ -1,12 +1,20 @@
-## MODIFIED Requirements
+## REMOVED Requirements
 
 ### Requirement: ARK FPV `PE6` (`nARMED`) high-Z disarm interlock and 9-channel disarmed PWM boot initialization
+**Reason**: Removes the uncalled `apply_actuators(true, ...)` / `poll_arm_latch()` preload arm sequencer and `inactive_boot_counter` helper per `#53` and design-question ruling `PR #155#issuecomment-7807293493`, replacing the obsolete re-arm scenario with a disarmed-only boot and reconfiguration scenario.
+**Migration**: Replaced by the updated `ARK FPV PE6 (nARMED) high-Z disarm interlock and 9-channel disarmed PWM initialization` requirement below; live PWM/DShot arming will be specified alongside its first real caller.
+
+## ADDED Requirements
+
+### Requirement: ARK FPV `PE6` (`nARMED`) high-Z disarm interlock and 9-channel disarmed PWM initialization
 On `bsp-ark-h7`, `firmware/bbpilot/src/bsp/ark_h7.rs` SHALL initialize active-low RGB LEDs (`PE3`–`PE5`), hold `PE6` (`nARMED`) privately as floating high-Z (`Pull::None`) with no uncalled arming path, initialize all 9 PWM outputs (`TIM5` Ch 1–4, `TIM8` Ch 5–8, `TIM4` Ch 9) with `ActuatorConfig::all_zero_safe()` before `Bank2` `ParamBlock` load, and reconfigure domain rates/profiles only on valid load or changed disarmed save while parking stopped `CNT` directly at `ARR` before enabling outputs.
 
-#### Scenario: Boot initialization and re-arm latch prevent pre-start pulse stretch and stale compare exposure while progressing under 1 kHz refreshes
+#### Scenario: Boot and disarmed PWM reconfiguration prevent pre-start pulse stretch
 - **WHEN** `bsp::init()` runs on `bsp-ark-h7` for a `Quadcopter`, `Rover`, or `SurfaceBoat` `ParamBlock` (including under `Bank2` read failure or unchanged parameter saves), or `enforce_disarmed()` stages disarmed duties
 - **THEN** all 9 PWM pins (`TIM5` `PI0`/`PH12`/`PH11`/`PH10`, `TIM8` `PI5`/`PI6`/`PI7`/`PI2`, `TIM4` `PD12`) stay at `0 V` LOW (`0 us`) through Flash load and on `FlashReadFailed` or `CorruptUnrecovered`, never pulsing surface servos at `400 Hz` or `900 us`
-- **AND** valid post-param reconfiguration (`400 Hz` `2_500 us` Quad, `50 Hz` `20_000 us` Rover/Boat) latches `UG = 1` and parks `CNT == ARR >= CCR` before enabling `CCxE`/`MOE`/`CEN`, skips timer restart on unchanged saves, and holds `PE6` (`nARMED`) floating high-Z (`Pull::None`) with no uncalled arming path
+- **AND** valid post-param reconfiguration (`400 Hz` `2_500 us` Quad, `50 Hz` `20_000 us` Rover/Boat) latches `UG = 1` and parks `CNT == ARR >= CCR` before enabling `CCxE`/`MOE`/`CEN`, skips timer restart on unchanged saves, and holds `PE6` (`nARMED`) floating high-Z (`Pull::None`) before staging disarmed duties with no uncalled arming path
+
+## MODIFIED Requirements
 
 ### Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and `< 2 ms` `1 kHz` `CommandMux` bridge
 On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `USART6` (`420,000` baud: 1-wire `GHST` `PC6`/`PC7` or 2-wire `CRSF` `PC6`/`PC7`) with `32`-byte `DMA1_CH4`/`DMA1_CH5` `RingBufferedUartRx` in `D1 AXISRAM`, hold `CommandMux` and `McuRcEndpoint` in `ThreadModeRawMutex`-locked `RcSharedState` installed before spawn, apply decoded RC snapshots directly to `CommandMux::update_crsf` with `RC_MUX_WAKE`, inhibit `Auto` switching while armed, and keep `bsp-lucid-h7` parity.

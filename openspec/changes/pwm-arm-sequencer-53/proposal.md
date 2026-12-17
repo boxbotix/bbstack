@@ -9,7 +9,7 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- **When the flight controller boots, runs its main control loop, or saves parameters while disarmed:** the unused pulse-width arming sequencer and uncalled arming routines are deleted completely rather than kept in a reduced form, so the hardware arming line remains released and disarmed and every actuator output stays in its safe disarmed state just as today, with no uncalled arming code remaining in the firmware; physical arming will be added together with its caller and test when live actuator control is wired in a later phase.
+- **When the flight controller boots, runs its main control loop, or saves parameters while disarmed:** the unused pulse-width arming sequencer and uncalled arming routines are deleted completely rather than kept in a reduced form, so the hardware arming line remains released and disarmed before disarmed actuator duties are staged and every actuator output stays in its safe disarmed state just as today, with no uncalled arming code remaining in the firmware; physical arming will be added together with its caller and test when live actuator control is wired in a later phase.
 - **When the flight controller initializes or reconfigures its output timers at boot or after a disarmed parameter change:** the one-line identity helper that returned the counter park value unchanged is removed and the timer counter is still parked at the same inactive position before outputs are enabled, so the physical outputs stay low until the first clean pulse with zero change in vehicle behavior.
 
 ## Why
@@ -23,7 +23,7 @@ Unused arming machinery and a trivial wrapper remain on the safety path:
 
 - Delete `ACTUATOR_TIMER_BANKS`, `ArmLatchState`, `StageDirective`, `PreloadArmSequencer`, and `inactive_boot_counter` from `crates/bbcore/src/{actuator.rs,lib.rs}` (plus the sequencer test, while keeping the timer-parking and duty-mapping tests with direct `arr` parking).
 - Simplify `bbcore::param` disarmed guards (`ensure_disarmed_for_param_save`, `DisarmedActuatorGuard`, `BootParamState::disarmed_reconfigure_target`) to check `armed: bool` directly without a separate latch state.
-- Remove `Board::sequencer`, `arm_latch_state`, `apply_actuators`, `poll_arm_latch`, timer UIF polling helpers, and the uncalled `ArmInterlock` drive-low branch from `ark_h7.rs` and `lucid_h7.rs`, keeping `ArmInterlock` high-Z disarmed and `Board::enforce_disarmed()` staging disarmed PWM duties; update `main.rs`, `rc.rs` comments, and `openspec/specs/firmware-bsp/spec.md`.
+- Remove `Board::sequencer`, `arm_latch_state`, `apply_actuators`, `poll_arm_latch`, timer UIF polling helpers, and the uncalled `ArmInterlock` drive-low branch from `ark_h7.rs` and `lucid_h7.rs`, keeping `PE6` floating high-Z before staging all 9 disarmed PWM duties; update `main.rs`, `rc.rs` comments, and `openspec/specs/firmware-bsp/spec.md` (replacing the obsolete re-arm scenario with a disarmed boot and reconfiguration scenario).
 
 Out of scope: unlocking physical `PE6` arming before `M2.1`/`M2.3`, adding DShot (`M3.2`), or modifying `param.rs` (fingerprinting already removed in `#38`).
 
