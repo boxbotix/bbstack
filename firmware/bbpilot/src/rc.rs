@@ -11,7 +11,7 @@
 //!   directly to [`CommandMux::update_crsf`] in wire arrival order with zero intermediate queue or
 //!   overflow ceiling.
 //! - [`poll_rc_bus_switch`] checks `mux.is_armed() || board_arm_inhibit` directly under the same
-//!   lock so `Auto` scan unlock/switching is unconditionally inhibited while armed or staging.
+//!   lock so `Auto` scan unlock/switching is unconditionally inhibited while armed.
 //! - [`RC_MUX_WAKE`] wakes `main` immediately when an RC update arrives so `CommandMux` arbitrates
 //!   within `< 2 ms` even if the `SPI1` IMU stops generating `PF2` `DRDY` edges.
 //! - [`RC_SNAPSHOT_WATCH`] continues broadcasting the latest [`RcMuxSnapshot`] for auxiliary
@@ -67,8 +67,8 @@ pub fn install_command_mux(mux: CommandMux) {
     });
 }
 
-/// Publishes the board-level arm/staging inhibit bit (`board.is_armed() || !Disarmed`) into
-/// [`RC_STATE`] and updates `Auto` bus-scan inhibit timing at `now_mcu_us`.
+/// Publishes the board-level arm inhibit bit (`board.is_armed()`) into [`RC_STATE`] and updates
+/// `Auto` bus-scan inhibit timing at `now_mcu_us`.
 pub fn set_board_arm_inhibit(inhibited: bool, now_mcu_us: u64) {
     RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();

@@ -5,9 +5,7 @@
 //! Initializes the shared `480 MHz` `STM32H743` (`VOS0`) clock tree (`8 MHz` HSE / `1` * `120` =
 //! `960 MHz` VCO) while deferring the LQFP100 pin split to Phase 3 (`M3.1`).
 
-use bbcore::actuator::{
-    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
-};
+use bbcore::actuator::ActuatorConfig;
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{ImuSample, ImuVariant};
 use bbcore::param::{BootParamState, BootParamStatus, ParamBlock, ParamStoreError, RcReceiverMode};
@@ -23,12 +21,9 @@ pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
 /// `Lucid H7` external crystal frequency (`8 MHz` standard flight-controller HSE).
 pub const HSE_FREQ_HZ: u32 = 8_000_000;
 
-const STUB_MAX_DUTIES: [u32; ACTUATOR_CHANNELS] = [60_000; ACTUATOR_CHANNELS];
-
 // shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
 pub struct Board {
     config: ActuatorConfig,
-    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     boot_state: BootParamState,
     armed: bool,
     boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
@@ -37,11 +32,6 @@ pub struct Board {
 }
 
 impl Board {
-    #[must_use]
-    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS> {
-        self.sequencer.state()
-    }
-
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.armed
@@ -107,7 +97,7 @@ impl Board {
     pub fn prepare_param_compaction_step(
         &mut self,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
-        bbcore::ensure_disarmed_for_param_save(self.armed, self.sequencer.state())?;
+        bbcore::ensure_disarmed_for_param_save(self.armed)?;
         Ok(true)
     }
 
@@ -115,7 +105,7 @@ impl Board {
         &mut self,
         params: &ParamBlock,
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
-        bbcore::ensure_disarmed_for_param_save(self.armed, self.sequencer.state())?;
+        bbcore::ensure_disarmed_for_param_save(self.armed)?;
         if !params.is_valid() {
             return Err(ParamStoreError::InvalidParamBlock);
         }
@@ -158,35 +148,19 @@ impl Board {
             || {
                 on_rc_wake();
                 self.enforce_disarmed();
-                let inhibited =
-                    self.is_armed() || !matches!(self.arm_latch_state(), ArmLatchState::Disarmed);
-                crate::rc::set_board_arm_inhibit(inhibited, Instant::now().as_micros());
+                crate::rc::set_board_arm_inhibit(self.is_armed(), Instant::now().as_micros());
             },
         )
         .await;
         None
     }
 
-    pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
-        let duties = self.config.map_duties(armed, cmds_norm, &STUB_MAX_DUTIES);
-        let dir = self.sequencer.stage_command(armed, &duties);
-        self.armed = dir.drive_narmed_low;
-    }
-
-    pub fn poll_arm_latch(&mut self) -> bool {
-        let drive_low = self
-            .sequencer
-            .poll_timer_updates([true; ACTUATOR_TIMER_BANKS]);
-        self.armed = drive_low;
-        drive_low
-    }
-
     pub fn enforce_disarmed(&mut self) {
-        self.apply_actuators(false, &[0.0; ACTUATOR_CHANNELS]);
+        self.armed = false;
     }
 
     pub fn heartbeat_disarmed(&mut self) {
-        if self.armed || !matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
+        if self.armed {
             self.enforce_disarmed();
         }
     }
@@ -224,7 +198,6 @@ pub fn init() -> Board {
     defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
     Board {
         config,
-        sequencer: PreloadArmSequencer::new_disarmed(),
         boot_state,
         armed: false,
         boot_entropy,
