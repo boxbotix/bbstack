@@ -2439,551 +2439,302 @@ mod tests {
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
     #[test]
-    fn deterministic_history_matches_independent_reference_oracle_and_transition_counts() {
-        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
-        let mut next_u64 = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-
-        let mut mux = CommandMux::new();
-
-        // Independent test-owned reference model state
-        let mut ref_crsf: Option<CrsfInput> = None;
-        let mut ref_last_valid_crsf_us: Option<u64> = None;
-        let mut ref_hb_us: Option<u64> = None;
-        let mut ref_cmd: Option<CompanionCommand> = None;
-        let mut ref_seen_clean_disarm = false;
-        let mut ref_armed = false;
-        let mut ref_armed_since_us: Option<u64> = None;
-        let mut ref_rc_launch_since: Option<u64> = None;
-        let mut ref_comp_launch_since: Option<u64> = None;
-        let mut ref_launch_since: Option<u64> = None;
-        let mut ref_pending_ground_p4 = false;
-        let mut ref_has_launched = false;
-        let mut ref_failsafe_started_us: Option<u64> = None;
-        let mut ref_auth = ControlAuthority::McuFailsafe;
-        let mut ref_deadman = false;
-        let mut ref_transitions = MuxTransitions::default();
-
-        let ref_disarm = |armed: &mut bool,
-                          armed_since: &mut Option<u64>,
-                          rc_since: &mut Option<u64>,
-                          comp_since: &mut Option<u64>,
-                          launch_since: &mut Option<u64>,
-                          pending_p4: &mut bool,
-                          launched: &mut bool,
-                          fs_start: &mut Option<u64>| {
-            *armed = false;
-            *armed_since = None;
-            *rc_since = None;
-            *comp_since = None;
-            *launch_since = None;
-            *pending_p4 = false;
-            *launched = false;
-            *fs_start = None;
-        };
-
-        let mut now_us = 10_000u64;
-        for step_idx in 0..350u32 {
-            now_us += (next_u64() % 65_000) + 5_000;
-            let draw = next_u64();
-
-            let rc_timed_out = ref_rc_launch_since.is_some()
-                && !ref_crsf.is_some_and(|rc| now_us - rc.last_frame_us <= 150_000);
-            let comp_timed_out = ref_comp_launch_since.is_some()
-                && !(matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
-                    && match ref_cmd {
-                        Some(p) => match p.mode {
-                            CompanionMode::TeleopVelocity { .. } => {
-                                (now_us - p.producer_mcu_us).saturating_add(p.source_age_us)
-                                    <= 300_000
-                            }
-                            CompanionMode::AutonomousVelocity { .. } => {
-                                (now_us - p.producer_mcu_us).saturating_add(p.source_age_us)
-                                    <= 200_000
-                            }
-                            _ => false,
-                        },
-                        None => false,
-                    });
-            if rc_timed_out {
-                ref_rc_launch_since = None;
-            }
-            if comp_timed_out {
-                ref_comp_launch_since = None;
-            }
-            if (rc_timed_out || comp_timed_out)
-                && ref_rc_launch_since.is_none()
-                && ref_comp_launch_since.is_none()
-            {
-                ref_launch_since = None;
-            }
-
-            let rc_first = ((draw >> 11) & 1) == 1;
-            for pass in 0..2_u8 {
-                if (pass == 0) == rc_first {
-                    if draw & 0b11 != 0 {
-                        let lq = if (draw >> 2) % 10 == 0 { 0 } else { 95 };
-                        let arm = ((draw >> 6) & 1) == 1;
-                        let ovr = ((draw >> 7) & 1) == 1;
-                        let thr = match (draw >> 8) % 4 {
-                            0 => 0.0,
-                            1 => 0.05,
-                            2 => 0.12,
-                            _ => 0.75,
-                        };
-                        let rc = rc_frame(now_us, lq, arm, ovr, thr);
-                        mux.update_crsf(rc);
-
-                        if lq == 0 {
-                            if !ref_has_launched {
-                                let latch = ref_armed || ref_pending_ground_p4;
-                                ref_disarm(
-                                    &mut ref_armed,
-                                    &mut ref_armed_since_us,
-                                    &mut ref_rc_launch_since,
-                                    &mut ref_comp_launch_since,
-                                    &mut ref_launch_since,
-                                    &mut ref_pending_ground_p4,
-                                    &mut ref_has_launched,
-                                    &mut ref_failsafe_started_us,
-                                );
-                                ref_pending_ground_p4 = latch;
-                            }
-                            ref_rc_launch_since = None;
-                            ref_seen_clean_disarm = false;
-                            ref_last_valid_crsf_us = None;
-                        } else {
-                            let connected = matches!(
-                                ref_last_valid_crsf_us,
-                                Some(p) if now_us - p <= 150_000
-                            );
-                            let prev_ovr_idle = connected
-                                && matches!(
-                                    ref_crsf,
-                                    Some(prev)
-                                        if prev.arm_switch_active
-                                            && prev.override_switch_active
-                                            && prev.throttle_norm <= 0.25
-                                );
-                            if !connected {
-                                if !ref_has_launched {
-                                    let latch = ref_armed || ref_pending_ground_p4;
-                                    ref_disarm(
-                                        &mut ref_armed,
-                                        &mut ref_armed_since_us,
-                                        &mut ref_rc_launch_since,
-                                        &mut ref_comp_launch_since,
-                                        &mut ref_launch_since,
-                                        &mut ref_pending_ground_p4,
-                                        &mut ref_has_launched,
-                                        &mut ref_failsafe_started_us,
-                                    );
-                                    ref_pending_ground_p4 = latch;
-                                }
-                                ref_seen_clean_disarm = false;
-                            }
-                            let idle = (0.0..=0.05).contains(&thr);
-                            if !arm {
-                                let latch = ref_pending_ground_p4;
-                                ref_disarm(
-                                    &mut ref_armed,
-                                    &mut ref_armed_since_us,
-                                    &mut ref_rc_launch_since,
-                                    &mut ref_comp_launch_since,
-                                    &mut ref_launch_since,
-                                    &mut ref_pending_ground_p4,
-                                    &mut ref_has_launched,
-                                    &mut ref_failsafe_started_us,
-                                );
-                                ref_pending_ground_p4 = latch;
-                                ref_seen_clean_disarm = idle;
-                            } else if !ref_armed {
-                                let comp_active = matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000)
-                                    && match ref_cmd {
-                                        Some(c) => match c.mode {
-                                            CompanionMode::TeleopVelocity { .. } => {
-                                                (now_us - c.producer_mcu_us)
-                                                    .saturating_add(c.source_age_us)
-                                                    <= 300_000
-                                            }
-                                            CompanionMode::HoldPosition
-                                            | CompanionMode::AutonomousVelocity { .. } => {
-                                                (now_us - c.producer_mcu_us)
-                                                    .saturating_add(c.source_age_us)
-                                                    <= 200_000
-                                            }
-                                            CompanionMode::Disarmed => false,
-                                        },
-                                        None => false,
-                                    };
-                                if ref_seen_clean_disarm && idle && (ovr || comp_active) {
-                                    ref_armed = true;
-                                    ref_armed_since_us = Some(now_us);
-                                    ref_rc_launch_since = None;
-                                    ref_launch_since = None;
-                                    ref_pending_ground_p4 = false;
-                                    ref_has_launched = false;
-                                    ref_failsafe_started_us = None;
-                                } else {
-                                    ref_seen_clean_disarm = false;
-                                }
-                            }
-                            if ref_armed {
-                                if ovr {
-                                    if thr > 0.25 {
-                                        ref_rc_launch_since.get_or_insert(now_us);
-                                    } else {
-                                        ref_rc_launch_since = None;
-                                        ref_comp_launch_since =
-                                            ref_comp_launch_since.map(|t| t.max(now_us));
-                                    }
-                                } else {
-                                    ref_rc_launch_since = None;
-                                    if prev_ovr_idle {
-                                        ref_comp_launch_since =
-                                            ref_comp_launch_since.map(|t| t.max(now_us));
-                                    }
-                                }
-                            }
-                            ref_last_valid_crsf_us = Some(now_us);
-                        }
-                        ref_crsf = Some(rc);
-                    }
-                } else {
-                    match (draw >> 12) % 4 {
-                        0 => {
-                            mux.note_companion_heartbeat(now_us);
-                            ref_hb_us = Some(now_us);
-                        }
-                        1 => {
-                            let source_age = (draw >> 16) % 360_000;
-                            let prod_age_back = (draw >> 34) % 260_000;
-                            let prod_ts = now_us.saturating_sub(prod_age_back);
-                            let cmd = CompanionCommand {
-                                seq: step_idx,
-                                mcu_session_nonce: 1,
-                                producer_mcu_us: prod_ts,
-                                source_age_us: source_age,
-                                mode: CompanionMode::TeleopVelocity {
-                                    vx_m_s: 1.0,
-                                    vy_m_s: -0.2,
-                                    vz_m_s: 0.0,
-                                    yaw_rate_rad_s: 0.1,
-                                },
-                            };
-                            mux.update_companion_command(now_us, cmd);
-                            if now_us - prod_ts <= 200_000
-                                && (now_us - prod_ts).saturating_add(source_age) <= 300_000
-                            {
-                                ref_comp_launch_since.get_or_insert(now_us);
-                            } else {
-                                ref_comp_launch_since = None;
-                            }
-                            ref_hb_us = Some(prod_ts);
-                            ref_cmd = Some(cmd);
-                        }
-                        2 => {
-                            let auto_age = (draw >> 24) % 240_000;
-                            let mode = match (draw >> 20) % 3 {
-                                0 => CompanionMode::AutonomousVelocity {
-                                    vx_m_s: 2.0,
-                                    vy_m_s: 0.0,
-                                    vz_m_s: 0.0,
-                                    yaw_rate_rad_s: 0.0,
-                                },
-                                1 => CompanionMode::HoldPosition,
-                                _ => CompanionMode::Disarmed,
-                            };
-                            let cmd = CompanionCommand {
-                                seq: step_idx,
-                                mcu_session_nonce: 1,
-                                producer_mcu_us: now_us,
-                                source_age_us: auto_age,
-                                mode,
-                            };
-                            mux.update_companion_command(now_us, cmd);
-                            if matches!(mode, CompanionMode::AutonomousVelocity { .. })
-                                && auto_age <= 200_000
-                            {
-                                ref_comp_launch_since.get_or_insert(now_us);
-                            } else {
-                                ref_comp_launch_since = None;
-                            }
-                            ref_hb_us = Some(now_us);
-                            ref_cmd = Some(cmd);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let actual = mux.step(now_us);
-
-            let crsf_ok =
-                ref_crsf.filter(|rc| rc.link_quality > 0 && now_us - rc.last_frame_us <= 150_000);
-            if crsf_ok.is_none() {
-                ref_rc_launch_since = None;
-                ref_seen_clean_disarm = false;
-                ref_last_valid_crsf_us = None;
-            }
-            let forced_p4 = core::mem::take(&mut ref_pending_ground_p4);
-            let companion_allowed = !forced_p4 && (!ref_armed || crsf_ok.is_some());
-
-            enum RefCand {
-                Direct(CrsfInput),
-                Teleop(VelocitySetpoint, bool),
-                Auto(AutonomousAction),
-                Failsafe,
-            }
-
-            let cand = if let Some(rc) =
-                crsf_ok.filter(|rc| rc.override_switch_active && !forced_p4)
-            {
-                RefCand::Direct(rc)
-            } else if companion_allowed {
-                if matches!(ref_hb_us, Some(hb) if now_us - hb <= 200_000) {
-                    match ref_cmd {
-                        Some(cmd) => match cmd.mode {
-                            CompanionMode::TeleopVelocity {
-                                vx_m_s,
-                                vy_m_s,
-                                vz_m_s,
-                                yaw_rate_rad_s,
-                            } => {
-                                if (now_us - cmd.producer_mcu_us).saturating_add(cmd.source_age_us)
-                                    <= 300_000
-                                {
-                                    RefCand::Teleop(
-                                        VelocitySetpoint {
-                                            vx_m_s,
-                                            vy_m_s,
-                                            vz_m_s,
-                                            yaw_rate_rad_s,
-                                        },
-                                        false,
-                                    )
-                                } else {
-                                    ref_comp_launch_since = None;
-                                    RefCand::Teleop(VelocitySetpoint::ZERO, true)
-                                }
-                            }
-                            CompanionMode::AutonomousVelocity {
-                                vx_m_s,
-                                vy_m_s,
-                                vz_m_s,
-                                yaw_rate_rad_s,
-                            } if (now_us - cmd.producer_mcu_us)
-                                .saturating_add(cmd.source_age_us)
-                                <= 200_000 =>
-                            {
-                                RefCand::Auto(AutonomousAction::Velocity(VelocitySetpoint {
-                                    vx_m_s,
-                                    vy_m_s,
-                                    vz_m_s,
-                                    yaw_rate_rad_s,
-                                }))
-                            }
-                            CompanionMode::HoldPosition
-                                if (now_us - cmd.producer_mcu_us)
-                                    .saturating_add(cmd.source_age_us)
-                                    <= 200_000 =>
-                            {
-                                RefCand::Auto(AutonomousAction::HoldPosition)
-                            }
-                            CompanionMode::Disarmed
-                                if (now_us - cmd.producer_mcu_us)
-                                    .saturating_add(cmd.source_age_us)
-                                    <= 200_000 =>
-                            {
-                                if ref_armed && ref_has_launched {
-                                    RefCand::Failsafe
-                                } else {
-                                    RefCand::Auto(AutonomousAction::Disarm)
-                                }
-                            }
-                            _ => {
-                                ref_comp_launch_since = None;
-                                RefCand::Failsafe
-                            }
-                        },
-                        None => {
-                            ref_comp_launch_since = None;
-                            RefCand::Failsafe
-                        }
-                    }
-                } else {
-                    ref_comp_launch_since = None;
-                    RefCand::Failsafe
-                }
-            } else {
-                RefCand::Failsafe
-            };
-
-            let exp_command = match cand {
-                RefCand::Direct(rc) => {
-                    ref_failsafe_started_us = None;
-                    if ref_rc_launch_since.is_none() {
-                        ref_comp_launch_since = ref_comp_launch_since.map(|t| t.max(now_us));
-                    }
-                    MuxCommand::DirectCrsfOverride(rc)
-                }
-                RefCand::Teleop(velocity, deadman_active) => {
-                    ref_failsafe_started_us = None;
-                    MuxCommand::CompanionTeleop {
-                        velocity,
-                        deadman_active,
-                    }
-                }
-                RefCand::Auto(AutonomousAction::Disarm) => {
-                    ref_disarm(
-                        &mut ref_armed,
-                        &mut ref_armed_since_us,
-                        &mut ref_rc_launch_since,
-                        &mut ref_comp_launch_since,
-                        &mut ref_launch_since,
-                        &mut ref_pending_ground_p4,
-                        &mut ref_has_launched,
-                        &mut ref_failsafe_started_us,
-                    );
-                    ref_seen_clean_disarm = false;
-                    MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
-                }
-                RefCand::Auto(action) => {
-                    ref_failsafe_started_us = None;
-                    MuxCommand::CompanionAutonomous(action)
-                }
-                RefCand::Failsafe => {
-                    if !ref_armed {
-                        MuxCommand::McuFailsafe(FailsafeAction::Disarm)
-                    } else if !ref_has_launched {
-                        ref_disarm(
-                            &mut ref_armed,
-                            &mut ref_armed_since_us,
-                            &mut ref_rc_launch_since,
-                            &mut ref_comp_launch_since,
-                            &mut ref_launch_since,
-                            &mut ref_pending_ground_p4,
-                            &mut ref_has_launched,
-                            &mut ref_failsafe_started_us,
-                        );
-                        ref_seen_clean_disarm = false;
-                        MuxCommand::McuFailsafe(FailsafeAction::Disarm)
-                    } else {
-                        let start = *ref_failsafe_started_us.get_or_insert(now_us);
-                        if now_us - start <= 30_000_000 {
-                            MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
-                        } else {
-                            ref_disarm(
-                                &mut ref_armed,
-                                &mut ref_armed_since_us,
-                                &mut ref_rc_launch_since,
-                                &mut ref_comp_launch_since,
-                                &mut ref_launch_since,
-                                &mut ref_pending_ground_p4,
-                                &mut ref_has_launched,
-                                &mut ref_failsafe_started_us,
-                            );
-                            ref_seen_clean_disarm = false;
-                            MuxCommand::McuFailsafe(FailsafeAction::Disarm)
-                        }
-                    }
-                }
-            };
-
-            if ref_armed
-                && !ref_has_launched
-                && let Some(armed_since) = ref_armed_since_us
-            {
-                let src_opt = match exp_command {
-                    MuxCommand::DirectCrsfOverride(_) => ref_rc_launch_since,
-                    MuxCommand::CompanionTeleop {
-                        deadman_active: false,
-                        ..
-                    }
-                    | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(_)) => {
-                        ref_comp_launch_since
-                    }
-                    _ => None,
-                };
-                let eff_opt = match src_opt {
-                    Some(src) => {
-                        let eff = src.max(armed_since);
-                        let merged = match ref_launch_since {
-                            Some(prev) => prev.min(eff),
-                            None => eff,
-                        };
-                        ref_launch_since = Some(merged);
-                        Some(merged)
-                    }
-                    None => {
-                        ref_launch_since = None;
-                        None
-                    }
-                };
-                if let Some(since) = eff_opt
-                    && now_us.saturating_sub(since) >= 500_000
-                {
-                    ref_has_launched = true;
-                }
-                if !ref_has_launched && now_us - armed_since > 10_000_000 {
-                    ref_disarm(
-                        &mut ref_armed,
-                        &mut ref_armed_since_us,
-                        &mut ref_rc_launch_since,
-                        &mut ref_comp_launch_since,
-                        &mut ref_launch_since,
-                        &mut ref_pending_ground_p4,
-                        &mut ref_has_launched,
-                        &mut ref_failsafe_started_us,
-                    );
-                    ref_seen_clean_disarm = false;
-                }
-            }
-
-            let exp_auth = exp_command.authority();
-            let exp_deadman = exp_command.teleop_deadman_active();
-            if exp_auth != ref_auth {
-                ref_auth = exp_auth;
-                ref_transitions.total += 1;
-                match exp_auth {
-                    ControlAuthority::DirectCrsfOverride => {
-                        ref_transitions.to_direct_crsf_override += 1;
-                    }
-                    ControlAuthority::CompanionTeleop => {
-                        ref_transitions.to_companion_teleop += 1;
-                    }
-                    ControlAuthority::CompanionAutonomous => {
-                        ref_transitions.to_companion_autonomous += 1;
-                    }
-                    ControlAuthority::McuFailsafe => {
-                        ref_transitions.to_mcu_failsafe += 1;
-                    }
-                }
-            }
-            if exp_deadman && !ref_deadman {
-                ref_transitions.teleop_deadman_activations += 1;
-            }
-            ref_deadman = exp_deadman;
-
-            let expected = MuxOutput {
-                armed: ref_armed,
-                has_launched: ref_has_launched,
-                command: exp_command,
-            };
-
-            assert_eq!(actual, expected, "step {step_idx} at {now_us} us");
-            assert_eq!(
-                mux.transitions(),
-                ref_transitions,
-                "transitions at step {step_idx}"
-            );
+    fn table_driven_authority_lifecycle_and_transition_counts_match_hand_derived_states() {
+        #[derive(Clone, Copy)]
+        enum Inp {
+            Rc(u8, bool, bool, f32),
+            Teleop(u64, f32),
+            AutoVel(f32),
+            AutoDisarm,
+            Touchdown,
         }
-        assert!(mux.transitions().total >= 10);
-        assert!(mux.transitions().teleop_deadman_activations >= 1);
+
+        const fn tr(
+            total: u32,
+            crsf: u32,
+            teleop: u32,
+            auto: u32,
+            fs: u32,
+            dm: u32,
+        ) -> MuxTransitions {
+            MuxTransitions {
+                total,
+                to_direct_crsf_override: crsf,
+                to_companion_teleop: teleop,
+                to_companion_autonomous: auto,
+                to_mcu_failsafe: fs,
+                teleop_deadman_activations: dm,
+            }
+        }
+
+        const fn cmd_rc(now_us: u64, lq: u8, arm: bool, ovr: bool, thr: f32) -> MuxCommand {
+            MuxCommand::DirectCrsfOverride(CrsfInput {
+                last_frame_us: now_us,
+                last_link_stats_us: now_us,
+                link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
+                link_quality: lq,
+                arm_switch_active: arm,
+                override_switch_active: ovr,
+                roll_norm: 0.25,
+                pitch_norm: -0.25,
+                yaw_norm: 0.1,
+                throttle_norm: thr,
+            })
+        }
+
+        const fn cmd_teleop(vx: f32, vy: f32, vz: f32, yaw: f32, deadman: bool) -> MuxCommand {
+            MuxCommand::CompanionTeleop {
+                velocity: VelocitySetpoint {
+                    vx_m_s: vx,
+                    vy_m_s: vy,
+                    vz_m_s: vz,
+                    yaw_rate_rad_s: yaw,
+                },
+                deadman_active: deadman,
+            }
+        }
+
+        const fn cmd_auto_vel(vx: f32, vy: f32, vz: f32, yaw: f32) -> MuxCommand {
+            MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(VelocitySetpoint {
+                vx_m_s: vx,
+                vy_m_s: vy,
+                vz_m_s: vz,
+                yaw_rate_rad_s: yaw,
+            }))
+        }
+
+        const fn cmd_fs(action: FailsafeAction) -> MuxCommand {
+            MuxCommand::McuFailsafe(action)
+        }
+
+        // Hand-derived expectation row:
+        // (label, now_us, inputs, armed, launched, full MuxCommand payload, transitions)
+        type Row<'a> = (
+            &'a str,
+            u64,
+            &'a [Inp],
+            bool,
+            bool,
+            MuxCommand,
+            MuxTransitions,
+        );
+
+        let run_table = |rows: &[Row<'_>]| {
+            let mut mux = CommandMux::new();
+            let mut seq = 1u32;
+            for &(label, now_us, inputs, armed, launched, exp_cmd, exp_tr) in rows {
+                for &inp in inputs {
+                    match inp {
+                        Inp::Rc(lq, a, o, t) => mux.update_crsf(rc_frame(now_us, lq, a, o, t)),
+                        Inp::Teleop(source_age_us, vx) => {
+                            mux.update_companion_command(
+                                now_us,
+                                CompanionCommand {
+                                    seq,
+                                    mcu_session_nonce: 1,
+                                    producer_mcu_us: now_us,
+                                    source_age_us,
+                                    mode: CompanionMode::TeleopVelocity {
+                                        vx_m_s: vx,
+                                        vy_m_s: -0.2,
+                                        vz_m_s: 0.0,
+                                        yaw_rate_rad_s: 0.1,
+                                    },
+                                },
+                            );
+                            seq += 1;
+                        }
+                        Inp::AutoVel(vx) => {
+                            mux.update_companion_command(
+                                now_us,
+                                CompanionCommand {
+                                    seq,
+                                    mcu_session_nonce: 1,
+                                    producer_mcu_us: now_us,
+                                    source_age_us: 0,
+                                    mode: CompanionMode::AutonomousVelocity {
+                                        vx_m_s: vx,
+                                        vy_m_s: 0.0,
+                                        vz_m_s: 0.0,
+                                        yaw_rate_rad_s: 0.0,
+                                    },
+                                },
+                            );
+                            seq += 1;
+                        }
+                        Inp::AutoDisarm => {
+                            mux.update_companion_command(
+                                now_us,
+                                CompanionCommand {
+                                    seq,
+                                    mcu_session_nonce: 1,
+                                    producer_mcu_us: now_us,
+                                    source_age_us: 0,
+                                    mode: CompanionMode::Disarmed,
+                                },
+                            );
+                            seq += 1;
+                        }
+                        Inp::Touchdown => mux.note_touchdown(),
+                    }
+                }
+                let out = mux.step(now_us);
+                assert_eq!(
+                    (out.armed, out.has_launched, out.command, mux.transitions()),
+                    (armed, launched, exp_cmd, exp_tr),
+                    "row '{label}' at {now_us} us"
+                );
+            }
+        };
+
+        use FailsafeAction as F;
+
+        // Table A: Full Quadcopter (Required) authority lifecycle, deadman rising-edge counting,
+        // 500 ms RC launch dwell, and airborne AutonomousDisarm -> 30 s LevelDescent -> Disarm.
+        #[rustfmt::skip]
+        run_table(&[
+            ("boot clean disarm", 10_000, &[Inp::Rc(95, false, false, 0.0)], false, false, cmd_fs(F::Disarm), tr(0, 0, 0, 0, 0, 0)),
+            ("arm idle 0.05 + AutoVel -> P3", 20_000, &[Inp::AutoVel(2.0), Inp::Rc(95, true, false, 0.05)], true, false, cmd_auto_vel(2.0, 0.0, 0.0, 0.0), tr(1, 0, 0, 1, 0, 0)),
+            ("fresh Teleop (100 ms) -> P2", 40_000, &[Inp::Teleop(100_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(1.0, -0.2, 0.0, 0.1, false), tr(2, 0, 1, 1, 0, 0)),
+            ("exact 300_000 us stick age holds", 180_000, &[Inp::Teleop(300_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(1.0, -0.2, 0.0, 0.1, false), tr(2, 0, 1, 1, 0, 0)),
+            ("300_001 us activates deadman", 240_000, &[Inp::Teleop(300_001, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(0.0, 0.0, 0.0, 0.0, true), tr(2, 0, 1, 1, 0, 1)),
+            ("continued stale does not recount", 260_000, &[Inp::Teleop(320_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(0.0, 0.0, 0.0, 0.0, true), tr(2, 0, 1, 1, 0, 1)),
+            ("RC override starts 500 ms dwell", 280_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(280_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("RC dwell keepalive 400 ms", 400_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(400_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("RC dwell keepalive 520 ms", 520_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(520_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("RC dwell keepalive 640 ms", 640_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(640_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("499_999 us dwell not launched", 779_999, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(779_999, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("500_000 us dwell latches launch", 780_000, &[Inp::Rc(95, true, true, 0.75)], true, true, cmd_rc(780_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("release override -> 2nd deadman", 820_000, &[Inp::Rc(95, true, false, 0.75), Inp::Teleop(350_000, 1.0)], true, true, cmd_teleop(0.0, 0.0, 0.0, 0.0, true), tr(4, 1, 2, 1, 0, 2)),
+            ("airborne AutoDisarm -> LevelDescent", 860_000, &[Inp::Rc(95, true, false, 0.75), Inp::AutoDisarm], true, true, cmd_fs(F::LevelDescent), tr(5, 1, 2, 1, 1, 2)),
+            ("exact 30 s failsafe stays LevelDescent", 30_860_000, &[Inp::AutoDisarm], true, true, cmd_fs(F::LevelDescent), tr(5, 1, 2, 1, 1, 2)),
+            ("30 s + 1 us disarms into P4 Disarm", 30_860_001, &[Inp::AutoDisarm], false, false, cmd_fs(F::Disarm), tr(5, 1, 2, 1, 1, 2)),
+        ]);
+
+        // Table B: Ground 10 s auto-disarm (10_000_000 us inclusive vs 10_000_001 us disarm),
+        // hot-switch rejection after auto-disarm, and pre-launch AutonomousDisarm -> P4 expiry.
+        {
+            let mut mux = CommandMux::new();
+            mux.update_crsf(rc_frame(10_000, 95, false, false, 0.0));
+            let s0 = mux.step(10_000);
+            assert!(!s0.armed);
+            assert_eq!(s0.command, cmd_fs(F::Disarm));
+            mux.update_companion_command(
+                20_000,
+                CompanionCommand {
+                    seq: 1,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 20_000,
+                    source_age_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                },
+            );
+            mux.update_crsf(rc_frame(20_000, 95, true, false, 0.0));
+            let s1 = mux.step(20_000);
+            assert!(s1.armed);
+            assert_eq!(
+                s1.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+            );
+
+            let mut seq = 2u32;
+            for t in (120_000u64..=10_020_000).step_by(100_000) {
+                mux.update_companion_command(
+                    t,
+                    CompanionCommand {
+                        seq,
+                        mcu_session_nonce: 1,
+                        producer_mcu_us: t,
+                        source_age_us: 0,
+                        mode: CompanionMode::HoldPosition,
+                    },
+                );
+                seq += 1;
+                mux.update_crsf(rc_frame(t, 95, true, false, 0.0));
+                let s = mux.step(t);
+                assert!(s.armed && !s.has_launched, "must stay armed at {t} us");
+                assert_eq!(
+                    s.command,
+                    MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+                );
+            }
+            let s_dis = mux.step(10_020_001);
+            assert!(!s_dis.armed);
+            assert_eq!(
+                s_dis.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+            );
+            assert!(!mux.seen_clean_disarm());
+
+            mux.update_crsf(rc_frame(10_040_000, 95, true, false, 0.0));
+            assert!(!mux.step(10_040_000).armed);
+            mux.update_crsf(rc_frame(10_060_000, 95, false, false, 0.0));
+            assert!(!mux.step(10_060_000).armed);
+            assert!(mux.seen_clean_disarm());
+
+            mux.update_companion_command(
+                10_080_000,
+                CompanionCommand {
+                    seq,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 10_080_000,
+                    source_age_us: 0,
+                    mode: CompanionMode::AutonomousVelocity {
+                        vx_m_s: 1.5,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                },
+            );
+            seq += 1;
+            mux.update_crsf(rc_frame(10_080_000, 95, true, false, 0.0));
+            let s_rearm = mux.step(10_080_000);
+            assert!(s_rearm.armed);
+            assert_eq!(s_rearm.command, cmd_auto_vel(1.5, 0.0, 0.0, 0.0));
+            mux.update_companion_command(
+                10_100_000,
+                CompanionCommand {
+                    seq,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 10_100_000,
+                    source_age_us: 0,
+                    mode: CompanionMode::Disarmed,
+                },
+            );
+            let s_pre_dis = mux.step(10_100_000);
+            assert!(!s_pre_dis.armed);
+            assert_eq!(
+                s_pre_dis.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
+            );
+            let s_exp = mux.step(10_300_001);
+            assert_eq!(s_exp.command, cmd_fs(F::Disarm));
+            assert_eq!(mux.transitions(), tr(2, 0, 0, 1, 1, 0));
+        }
+
+        // Table C: Touchdown under controlled P1 clears has_launched while staying armed;
+        // touchdown during airborne P4 LevelDescent disarms immediately.
+        #[rustfmt::skip]
+        run_table(&[
+            ("clean disarm P1", 10_000, &[Inp::Rc(95, false, true, 0.0)], false, false, cmd_rc(10_000, 95, false, true, 0.0), tr(1, 1, 0, 0, 0, 0)),
+            ("arm P1", 20_000, &[Inp::Rc(95, true, true, 0.0)], true, false, cmd_rc(20_000, 95, true, true, 0.0), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 0 ms", 30_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(30_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 120 ms", 150_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(150_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 240 ms", 270_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(270_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 360 ms", 390_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(390_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 480 ms", 510_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(510_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch latches 500 ms", 530_000, &[Inp::Rc(95, true, true, 0.75)], true, true, cmd_rc(530_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("controlled touchdown clears launch", 560_000, &[Inp::Rc(95, true, true, 0.0), Inp::Touchdown], true, false, cmd_rc(560_000, 95, true, true, 0.0), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 0 ms", 570_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(570_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 120 ms", 690_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(690_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 240 ms", 810_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(810_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 360 ms", 930_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(930_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 480 ms", 1_050_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(1_050_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch latches 500 ms", 1_070_000, &[Inp::Rc(95, true, true, 0.75)], true, true, cmd_rc(1_070_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("airborne RC loss -> LevelDescent", 1_090_000, &[Inp::Rc(0, true, true, 0.75)], true, true, cmd_fs(F::LevelDescent), tr(2, 1, 0, 0, 1, 0)),
+            ("touchdown in P4 disarms", 1_100_000, &[Inp::Touchdown], false, false, cmd_fs(F::Disarm), tr(2, 1, 0, 0, 1, 0)),
+        ]);
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Non-finite setpoint rejection and disarmed zero-output safety invariant

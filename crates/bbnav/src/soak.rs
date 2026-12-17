@@ -10,8 +10,8 @@ use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
 use bbcrsf::{CRSF_MAX_PACKET_LEN, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics};
 use bbsim::{SitlConfig, SplitMix64, VirtualReflexNode, crsf_rc_frame};
 use bbwire::{
-    CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority,
-    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, VehicleDomain,
+    CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority, DEFAULT_MAX_RTT_US,
+    DEFAULT_MAX_SLEW_US, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, VehicleDomain,
 };
 
 use crate::trunk::CompanionTrunkCore;
@@ -120,9 +120,8 @@ pub struct SimulatedLink {
     inbound_queue: VecDeque<(u64, Vec<u8>)>,
     outbound_queue: VecDeque<SoakRxChunk>,
     inbound_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
-    last_rx_cmd: Option<(u64, CompanionCommand)>,
+    seen_rx_cmd: bool,
     last_rc_mcu_us: Option<u64>,
-    heartbeat_hold_us: u64,
     envelope_violations: u64,
 }
 
@@ -135,19 +134,10 @@ impl SimulatedLink {
             inbound_queue: VecDeque::new(),
             outbound_queue: VecDeque::new(),
             inbound_decoder: CompanionFrameDecoder::new(),
-            last_rx_cmd: None,
+            seen_rx_cmd: false,
             last_rc_mcu_us: None,
-            heartbeat_hold_us: 0,
             envelope_violations: 0,
         }
-    }
-
-    /// Test-only fault knob: a faulty MCU that keeps re-applying the last companion command,
-    /// re-stamped, for `extra_us` after it arrived, so [`run_soak`] must catch the overdue
-    /// failsafe. It writes the mux directly, bypassing the wire.
-    pub fn with_artificial_heartbeat_hold_us(mut self, extra_us: u64) -> Self {
-        self.heartbeat_hold_us = extra_us;
-        self
     }
 
     pub const fn envelope_violations(&self) -> u64 {
@@ -203,7 +193,7 @@ impl SoakTransport for SimulatedLink {
         let mcu_now_us = self.companion_to_mcu(companion_now_us);
         // Arming needs a fresh command already in the mux, and a tick applies RC before its
         // command, so the switch goes up only once a command arrived on an earlier tick.
-        let arm_high = self.last_rx_cmd.is_some();
+        let arm_high = self.seen_rx_cmd;
         if !tx_bytes.is_empty() {
             self.inbound_queue.push_back((
                 mcu_now_us.saturating_add(self.one_way_delay_us),
@@ -221,7 +211,7 @@ impl SoakTransport for SimulatedLink {
                 if let Some(Ok(CompanionFrame::Command(cmd))) = self.inbound_decoder.push_byte(b)
                     && mode_is_finite(&cmd.mode)
                 {
-                    self.last_rx_cmd = Some((rx_mcu_us, cmd));
+                    self.seen_rx_cmd = true;
                 }
             }
             self.node.feed_companion_bytes(rx_mcu_us, &bytes);
@@ -235,18 +225,6 @@ impl SoakTransport for SimulatedLink {
             let burst = rc_burst(arm_high);
             self.node.feed_rc_bytes(mcu_now_us, &burst);
             self.last_rc_mcu_us = Some(mcu_now_us);
-        }
-
-        if self.heartbeat_hold_us > 0
-            && let Some((rx_us, mut cached_cmd)) = self.last_rx_cmd
-            && mcu_now_us > rx_us
-            && mcu_now_us - rx_us <= self.heartbeat_hold_us
-        {
-            cached_cmd.producer_mcu_us = mcu_now_us;
-            cached_cmd.source_age_us = 0;
-            self.node
-                .mux_mut()
-                .update_companion_command(mcu_now_us, cached_cmd);
         }
 
         let (out, safe) = self.node.step_1khz(mcu_now_us);
@@ -626,7 +604,9 @@ fn parse_u64_arg(raw: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bbwire::{McuFrame, McuFrameDecoder, encode_mcu_frame};
+    use bbwire::{
+        CompanionCommand, McuFrame, McuFrameDecoder, encode_companion_frame, encode_mcu_frame,
+    };
 
     /// The companion sees the failsafe in the first telemetry after the first tick past
     /// `200_000 us`: age in `(200_000, 200_000 + MCU_TELEMETRY_TICKS * max_loop_dt_us]`.
@@ -891,14 +871,69 @@ mod tests {
             "premature blackout failsafe from dropped pre-blackout TX must fail: {partial_sum:?}"
         );
 
-        // 3. Overdue MCU (+30_000 us artificial hold) enters McuFailsafe past 200_000 + max_dt
-        // -> must fail upper bound!
-        let mut lagging_endpoint =
-            SimulatedLink::new(420_000, 180).with_artificial_heartbeat_hold_us(30_000);
+        // 3. Overdue MCU: a test-only SoakTransport injects ONE fresh advancing CompanionCommand
+        // ~30 ms into blackout (no production knob on SimulatedLink), pushing VirtualReflexNode's
+        // genuine failsafe past `200_000 + 4 * max_loop_dt_us` -> must fail upper bound cleanly!
+        struct SingleLateRefreshTransport {
+            inner: SimulatedLink,
+            mcu_offset_us: i64,
+            call_tick: u64,
+            inject_tick: u64,
+            tx_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+            last_cmd: Option<CompanionCommand>,
+            injected: bool,
+        }
+        impl SoakTransport for SingleLateRefreshTransport {
+            fn exchange(
+                &mut self,
+                companion_now_us: u64,
+                tx_bytes: &[u8],
+                rx_out: &mut Vec<SoakRxChunk>,
+            ) {
+                let tick = self.call_tick;
+                self.call_tick += 1;
+                for &b in tx_bytes {
+                    if let Some(Ok(CompanionFrame::Command(cmd))) = self.tx_decoder.push_byte(b) {
+                        self.last_cmd = Some(cmd);
+                    }
+                }
+                if tick == self.inject_tick
+                    && let Some(mut cmd) = self.last_cmd
+                {
+                    cmd.seq = cmd.seq.wrapping_add(1);
+                    cmd.producer_mcu_us =
+                        ((companion_now_us as i128) + i128::from(self.mcu_offset_us)).max(0) as u64;
+                    cmd.source_age_us = 0;
+                    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+                    let encoded = encode_companion_frame(&CompanionFrame::Command(cmd), &mut wire)
+                        .expect("encode single late refresh");
+                    self.injected = true;
+                    self.inner.exchange(companion_now_us, encoded, rx_out);
+                    return;
+                }
+                self.inner.exchange(companion_now_us, tx_bytes, rx_out);
+            }
+        }
+        let mut lagging_endpoint = SingleLateRefreshTransport {
+            inner: SimulatedLink::new(420_000, 180),
+            mcu_offset_us: 420_000,
+            call_tick: 0,
+            inject_tick: 1_030, // 30 ms into blackout (blackout_start_tick == 1_000)
+            tx_decoder: CompanionFrameDecoder::new(),
+            last_cmd: None,
+            injected: false,
+        };
         let lagging_sum = run_soak(&cfg, &mut lagging_endpoint);
+        assert!(lagging_endpoint.injected);
+        assert!(lagging_sum.pre_blackout_authority_confirmed);
+        assert_eq!(lagging_sum.envelope_violations, 0);
+        assert!(lagging_sum.recovered_after_blackout);
+        let overdue_age = lagging_sum
+            .observed_blackout_to_failsafe_us
+            .expect("bracketed overdue failsafe must still be observed");
         assert!(
-            lagging_sum.observed_blackout_to_failsafe_us.unwrap()
-                > 200_000 + u64::from(lagging_sum.max_loop_dt_us)
+            overdue_age > 200_000 + MCU_TELEMETRY_TICKS * u64::from(lagging_sum.max_loop_dt_us),
+            "expected bracketed failsafe age > 200_000 + 4 * max_loop_dt_us, got {overdue_age}"
         );
         assert!(
             !lagging_sum.passed(),

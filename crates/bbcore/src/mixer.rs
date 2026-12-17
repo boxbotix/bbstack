@@ -1453,28 +1453,24 @@ mod tests {
         assert_eq!(&quad_level.actuators[..4], &[QUAD_DESCENT_THROTTLE_NORM; 4]);
         assert_eq!(&quad_level.actuators[4..], &[0.0; 5]);
 
-        let (r_bank, p_bank) = (0.15_f32, -0.10_f32);
+        // Hand-derived banked LevelDescent at roll=0.15 rad, pitch=-0.10 rad, rates=[0.10, -0.05, 0.30]:
+        // - cos(0.15)*cos(-0.10) = 0.98383134 -> thr = 0.35 / 0.98383134 = 0.3557520
+        // - roll_torque = 0.14 * (5.5 * -0.15 - 0.10) = -0.1295
+        // - pitch_torque = 0.14 * (5.5 * 0.10 - (-0.05)) = 0.0840
+        // - yaw_torque = 0.20 * (-0.30) = -0.0600
         let fb_banked = BodyFeedback {
-            quat_wxyz: euler_to_quat_zyx(r_bank, p_bank, 0.9),
+            quat_wxyz: euler_to_quat_zyx(0.15, -0.10, 0.9),
             body_rates_rad_s: [0.10, -0.05, 0.30],
             vel_ned_m_s: [0.0, 0.0, 0.0],
         };
         let quad_banked =
             mix_safe_envelope(VehicleDomain::Quadcopter, &level_descent_env, fb_banked);
-        let exp_bank_thr = QUAD_DESCENT_THROTTLE_NORM / (r_bank.cos() * p_bank.cos());
-        let exp_bank_rt = (QUAD_RATE_RP_KP
-            * (QUAD_ATT_KP * -r_bank - fb_banked.body_rates_rad_s[0]))
-            .clamp(-0.5, 0.5);
-        let exp_bank_pt = (QUAD_RATE_RP_KP
-            * (QUAD_ATT_KP * -p_bank - fb_banked.body_rates_rad_s[1]))
-            .clamp(-0.5, 0.5);
-        let exp_bank_yt = (QUAD_RATE_YAW_KP * -fb_banked.body_rates_rad_s[2]).clamp(-0.35, 0.35);
         let mean_banked_motors = 0.25 * quad_banked.actuators[..4].iter().sum::<f32>();
-        assert!((mean_banked_motors - exp_bank_thr).abs() <= 1e-5);
-        assert!((quad_banked.wrench.throttle_or_surge_norm - exp_bank_thr).abs() <= 1e-5);
-        assert!((quad_banked.wrench.roll_torque_norm - exp_bank_rt).abs() <= 1e-5);
-        assert!((quad_banked.wrench.pitch_torque_norm - exp_bank_pt).abs() <= 1e-5);
-        assert!((quad_banked.wrench.yaw_or_steer_norm - exp_bank_yt).abs() <= 1e-5);
+        assert!((mean_banked_motors - 0.355_752_0).abs() <= 1e-5);
+        assert!((quad_banked.wrench.throttle_or_surge_norm - 0.355_752_0).abs() <= 1e-5);
+        assert!((quad_banked.wrench.roll_torque_norm - (-0.129_5)).abs() <= 1e-5);
+        assert!((quad_banked.wrench.pitch_torque_norm - 0.084).abs() <= 1e-5);
+        assert!((quad_banked.wrench.yaw_or_steer_norm - (-0.06)).abs() <= 1e-5);
 
         // Velocity-independence oracle: extreme finite AND non-finite `vel_ned_m_s` (`NaN` / `±Inf`)
         // produce bit-identical output on attitude-only `LevelDescent` (never cutting motors on lost EKF velocity)!
@@ -1870,10 +1866,11 @@ mod tests {
             quad_east
         );
 
-        // 2. Full 3-axis Quadcopter outer-loop + RC override oracle check:
-        let (r0, p0, y0) = (0.28_f32, -0.22_f32, 0.65_f32);
+        // 2. Full 3-axis Quadcopter outer-loop + RC override hand-derived literal checks:
+        //    Feedback: roll=0.28, pitch=-0.22, yaw=0.65 rad; rates=[0.31, -0.27, 0.42] rad/s;
+        //    vel_ned=[1.15, -0.85, 0.45] m/s.
         let fb_3d = BodyFeedback {
-            quat_wxyz: euler_to_quat_zyx(r0, p0, y0),
+            quat_wxyz: euler_to_quat_zyx(0.28, -0.22, 0.65),
             body_rates_rad_s: [0.31, -0.27, 0.42],
             vel_ned_m_s: [1.15, -0.85, 0.45],
         };
@@ -1888,48 +1885,29 @@ mod tests {
             ),
             quad_3d
         );
+        // Hand derivation for sp_3d=(2.4, 0.9, -0.5, -0.75) at fb_3d:
+        // - err_ned=(1.25, 1.75, -0.95); rotated by yaw=0.65 (cos=0.7960838, sin=0.6051864):
+        //   err_fwd=2.0541810, err_right=0.6366636 -> roll_sp=0.1400660, pitch_sp=-0.4519198
+        // - cos(0.28)*cos(-0.22)=0.9378784 -> thr=0.5/0.9378784 - 0.18*(-0.95) = 0.7041107
+        // - rt=0.14*(5.5*(0.1400660-0.28)-0.31)=-0.1511492; pt=-0.1407783; yt=0.20*(-0.75-0.42)=-0.2340
+        assert!((quad_3d.wrench.throttle_or_surge_norm - 0.704_110_7).abs() <= 1.0e-5);
+        assert!((quad_3d.wrench.roll_torque_norm - (-0.151_149_2)).abs() <= 1.0e-5);
+        assert!((quad_3d.wrench.pitch_torque_norm - (-0.140_778_3)).abs() <= 1.0e-5);
+        assert!((quad_3d.wrench.yaw_or_steer_norm - (-0.234_0)).abs() <= 1.0e-5);
 
-        let err_n = sp_3d.vx_m_s - fb_3d.vel_ned_m_s[0];
-        let err_e = sp_3d.vy_m_s - fb_3d.vel_ned_m_s[1];
-        let err_d = sp_3d.vz_m_s - fb_3d.vel_ned_m_s[2];
-        let err_fwd = y0.cos() * err_n + y0.sin() * err_e;
-        let err_right = -y0.sin() * err_n + y0.cos() * err_e;
-        let roll_sp = (QUAD_VEL_XY_KP * err_right).clamp(-QUAD_MAX_TILT_RAD, QUAD_MAX_TILT_RAD);
-        let pitch_sp = (-QUAD_VEL_XY_KP * err_fwd).clamp(-QUAD_MAX_TILT_RAD, QUAD_MAX_TILT_RAD);
-        let thr_sp = (QUAD_HOVER_THROTTLE_NORM / (r0.cos() * p0.cos()).clamp(0.7, 1.0)
-            - QUAD_VEL_Z_KP * err_d)
-            .clamp(0.05, 0.95);
-        let exp_rt = (QUAD_RATE_RP_KP * (QUAD_ATT_KP * (roll_sp - r0) - fb_3d.body_rates_rad_s[0]))
-            .clamp(-0.5, 0.5);
-        let exp_pt = (QUAD_RATE_RP_KP
-            * (QUAD_ATT_KP * (pitch_sp - p0) - fb_3d.body_rates_rad_s[1]))
-            .clamp(-0.5, 0.5);
-        let exp_yt = (QUAD_RATE_YAW_KP * (sp_3d.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]))
-            .clamp(-0.35, 0.35);
-        assert!((quad_3d.wrench.throttle_or_surge_norm - thr_sp).abs() <= 1.0e-5);
-        assert!((quad_3d.wrench.roll_torque_norm - exp_rt).abs() <= 1.0e-5);
-        assert!((quad_3d.wrench.pitch_torque_norm - exp_pt).abs() <= 1.0e-5);
-        assert!((quad_3d.wrench.yaw_or_steer_norm - exp_yt).abs() <= 1.0e-5);
-
-        // Quadcopter DirectCrsfOverride (both interior fractional sticks and out-of-range negative clamps):
+        // Quadcopter DirectCrsfOverride (hand-derived at sticks=(-0.4, 0.35, -0.5, 0.62) & fb_3d):
+        // - roll_sp=-0.4*0.61086524=-0.2443461 -> rt=0.14*(5.5*(-0.5243461)-0.31)=-0.4471465
+        // - pitch_sp=0.35*0.61086524=0.2138028 -> pt=0.14*(5.5*(0.4338028)+0.27)=0.3718282
+        // - yaw_rate_sp=-0.5*2.5=-1.25 -> yt=0.20*(-1.25-0.42)=-0.3340
         let quad_rc_frac = mix_safe_envelope(
             VehicleDomain::Quadcopter,
             &armed_rc(-0.4, 0.35, -0.5, 0.62),
             fb_3d,
         );
-        let exp_rc_rt = (QUAD_RATE_RP_KP
-            * (QUAD_ATT_KP * (-0.4 * QUAD_MAX_TILT_RAD - r0) - fb_3d.body_rates_rad_s[0]))
-            .clamp(-0.5, 0.5);
-        let exp_rc_pt = (QUAD_RATE_RP_KP
-            * (QUAD_ATT_KP * (0.35 * QUAD_MAX_TILT_RAD - p0) - fb_3d.body_rates_rad_s[1]))
-            .clamp(-0.5, 0.5);
-        let exp_rc_yt = (QUAD_RATE_YAW_KP
-            * (-0.5 * QUAD_MAX_YAW_RATE_RAD_S - fb_3d.body_rates_rad_s[2]))
-            .clamp(-0.35, 0.35);
         assert!((quad_rc_frac.wrench.throttle_or_surge_norm - 0.62).abs() <= 1.0e-6);
-        assert!((quad_rc_frac.wrench.roll_torque_norm - exp_rc_rt).abs() <= 1.0e-5);
-        assert!((quad_rc_frac.wrench.pitch_torque_norm - exp_rc_pt).abs() <= 1.0e-5);
-        assert!((quad_rc_frac.wrench.yaw_or_steer_norm - exp_rc_yt).abs() <= 1.0e-5);
+        assert!((quad_rc_frac.wrench.roll_torque_norm - (-0.447_146_5)).abs() <= 1.0e-5);
+        assert!((quad_rc_frac.wrench.pitch_torque_norm - 0.371_828_2).abs() <= 1.0e-5);
+        assert!((quad_rc_frac.wrench.yaw_or_steer_norm - (-0.334_0)).abs() <= 1.0e-5);
 
         let quad_rc_clamp = mix_safe_envelope(
             VehicleDomain::Quadcopter,
@@ -1982,14 +1960,15 @@ mod tests {
                 assert!((rc_out.wrench.yaw_or_steer_norm - 0.25).abs() <= 1.0e-6);
             }
 
-            // Per-stick `[-1.0, 1.0]` clamping on `rc_roll_norm`, `rc_yaw_norm`, and `rc_pitch_norm` + combined sum clamp:
-            for (r_s, p_s, y_s, exp_fwd, exp_steer) in [
-                (2.0_f32, 0.3_f32, -0.5_f32, 0.3_f32, 0.5_f32),
-                (-2.0, -0.3, 0.5, -0.3, -0.5),
-                (-0.5, 1.8, 2.0, 1.0, 0.5),
-                (0.5, -1.8, -2.0, -1.0, -0.5),
-                (0.6, 0.0, 0.7, 0.0, 1.0),
-                (-0.6, 0.0, -0.7, 0.0, -1.0),
+            // Per-stick `[-1.0, 1.0]` clamping on `rc_roll_norm`, `rc_yaw_norm`, and `rc_pitch_norm`
+            // with explicit hand-derived Rover forward and SurfaceBoat yaw-prioritized surge literals:
+            for (r_s, p_s, y_s, exp_rover_fwd, exp_boat_surge, exp_steer) in [
+                (2.0_f32, 0.3_f32, -0.5_f32, 0.3_f32, 0.3_f32, 0.5_f32),
+                (-2.0, -0.3, 0.5, -0.3, -0.3, -0.5),
+                (-0.5, 1.8, 2.0, 1.0, 0.5, 0.5),
+                (0.5, -1.8, -2.0, -1.0, -0.5, -0.5),
+                (0.6, 0.0, 0.7, 0.0, 0.0, 1.0),
+                (-0.6, 0.0, -0.7, 0.0, 0.0, -1.0),
             ] {
                 let clamped = mix_safe_envelope(
                     domain,
@@ -1997,19 +1976,52 @@ mod tests {
                     BodyFeedback::level_at_rest(),
                 );
                 assert!((clamped.wrench.yaw_or_steer_norm - exp_steer).abs() <= 1.0e-6);
-                if domain == VehicleDomain::Rover {
-                    assert!((clamped.wrench.throttle_or_surge_norm - exp_fwd).abs() <= 1.0e-6);
+                let exp_fwd = if domain == VehicleDomain::Rover {
+                    exp_rover_fwd
                 } else {
-                    let (_, _, exp_s, _) = allocate_differential_thrusters(exp_fwd, exp_steer);
-                    assert!((clamped.wrench.throttle_or_surge_norm - exp_s).abs() <= 1.0e-6);
-                }
+                    exp_boat_surge
+                };
+                assert!((clamped.wrench.throttle_or_surge_norm - exp_fwd).abs() <= 1.0e-6);
             }
         }
 
-        // 4. Rover & SurfaceBoat CompanionAutonomous + CompanionTeleop heading/feedback oracle (both saturated and interior):
-        let sp_unsat = vel_sp(1.1, -0.4, 0.0, 0.25);
-        let sp_rover_interior = vel_sp(1.5, 1.35, 0.0, 0.15);
-        for c in [sp_3d, sp_unsat, sp_rover_interior] {
+        // 4. Rover & SurfaceBoat CompanionAutonomous + CompanionTeleop hand-derived literal table
+        //    at `fb_3d` (yaw=0.65 rad -> v_fwd_est=0.4010879 m/s, r_est=0.42 rad/s), covering
+        //    saturated, interior-throttle, interior-steer, and fully-interior cases:
+        let surface_vel_table = [
+            // (vel_sp, rover_thr, rover_steer, boat_surge, boat_yaw, boat_port, boat_stbd)
+            (
+                sp_3d, 1.0_f32, -1.0_f32, 0.0_f32, -1.0_f32, -1.0_f32, 1.0_f32,
+            ),
+            (
+                vel_sp(1.1, -0.4, 0.0, 0.25),
+                0.210_241_3,
+                -1.0,
+                0.286_295_7,
+                0.090_166_7,
+                0.376_462_4,
+                0.196_129_1,
+            ),
+            (
+                vel_sp(1.5, 1.35, 0.0, 0.15),
+                1.0,
+                0.121_285_7,
+                0.978_5,
+                -0.021_5,
+                0.957_0,
+                1.0,
+            ),
+            (
+                vel_sp(1.0, 0.8, 0.0, 0.20),
+                0.608_987_4,
+                0.065_059_6,
+                0.803_588_0,
+                0.034_333_3,
+                0.837_921_3,
+                0.769_254_6,
+            ),
+        ];
+        for (c, exp_r_thr, exp_r_str, exp_bs, exp_by, exp_bp, exp_bst) in surface_vel_table {
             let auto_env = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(c));
             let teleop_env = SafeEnvelope::companion_teleop(c);
             let rover_3d = mix_safe_envelope(VehicleDomain::Rover, &auto_env, fb_3d);
@@ -2017,19 +2029,6 @@ mod tests {
                 mix_safe_envelope(VehicleDomain::Rover, &teleop_env, fb_3d),
                 rover_3d
             );
-            let v_fwd_est = y0.cos() * fb_3d.vel_ned_m_s[0] + y0.sin() * fb_3d.vel_ned_m_s[1];
-            let v_fwd_proj = y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s;
-            let v_lat_proj = -y0.sin() * c.vx_m_s + y0.cos() * c.vy_m_s;
-            let v_fwd_sp_r = v_fwd_proj.clamp(0.0, ROVER_MAX_SPEED_M_S);
-            let course_yr = ROVER_COURSE_KP * v_lat_proj.atan2(v_fwd_proj);
-            let yr_sp_r = (c.yaw_rate_rad_s + course_yr)
-                .clamp(-ROVER_MAX_YAW_RATE_RAD_S, ROVER_MAX_YAW_RATE_RAD_S);
-            let exp_r_thr = (v_fwd_sp_r / ROVER_MAX_SPEED_M_S
-                + ROVER_SPEED_KP * (v_fwd_sp_r - v_fwd_est))
-                .clamp(-1.0, 1.0);
-            let exp_r_str = (yr_sp_r / ROVER_MAX_YAW_RATE_RAD_S
-                + ROVER_YAW_RATE_KP * (yr_sp_r - fb_3d.body_rates_rad_s[2]))
-                .clamp(-1.0, 1.0);
             assert!((rover_3d.wrench.throttle_or_surge_norm - exp_r_thr).abs() <= 1.0e-5);
             assert!((rover_3d.wrench.yaw_or_steer_norm - exp_r_str).abs() <= 1.0e-5);
 
@@ -2039,20 +2038,11 @@ mod tests {
                 mix_safe_envelope(VehicleDomain::SurfaceBoat, &teleop_env, fb_3d),
                 boat_3d
             );
-            let v_fwd_sp_b = (y0.cos() * c.vx_m_s + y0.sin() * c.vy_m_s)
-                .clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
-            let exp_b_surge_raw = (v_fwd_sp_b / BOAT_MAX_SURGE_M_S
-                + BOAT_SURGE_KP * (v_fwd_sp_b - v_fwd_est))
-                .clamp(-1.0, 1.0);
-            let exp_b_yaw_raw = (c.yaw_rate_rad_s / BOAT_MAX_YAW_RATE_RAD_S
-                + BOAT_YAW_RATE_KP * (c.yaw_rate_rad_s - fb_3d.body_rates_rad_s[2]))
-                .clamp(-1.0, 1.0);
-            let (_, _, exp_bs, exp_by) =
-                allocate_differential_thrusters(exp_b_surge_raw, exp_b_yaw_raw);
             assert!((boat_3d.wrench.throttle_or_surge_norm - exp_bs).abs() <= 1.0e-5);
             assert!((boat_3d.wrench.yaw_or_steer_norm - exp_by).abs() <= 1.0e-5);
+            assert!((boat_3d.actuators[0] - exp_bp).abs() <= 1.0e-5);
+            assert!((boat_3d.actuators[1] - exp_bst).abs() <= 1.0e-5);
         }
-        let v_fwd_est = y0.cos() * fb_3d.vel_ned_m_s[0] + y0.sin() * fb_3d.vel_ned_m_s[1];
 
         // 5. Rover course-steering boundaries (`ROVER_COURSE_MIN_SPEED_M_S = 0.031_25`, Eastward turn, reverse pivot, speed cap):
         // - Exact `hypot(vx, vy) == 0.031_25` (`1/32 m/s`) stays in hold/brake branch (`v_fwd_sp == 0`, `course_yr == 0`):
@@ -2094,22 +2084,24 @@ mod tests {
         );
         assert!((r_overspd.wrench.throttle_or_surge_norm - 0.55).abs() <= 1.0e-5);
 
-        // 6. SurfaceBoat `course_trim_yr` in zero-setpoint `HoldPosition` cross-current AND exact `2^-10` (`0.000_976_562_5`) yaw-rate gate:
-        let boat_fs_beam = mix_safe_envelope(
-            VehicleDomain::SurfaceBoat,
-            &SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
-            BodyFeedback {
-                vel_ned_m_s: [0.0, 1.0, 0.0],
-                ..BodyFeedback::level_at_rest()
-            },
-        );
-        // Drifting East (`+1.0 m/s`) while facing North (`yaw == 0`) commands strong port/Westward differential yaw!
-        let exp_beam_yaw = (-BOAT_LAT_TRIM_KP / BOAT_MAX_YAW_RATE_RAD_S
-            - BOAT_YAW_RATE_KP * BOAT_LAT_TRIM_KP)
-            .clamp(-1.0, 1.0);
-        assert!((boat_fs_beam.wrench.yaw_or_steer_norm - exp_beam_yaw).abs() <= 1.0e-5);
-        assert!((boat_fs_beam.actuators[0] - exp_beam_yaw).abs() <= 1.0e-5);
-        assert!((boat_fs_beam.actuators[1] + exp_beam_yaw).abs() <= 1.0e-5);
+        // 6. SurfaceBoat `course_trim_yr` in zero-setpoint `HoldPosition` cross-current AND exact
+        //    `2^-10` (`0.000_976_562_5`) yaw-rate gate (hand-derived literal tables):
+        //    - Saturated beam drift (+1.0 m/s East while facing North): trim_yr=-1.25 -> yaw=-1.0
+        //    - Interior beam drift (+0.4 m/s East while facing North): trim_yr=-0.5 ->
+        //      yaw = -0.5/1.5 + 0.45*(-0.5) = -0.5583333, port=-0.5583333, stbd=+0.5583333
+        for (vy_drift, exp_beam_yaw) in [(1.0_f32, -1.0_f32), (0.4, -0.558_333_3)] {
+            let boat_fs_beam = mix_safe_envelope(
+                VehicleDomain::SurfaceBoat,
+                &SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+                BodyFeedback {
+                    vel_ned_m_s: [0.0, vy_drift, 0.0],
+                    ..BodyFeedback::level_at_rest()
+                },
+            );
+            assert!((boat_fs_beam.wrench.yaw_or_steer_norm - exp_beam_yaw).abs() <= 1.0e-5);
+            assert!((boat_fs_beam.actuators[0] - exp_beam_yaw).abs() <= 1.0e-5);
+            assert!((boat_fs_beam.actuators[1] + exp_beam_yaw).abs() <= 1.0e-5);
+        }
 
         // Exact dyadic `surge_f64 == -0.062_5` (`-0.25 / 4.0 = -1/16`) vs `-0.065` boundary on `trim_sign`:
         let b_at_thresh = mix_safe_envelope(
@@ -2131,50 +2123,53 @@ mod tests {
         assert!(b_at_thresh.wrench.yaw_or_steer_norm < -0.2);
         assert!(b_below_thresh.wrench.yaw_or_steer_norm > 0.2);
 
-        for (vx_b, vy_b, yr_b) in [
-            (0.0_f32, 0.0_f32, 0.0_f32),
-            (-0.02, 0.0, 0.000_976_562_5),
-            (1.5, -0.8, -0.000_976_562_5),
-        ] {
-            let b_on = mix_safe_envelope(
+        // Hand-derived SurfaceBoat trim-gate table at `fb_3d`:
+        // - |yaw_rate_rad_s| <= 2^-10 enables `course_trim_yr`
+        // - |yaw_rate_rad_s| == 0.001 > 2^-10 disables `course_trim_yr`
+        let boat_trim_table = [
+            // (vx, vy, yaw_rate, exp_surge, exp_yaw, exp_port, exp_stbd)
+            (
+                0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, -1.0_f32, -1.0_f32, 1.0_f32,
+            ),
+            (-0.02, 0.0, 0.000_976_562_5, 0.0, -1.0, -1.0, 1.0),
+            (
+                1.5,
+                -0.8,
+                -0.000_976_562_5,
+                0.347_382_9,
+                -0.430_189_3,
+                -0.082_806_4,
+                0.777_572_2,
+            ),
+            (
+                1.5,
+                -0.8,
+                0.001,
+                0.347_382_9,
+                -0.187_883_3,
+                0.159_499_6,
+                0.535_266_2,
+            ),
+            (
+                1.5,
+                -0.8,
+                -0.001,
+                0.347_382_9,
+                -0.190_116_7,
+                0.157_266_2,
+                0.537_499_6,
+            ),
+        ];
+        for (vx_b, vy_b, yr_b, exp_sw, exp_yw, exp_port, exp_stbd) in boat_trim_table {
+            let b_out = mix_safe_envelope(
                 VehicleDomain::SurfaceBoat,
                 &armed_auto(vx_b, vy_b, 0.0, yr_b),
                 fb_3d,
             );
-            let err_n = vx_b - fb_3d.vel_ned_m_s[0];
-            let err_e = vy_b - fb_3d.vel_ned_m_s[1];
-            let v_lat_err = (-y0.sin() * err_n + y0.cos() * err_e).clamp(-20.0, 20.0);
-            let v_f_sp =
-                (y0.cos() * vx_b + y0.sin() * vy_b).clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
-            let s_unclamped = v_f_sp / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * (v_f_sp - v_fwd_est);
-            let t_sign = if s_unclamped < -0.062_5 { -1.0 } else { 1.0 };
-            let trim_yr = t_sign * BOAT_LAT_TRIM_KP * v_lat_err;
-            let yr_tot = (yr_b + trim_yr).clamp(-BOAT_MAX_YAW_RATE_RAD_S, BOAT_MAX_YAW_RATE_RAD_S);
-            let exp_yaw_raw = (yr_tot / BOAT_MAX_YAW_RATE_RAD_S
-                + BOAT_YAW_RATE_KP * (yr_tot - fb_3d.body_rates_rad_s[2]))
-                .clamp(-1.0, 1.0);
-            let exp_s_raw = s_unclamped.clamp(-1.0, 1.0);
-            let (_, _, exp_sw, exp_yw) = allocate_differential_thrusters(exp_s_raw, exp_yaw_raw);
-            assert!((b_on.wrench.throttle_or_surge_norm - exp_sw).abs() <= 1.0e-5);
-            assert!((b_on.wrench.yaw_or_steer_norm - exp_yw).abs() <= 1.0e-5);
-        }
-
-        // - `|yaw_rate_rad_s| == 0.001 > 2^-10` disables `course_trim_yr`:
-        for yr_above in [0.001_f32, -0.001] {
-            let b_above_yr = mix_safe_envelope(
-                VehicleDomain::SurfaceBoat,
-                &armed_auto(1.5, -0.8, 0.0, yr_above),
-                fb_3d,
-            );
-            let exp_yaw_no_trim = (yr_above / BOAT_MAX_YAW_RATE_RAD_S
-                + BOAT_YAW_RATE_KP * (yr_above - fb_3d.body_rates_rad_s[2]))
-                .clamp(-1.0, 1.0);
-            let v_f_sp =
-                (y0.cos() * 1.5 + y0.sin() * (-0.8)).clamp(-BOAT_MAX_SURGE_M_S, BOAT_MAX_SURGE_M_S);
-            let exp_s_raw = (v_f_sp / BOAT_MAX_SURGE_M_S + BOAT_SURGE_KP * (v_f_sp - v_fwd_est))
-                .clamp(-1.0, 1.0);
-            let (_, _, _, exp_yw) = allocate_differential_thrusters(exp_s_raw, exp_yaw_no_trim);
-            assert!((b_above_yr.wrench.yaw_or_steer_norm - exp_yw).abs() <= 1.0e-5);
+            assert!((b_out.wrench.throttle_or_surge_norm - exp_sw).abs() <= 1.0e-5);
+            assert!((b_out.wrench.yaw_or_steer_norm - exp_yw).abs() <= 1.0e-5);
+            assert!((b_out.actuators[0] - exp_port).abs() <= 1.0e-5);
+            assert!((b_out.actuators[1] - exp_stbd).abs() <= 1.0e-5);
         }
     }
 
