@@ -21,7 +21,7 @@
 
 ## Review and archive
 
-- [ ] 6. Mark PR #159 (`Addresses #9`) ready after push reaches GitHub and required CI passes, complete independent cross-provider review (`Verdict: APPROVE`), and archive `openspec/changes/hitl-soak-m1-4b-9/` to `openspec/changes/archive/<date>-hitl-soak-m1-4b-9/` in one docs-only commit before waiting on coordinator instruction to arm auto-merge.
+- [x] 6. Mark PR #159 (`Addresses #9`) ready after push reaches GitHub and required CI passes, complete independent cross-provider review (`Verdict: APPROVE`), and archive `openspec/changes/hitl-soak-m1-4b-9/` to `openspec/changes/archive/<date>-hitl-soak-m1-4b-9/` in one docs-only commit before waiting on coordinator instruction to arm auto-merge.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits `0`, `ateam review gate` passes, archived change has every task checked and passes `ateam state spec-check`.
 
 ## Round 1 review fixes
