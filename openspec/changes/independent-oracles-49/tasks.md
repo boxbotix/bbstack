@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal approval — Hold: OPEN-Q proposal awaits owner approval (re-opened after Round-1 review Finding 3 hardware-evidence correction to `design.md`).
+- [x] 1. Proposal approval.
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/independent-oracles-49/design.md:87-92`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) records the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification
