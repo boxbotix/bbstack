@@ -407,7 +407,7 @@ Matches standard Pixhawk Debug Mini (`JST-SH` 1.0 mm pitch; pairs directly with 
 
 ## 5. Initial 4-Gate Bench Verification Checklist
 
-> For the M1b hardware-dependent verification checklist record (#56 — `GHST` bring-up, Bank 2 ECC torn-write & sector-erase measurements, `PE6` schematic status, `REV_ID` / D-cache decisions, `ClockSync` jitter, and `x86_64` vs `aarch64` `bbsim` float deltas), see [`docs/hardware/bench-verification-m1b.md`](bench-verification-m1b.md).
+> For the M1b hardware-dependent verification checklist record (#56 — `GHST` bring-up, Bank 2 ECC torn-write & sector-erase measurements, `PE6` schematic status, `REV_ID` / D-cache decisions, `ClockSync` jitter, and `x86_64` vs `aarch64` `bbsim` float deltas), see [`docs/hardware/bench-verification-m1b.md`](bench-verification-m1b.md). For the M1.4b live serial-trunk `bbnav hitl-soak` qualification, Gate 1–3 `Wire v5` measurements, forced-kill (`kill -9`) reconnect deltas, and 24-hour burn-in record (#9), see [`docs/hardware/bench-hitl-soak-m1b.md`](bench-hitl-soak-m1b.md).
 
 - [ ] **Gate 1 — Bare H743 + Sensors (`M1.1`, plus `M2.2` Baro/Mag):** Power only `ARK FPV` (`USB-C` or 16 V @ 300 mA `VBAT` limit). Run from inside `firmware/bbpilot` so Cargo loads `firmware/bbpilot/.cargo/config.toml` (`thumbv7em-none-eabihf` target, `probe-rs run` runner, and `link.x`/`defmt.x` linker scripts), and set `DEFMT_LOG=debug` so both the boot `defmt::info!` banner and the `1 Hz` `defmt::debug!` health line are emitted:
   ```sh

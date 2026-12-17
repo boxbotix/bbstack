@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod fault;
+pub mod hitl;
 
 pub use fault::{CampaignReport, run_fault_campaign};
+pub use hitl::{
+    BlackoutCycleBracket, BracketRejectReason, DEFAULT_HITL_BLACKOUT_INTERVAL_S,
+    DEFAULT_HITL_BLACKOUT_MS, DEFAULT_HITL_DURATION_S, DEFAULT_HITL_MAX_LOOP_DT_US,
+    DEFAULT_HITL_RECOVERY_TIMEOUT_MS, DEFAULT_HITL_REPORT_INTERVAL_S, DEFAULT_HITL_WARMUP_S,
+    HitlSoakConfig, HitlSoakSummary, MIN_HITL_BLACKOUT_MS, MIN_HITL_MAX_LOOP_DT_US,
+    TELEMETRY_STALE_TIMEOUT_US, format_hitl_soak_summary, parse_hitl_soak_args, run_hitl_soak,
+    validate_blackout_bracket,
+};
 
 use std::collections::VecDeque;
 
@@ -27,9 +36,8 @@ pub struct SoakRxChunk {
     pub bytes: Vec<u8>,
 }
 
-/// Synchronous byte-stream fault-campaign seam for deterministic `CommandMux` soak runs
-/// (live async `/dev/ttyAMA*` `RTS`/`CTS` serial I/O lives in `crate::trunk`).
-// shortcut: synchronous virtual-clock fault harness only, wire 24-hour live `/dev/ttyAMA3` burn-in orchestration on top of `crate::trunk` when `M1.4b` lands
+/// Synchronous virtual-clock byte-stream fault-campaign seam for deterministic `CommandMux` soak
+/// runs (live async `/dev/ttyAMA*` `RTS`/`CTS` burn-in orchestration lives in [`hitl`]).
 pub trait SoakTransport {
     /// Advances the link to `companion_now_us`, transmitting `tx_bytes` sent at `companion_now_us`
     /// and appending any outbound MCU wire chunks that have arrived at or before `companion_now_us`
