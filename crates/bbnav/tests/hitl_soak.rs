@@ -7,8 +7,8 @@ use std::time::Duration;
 use bbcore::{COMPANION_TIMEOUT_US, CommandMux, CrsfInput, RcPolicy};
 use bbnav::{
     BracketRejectReason, CompanionTrunkHandle, HitlSoakConfig, LinkHealthState,
-    MCU_TELEMETRY_TICKS, format_hitl_soak_summary, parse_hitl_soak_args, run_hitl_soak,
-    spawn_companion_trunk_io, validate_blackout_bracket,
+    MCU_TELEMETRY_TICKS, TELEMETRY_STALE_TIMEOUT_US, format_hitl_soak_summary,
+    parse_hitl_soak_args, run_hitl_soak, spawn_companion_trunk_io, validate_blackout_bracket,
 };
 use bbwire::{
     CompanionMode, ControlAuthority, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuTelemetry,
@@ -75,6 +75,14 @@ struct MockMcuFaults {
     inject_corrupt_rx_after_cmds: Option<u64>,
     /// Drop the duplex stream after `N` commands to test `transport_closed`.
     close_stream_after_cmds: Option<u64>,
+    /// Keep reporting `McuFailsafe` during warmup until `tick >= N` (tests warmup deadline vs delayed polling).
+    hold_initial_failsafe_until_tick: Option<u64>,
+    /// Suppress outbound `McuTelemetry` while `tick` is in `[lo, hi]` while still replying to `Ping` with `Pong`.
+    suppress_telemetry_ticks: Option<(u64, u64)>,
+    /// Hold reported authority in `McuFailsafe` for `ms` after the first post-blackout recovery command arrives.
+    hold_recovery_failsafe_ms: Option<u64>,
+    /// Inject a transient `DirectCrsfOverride` pulse while `tick` is in `[lo, hi]`, then release it cleanly.
+    transient_override_ticks: Option<(u64, u64)>,
 }
 
 struct MockMcuStats {
@@ -125,6 +133,8 @@ fn spawn_mock_mcu(
         let mut exact_bracket_done = false;
         let mut exact_p3_emitted = false;
         let mut exact_min_next_mcu_us: u64 = 0;
+        let mut saw_post_warmup_failsafe = false;
+        let mut recovery_hold_until_tick: Option<u64> = None;
 
         loop {
             tokio::select! {
@@ -140,6 +150,12 @@ fn spawn_mock_mcu(
                                 last_cmd = Some((rx_us, cmd));
                                 mux.update_companion_command(rx_us, cmd);
                                 early_fs_injected = false;
+                                if saw_post_warmup_failsafe
+                                    && recovery_hold_until_tick.is_none()
+                                    && let Some(hold_ms) = faults.hold_recovery_failsafe_ms
+                                {
+                                    recovery_hold_until_tick = Some(tick.saturating_add(hold_ms));
+                                }
                                 if faults.close_stream_after_cmds == Some(cmds_seen) {
                                     break;
                                 }
@@ -184,6 +200,35 @@ fn spawn_mock_mcu(
                             override_switch_active: true,
                         });
                     }
+                    if let Some((lo, hi)) = faults.transient_override_ticks {
+                        if tick >= lo && tick <= hi {
+                            mux.update_crsf(CrsfInput {
+                                last_frame_us: mcu_us,
+                                last_link_stats_us: mcu_us,
+                                link_stats_timeout: bbcore::RcLinkStatsTimeout::Standard150Ms,
+                                link_quality: 100,
+                                roll_norm: 0.0,
+                                pitch_norm: 0.0,
+                                yaw_norm: 0.0,
+                                throttle_norm: 0.0,
+                                arm_switch_active: false,
+                                override_switch_active: true,
+                            });
+                        } else if tick > hi && tick <= hi.saturating_add(5) {
+                            mux.update_crsf(CrsfInput {
+                                last_frame_us: mcu_us,
+                                last_link_stats_us: mcu_us,
+                                link_stats_timeout: bbcore::RcLinkStatsTimeout::Standard150Ms,
+                                link_quality: 100,
+                                roll_norm: 0.0,
+                                pitch_norm: 0.0,
+                                yaw_norm: 0.0,
+                                throttle_norm: 0.0,
+                                arm_switch_active: false,
+                                override_switch_active: false,
+                            });
+                        }
+                    }
 
                     if faults.artificial_hold_us > 0
                         && let Some((rx_us, mut cached)) = last_cmd
@@ -200,6 +245,19 @@ fn spawn_mock_mcu(
                         .transitions()
                         .to_mcu_failsafe
                         .saturating_add(extra_fs_offset);
+
+                    if cmds_seen >= 10 && authority == ControlAuthority::McuFailsafe {
+                        saw_post_warmup_failsafe = true;
+                    }
+                    if faults
+                        .hold_initial_failsafe_until_tick
+                        .is_some_and(|until| tick < until)
+                    {
+                        authority = ControlAuthority::McuFailsafe;
+                    }
+                    if recovery_hold_until_tick.is_some_and(|until| tick < until) {
+                        authority = ControlAuthority::McuFailsafe;
+                    }
 
                     // Optional scripted exact-bracket override on the first blackout.
                     if let Some((target_p3_age, target_p4_age)) = faults.exact_bracket_ages_us
@@ -280,13 +338,16 @@ fn spawn_mock_mcu(
                     }
 
                     if tick.is_multiple_of(4) {
-                        let drop_this = faults.drop_telemetry_age_window_us.is_some_and(|(lo, hi)| {
+                        let drop_for_age = faults.drop_telemetry_age_window_us.is_some_and(|(lo, hi)| {
                             last_cmd.is_some_and(|(_, cmd)| {
                                 let age = mcu_us.saturating_sub(cmd.producer_mcu_us);
                                 age >= lo && age <= hi
                             })
                         });
-                        if !drop_this {
+                        let drop_for_tick = faults
+                            .suppress_telemetry_ticks
+                            .is_some_and(|(lo, hi)| tick >= lo && tick <= hi);
+                        if !drop_for_age && !drop_for_tick {
                             let mut t = sample_telem(
                                 mcu_us,
                                 authority,
@@ -553,6 +614,26 @@ fn validate_blackout_bracket_oracle_boundaries_and_late_p3_counterexample() {
             anchor_producer_mcu_us: anchor
         })
     );
+    // 7. Non-P4 first_p4 sample rejected explicitly.
+    let non_p4 = sample_telem(
+        anchor + 204_000,
+        ControlAuthority::CompanionAutonomous,
+        8,
+        1_000,
+    );
+    assert_eq!(
+        validate_blackout_bracket(
+            1,
+            Some(anchor),
+            Some((anchor + 200_000, ControlAuthority::CompanionAutonomous, 7)),
+            &non_p4,
+            7,
+            2_500,
+        ),
+        Err(BracketRejectReason::FirstSampleNotFailsafe {
+            authority: ControlAuthority::CompanionAutonomous,
+        })
+    );
 }
 
 // spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
@@ -708,6 +789,7 @@ fn hitl_soak_summary_passed_enforces_every_exact_boundary() {
         mcu_reboots: 0,
         envelope_violations: 0,
         tap_lagged_events: 0,
+        telemetry_gaps: 0,
         clock_sync_losses: 0,
         rejected_clock_samples: 0,
         min_rtt_us: Some(500),
@@ -765,6 +847,10 @@ fn hitl_soak_summary_passed_enforces_every_exact_boundary() {
     let mut over_dt = base.clone();
     over_dt.max_loop_dt_us = 2_501;
     assert!(!over_dt.passed());
+
+    let mut telem_gap = base;
+    telem_gap.telemetry_gaps = 1;
+    assert!(!telem_gap.passed());
 }
 
 // spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
@@ -1064,4 +1150,348 @@ async fn hitl_soak_duplex_fails_on_override_reboot_error_deltas_loop_dt_and_earl
     m8.abort();
     assert!(!s8.passed());
     assert!(s8.transport_closed);
+}
+
+/// Polls `fut` normally until `block_start_ms`, then leaves `fut` unpolled until `block_end_ms`
+/// while background trunk I/O and mock MCU tasks continue advancing on Tokio's virtual clock.
+async fn poll_with_unpolled_window<F, T>(fut: F, block_start_ms: u64, block_end_ms: u64) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let start_sleep = tokio::time::sleep(Duration::from_millis(block_start_ms));
+    tokio::pin!(start_sleep);
+    tokio::select! {
+        res = &mut fut => return res,
+        _ = &mut start_sleep => {}
+    }
+    if block_end_ms > block_start_ms {
+        tokio::time::sleep(Duration::from_millis(block_end_ms - block_start_ms)).await;
+    }
+    fut.await
+}
+
+// spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
+#[tokio::test(start_paused = true)]
+async fn hitl_soak_delayed_polling_enforces_recovery_and_warmup_rx_deadlines() {
+    // 1. Recovery: late P3 arrival past recovery_timeout_ms must FAIL even when processed after an
+    //    unpolled window so the queued P3 sample is already waiting in tap_rx.
+    let rec_cfg = HitlSoakConfig {
+        duration_ms: 1_500,
+        blackout_interval_ms: 400,
+        blackout_ms: 350,
+        recovery_timeout_ms: 200,
+        warmup_ms: 1_000,
+        report_interval_ms: 0,
+        ..fast_cfg()
+    };
+    let (h_late_rec, _, m_late_rec) = spawn_duplex_pair(
+        &rec_cfg,
+        MockMcuFaults {
+            hold_recovery_failsafe_ms: Some(220),
+            // Keep telemetry silent across the deadline boundary so the first post-deadline
+            // queued sample is the late P3 sample itself.
+            suppress_telemetry_ticks: Some((950, 1_005)),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut late_rec_logs = Vec::new();
+    let s_late_rec = poll_with_unpolled_window(
+        run_hitl_soak(h_late_rec, &rec_cfg, std::future::pending(), |l| {
+            late_rec_logs.push(l);
+        }),
+        920,
+        1_080,
+    )
+    .await;
+    m_late_rec.abort();
+    assert!(
+        !s_late_rec.passed(),
+        "late recovery sample must fail even under delayed polling: {}",
+        format_hitl_soak_summary(&rec_cfg, &s_late_rec)
+    );
+    assert!(
+        s_late_rec.recovery_failures >= 1,
+        "expected recovery_failures >= 1, logs:\n{}",
+        late_rec_logs.join("\n")
+    );
+    assert_eq!(s_late_rec.blackout_cycles_passed, 0);
+
+    // 2. Recovery: on-time P3 arrival processed late (after deadline) must PASS.
+    let (h_ontime_rec, _, m_ontime_rec) = spawn_duplex_pair(
+        &rec_cfg,
+        MockMcuFaults {
+            hold_recovery_failsafe_ms: Some(150),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut ontime_rec_logs = Vec::new();
+    let s_ontime_rec = poll_with_unpolled_window(
+        run_hitl_soak(h_ontime_rec, &rec_cfg, std::future::pending(), |l| {
+            ontime_rec_logs.push(l);
+        }),
+        920,
+        1_080,
+    )
+    .await;
+    m_ontime_rec.abort();
+    assert!(
+        s_ontime_rec.passed(),
+        "on-time recovery sample processed after deadline must pass; got {}\nlogs:\n{}",
+        format_hitl_soak_summary(&rec_cfg, &s_ontime_rec),
+        ontime_rec_logs.join("\n")
+    );
+    assert_eq!(s_ontime_rec.recovery_failures, 0);
+    assert!(s_ontime_rec.blackout_cycles_passed >= 1);
+
+    // 3. Warmup: late P3 arrival past warmup_ms must FAIL even when already queued in tap_rx.
+    let warmup_cfg = HitlSoakConfig {
+        duration_ms: 1_400,
+        blackout_interval_ms: 400,
+        blackout_ms: 350,
+        recovery_timeout_ms: 400,
+        warmup_ms: 400,
+        report_interval_ms: 0,
+        ..fast_cfg()
+    };
+    let (h_late_wu, _, m_late_wu) = spawn_duplex_pair(
+        &warmup_cfg,
+        MockMcuFaults {
+            hold_initial_failsafe_until_tick: Some(430),
+            suppress_telemetry_ticks: Some((395, 429)),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut late_wu_logs = Vec::new();
+    let s_late_wu = poll_with_unpolled_window(
+        run_hitl_soak(h_late_wu, &warmup_cfg, std::future::pending(), |l| {
+            late_wu_logs.push(l);
+        }),
+        350,
+        470,
+    )
+    .await;
+    m_late_wu.abort();
+    assert!(
+        !s_late_wu.passed() && !s_late_wu.warmup_succeeded,
+        "late warmup sample must fail warmup; got {}\nlogs:\n{}",
+        format_hitl_soak_summary(&warmup_cfg, &s_late_wu),
+        late_wu_logs.join("\n")
+    );
+
+    // 4. Warmup: on-time P3 arrival processed late (after warmup_ms) must PASS.
+    let (h_ontime_wu, _, m_ontime_wu) = spawn_duplex_pair(
+        &warmup_cfg,
+        MockMcuFaults {
+            hold_initial_failsafe_until_tick: Some(370),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut ontime_wu_logs = Vec::new();
+    let s_ontime_wu = poll_with_unpolled_window(
+        run_hitl_soak(h_ontime_wu, &warmup_cfg, std::future::pending(), |l| {
+            ontime_wu_logs.push(l);
+        }),
+        350,
+        470,
+    )
+    .await;
+    m_ontime_wu.abort();
+    assert!(
+        s_ontime_wu.passed() && s_ontime_wu.warmup_succeeded,
+        "on-time warmup sample processed late must pass; got {}\nlogs:\n{}",
+        format_hitl_soak_summary(&warmup_cfg, &s_ontime_wu),
+        ontime_wu_logs.join("\n")
+    );
+}
+
+// spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
+#[tokio::test(start_paused = true)]
+async fn hitl_soak_detects_telemetry_outage_and_silent_tail_even_while_pongs_continue() {
+    let cfg = HitlSoakConfig {
+        duration_ms: 1_800,
+        blackout_interval_ms: 400,
+        blackout_ms: 350,
+        recovery_timeout_ms: 400,
+        warmup_ms: 1_000,
+        report_interval_ms: 0,
+        ..fast_cfg()
+    };
+
+    // 1. Silent tail: MCU stops sending McuTelemetry after blackout recovery while continuing to
+    //    reply to Ping with Pong (so LinkHealthState stays Healthy). Must fail via telemetry_gaps.
+    let (h_tail, _, m_tail) = spawn_duplex_pair(
+        &cfg,
+        MockMcuFaults {
+            suppress_telemetry_ticks: Some((1_050, u64::MAX)),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut tail_logs = Vec::new();
+    let s_tail = run_hitl_soak(h_tail, &cfg, std::future::pending(), |l| {
+        tail_logs.push(l);
+    })
+    .await;
+    m_tail.abort();
+    assert_eq!(
+        s_tail.final_state,
+        LinkHealthState::Healthy,
+        "continuing Pongs keep trunk health Healthy, proving telemetry freshness is tracked separately"
+    );
+    assert!(
+        !s_tail.passed() && s_tail.telemetry_gaps == 1,
+        "silent tail (> {TELEMETRY_STALE_TIMEOUT_US} us) must fail once via telemetry_gaps; got {}\nlogs:\n{}",
+        format_hitl_soak_summary(&cfg, &s_tail),
+        tail_logs.join("\n")
+    );
+    assert!(
+        tail_logs
+            .iter()
+            .any(|l| l.contains("telemetry stream silent past")),
+        "live staleness timer must fire during silent tail before completion; logs:\n{}",
+        tail_logs.join("\n")
+    );
+
+    // 1b. Live timer catches telemetry silence even if stopped before soak completion.
+    let (h_abort, _, m_abort) = spawn_duplex_pair(
+        &cfg,
+        MockMcuFaults {
+            suppress_telemetry_ticks: Some((200, u64::MAX)),
+            ..MockMcuFaults::default()
+        },
+    );
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let stop_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = tx_stop.send(());
+    });
+    let s_abort = run_hitl_soak(
+        h_abort,
+        &cfg,
+        async move {
+            let _ = rx_stop.await;
+        },
+        |_| {},
+    )
+    .await;
+    stop_task.abort();
+    m_abort.abort();
+    assert_eq!(s_abort.telemetry_gaps, 1);
+    assert!(!s_abort.passed());
+
+    // 2. Mid-run telemetry outage (> 200 ms) followed by resumed telemetry while Pongs continue.
+    let (h_mid, _, m_mid) = spawn_duplex_pair(
+        &cfg,
+        MockMcuFaults {
+            suppress_telemetry_ticks: Some((1_050, 1_310)),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut mid_logs = Vec::new();
+    let s_mid = run_hitl_soak(h_mid, &cfg, std::future::pending(), |l| {
+        mid_logs.push(l);
+    })
+    .await;
+    m_mid.abort();
+    assert_eq!(s_mid.final_state, LinkHealthState::Healthy);
+    assert!(
+        !s_mid.passed() && s_mid.telemetry_gaps >= 1,
+        "mid-run telemetry outage followed by resumed telemetry must fail; got {}\nlogs:\n{}",
+        format_hitl_soak_summary(&cfg, &s_mid),
+        mid_logs.join("\n")
+    );
+
+    // 3. Uninterrupted control with the same config passes with telemetry_gaps == 0.
+    let (h_ctrl, _, m_ctrl) = spawn_duplex_pair(&cfg, MockMcuFaults::default());
+    let s_ctrl = run_hitl_soak(h_ctrl, &cfg, std::future::pending(), |_| {}).await;
+    m_ctrl.abort();
+    assert!(
+        s_ctrl.passed() && s_ctrl.telemetry_gaps == 0,
+        "uninterrupted control must pass with telemetry_gaps=0; got {}",
+        format_hitl_soak_summary(&cfg, &s_ctrl)
+    );
+}
+
+// spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
+#[tokio::test(start_paused = true)]
+async fn hitl_soak_counts_transient_crsf_override_during_warmup() {
+    let cfg = HitlSoakConfig {
+        duration_ms: 1_400,
+        blackout_interval_ms: 400,
+        blackout_ms: 350,
+        recovery_timeout_ms: 400,
+        warmup_ms: 1_000,
+        report_interval_ms: 0,
+        ..fast_cfg()
+    };
+    let (handle, _, mcu_task) = spawn_duplex_pair(
+        &cfg,
+        MockMcuFaults {
+            // Pulse DirectCrsfOverride during warmup before P3 warmup completes, then release it
+            // cleanly so warmup still succeeds and the soak runs to completion.
+            transient_override_ticks: Some((12, 80)),
+            ..MockMcuFaults::default()
+        },
+    );
+    let summary = run_hitl_soak(handle, &cfg, std::future::pending(), |_| {}).await;
+    mcu_task.abort();
+    assert!(
+        summary.warmup_succeeded,
+        "transient warmup override should release cleanly so warmup still succeeds"
+    );
+    assert!(
+        summary.unexpected_overrides >= 1,
+        "transient P1 override during warmup must be counted; got {}",
+        format_hitl_soak_summary(&cfg, &summary)
+    );
+    assert!(!summary.passed());
+}
+
+// spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
+#[tokio::test(start_paused = true)]
+async fn hitl_soak_inclusive_minimum_duration_runs_cycle_even_with_late_wakeup() {
+    let args: Vec<String> = [
+        "--duration-s",
+        "2",
+        "--blackout-interval-s",
+        "1",
+        "--report-interval-s",
+        "0",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let cfg = parse_hitl_soak_args(&args).expect("inclusive minimum duration must parse");
+    assert_eq!(cfg.duration_ms, 2_000);
+    assert_eq!(cfg.blackout_interval_ms, 1_000);
+    assert_eq!(cfg.blackout_ms, 500);
+    assert_eq!(cfg.recovery_timeout_ms, 500);
+
+    // Delay wakeup across next_blackout_at (~1040 ms) AND hold recovery P3 until ~470 ms into
+    // recovery (past soak_ends_at ~2040 ms, still within recovery_timeout_ms = 500 ms) so the
+    // scheduled cycle both starts despite the late wakeup and completes past soak_ends_at.
+    let (handle, _, mcu_task) = spawn_duplex_pair(
+        &cfg,
+        MockMcuFaults {
+            hold_recovery_failsafe_ms: Some(460),
+            ..MockMcuFaults::default()
+        },
+    );
+    let mut logs = Vec::new();
+    let summary = poll_with_unpolled_window(
+        run_hitl_soak(handle, &cfg, std::future::pending(), |l| logs.push(l)),
+        1_020,
+        1_065,
+    )
+    .await;
+    mcu_task.abort();
+    assert!(
+        summary.passed(),
+        "inclusive minimum duration with late wakeup must complete its 1 scheduled cycle and pass; got {}\nlogs:\n{}",
+        format_hitl_soak_summary(&cfg, &summary),
+        logs.join("\n")
+    );
+    assert_eq!(summary.blackout_cycles_attempted, 1);
+    assert_eq!(summary.blackout_cycles_passed, 1);
+    assert!(summary.completed_full_duration);
 }

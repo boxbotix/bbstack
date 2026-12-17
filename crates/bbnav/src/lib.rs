@@ -31,8 +31,8 @@ pub use soak::{
     DEFAULT_HITL_RECOVERY_TIMEOUT_MS, DEFAULT_HITL_REPORT_INTERVAL_S, DEFAULT_HITL_WARMUP_S,
     HitlSoakConfig, HitlSoakSummary, MCU_TELEMETRY_TICKS, MIN_HITL_BLACKOUT_MS,
     MIN_HITL_MAX_LOOP_DT_US, SimulatedLink, SoakConfig, SoakRxChunk, SoakSummary, SoakTransport,
-    format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args, run_fault_campaign,
-    run_hitl_soak, run_soak, validate_blackout_bracket,
+    TELEMETRY_STALE_TIMEOUT_US, format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args,
+    run_fault_campaign, run_hitl_soak, run_soak, validate_blackout_bracket,
 };
 pub use trunk::{
     CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,

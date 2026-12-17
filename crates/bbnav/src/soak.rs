@@ -9,7 +9,8 @@ pub use hitl::{
     DEFAULT_HITL_BLACKOUT_MS, DEFAULT_HITL_DURATION_S, DEFAULT_HITL_MAX_LOOP_DT_US,
     DEFAULT_HITL_RECOVERY_TIMEOUT_MS, DEFAULT_HITL_REPORT_INTERVAL_S, DEFAULT_HITL_WARMUP_S,
     HitlSoakConfig, HitlSoakSummary, MIN_HITL_BLACKOUT_MS, MIN_HITL_MAX_LOOP_DT_US,
-    format_hitl_soak_summary, parse_hitl_soak_args, run_hitl_soak, validate_blackout_bracket,
+    TELEMETRY_STALE_TIMEOUT_US, format_hitl_soak_summary, parse_hitl_soak_args, run_hitl_soak,
+    validate_blackout_bracket,
 };
 
 use std::collections::VecDeque;

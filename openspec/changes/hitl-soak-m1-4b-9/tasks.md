@@ -23,3 +23,14 @@
 
 - [ ] 6. Mark PR #159 (`Addresses #9`) ready after push reaches GitHub and required CI passes, complete independent cross-provider review (`Verdict: APPROVE`), and archive `openspec/changes/hitl-soak-m1-4b-9/` to `openspec/changes/archive/<date>-hitl-soak-m1-4b-9/` in one docs-only commit before waiting on coordinator instruction to arm auto-merge.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits `0`, `ateam review gate` passes, archived change has every task checked and passes `ateam state spec-check`.
+
+## Round 1 review fixes
+
+- [x] 7. Enforce `rx_companion_us <= handle.companion_us_at(deadline)` before crediting warmup or recovery in `crates/bbnav/src/soak/hitl.rs` (keeping `P3`/`P4` latency on the MCU clock), and cover both late samples and on-time samples processed late under delayed polling in `crates/bbnav/tests/hitl_soak.rs`.
+  - Premise: `crates/bbnav/src/soak/hitl.rs:617-670,759-830,1008-1070,1180-1197`. Acceptance: `hitl_soak_delayed_polling_enforces_recovery_and_warmup_rx_deadlines` passes.
+
+- [x] 8. Track post-warmup telemetry freshness (`TELEMETRY_STALE_TIMEOUT_US`, `telemetry_gaps`) across steady, blackout, recovery, and completion in `crates/bbnav/src/soak/hitl.rs` so continuing `Ping`/`Pong` traffic cannot mask missing telemetry, count `DirectCrsfOverride` before the warmup branch, compute cycle fit from the scheduled start while preserving actual blackout/recovery bounds and requiring the scheduled cycle to complete, and reject non-`P4` authority in `validate_blackout_bracket`.
+  - Premise: `crates/bbnav/src/soak/hitl.rs:331-412,642-654,759-881,1124-1210`. Acceptance: `hitl_soak_detects_telemetry_outage_and_silent_tail_even_while_pongs_continue`, `hitl_soak_counts_transient_crsf_override_during_warmup`, `hitl_soak_inclusive_minimum_duration_runs_cycle_even_with_late_wakeup`, `validate_blackout_bracket_oracle_boundaries_and_late_p3_counterexample`, and `cargo mutants -p bbnav -f crates/bbnav/src/soak/hitl.rs` pass.
+
+- [ ] 9. Commit the corrected runner and tests first to establish an exact committed source SHA, deploy both `bbpilot` (`bsp-ark-h7 --release`) and `bbnav` (`aarch64-unknown-linux-gnu --release`) built from that exact committed SHA to the live bench, re-run the 5-minute live `bbnav hitl-soak` qualification, and update `docs/hardware/bench-hitl-soak-m1b.md` with exact deployed commit SHAs, binary SHA-256 digests, clear distinction between earlier `#56` cable-pull/active-RC evidence and the `Wire v5` `SIGKILL` check, and the owner hold on the 24-hour burn-in (removing `"Immediately"`).
+  - Premise: `docs/hardware/bench-hitl-soak-m1b.md:9-12,33-85`. Acceptance: `docs/hardware/bench-hitl-soak-m1b.md` records the exact committed SHAs and measured 5-minute soak output from the corrected runner and `task verify` exits `0`.

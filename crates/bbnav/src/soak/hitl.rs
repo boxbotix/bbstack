@@ -54,6 +54,10 @@ pub const DEFAULT_HITL_REPORT_INTERVAL_S: u64 = 60;
 /// Default post-blackout recovery window (`500 ms`) to re-enter `P3 CompanionAutonomous`.
 pub const DEFAULT_HITL_RECOVERY_TIMEOUT_MS: u64 = 500;
 
+/// Maximum allowed post-warmup gap (`200_000 us` = `200 ms`, matching trunk stale timeout) without
+/// decoded `McuTelemetry` even while `Ping`/`Pong` keep `LinkHealthState::Healthy`.
+pub const TELEMETRY_STALE_TIMEOUT_US: u64 = COMPANION_TIMEOUT_US;
+
 /// Configuration for [`run_hitl_soak`] and the `bbnav hitl-soak` CLI subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HitlSoakConfig {
@@ -236,6 +240,9 @@ pub struct BlackoutCycleBracket {
 /// Specific reason a blackout cycle's `P3 -> P4` bracket was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BracketRejectReason {
+    FirstSampleNotFailsafe {
+        authority: ControlAuthority,
+    },
     MissingAnchor,
     LoopDtOutOfBounds {
         max_loop_dt_us: u16,
@@ -273,6 +280,9 @@ pub enum BracketRejectReason {
 impl fmt::Display for BracketRejectReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::FirstSampleNotFailsafe { authority } => {
+                write!(f, "first sample not McuFailsafe (authority={authority:?})")
+            }
             Self::MissingAnchor => write!(f, "missing last transmitted command anchor"),
             Self::LoopDtOutOfBounds {
                 max_loop_dt_us,
@@ -336,6 +346,11 @@ pub fn validate_blackout_bracket(
     baseline_failsafe_count: u32,
     max_allowed_loop_dt_us: u16,
 ) -> Result<BlackoutCycleBracket, BracketRejectReason> {
+    if first_p4.active_authority != ControlAuthority::McuFailsafe {
+        return Err(BracketRejectReason::FirstSampleNotFailsafe {
+            authority: first_p4.active_authority,
+        });
+    }
     let Some(anchor_producer_mcu_us) = anchor_producer_mcu_us else {
         return Err(BracketRejectReason::MissingAnchor);
     };
@@ -429,6 +444,7 @@ pub struct HitlSoakSummary {
     pub mcu_reboots: u32,
     pub envelope_violations: u64,
     pub tap_lagged_events: u64,
+    pub telemetry_gaps: u32,
     pub clock_sync_losses: u32,
     pub rejected_clock_samples: u32,
     pub min_rtt_us: Option<u64>,
@@ -489,6 +505,7 @@ impl HitlSoakSummary {
             && self.mcu_reboots == 0
             && self.envelope_violations == 0
             && self.tap_lagged_events == 0
+            && self.telemetry_gaps == 0
             && self.clock_sync_losses == 0
             && self.delta_crc_errors == 0
             && self.delta_schema_mismatches == 0
@@ -522,6 +539,7 @@ struct Baselines {
 enum Phase {
     WarmingUp {
         deadline: Instant,
+        deadline_companion_us: u64,
         staging_started: bool,
     },
     Steady {
@@ -540,6 +558,7 @@ enum Phase {
     Recovering {
         cycle: u32,
         deadline: Instant,
+        deadline_companion_us: u64,
         expected_fs: u32,
         stale_violations_this_cycle: u32,
         bracket: Option<BlackoutCycleBracket>,
@@ -578,6 +597,7 @@ where
         mcu_reboots: 0,
         envelope_violations: 0,
         tap_lagged_events: 0,
+        telemetry_gaps: 0,
         clock_sync_losses: 0,
         rejected_clock_samples: 0,
         min_rtt_us: None,
@@ -615,8 +635,10 @@ where
     cmd_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let warmup_start = Instant::now();
+    let warmup_deadline = warmup_start + Duration::from_millis(cfg.warmup_ms);
     let mut phase = Phase::WarmingUp {
-        deadline: warmup_start + Duration::from_millis(cfg.warmup_ms),
+        deadline: warmup_deadline,
+        deadline_companion_us: handle.companion_us_at(warmup_deadline).unwrap_or(0),
         staging_started: false,
     };
     let mut soak_started_at: Option<Instant> = None;
@@ -628,6 +650,9 @@ where
     let mut prev_clock_locked = false;
     let mut last_cmd_anchor: Option<u64> = None;
     let mut last_telem_uptime_us: Option<u64> = None;
+    let mut last_telem_rx_companion_us: Option<u64> = None;
+    let mut last_telem_rx_instant: Option<Instant> = None;
+    let mut telemetry_stale_latched = false;
     let mut last_pre_failsafe_obs: Option<(u64, ControlAuthority, u32)> = None;
     let mut latest_health = handle.latest_health();
     let mut next_cycle_num: u32 = 1;
@@ -636,6 +661,7 @@ where
     let blackout_dur = Duration::from_millis(cfg.blackout_ms);
     let blackout_interval = Duration::from_millis(cfg.blackout_interval_ms);
     let recovery_timeout = Duration::from_millis(cfg.recovery_timeout_ms);
+    let telemetry_stale_dur = Duration::from_micros(TELEMETRY_STALE_TIMEOUT_US.saturating_add(1));
     let report_interval =
         (cfg.report_interval_ms > 0).then(|| Duration::from_millis(cfg.report_interval_ms));
 
@@ -647,10 +673,23 @@ where
             Phase::Steady { next_blackout_at } => Some(next_blackout_at),
             Phase::Blackout { ends_at, .. } => Some(ends_at),
         };
-        let next_timer = [next_phase_deadline, soak_ends_at, next_report_at]
-            .into_iter()
-            .flatten()
-            .min();
+        let completion_timer = matches!(phase, Phase::Steady { .. })
+            .then_some(soak_ends_at)
+            .flatten();
+        let telemetry_stale_at = if baselines.is_some() && !telemetry_stale_latched {
+            last_telem_rx_instant.map(|ts| ts + telemetry_stale_dur)
+        } else {
+            None
+        };
+        let next_timer = [
+            next_phase_deadline,
+            completion_timer,
+            next_report_at,
+            telemetry_stale_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         let drive_producer = matches!(
             phase,
@@ -756,12 +795,29 @@ where
                             break;
                         }
                     }
-                    Ok(TrunkTapEvent::Telemetry { telemetry: t, .. }) => {
+                    Ok(TrunkTapEvent::Telemetry {
+                        rx_companion_us,
+                        telemetry: t,
+                        ..
+                    }) => {
+                        // Count P1 DirectCrsfOverride on every sample, including during warmup.
+                        if t.active_authority == ControlAuthority::DirectCrsfOverride {
+                            summary.unexpected_overrides =
+                                summary.unexpected_overrides.saturating_add(1);
+                        }
+
                         if let Phase::WarmingUp {
+                            deadline_companion_us,
                             ref mut staging_started,
                             ..
                         } = phase
                         {
+                            if rx_companion_us > deadline_companion_us {
+                                on_log(format!(
+                                    "bbnav hitl-soak warmup_fail: telemetry arrived at rx_companion_us={rx_companion_us} past deadline_companion_us={deadline_companion_us}"
+                                ));
+                                break;
+                            }
                             let obs = handle.observe_state();
                             latest_health = obs.health;
                             if obs.health.clock_locked
@@ -806,6 +862,9 @@ where
                                 expected_failsafe_count = t.failsafe_count;
                                 prev_clock_locked = obs.health.clock_locked;
                                 last_telem_uptime_us = Some(t.uptime_us);
+                                last_telem_rx_companion_us = Some(rx_companion_us);
+                                last_telem_rx_instant = Some(now);
+                                telemetry_stale_latched = false;
                                 last_pre_failsafe_obs =
                                     Some((t.uptime_us, t.active_authority, t.failsafe_count));
                                 soak_started_at = Some(now);
@@ -853,7 +912,28 @@ where
                                 t.uptime_us, last_telem_uptime_us, obs_boot_epoch
                             ));
                         }
+                        let rx_gap_us = last_telem_rx_companion_us
+                            .map(|prev_rx| rx_companion_us.saturating_sub(prev_rx));
+                        let mcu_gap_us = if !regressed && !boot_changed {
+                            last_telem_uptime_us
+                                .map(|prev_up| t.uptime_us.saturating_sub(prev_up))
+                        } else {
+                            None
+                        };
+                        if !telemetry_stale_latched
+                            && (rx_gap_us.is_some_and(|g| g > TELEMETRY_STALE_TIMEOUT_US)
+                                || mcu_gap_us.is_some_and(|g| g > TELEMETRY_STALE_TIMEOUT_US))
+                        {
+                            summary.telemetry_gaps = summary.telemetry_gaps.saturating_add(1);
+                            last_pre_failsafe_obs = None;
+                            on_log(format!(
+                                "bbnav hitl-soak fault: telemetry stream gap rx_gap_us={rx_gap_us:?} mcu_gap_us={mcu_gap_us:?} (> {TELEMETRY_STALE_TIMEOUT_US})"
+                            ));
+                        }
                         last_telem_uptime_us = Some(t.uptime_us);
+                        last_telem_rx_companion_us = Some(rx_companion_us);
+                        last_telem_rx_instant = Some(Instant::now());
+                        telemetry_stale_latched = false;
 
                         if let Some(base) = baselines {
                             summary.delta_crc_errors = summary
@@ -874,10 +954,6 @@ where
                         {
                             summary.envelope_violations =
                                 summary.envelope_violations.saturating_add(1);
-                        }
-                        if t.active_authority == ControlAuthority::DirectCrsfOverride {
-                            summary.unexpected_overrides =
-                                summary.unexpected_overrides.saturating_add(1);
                         }
 
                         match &mut phase {
@@ -1007,12 +1083,36 @@ where
                             }
                             Phase::Recovering {
                                 cycle,
+                                deadline_companion_us,
                                 expected_fs,
                                 stale_violations_this_cycle,
                                 bracket,
                                 ..
                             } => {
-                                if t.active_authority == ControlAuthority::CompanionAutonomous
+                                if rx_companion_us > *deadline_companion_us {
+                                    let done_cycle = *cycle;
+                                    let dl_us = *deadline_companion_us;
+                                    summary.recovery_failures =
+                                        summary.recovery_failures.saturating_add(1);
+                                    expected_failsafe_count = t.failsafe_count;
+                                    last_pre_failsafe_obs = if !regressed
+                                        && !boot_changed
+                                        && t.active_authority
+                                            == ControlAuthority::CompanionAutonomous
+                                    {
+                                        Some((t.uptime_us, t.active_authority, t.failsafe_count))
+                                    } else {
+                                        None
+                                    };
+                                    on_log(format!(
+                                        "bbnav hitl-soak cycle={done_cycle} recovery_fail: telemetry rx_companion_us={rx_companion_us} exceeded deadline_companion_us={dl_us}"
+                                    ));
+                                    let recovered_now = Instant::now();
+                                    phase = Phase::Steady {
+                                        next_blackout_at: recovered_now + blackout_interval,
+                                    };
+                                } else if t.active_authority
+                                    == ControlAuthority::CompanionAutonomous
                                     && t.failsafe_count == *expected_fs
                                 {
                                     let done_cycle = *cycle;
@@ -1041,10 +1141,6 @@ where
                                     phase = Phase::Steady {
                                         next_blackout_at: recovered_now + blackout_interval,
                                     };
-                                    if soak_ends_at.is_some_and(|end| recovered_now >= end) {
-                                        summary.completed_full_duration = true;
-                                        break;
-                                    }
                                 } else if t.failsafe_count != *expected_fs
                                     && t.active_authority == ControlAuthority::CompanionAutonomous
                                 {
@@ -1061,10 +1157,6 @@ where
                                     phase = Phase::Steady {
                                         next_blackout_at: recovered_now + blackout_interval,
                                     };
-                                    if soak_ends_at.is_some_and(|end| recovered_now >= end) {
-                                        summary.completed_full_duration = true;
-                                        break;
-                                    }
                                 }
                             }
                         }
@@ -1091,13 +1183,30 @@ where
             } => {
                 let now = Instant::now();
 
+                if let Some(stale_due) = telemetry_stale_at
+                    && now >= stale_due
+                    && !telemetry_stale_latched
+                {
+                    let now_comp_us = handle.now_companion_us();
+                    if last_telem_rx_companion_us
+                        .is_some_and(|prev_rx| now_comp_us.saturating_sub(prev_rx) > TELEMETRY_STALE_TIMEOUT_US)
+                    {
+                        telemetry_stale_latched = true;
+                        summary.telemetry_gaps = summary.telemetry_gaps.saturating_add(1);
+                        last_pre_failsafe_obs = None;
+                        on_log(format!(
+                            "bbnav hitl-soak fault: telemetry stream silent past {TELEMETRY_STALE_TIMEOUT_US} us (now_comp_us={now_comp_us} last_rx_us={last_telem_rx_companion_us:?})"
+                        ));
+                    }
+                }
+
                 if let Some(rep_at) = next_report_at
                     && now >= rep_at
                 {
                     let elapsed_s = soak_started_at
                         .map_or(0, |s| now.saturating_duration_since(s).as_secs());
                     on_log(format!(
-                        "bbnav hitl-soak checkpoint: elapsed_s={elapsed_s} telem={} cmds={} cycles={}/{} max_dt_us={} rtt_us={:?}..{:?} delta_crc={} delta_rx_err={} reboots={} stale_viol={}",
+                        "bbnav hitl-soak checkpoint: elapsed_s={elapsed_s} telem={} cmds={} cycles={}/{} max_dt_us={} rtt_us={:?}..{:?} delta_crc={} delta_rx_err={} telem_gaps={} reboots={} stale_viol={}",
                         summary.telemetry_frames,
                         summary.commands_sent,
                         summary.blackout_cycles_passed,
@@ -1107,6 +1216,7 @@ where
                         summary.max_rtt_us.unwrap_or(0),
                         summary.delta_crc_errors,
                         summary.delta_rx_decode_errors,
+                        summary.telemetry_gaps,
                         summary.mcu_reboots,
                         summary.stale_command_violations
                     ));
@@ -1123,7 +1233,8 @@ where
                     }
                     Phase::Steady { next_blackout_at } if now >= next_blackout_at => {
                         let fits_before_end = soak_ends_at.is_some_and(|end| {
-                            end.saturating_duration_since(now) >= blackout_dur + recovery_timeout
+                            end.saturating_duration_since(next_blackout_at)
+                                >= blackout_dur + recovery_timeout
                         });
                         if fits_before_end {
                             let cycle = next_cycle_num;
@@ -1169,9 +1280,11 @@ where
                         if handle.set_command_mode(CompanionMode::HoldPosition) {
                             awaiting_staged_write = true;
                         }
+                        let rec_deadline = now + recovery_timeout;
                         phase = Phase::Recovering {
                             cycle,
-                            deadline: now + recovery_timeout,
+                            deadline: rec_deadline,
+                            deadline_companion_us: handle.companion_us_at(rec_deadline).unwrap_or(0),
                             expected_fs: baseline_fs.saturating_add(1),
                             stale_violations_this_cycle,
                             bracket,
@@ -1202,6 +1315,17 @@ where
                     && now >= end
                     && matches!(phase, Phase::Steady { .. })
                 {
+                    if !telemetry_stale_latched
+                        && last_telem_rx_companion_us.is_some_and(|prev_rx| {
+                            handle.now_companion_us().saturating_sub(prev_rx)
+                                > TELEMETRY_STALE_TIMEOUT_US
+                        })
+                    {
+                        summary.telemetry_gaps = summary.telemetry_gaps.saturating_add(1);
+                        on_log(format!(
+                            "bbnav hitl-soak fault: telemetry stream stale at completion (> {TELEMETRY_STALE_TIMEOUT_US} us)"
+                        ));
+                    }
                     summary.completed_full_duration = true;
                     break;
                 }
@@ -1247,7 +1371,7 @@ pub fn format_hitl_soak_summary(cfg: &HitlSoakConfig, s: &HitlSoakSummary) -> St
     let fmt_opt_u64 = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |n| n.to_string());
     let fmt_opt_i64 = |v: Option<i64>| v.map_or_else(|| "none".to_string(), |n| n.to_string());
     format!(
-        "bbnav hitl-soak: port={} baud={} elapsed_ms={} completed={} warmup={} state={:?} transport_closed={} telem={} cmds={} cycles={}/{} blackout_fail={} recovery_fail={} stale_cmd_viol={} unexp_fs={} unexp_ovr={} reboots={} env_viol={} tap_lag={} sync_loss={} rtt_rejects={} rtt_us={}..{} offset_us={}..{} max_dt_us={} limit_dt_us={} bracket_window_us={} p3_age_us={}..{} p4_age_us={}..{} max_gap_us={} delta_crc={} delta_schema={} delta_imu_faults={} delta_rx_err={} delta_rx_schema={} delta_tx_to={} passed={}",
+        "bbnav hitl-soak: port={} baud={} elapsed_ms={} completed={} warmup={} state={:?} transport_closed={} telem={} cmds={} cycles={}/{} blackout_fail={} recovery_fail={} stale_cmd_viol={} unexp_fs={} unexp_ovr={} reboots={} env_viol={} tap_lag={} telem_gaps={} sync_loss={} rtt_rejects={} rtt_us={}..{} offset_us={}..{} max_dt_us={} limit_dt_us={} bracket_window_us={} p3_age_us={}..{} p4_age_us={}..{} max_gap_us={} delta_crc={} delta_schema={} delta_imu_faults={} delta_rx_err={} delta_rx_schema={} delta_tx_to={} passed={}",
         cfg.serial_port,
         cfg.baud_rate,
         s.elapsed_ms,
@@ -1267,6 +1391,7 @@ pub fn format_hitl_soak_summary(cfg: &HitlSoakConfig, s: &HitlSoakSummary) -> St
         s.mcu_reboots,
         s.envelope_violations,
         s.tap_lagged_events,
+        s.telemetry_gaps,
         s.clock_sync_losses,
         s.rejected_clock_samples,
         fmt_opt_u64(s.min_rtt_us),
