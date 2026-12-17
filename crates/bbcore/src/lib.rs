@@ -11,12 +11,11 @@ pub mod param;
 pub mod reflex;
 
 pub use actuator::{
-    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState,
-    CORTEX_M7_FPU_EXCEPTION_FRAME_BYTES, ChannelProfile, DEFAULT_PERIOD_US, DEFAULT_PWM_HZ,
-    FAULT_EMERGENCY_STACK_BYTES, PreloadArmSequencer, RTT_MODE_BLOCK_IF_FULL, RttPanicWriteOutcome,
-    STACK_GUARD_SIZE_BYTES, STACK_USABLE_BYTES, SURFACE_PERIOD_US, SURFACE_PWM_HZ,
-    StackOverflowOutcome, StageDirective, channel_duty, evaluate_rtt_panic_write,
-    evaluate_stack_overflow_guard, inactive_boot_counter, pulse_us_to_duty, pulse_width_us,
+    ACTUATOR_CHANNELS, ActuatorConfig, CORTEX_M7_FPU_EXCEPTION_FRAME_BYTES, ChannelProfile,
+    DEFAULT_PERIOD_US, DEFAULT_PWM_HZ, FAULT_EMERGENCY_STACK_BYTES, RTT_MODE_BLOCK_IF_FULL,
+    RttPanicWriteOutcome, STACK_GUARD_SIZE_BYTES, STACK_USABLE_BYTES, SURFACE_PERIOD_US,
+    SURFACE_PWM_HZ, StackOverflowOutcome, channel_duty, evaluate_rtt_panic_write,
+    evaluate_stack_overflow_guard, pulse_us_to_duty, pulse_width_us,
 };
 
 pub use imu::ImuTelemetryTracker;

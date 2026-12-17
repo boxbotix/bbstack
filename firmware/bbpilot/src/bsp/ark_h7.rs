@@ -5,10 +5,7 @@
 //! Pin map provenance: ARK Electronics `ARK FPV` hardware documentation and
 //! BSD-3-Clause `PX4/PX4-Autopilot` (`boards/ark/fpv/`), documented in `docs/BOOTSTRAP.md`.
 
-use bbcore::actuator::{
-    ACTUATOR_CHANNELS, ACTUATOR_TIMER_BANKS, ActuatorConfig, ArmLatchState, PreloadArmSequencer,
-    inactive_boot_counter,
-};
+use bbcore::actuator::{ACTUATOR_CHANNELS, ActuatorConfig};
 pub use bbcore::imu::ImuHealth;
 use bbcore::imu::{
     BoardRotation, DrdyWaitOutcome, IMU_DMA_FRAME_LEN, IMU_PROBE_SPI_HZ, ImuBus, ImuSample,
@@ -153,48 +150,34 @@ impl StatusLeds {
     }
 }
 
-/// Private hardware arming interlock on `PE6` (`nARMED`).
+/// Private hardware disarm interlock on `PE6` (`nARMED`).
 ///
-/// Kept private inside [`Board`] so external callers cannot bypass [`PreloadArmSequencer`] and
-/// assert `PE6` LOW before all three PWM timers (`TIM5`, `TIM8`, `TIM4`) have latched their
-/// newly staged compare values on a post-staging Update Event (`UEV`).
+/// Kept private inside [`Board`] and held as a floating high-Z input (`Pull::None`, pulled high
+/// externally = SAFE/DISARMED) until live actuation introduces a tested arming transition.
 struct ArmInterlock {
     pin: Flex<'static>,
-    pin_driven_low: bool,
 }
 
 impl ArmInterlock {
     fn new_disarmed(pe6: Peri<'static, peripherals::PE6>) -> Self {
         let mut pin = Flex::new(pe6);
         pin.set_as_input(Pull::None);
-        Self {
-            pin,
-            pin_driven_low: false,
-        }
+        Self { pin }
     }
 
     #[must_use]
     const fn is_driven_low(&self) -> bool {
-        self.pin_driven_low
+        false
     }
 
-    fn set_drive_low(&mut self, drive_low: bool) {
-        if drive_low {
-            if !self.pin_driven_low {
-                self.pin.set_low();
-                self.pin.set_as_output(Speed::Low);
-                self.pin_driven_low = true;
-            }
-        } else if self.pin_driven_low {
-            self.pin.set_as_input(Pull::None);
-            self.pin_driven_low = false;
-        }
+    fn ensure_disarmed(&mut self) {
+        self.pin.set_as_input(Pull::None);
     }
 }
 
 /// Trait writing the stopped timer counter (`CNT`) across both 16-bit (`TIM4`, `TIM8`) and 32-bit
-/// (`TIM5`) timers so `PwmBank::new_disarmed` can park `CNT = ARR` (`inactive_boot_counter`) prior
-/// to enabling `CCxE` and `MOE`.
+/// (`TIM5`) timers so `PwmBank::configure_disarmed_locked` can park `CNT = ARR` (`max_compare`)
+/// prior to enabling `CCxE` and `MOE`.
 trait ParkStoppedCounter: GeneralInstance4Channel {
     fn park_counter_at(timer: &Timer<'static, Self>, cnt: u32);
 }
@@ -229,9 +212,9 @@ impl ParkStoppedCounter for peripherals::TIM4 {
 /// initialization:
 /// 1. Transfers `PSC`, `ARR`, and disarmed `CCRx` preload values into active shadow registers via
 ///    `generate_update_event()` (`UG = 1`) while `CCxE = 0` and `CEN = 0`;
-/// 2. Parks the stopped counter at `CNT = ARR` (`inactive_boot_counter(max_compare)`) so in
-///    edge-aligned `PWM Mode 1` (`CNT < CCR`), every channel output evaluates **inactive LOW**
-///    throughout `CCxE` / `MOE` enable writes and any intervening interrupt latency before `CEN = 1`;
+/// 2. Parks the stopped counter at `CNT = ARR` (`max_compare`) so in edge-aligned `PWM Mode 1`
+///    (`CNT < CCR`), every channel output evaluates **inactive LOW** throughout `CCxE` / `MOE`
+///    enable writes and any intervening interrupt latency before `CEN = 1`;
 /// 3. Starts `CEN = 1`, rolling `ARR -> 0` on the next clock tick to begin an exact, deterministic
 ///    first disarmed pulse (`900 us`) with zero software-latency stretch.
 struct PwmBank<T: ParkStoppedCounter> {
@@ -288,9 +271,10 @@ impl<T: ParkStoppedCounter> PwmBank<T> {
 
         // 1. Transfer PSC, ARR, and disarmed CCRx preload values into active shadow registers.
         timer.generate_update_event();
-        // 2. Park stopped CNT at ARR (`inactive_boot_counter(max_compare)`) AFTER `UG=1` (which
-        //    resets CNT to 0) so `CNT < CCR` is FALSE when `CCxE`/`MOE` expose the pins!
-        T::park_counter_at(timer, inactive_boot_counter(max_compare));
+        // 2. Park stopped CNT at ARR (`max_compare`) AFTER `UG=1` (which resets CNT to 0) and
+        //    BEFORE enabling `CCxE`/`MOE`/`CEN` so in edge-aligned `PWM Mode 1` (`CNT < CCR`),
+        //    `ARR < CCR` is FALSE and every enabled pin stays strictly LOW until rollover.
+        T::park_counter_at(timer, max_compare);
         let _ = timer.clear_update_interrupt();
 
         for (idx, &ch) in raw_channels.iter().enumerate() {
@@ -361,11 +345,6 @@ impl<T: ParkStoppedCounter> PwmBank<T> {
     #[inline]
     fn stage_channel(&self, ch: Channel, duty: u32) {
         Self::write_ccr(&self.timer, ch, duty.min(self.max_duty));
-    }
-
-    #[inline]
-    fn clear_uif(&self) -> bool {
-        self.timer.clear_update_interrupt()
     }
 }
 
@@ -502,6 +481,11 @@ impl ActuatorOutputs {
         &self.max_duties
     }
 
+    fn stage_disarmed(&mut self) {
+        let duties = self.config.disarmed_duties(&self.max_duties);
+        self.stage_duties(&duties);
+    }
+
     fn stage_duties(&mut self, duties: &[u32; ACTUATOR_CHANNELS]) {
         // TIM5: Out1=CH4(PI0), Out2=CH3(PH12), Out3=CH2(PH11), Out4=CH1(PH10)
         self.tim5.stage_channel(Channel::Ch4, duties[0]);
@@ -517,20 +501,6 @@ impl ActuatorOutputs {
 
         // TIM4: Out9=CH1(PD12)
         self.tim4.stage_channel(Channel::Ch1, duties[8]);
-    }
-
-    fn clear_all_uif(&self) {
-        let _ = self.tim5.clear_uif();
-        let _ = self.tim8.clear_uif();
-        let _ = self.tim4.clear_uif();
-    }
-
-    fn take_bank_uifs(&self) -> [bool; ACTUATOR_TIMER_BANKS] {
-        [
-            self.tim5.clear_uif(),
-            self.tim8.clear_uif(),
-            self.tim4.clear_uif(),
-        ]
     }
 }
 
@@ -1687,13 +1657,12 @@ async fn usart6_rc_rx_task(mut rc_bus: ArkUsart6RcBus) {
 }
 
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
-/// [`PreloadArmSequencer`], 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU,
-/// `UART7` `RTS`/`CTS` companion trunk pins, `USART6` `GHST`/`CRSF` RC pins, Bank 2 `CRC-32C`
-/// parameter storage, `RCC.RSR` reset-cause snapshot, and `IWDG1` hardware watchdog.
+/// 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU, `UART7` `RTS`/`CTS` companion
+/// trunk pins, `USART6` `GHST`/`CRSF` RC pins, Bank 2 `CRC-32C` parameter storage, `RCC.RSR`
+/// reset-cause snapshot, and `IWDG1` hardware watchdog.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
-    sequencer: PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
     actuators: ActuatorOutputs,
     imu: ArkSpiImu,
     uart7: Option<ArkUart7Pins>,
@@ -1710,13 +1679,8 @@ impl Board {
         &self.actuators
     }
 
-    #[must_use]
-    pub const fn arm_latch_state(&self) -> ArmLatchState<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS> {
-        self.sequencer.state()
-    }
-
-    /// Returns `true` ONLY when armed AND `PE6` (`nARMED`) has been asserted LOW after all three
-    /// PWM timer banks (`TIM5`, `TIM8`, `TIM4`) confirmed a post-staging `UEV` rollover.
+    /// Returns `true` ONLY when hardware `PE6` (`nARMED`) is driven LOW (`false` while locked
+    /// disarmed in Phase 1).
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.arm.is_driven_low()
@@ -1783,7 +1747,6 @@ impl Board {
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
         let guard = DisarmedActuatorGuard {
             armed: self.is_armed(),
-            latch_state: self.sequencer.state(),
             current_config: *self.actuators.config(),
         };
         let watchdog_armed = self.watchdog.is_armed();
@@ -1791,7 +1754,7 @@ impl Board {
         let actuators = &mut self.actuators;
         self.params
             .prepare_compaction_step_disarmed(watchdog_armed, guard, |target_cfg| {
-                arm.set_drive_low(false);
+                arm.ensure_disarmed();
                 actuators.reconfigure_disarmed(target_cfg);
             })
     }
@@ -1802,7 +1765,6 @@ impl Board {
     ) -> Result<bool, ParamStoreError<ParamFlashError>> {
         let guard = DisarmedActuatorGuard {
             armed: self.is_armed(),
-            latch_state: self.sequencer.state(),
             current_config: *self.actuators.config(),
         };
         let watchdog_armed = self.watchdog.is_armed();
@@ -1810,7 +1772,7 @@ impl Board {
         let actuators = &mut self.actuators;
         self.params
             .save_if_changed_disarmed(params, watchdog_armed, guard, |target_cfg| {
-                arm.set_drive_low(false);
+                arm.ensure_disarmed();
                 actuators.reconfigure_disarmed(target_cfg);
             })
     }
@@ -1873,87 +1835,30 @@ impl Board {
         let cal = self.params.boot_state.active_params;
         let imu = &mut self.imu;
         let actuators = &mut self.actuators;
-        let sequencer = &mut self.sequencer;
         let arm = &mut self.arm;
         bbcore::await_step_servicing_rc(
             imu.sample_1khz(&cal),
             || crate::rc::RC_MUX_WAKE.wait(),
             || {
                 on_rc_wake();
-                Self::apply_actuators_split(
-                    actuators,
-                    sequencer,
-                    arm,
-                    false,
-                    &[0.0; ACTUATOR_CHANNELS],
-                );
-                let inhibited =
-                    arm.is_driven_low() || !matches!(sequencer.state(), ArmLatchState::Disarmed);
-                crate::rc::set_board_arm_inhibit(inhibited, Instant::now().as_micros());
+                arm.ensure_disarmed();
+                actuators.stage_disarmed();
+                crate::rc::set_board_arm_inhibit(arm.is_driven_low(), Instant::now().as_micros());
             },
         )
         .await
     }
 
-    fn apply_actuators_split(
-        actuators: &mut ActuatorOutputs,
-        sequencer: &mut PreloadArmSequencer<ACTUATOR_TIMER_BANKS, ACTUATOR_CHANNELS>,
-        arm: &mut ArmInterlock,
-        armed: bool,
-        cmds_norm: &[f32; ACTUATOR_CHANNELS],
-    ) {
-        let duties = actuators
-            .config
-            .map_duties(armed, cmds_norm, &actuators.max_duties);
-        let directive = sequencer.stage_command(armed, &duties);
-        if !directive.drive_narmed_low {
-            arm.set_drive_low(false);
-        }
-        if directive.write_ccr_preload {
-            actuators.stage_duties(&duties);
-        }
-        if directive.clear_timer_uif_after_stage {
-            actuators.clear_all_uif();
-        }
-        arm.set_drive_low(directive.drive_narmed_low);
-    }
-
-    /// Stages normalized actuator setpoints without exposing stale pre-disarm or superseded active
-    /// compares, while preserving arming progress under `1 kHz+` identical idle refreshes:
-    /// - Disarm (`!armed`): immediately releases `PE6` high-Z BEFORE staging disarmed `CCRx` duties.
-    /// - Initial arm or changed pending duty: keeps `PE6` high-Z, writes `CCRx` preload registers,
-    ///   and clears stale `SR.UIF` flags across `TIM5`/`TIM8`/`TIM4`.
-    /// - Identical pending duty refresh (`write_ccr_preload == false`): leaves `CCRx`, `SR.UIF`,
-    ///   and collected rollover confirmations untouched so all three banks finish rolling over within
-    ///   one PWM period and [`Self::poll_arm_latch`] asserts `PE6` LOW on the first subsequent poll.
-    pub fn apply_actuators(&mut self, armed: bool, cmds_norm: &[f32; ACTUATOR_CHANNELS]) {
-        Self::apply_actuators_split(
-            &mut self.actuators,
-            &mut self.sequencer,
-            &mut self.arm,
-            armed,
-            cmds_norm,
-        );
-    }
-
-    /// Polls `SR.UIF` on `TIM5`, `TIM8`, and `TIM4` and drives `PE6` (`nARMED`) LOW once all three
-    /// timer banks have latched their staged armed compare values into active shadow registers.
-    pub fn poll_arm_latch(&mut self) -> bool {
-        let uifs = self.actuators.take_bank_uifs();
-        let drive_low = self.sequencer.poll_timer_updates(uifs);
-        self.arm.set_drive_low(drive_low);
-        drive_low
-    }
-
-    /// Forces `PE6` (`nARMED`) high-Z and stages disarmed pulse widths across all 9 PWM channels.
+    /// Forces `PE6` (`nARMED`) high-Z before staging disarmed pulse widths across all 9 PWM channels.
     pub fn enforce_disarmed(&mut self) {
-        self.apply_actuators(false, &[0.0; ACTUATOR_CHANNELS]);
+        self.arm.ensure_disarmed();
+        self.actuators.stage_disarmed();
     }
 
     /// Toggles the disarmed heartbeat indicator (`nLED_BLUE`), enforces disarmed interlock state,
     /// and opportunistically steps non-blocking Bank 2 inactive-sector pre-compaction.
     pub fn heartbeat_disarmed(&mut self) {
-        if self.is_armed() || !matches!(self.sequencer.state(), ArmLatchState::Disarmed) {
+        if self.is_armed() {
             self.enforce_disarmed();
         }
         let _ = self.prepare_param_compaction_step();
@@ -2083,10 +1988,9 @@ pub fn init() -> Board {
     //    corruption, `disarmed_reconfigure_target` returns `None`, keeping all 9 pins at 0 V LOW!
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);
     let params = Bank2ParamStorage::init_bank2(p.FLASH);
-    if let Some(target_cfg) =
-        params
-            .boot_state
-            .disarmed_reconfigure_target(actuators.config(), false, true)
+    if let Some(target_cfg) = params
+        .boot_state
+        .disarmed_reconfigure_target(actuators.config(), false)
     {
         actuators.reconfigure_disarmed(target_cfg);
     }
@@ -2139,7 +2043,6 @@ pub fn init() -> Board {
     Board {
         leds,
         arm,
-        sequencer: PreloadArmSequencer::new_disarmed(),
         actuators,
         imu,
         uart7,

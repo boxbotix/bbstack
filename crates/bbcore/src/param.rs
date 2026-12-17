@@ -14,7 +14,6 @@
 //! - Corrupt or mid-write torn trailing slots fall back deterministically to the highest-generation
 //!   valid record across `Sector A` and `Sector B`.
 
-use crate::actuator::ArmLatchState;
 use crate::imu::BoardRotation;
 use crate::mixer::{DOMAIN_GAINS_BYTES, DomainGains};
 use crc::{CRC_32_ISCSI, Crc};
@@ -459,12 +458,9 @@ pub enum ParamStoreError<E> {
 }
 
 /// Rejects non-volatile parameter saves or erases with [`ParamStoreError::BusyArmed`] whenever
-/// hardware `nARMED` is asserted (`armed == true`) or [`ArmLatchState`] is not [`ArmLatchState::Disarmed`].
-pub const fn ensure_disarmed_for_param_save<E>(
-    armed: bool,
-    latch_state: ArmLatchState,
-) -> Result<(), ParamStoreError<E>> {
-    if armed || !matches!(latch_state, ArmLatchState::Disarmed) {
+/// hardware `nARMED` is asserted (`armed == true`).
+pub const fn ensure_disarmed_for_param_save<E>(armed: bool) -> Result<(), ParamStoreError<E>> {
+    if armed {
         Err(ParamStoreError::BusyArmed)
     } else {
         Ok(())
@@ -477,7 +473,6 @@ pub const fn ensure_disarmed_for_param_save<E>(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisarmedActuatorGuard {
     pub armed: bool,
-    pub latch_state: ArmLatchState,
     pub current_config: crate::actuator::ActuatorConfig,
 }
 
@@ -2690,7 +2685,7 @@ impl BootParamState {
         Ok(changed)
     }
 
-    /// Returns `Some(target)` ONLY when fully disarmed AND the desired [`crate::actuator::ActuatorConfig`]
+    /// Returns `Some(target)` ONLY when disarmed AND the desired [`crate::actuator::ActuatorConfig`]
     /// differs from `current`, avoiding redundant timer stops/counter resets on identical saves or
     /// unrelated parameter edits.
     #[must_use]
@@ -2698,9 +2693,8 @@ impl BootParamState {
         &self,
         current: &crate::actuator::ActuatorConfig,
         armed: bool,
-        latch_disarmed: bool,
     ) -> Option<crate::actuator::ActuatorConfig> {
-        if armed || !latch_disarmed || *current == self.actuator_config {
+        if armed || *current == self.actuator_config {
             None
         } else {
             Some(self.actuator_config)
@@ -2722,13 +2716,11 @@ impl BootParamState {
         F: SplitEraseFlash,
         R: FnOnce(crate::actuator::ActuatorConfig),
     {
-        ensure_disarmed_for_param_save(guard.armed, guard.latch_state)?;
+        ensure_disarmed_for_param_save(guard.armed)?;
         let res = self.prepare_compaction_step(store, watchdog_armed);
-        if let Some(target_cfg) = self.disarmed_reconfigure_target(
-            &guard.current_config,
-            guard.armed,
-            matches!(guard.latch_state, ArmLatchState::Disarmed),
-        ) {
+        if let Some(target_cfg) =
+            self.disarmed_reconfigure_target(&guard.current_config, guard.armed)
+        {
             reconfigure_disarmed(target_cfg);
         }
         res
@@ -2750,13 +2742,11 @@ impl BootParamState {
         F: SplitEraseFlash,
         R: FnOnce(crate::actuator::ActuatorConfig),
     {
-        ensure_disarmed_for_param_save(guard.armed, guard.latch_state)?;
+        ensure_disarmed_for_param_save(guard.armed)?;
         let res = self.save_if_changed_split(store, params, watchdog_armed);
-        if let Some(target_cfg) = self.disarmed_reconfigure_target(
-            &guard.current_config,
-            guard.armed,
-            matches!(guard.latch_state, ArmLatchState::Disarmed),
-        ) {
+        if let Some(target_cfg) =
+            self.disarmed_reconfigure_target(&guard.current_config, guard.armed)
+        {
             reconfigure_disarmed(target_cfg);
         }
         res
@@ -3840,7 +3830,7 @@ mod tests {
         assert_eq!(failed_boot.status, BootParamStatus::FlashReadFailed);
         assert_eq!(failed_boot.actuator_config, ActuatorConfig::all_zero_safe());
         assert_eq!(
-            failed_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            failed_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false),
             None
         );
         assert_eq!(
@@ -3876,21 +3866,17 @@ mod tests {
             [1_500, 1_500, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
-            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false),
             Some(expected_rover_cfg)
         );
-        // Armed or pending-latch states never reconfigure timers:
+        // Armed state never reconfigures timers:
         assert_eq!(
-            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), true, true),
-            None
-        );
-        assert_eq!(
-            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, false),
+            clean_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), true),
             None
         );
 
         // 4. Identical save (`Ok(false)`) and unrelated parameter edits (`imu_rotation`, `rc_policy`)
-        //    return `None` from `disarmed_reconfigure_target(&expected_rover_cfg, false, true)` so
+        //    return `None` from `disarmed_reconfigure_target(&expected_rover_cfg, false)` so
         //    running 50 Hz timers are NOT stopped or truncated mid-pulse.
         assert!(
             !clean_boot
@@ -3898,7 +3884,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false, true),
+            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false),
             None
         );
 
@@ -3913,7 +3899,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false, true),
+            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false),
             None
         );
 
@@ -3930,7 +3916,7 @@ mod tests {
         );
         let expected_quad_cfg = domain_actuator_config(VehicleDomain::Quadcopter);
         assert_eq!(
-            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false, true),
+            clean_boot.disarmed_reconfigure_target(&expected_rover_cfg, false),
             Some(expected_quad_cfg)
         );
 
@@ -3947,7 +3933,7 @@ mod tests {
             ActuatorConfig::all_zero_safe()
         );
         assert_eq!(
-            corrupt_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            corrupt_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false),
             None
         );
 
@@ -3958,7 +3944,7 @@ mod tests {
         );
         assert_eq!(corrupt_boot.actuator_config, expected_rover_cfg);
         assert_eq!(
-            corrupt_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false, true),
+            corrupt_boot.disarmed_reconfigure_target(&ActuatorConfig::all_zero_safe(), false),
             Some(expected_rover_cfg)
         );
 
@@ -4327,7 +4313,7 @@ mod tests {
             let fresh_boot = BootParamState::load_ecc(&mut fresh_store, &quad_defaults);
             assert_eq!(boot, fresh_boot);
 
-            if let Some(next_cfg) = boot.disarmed_reconfigure_target(&cur_cfg, false, true) {
+            if let Some(next_cfg) = boot.disarmed_reconfigure_target(&cur_cfg, false) {
                 assert_eq!(next_cfg, expected_rover_cfg);
                 cur_cfg = next_cfg;
                 reconfig_requests += 1;
@@ -4340,10 +4326,7 @@ mod tests {
                 Ok(false)
             );
             assert_eq!(store.flash().write_calls, writes_after_first_attempt);
-            assert_eq!(
-                boot.disarmed_reconfigure_target(&cur_cfg, false, true),
-                None
-            );
+            assert_eq!(boot.disarmed_reconfigure_target(&cur_cfg, false), None);
             assert_eq!(boot, fresh_boot);
         }
 
@@ -5065,33 +5048,10 @@ mod tests {
     // spec: firmware-bsp / Strict `1024 KB` Bank 1 firmware `FLASH` isolation and disarmed-only Bank 2 parameter saves
     #[test]
     fn disarmed_save_gate_bank2_erase_state_machine_and_pre_compaction() {
-        use crate::actuator::ArmLatchState;
-
-        // 1. `ensure_disarmed_for_param_save` rejects every armed or arm-pending latch combination:
+        // 1. `ensure_disarmed_for_param_save` permits disarmed saves and rejects armed saves:
+        assert_eq!(ensure_disarmed_for_param_save::<SimFlashErr>(false), Ok(()));
         assert_eq!(
-            ensure_disarmed_for_param_save::<SimFlashErr>(false, ArmLatchState::Disarmed),
-            Ok(())
-        );
-        assert_eq!(
-            ensure_disarmed_for_param_save::<SimFlashErr>(true, ArmLatchState::Disarmed),
-            Err(ParamStoreError::BusyArmed)
-        );
-        assert_eq!(
-            ensure_disarmed_for_param_save::<SimFlashErr>(
-                false,
-                ArmLatchState::ArmingPendingLatch {
-                    bank_latched: [false; 3],
-                    pending_duties: [0; 9],
-                },
-            ),
-            Err(ParamStoreError::BusyArmed)
-        );
-        assert_eq!(
-            ensure_disarmed_for_param_save::<SimFlashErr>(false, ArmLatchState::ArmedLatched),
-            Err(ParamStoreError::BusyArmed)
-        );
-        assert_eq!(
-            ensure_disarmed_for_param_save::<SimFlashErr>(true, ArmLatchState::ArmedLatched),
+            ensure_disarmed_for_param_save::<SimFlashErr>(true),
             Err(ParamStoreError::BusyArmed)
         );
 
@@ -6742,7 +6702,6 @@ mod tests {
                     let terminal_res = loop {
                         let guard = DisarmedActuatorGuard {
                             armed: false,
-                            latch_state: ArmLatchState::Disarmed,
                             current_config: spy.current_cfg,
                         };
                         let res = if use_save_path {
@@ -6811,7 +6770,6 @@ mod tests {
                             watchdog_armed,
                             DisarmedActuatorGuard {
                                 armed: false,
-                                latch_state: ArmLatchState::Disarmed,
                                 current_config: spy.current_cfg,
                             },
                             |cfg| spy.apply_disarmed(cfg),
@@ -6829,7 +6787,7 @@ mod tests {
             }
         }
 
-        // 2. Armed / staging calls fail closed with `BusyArmed` BEFORE touching Flash or timers,
+        // 2. Armed calls fail closed with `BusyArmed` BEFORE touching Flash or timers,
         //    and clean Quad -> Rover save + rollover rescan recovery apply `expected_rover_cfg`:
         let mut clean_store = ParamStore::new(
             SimSplitBankFlash::new(StrictH7SimFlash::new(2048), 1),
@@ -6842,21 +6800,10 @@ mod tests {
         let mut clean_spy = SimBspActuatorSpy::new(clean_boot.actuator_config);
         assert_eq!(clean_spy.current_cfg, expected_quad_cfg);
 
-        for (armed_flag, latch) in [
-            (true, ArmLatchState::Disarmed),
-            (
-                false,
-                ArmLatchState::ArmingPendingLatch {
-                    bank_latched: [false; 3],
-                    pending_duties: [0; 9],
-                },
-            ),
-            (false, ArmLatchState::ArmedLatched),
-        ] {
+        {
             let reads_before = clean_store.flash().inner.flashword_reads;
             let guard = DisarmedActuatorGuard {
-                armed: armed_flag,
-                latch_state: latch,
+                armed: true,
                 current_config: clean_spy.current_cfg,
             };
             assert_eq!(
@@ -6887,7 +6834,6 @@ mod tests {
                 true,
                 DisarmedActuatorGuard {
                     armed: false,
-                    latch_state: ArmLatchState::Disarmed,
                     current_config: clean_spy.current_cfg,
                 },
                 |cfg| clean_spy.apply_disarmed(cfg),

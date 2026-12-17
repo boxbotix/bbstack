@@ -9,7 +9,7 @@ pub mod trunk;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bbcore::imu::ImuVariant;
-use bbcore::{ArmLatchState, CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
+use bbcore::{CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
 use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
 use cortex_m::peripheral::SCB;
@@ -100,8 +100,7 @@ core::arch::global_asm!(
 );
 
 fn publish_board_arm_inhibit(board: &bsp::Board, now_mcu_us: u64) {
-    let inhibited = board.is_armed() || !matches!(board.arm_latch_state(), ArmLatchState::Disarmed);
-    rc::set_board_arm_inhibit(inhibited, now_mcu_us);
+    rc::set_board_arm_inhibit(board.is_armed(), now_mcu_us);
 }
 
 fn step_mux_with_inputs(
@@ -228,7 +227,7 @@ async fn main(spawner: Spawner) {
         let (mux_out, mux_domain, mux_failsafe_count) =
             step_mux_with_inputs(&mut cmd_rx, now_mcu_us);
         let safe = mux_out.safe_envelope();
-        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire bbcore::mix_safe_envelope -> board.apply_actuators once bench hardware and M2.1 EKF attitude fusion arrive
+        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire bbcore::mix_safe_envelope and a tested physical arming path once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
         publish_board_arm_inhibit(&board, now_mcu_us);
         board.pet_watchdog();
