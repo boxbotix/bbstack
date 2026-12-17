@@ -1,15 +1,15 @@
 ## ADDED Requirements
 
 ### Requirement: Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
-`bbnav` SHALL expose `bbnav hitl-soak` backed by async `run_hitl_soak` over `CompanionTrunkHandle` and `TrunkTapEvent`, exercising the `#35` producer-liveness path on `/dev/ttyAMA3` and `tokio::io::duplex`. After warmup confirms `ClockSync` lock, `Loaded` known domain, and `CompanionAutonomous`, it SHALL inject periodic dead-producer blackouts, assert bracketed MCU-clock failsafe latency and recovery, reject faults or early stops, support `--mcap-out`, and exit non-zero on failure.
+`bbnav` SHALL expose `bbnav hitl-soak` (`run_hitl_soak` on `CompanionTrunkHandle` + `TrunkTapEvent`) exercising `#35` stale-producer liveness on `/dev/ttyAMA3` and `tokio::io::duplex`. After warmup confirms `ClockSync`, `Loaded` domain, and `CompanionAutonomous`, it SHALL pause the `50 Hz` producer without clearing staged input, verify stale input stops fresh commands, check bracketed failsafe latency and recovery, reject faults or early stops, support `--mcap-out`, and exit non-zero on failure.
 
-#### Scenario: Multi-cycle duplex HITL soak verifies production producer-liveness path, bracketed MCU failsafe latency, and recovery
-- **WHEN** `run_hitl_soak` runs over `tokio::io::duplex` against `McuTrunkEndpoint` and `CommandMux` from a non-zero prior `failsafe_count` baseline across multiple scheduled dead-producer blackouts for its full duration
-- **THEN** warmup locks `ClockSync` and confirms `CompanionAutonomous`, and each blackout observes an exact `+1` `failsafe_count` transition whose immediately preceding telemetry is `CompanionAutonomous` at the pre-blackout count within `<= 4 * max_loop_dt_us` (with `max_loop_dt_us <= cfg.max_loop_dt_us`)
-- **AND** every cycle records MCU-clock transition latency `uptime_us - last_cmd.producer_mcu_us` in `(200_000, 200_000 + 4 * max_loop_dt_us]`, recovers to `CompanionAutonomous` after blackout, and returns `HitlSoakSummary::passed() == true`
+#### Scenario: Multi-cycle duplex HITL soak verifies paused stale producer, bracketed MCU failsafe latency, and recovery
+- **WHEN** `run_hitl_soak` runs over `tokio::io::duplex` against `McuTrunkEndpoint` and `CommandMux` from a non-zero prior `failsafe_count` baseline across multiple scheduled paused-producer blackouts (without calling `clear_command_mode()`) for its full duration
+- **THEN** warmup locks `ClockSync` and confirms `CompanionAutonomous`, zero fresh `CompanionCommand` frames are transmitted from stale staged input during any pause, and each blackout observes consecutive `CompanionAutonomous` and `McuFailsafe` telemetry at most `4 * max_loop_dt_us` apart (with `max_loop_dt_us <= cfg.max_loop_dt_us`) and an exact `+1` `failsafe_count`
+- **AND** every cycle records the observed bracket with first `McuFailsafe` age `uptime_us - last_cmd.producer_mcu_us` in `(200_000, 200_000 + 4 * max_loop_dt_us]`, recovers to `CompanionAutonomous` after resuming the `50 Hz` producer, and returns `HitlSoakSummary::passed() == true`
 
-#### Scenario: Observation gap, overdue or early failsafe, override, reboot, error delta, or early stop fails closed
-- **WHEN** `run_hitl_soak` encounters a missing telemetry bracket (`uptime_us - prev_us > 4 * max_loop_dt_us`), tap lag, an overdue (`> 200_000 + 4 * max_loop_dt_us`) or early (`<= 200_000 us`) failsafe, `DirectCrsfOverride`, an MCU reboot (`uptime_us` regression or `boot_session_epoch` change), any post-warmup wire/IMU/decode/TX-timeout error delta, `max_loop_dt_us > cfg.max_loop_dt_us`, or early `stop`/`transport_closed`
+#### Scenario: Stale command emission, observation gap, overdue or early failsafe, override, reboot, error delta, or early stop fails closed
+- **WHEN** `run_hitl_soak` encounters a fresh command transmitted from stale input during pause, a missing telemetry bracket (`uptime_us - prev_us > 4 * max_loop_dt_us`), tap lag, an overdue (`> 200_000 + 4 * max_loop_dt_us`) or early (`<= 200_000 us`) failsafe, `DirectCrsfOverride`, an MCU reboot (`uptime_us` regression or `boot_session_epoch` change), any post-warmup wire/IMU/decode/TX-timeout error delta, `max_loop_dt_us > cfg.max_loop_dt_us`, or early stop
 - **THEN** `run_hitl_soak` records the specific failure counter, returns `HitlSoakSummary::passed() == false`, and the CLI exits non-zero
 
 #### Scenario: HITL soak CLI validation and non-truncating `--mcap-out` safety before serial open
