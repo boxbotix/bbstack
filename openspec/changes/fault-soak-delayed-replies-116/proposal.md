@@ -4,6 +4,7 @@ Track: `quick` (modifies only host fault-soak reply scheduling and tests in `cra
 Addresses: #116
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:48eea47fb05b
 
 ## Decisions you are making by approving
 

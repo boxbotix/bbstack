@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval.
+- [x] 1. Proposal approved by judge.
   - Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9-11`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) carries the current `ateam state spec-queue` digest, this hold is removed in the approval commit, and `ateam state spec-check` passes.
 
 ## Implementation and verification
