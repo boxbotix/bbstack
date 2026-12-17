@@ -4,6 +4,7 @@ Track: `quick` (records bench, schematic, and `x86_64` vs `aarch64` simulation v
 Addresses: #56
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:8bb09efc7b9f
 
 ## Decisions you are making by approving
 

@@ -1,8 +1,3 @@
-## Approval
-
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval (`proposal.md` digest from `ateam state spec-queue`).
-  - Premise: `.agents/protocol.md:19`, `.agents/contracts/developer.md:9-11`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) carries the current `ateam state spec-queue` digest, this hold is removed in the approval commit, and `ateam state spec-check` passes.
-
 ## Targeted bench, schematic, and simulation verification
 
 - [ ] 2. Run targeted temporary uncommitted probes on the bench `ARK FPV` to validate Bank 2 `DBECCERR2` torn-write recovery (`ark_h7.rs:980-1118`) and non-masking Bank 2 `128 KB` sector erase duration vs `TIM15` / `IWDG1` (`ark_h7.rs:884-978`), using the existing healthy trunk for timing where sufficient, then restore the bench flight controller cleanly.
