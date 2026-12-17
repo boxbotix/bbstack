@@ -1,6 +1,6 @@
-# Proposal: Complete M1b hardware-dependent verification checklist (#56)
+# Proposal: Record M1b hardware-dependent verification checklist results (#56)
 
-Track: `quick` (records bench, schematic, and cross-platform simulation verification evidence in `docs/hardware/` and a read-only determinism test in `crates/bbsim/src/physics.rs`, plus follow-up GitHub issues; adds no spec Requirement, modifies zero `openspec/specs/` capabilities, adds no exported surface, and touches no boot path, durability/ack behavior, gate file, or safety-path file)
+Track: `quick` (records bench, schematic, and `x86_64` vs `aarch64` simulation verification evidence in `docs/hardware/bench-verification-m1b.md` linked from `docs/hardware/bench-wiring.md`, plus focused follow-up issues for confirmed failures; adds no spec Requirement, modifies zero `openspec/specs/` capabilities, adds no exported surface, and touches no code, boot path, durability/ack behavior, gate file, or safety-path file)
 Addresses: #56
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
@@ -9,27 +9,28 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- **When a suspected hardware-dependent checklist item reveals a firmware defect or an open architectural choice:** this work records the measured bench or schematic result and files a focused follow-up issue in the right milestone rather than modifying flight-controller safety firmware inside this verification checklist change, so hardware fixes go through their own safety-path design review.
-- **When validating internal flash error recovery, sector erase timing, and live ground-station telemetry on the attached bench hardware:** this work updates the bench flight controller and companion computer to the current main branch, exercises deliberate torn-write recovery and sector erase timing against the parameter flash area (which today holds only untouched factory firmware data), runs the live ground-station telemetry gate, and leaves the bench flight controller restored to clean main firmware with freshly formatted default parameters.
-- **When a checklist item requires physically swapping radio hardware on the bench (replacing the wired single-wire receiver with a two-wire receiver and powering its handset):** this work closes every remotely verifiable item now and splits the physical receiver-swap check into a dedicated bench-hands follow-up issue so the checklist and milestone closeout are not stalled waiting for a manual pigtail swap (choose the alternative if you want to pause here and swap the receiver on the bench first).
+- **When a suspected hardware-dependent checklist item confirms a failure or an open architectural choice:** record the measured bench or schematic result, file a focused issue for each confirmed failure, and record the silicon-revision and cache decisions with their evidence instead of changing flight-controller safety firmware inside this verification checklist change.
+- **When validating internal flash error recovery and sector erase timing on the attached bench flight controller:** run targeted temporary probes against the parameter flash area (which today holds only untouched factory firmware data), use the existing healthy companion trunk for timing where sufficient without redeploying the companion or running separate ground-station telemetry gates, record any measured faults or resets honestly, and restore the flight controller cleanly afterward.
+- **When a checklist item requires physically swapping radio hardware on the bench (replacing the wired single-wire receiver with a two-wire receiver and powering its handset):** record the existing single-wire receiver evidence separately, keep the checklist issue open pending the physical two-wire receiver swap, freshness and signal-loss observations, and high-rate receive-buffer stress with idle wakeup and latency measurements, and do not automatically close the issue from this pull request while those results remain pending.
 
 ## Why
 
-Issue #56 lists ten suspected hardware-dependent items from the 2026-11-24 whole-repo review (`fc87269`). Initial bring-up (`3ee60e4`, 2026-12-12) settled three items and partially measured two more, leaving eight open items for M1b closeout: two-wire ELRS/CRSF receiver freshness and DMA stress, full-duplex `USART6` TX open-drain pull-up margin (`ark_h7.rs:1589-1602`), `PE6` (`nARMED`) external hardware gating, runtime `DBGMCU` `REV_ID` check (`bsp/mod.rs:208-244`), deliberate Bank 2 torn-write ECC probe validation (`ark_h7.rs:980-1118`), non-masking Bank 2 sector erase duration vs `TIM15` (`ark_h7.rs:884-978`), D-cache / MPU non-cacheable DMA region & `UART7` `align(32)` (`ark_h7.rs:1343`, `bsp/mod.rs:94-125`), and cross-platform `bbsim` float determinism (`crates/bbsim/src/physics.rs:135-199,315,510,726`). Live bench hardware (`ARK FPV` on ST-LINK V3 + `ARK Just A Pi` CM5 at `bbnav.local`) and `bbops` M4.5 are now available.
+Issue #56 lists ten suspected hardware-dependent items from the 2026-11-24 whole-repo review (`fc87269`). Initial bring-up (`3ee60e4`, 2026-12-12) settled `GHST` `55.5 Hz` freshness/DMA and `ClockSync` jitter and confirmed `Rev V` silicon on the bench unit, leaving eight items open: two-wire `ELRS`/`CRSF` freshness and `250`/`500 Hz` DMA stress, full-duplex `USART6` TX open-drain pull-up margin (`ark_h7.rs:1589-1602`), `PE6` (`nARMED`) schematic trace, runtime `DBGMCU` `REV_ID` decision (`bsp/mod.rs:208-244`), deliberate Bank 2 torn-write ECC probe validation (`ark_h7.rs:980-1118`), non-masking Bank 2 sector erase duration vs `TIM15` (`ark_h7.rs:884-978`), D-cache / MPU non-cacheable DMA region & `UART7` `align(32)` decision (`ark_h7.rs:1343`, `bsp/mod.rs:94-125`), and `x86_64` vs `aarch64` `bbsim` float determinism (`crates/bbsim/src/physics.rs:135-199,315,510,726`).
 
 ## What Changes
 
-- Flash clean `main` (`bbpilot`) to bench `ARK FPV` and deploy matching `main` `bbnav` to `bbnav@bbnav.local` CM5; run temporary uncommitted bench probe builds to measure Bank 2 `DBECCERR2` torn-write recovery (`ark_h7.rs:980-1118`) and non-masking `128 KB` sector erase duration vs `TIM15` / `25 ms` `IWDG1` (`ark_h7.rs:884-978`), then restore clean `main` `bbpilot` with valid `Loaded` `BBPM` v2 defaults.
-- Run live Gate 4 bench telemetry verification (`bbnav trunk --mavlink-udp` ↔ `bbops` M4.5) and record updated Gate 1–4 status and `PE6` hardware-gating note in `docs/hardware/bench-wiring.md`.
-- Measure `bbsim` multi-domain float determinism across `arm64` macOS, `aarch64` Linux (CM5), and `x86_64` Linux (CI) and add a deterministic cross-platform regression test in `crates/bbsim/src/physics.rs` citing `sitl-physics`.
-- Publish the complete 10-item verification record in `docs/hardware/bench-verification-m1b.md` (linked from `docs/hardware/bench-wiring.md`) and post the summary comment on #56; file scoped follow-up issues for confirmed defects and deferred decisions (`USART6` 2-wire `CRSF` TX pull-up margin for M2.2, `DBGMCU` `REV_ID` check, Phase 3 MPU DMA pool + `UART7` `align(32)`, and physical 2-wire ELRS pigtail swap).
-- Out of scope: modifying `firmware/bbpilot/src/**`, `crates/bbcore`, `crates/bbcrsf`, `crates/bbwire`, `openspec/specs/**`, or any gate file.
+- Run targeted temporary uncommitted probes on the bench `ARK FPV` for Bank 2 `DBECCERR2` torn-write recovery (`ark_h7.rs:980-1118`) and non-masking Bank 2 `128 KB` sector erase timing vs `TIM15` / `IWDG1` (`ark_h7.rs:884-978`), using the existing healthy trunk for timing where sufficient, reporting the measured timing difference, uncertainty, and any resets or faults, and restoring the bench flight controller cleanly afterward.
+- Trace `nARMED` (`PE6`) on the `ARK FPV` schematic, cite the sheet and connected circuitry, and record what it gates; keep the item open if the topology cannot be verified.
+- Record the `GHST` evidence separately. Keep `#56` open pending the physical `ELRS` swap, freshness and RF-loss observations, and `250`/`500 Hz` DMA stress with idle wakeup and latency measurements.
+- Compare the same fixed `bbsim` simulation inputs on `x86_64` and `aarch64` and record deltas for the three domains (`Quadcopter`, `Rover`, `SurfaceBoat`).
+- Publish the checklist record in `docs/hardware/bench-verification-m1b.md`, link the checklist report from `docs/hardware/bench-wiring.md`, post the evidence update on `#56`, file a focused issue for each confirmed failure, and record the revision (`DBGMCU` `REV_ID`) and cache (`D-cache` / `MPU` / `UART7` `align(32)`) decisions with their evidence.
+- Out of scope: blanket CM5 redeployment, live Gate 4 run or Gate 1–4 refresh, permanent golden regression baselines, closing `#56` automatically from this PR, or editing Rust code, `openspec/specs/**`, or gate files.
 
 ## Capabilities
 
-- Modified capabilities: none (`crates/bbsim` test cites existing `sitl-physics / Deterministic fixed-timestep 6-DOF multi-domain SITL dynamics and USV crab-angle drift`).
+- Modified capabilities: none (`skip_specs: true`).
 
 ## Impact
 
-- Modified/added files: `docs/hardware/bench-verification-m1b.md`, `docs/hardware/bench-wiring.md`, `crates/bbsim/src/physics.rs`.
+- Modified/added files: `docs/hardware/bench-verification-m1b.md`, `docs/hardware/bench-wiring.md`.
 - Gate files touched: none.
