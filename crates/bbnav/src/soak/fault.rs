@@ -47,6 +47,11 @@ fn decode_own_command(bytes: &[u8]) -> CompanionCommand {
         .expect("core-encoded command frame")
 }
 
+/// Returns `true` iff `after` advanced by exactly `1` from `before` without saturating.
+const fn clock_sample_advanced_by_one(before: u32, after: u32) -> bool {
+    matches!(before.checked_add(1), Some(expected) if after == expected)
+}
+
 /// Summary metrics emitted by [`run_fault_campaign`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CampaignReport {
@@ -154,6 +159,9 @@ where
     let mut dead_producer_cmds_start: u64 = 0;
     let mut dead_producer_hellos_start: u64 = 0;
     let mut dead_producer_violations_start: u64 = 0;
+    let mut dead_producer_cross_mix_start: u64 = 0;
+    let mut dead_producer_nan_start: u64 = 0;
+    let mut dead_producer_disarmed_start: u64 = 0;
     let mut max_override_preempt_ticks: u64 = 0;
     let mut nan_or_inf_outputs: u64 = 0;
     let mut uncommanded_disarmed_pulses: u64 = 0;
@@ -266,6 +274,9 @@ where
                 dead_producer_cmds_start = snap.tx_commands_sent;
                 dead_producer_hellos_start = snap.tx_hellos_sent;
                 dead_producer_violations_start = deadline_window_violations;
+                dead_producer_cross_mix_start = authority_cross_mix_violations;
+                dead_producer_nan_start = nan_or_inf_outputs;
+                dead_producer_disarmed_start = uncommanded_disarmed_pulses;
             }
             if !matches!(
                 prev_authority,
@@ -659,14 +670,20 @@ where
             }
             if tick.is_multiple_of(25)
                 && (!ping_sent_this_tick
-                    || snap_after.valid_clock_samples != clock_samples_before.saturating_add(1))
+                    || !clock_sample_advanced_by_one(
+                        clock_samples_before,
+                        snap_after.valid_clock_samples,
+                    ))
             {
                 deadline_window_violations += 1;
             }
             if phase_tick == 1_349 {
                 let phase_clean = !awaiting_blackout_failsafe
                     && snap_after.tx_hellos_sent > dead_producer_hellos_start
-                    && deadline_window_violations == dead_producer_violations_start;
+                    && deadline_window_violations == dead_producer_violations_start
+                    && authority_cross_mix_violations == dead_producer_cross_mix_start
+                    && nan_or_inf_outputs == dead_producer_nan_start
+                    && uncommanded_disarmed_pulses == dead_producer_disarmed_start;
                 if phase_clean {
                     dead_producer_phases = dead_producer_phases.saturating_add(1);
                 } else {
@@ -990,7 +1007,8 @@ mod tests {
         assert!(!disarmed_pulse.invariants_hold());
 
         // 5a. Overdue dead-producer failsafe (> 200_000 + dt_us): suppress McuFailsafe for 5 ticks
-        //     when the dead-producer phase (900..1_350, last command at 880 -> expiry 1_081) times out.
+        //     when the dead-producer phase (900..1_350, last command at 880 -> expiry at tick 1_080)
+        //     times out.
         let mut suppressed_dp_ticks = 0u32;
         let overdue_dp = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
             let (out, env) = node.step_1khz(now_mcu_us);
@@ -1068,5 +1086,132 @@ mod tests {
         assert_eq!(sticky_fail.dead_producer_phases, 1);
         assert!(sticky_fail.deadline_window_violations >= 1);
         assert!(!sticky_fail.invariants_hold());
+
+        // 5e. Pre-expiry authority loss (unexpected DirectCrsfOverride), mismatched zero-motion
+        //     envelopes, non-finite outputs, and disarmed-motion pulses during dead-producer must
+        //     deny phase credit (0 in 10k; 1 in 20k with either cycle faulty), record a positive
+        //     sticky deadline_window_violations, and fail invariants_hold().
+        for fault_tick in [900_u64, 1_000, 1_079] {
+            let override_10k =
+                run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+                    let (mut out, env) = node.step_1khz(now_mcu_us);
+                    if tick == fault_tick {
+                        out.command = MuxCommand::DirectCrsfOverride(bbcore::CrsfInput {
+                            override_switch_active: true,
+                            ..Default::default()
+                        });
+                        return (out, out.safe_envelope());
+                    }
+                    (out, env)
+                });
+            assert_eq!(override_10k.dead_producer_phases, 0);
+            assert!(override_10k.authority_cross_mix_violations >= 1);
+            assert!(override_10k.deadline_window_violations >= 1);
+            assert!(!override_10k.invariants_hold());
+        }
+        for fault_tick in [1_000_u64, 11_000] {
+            let override_20k =
+                run_fault_campaign_with_step(seed, 20_000, |node, tick, now_mcu_us| {
+                    let (mut out, env) = node.step_1khz(now_mcu_us);
+                    if tick == fault_tick {
+                        out.command = MuxCommand::DirectCrsfOverride(bbcore::CrsfInput {
+                            override_switch_active: true,
+                            ..Default::default()
+                        });
+                        return (out, out.safe_envelope());
+                    }
+                    (out, env)
+                });
+            assert_eq!(override_20k.dead_producer_phases, 1);
+            assert!(override_20k.authority_cross_mix_violations >= 1);
+            assert!(override_20k.deadline_window_violations >= 1);
+            assert!(!override_20k.invariants_hold());
+        }
+
+        // Mismatched zero-motion envelope at pre-expiry (1_000) and post-failsafe (1_150).
+        let mismatch_pre = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+            let (out, env) = node.step_1khz(now_mcu_us);
+            if tick == 1_000 {
+                return (out, SafeEnvelope::disarmed(ControlAuthority::McuFailsafe));
+            }
+            (out, env)
+        });
+        assert_eq!(mismatch_pre.dead_producer_phases, 0);
+        assert!(mismatch_pre.authority_cross_mix_violations >= 1);
+        assert!(mismatch_pre.deadline_window_violations >= 1);
+        assert!(!mismatch_pre.invariants_hold());
+
+        let mismatch_post = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+            let (out, env) = node.step_1khz(now_mcu_us);
+            if tick == 1_150 {
+                return (
+                    out,
+                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+                );
+            }
+            (out, env)
+        });
+        assert_eq!(mismatch_post.dead_producer_phases, 0);
+        assert!(mismatch_post.authority_cross_mix_violations >= 1);
+        assert!(mismatch_post.deadline_window_violations >= 1);
+        assert!(!mismatch_post.invariants_hold());
+
+        // Non-finite output inside dead-producer (isolated from cross-mix and disarmed pulses).
+        for (dur, fault_tick, expected_phases) in [(ticks, 1_000_u64, 0_u32), (20_000, 11_000, 1)] {
+            let nan_dp = run_fault_campaign_with_step(seed, dur, |node, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == fault_tick {
+                    let nan_env = SafeEnvelope::companion_autonomous(
+                        SafeAutonomousDemand::Velocity(VelocitySetpoint {
+                            vx_m_s: f32::NAN,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        }),
+                    );
+                    return (out, nan_env);
+                }
+                (out, env)
+            });
+            assert_eq!(nan_dp.dead_producer_phases, expected_phases);
+            assert!(nan_dp.nan_or_inf_outputs >= 1);
+            assert_eq!(nan_dp.authority_cross_mix_violations, 0);
+            assert_eq!(nan_dp.uncommanded_disarmed_pulses, 0);
+            assert!(nan_dp.deadline_window_violations >= 1);
+            assert!(!nan_dp.invariants_hold());
+        }
+
+        // Disarmed-motion pulse inside dead-producer (isolated from cross-mix and NaN).
+        for (dur, fault_tick, expected_phases) in [(ticks, 1_000_u64, 0_u32), (20_000, 11_000, 1)] {
+            let disarmed_dp = run_fault_campaign_with_step(seed, dur, |node, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == fault_tick {
+                    let bogus_out = MuxOutput {
+                        armed: false,
+                        has_launched: true,
+                        command: MuxCommand::CompanionAutonomous(AutonomousAction::Disarm),
+                    };
+                    let bogus_env = SafeEnvelope::companion_autonomous(
+                        SafeAutonomousDemand::Velocity(fake_vel),
+                    );
+                    return (bogus_out, bogus_env);
+                }
+                (out, env)
+            });
+            assert_eq!(disarmed_dp.dead_producer_phases, expected_phases);
+            assert!(disarmed_dp.uncommanded_disarmed_pulses >= 1);
+            assert_eq!(disarmed_dp.authority_cross_mix_violations, 0);
+            assert_eq!(disarmed_dp.nan_or_inf_outputs, 0);
+            assert!(disarmed_dp.deadline_window_violations >= 1);
+            assert!(!disarmed_dp.invariants_hold());
+        }
+
+        // 5f. Saturation boundary on matched ClockSync sample increment check: MAX-1 -> MAX
+        //     passes while saturated MAX -> MAX (unobservable increment) is rejected.
+        assert!(clock_sample_advanced_by_one(0, 1));
+        assert!(!clock_sample_advanced_by_one(5, 5));
+        assert!(clock_sample_advanced_by_one(u32::MAX - 1, u32::MAX));
+        assert!(!clock_sample_advanced_by_one(u32::MAX, u32::MAX));
+        assert!(!clock_sample_advanced_by_one(u32::MAX, 0));
     }
 }
