@@ -4,6 +4,7 @@ Track: `design` (adds exported `CampaignReport::dead_producer_phases` field re-e
 Addresses: #115
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:16a8f351c71a
 
 ## Decisions you are making by approving
 
