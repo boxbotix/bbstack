@@ -3,7 +3,7 @@
 Track: `design` (touches safety-path files `crates/bbcore/src/{mux.rs,mixer.rs}`, `crates/bbcrsf/src/rc_link.rs`, and `firmware/bbpilot/src/bsp/ark_h7.rs` comments; updates `crsf-mux` and `fault-soak` specs; removes a public test knob from `crates/bbnav/src/soak.rs`)
 Addresses: #49
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-17) sha256:1ae139c3bacb
 
 ## Decisions you are making by approving
 

@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal approval — Hold: OPEN-Q proposal awaits owner approval on `proposal.md`, `design.md`, and spec deltas at the current `ateam state spec-queue` digest.
+- [x] 1. Proposal approval — Owner approved `proposal.md`, `design.md`, and spec deltas at `sha256:1ae139c3bacb` (`'Installed cargo-mutants;  approve #49 at sha256:1ae139c3bacb'` in coordinator conversation `t19f`, 2026-12-17).
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/independent-oracles-49/design.md:87-92`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) records the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification
