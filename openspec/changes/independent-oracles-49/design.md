@@ -4,10 +4,10 @@
 
 - `crates/bbcore/src/mux.rs:1472-1479,2442-2987`: `deterministic_history_matches_independent_reference_oracle_and_transition_counts` (545 lines) duplicates every internal state field and branch of `update_crsf`, `update_companion_command`, and `step` line-by-line.
 - `crates/bbcore/src/mixer.rs:1464-1477,1849-2179`: `domain_p4_failsafe_actions_and_prelaunch_ground_idle_avoid_unbounded_hover_or_ekf_velocity` and `heading_frame_and_outer_loop_formulas_match_independent_oracle_across_all_domains` compute `exp_*` values by repeating production formulas with `QUAD_*`, `ROVER_*`, `BOAT_*` constants and calling `allocate_differential_thrusters`.
-- `crates/bbcrsf/src/lib.rs:382-488`, `crates/bbcrsf/src/ghst.rs:1-38,887-960`, `THIRD_PARTY_NOTICES:5-31`: `ghst.rs` embeds BSD-3-Clause captures from `PX4/PX4-Autopilot` `test_data/ghst_rc_channels.txt`; `lib.rs` uses self-made CRSF frames. Tier-1 `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`) holds 2,408 captures (961 split-read, 952 distinct vectors spanning `988..=2010 us` via `src/lib/rc/crsf.cpp:217-228`, checked within `<= 10 us` in `src/lib/rc/rc_tests/RCTest.cpp:129-135`).
+- `crates/bbcrsf/src/lib.rs:382-488`, `crates/bbcrsf/src/ghst.rs:1-38,887-960`, `THIRD_PARTY_NOTICES:5-31`: `ghst.rs` embeds BSD-3-Clause captures from `PX4/PX4-Autopilot` `test_data/ghst_rc_channels.txt`; `lib.rs` uses self-made CRSF frames. Tier-1 `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`) holds 2,408 captures (961 split-read, 952 distinct vectors spanning `988..=2010 us` via `src/lib/rc/crsf.cpp:244-255`, checked within `<= 10 us` in `src/lib/rc/rc_tests/RCTest.cpp:115`).
 - `crates/bbcrsf/src/rc_link.rs:423-429,2130-2334`, `firmware/bbpilot/src/bsp/ark_h7.rs:1501-1506,1627-1628`, `openspec/specs/crsf-mux/spec.md:79`, `openspec/specs/firmware-bsp/spec.md:53`: `embassy-stm32` v0.6.0 `src/usart/ringbuffered.rs:34-49,161` enables `w.set_idleie(true)` (IDLE wakeup on gaps > 1 byte time) and falls back to DMA HT/TC (`RING_BYTES / 2` or `RING_BYTES`) only on continuous zero-idle streams. `measure_modeled_dma_override_latency_us` (`git log -S`: `a34e0ba`) checks a test-local formula against `RC_USART6_DMA_RING_BYTES = 32` (`a34e0ba`, `82f6035`).
 - `crates/bbnav/src/soak.rs:122-125,148-151,206,221-225,240-250,894-906`, `crates/bbnav/src/soak/fault.rs:113-703`, `crates/bbnav/src/main.rs:277`: `SimulatedLink::with_artificial_heartbeat_hold_us` (`git log -S`: `c87294e`, `cf9f7d4`; sole caller `soak.rs:897`) is a public production test knob; `soak.rs:206` uses command-seen state (`last_rx_cmd.is_some()`) for the arm gate, and `soak.rs:899` checks only `> 200_000 + max_loop_dt_us` (one tick, not `4 * max_loop_dt_us`). `fault.rs:470-594` runs all live detectors on `(out, safe_env)` returned by `node.step_1khz(now_mcu_us)`, with zero negative controls.
-- Host check: `cargo-mutants` is absent on this host (`cargo --list`, `PATH`, `~/.cargo/bin`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin`, `/usr/local/bin` checked); installing software or waiving `#49`'s DoD needs an owner decision.
+- Host check: `cargo-mutants 27.1.0` was installed on this host per owner authorization (2026-12-17) and ran baseline (`origin/main`) vs replacement mutation comparisons on `mux.rs` and `mixer.rs`.
 
 ## Goals / Non-Goals
 
@@ -28,7 +28,7 @@
 - **Adopter seam:** None (test-only); future gain or transition edits must update literal expectations explicitly.
 
 ### Decision 2: Curated inline PX4 CRSF captures with separate raw-tick and PWM tolerance checks
-- **Option A (Recommended):** Embed curated representative single-read and split-read captures from `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`) directly in `crates/bbcrsf/src/lib.rs` (matching `ghst.rs`). Keep exact 11-bit raw tick assertions separate from clamped `ticks_to_bipolar`/`ticks_to_unipolar` normalization; compare unpacked ticks against PX4 `DECODED` PWM µs values using `crsf.cpp:217-228` linear scaling (`988 + (ticks - 172) * 1024 / 1639`, truncated to `u16`, tolerance `<= 10 us` per `RCTest.cpp:132`). Keep existing boundary/extension/telemetry tests and add BSD-3-Clause header + `THIRD_PARTY_NOTICES` entry.
+- **Option A (Recommended):** Embed curated representative single-read and split-read captures from `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`) directly in `crates/bbcrsf/src/lib.rs` (matching `ghst.rs`). Keep exact 11-bit raw tick assertions separate from clamped `ticks_to_bipolar`/`ticks_to_unipolar` normalization; compare unpacked ticks against PX4 `DECODED` PWM µs values using `crsf.cpp:244-255` linear scaling (`988 + (ticks - 172) * 1024 / 1639`, truncated to `u16`, tolerance `<= 10 us` per `RCTest.cpp:115`). Keep existing boundary/extension/telemetry tests and add BSD-3-Clause header + `THIRD_PARTY_NOTICES` entry.
   - *Cost:* ~100 lines in `bbcrsf/src/lib.rs` + ~10 lines in `THIRD_PARTY_NOTICES`; `#![no_std]` with zero filesystem I/O.
   - *Blast radius:* Test-only + provenance notices; uniform with `ghst.rs`.
   - *Forecloses:* Replaying all 2,408 repetitive capture frames from disk.
@@ -39,15 +39,15 @@
 - **Adopter seam:** `crates/bbcrsf/src/lib.rs` carries the upstream BSD-3-Clause header mirrored in `THIRD_PARTY_NOTICES` (`PROVENANCE.md` § 2.3).
 
 ### Decision 3: Keep `RC_USART6_DMA_RING_BYTES = 32`, document IDLE + HT/TC wakeup, replace latency loop
-- **Option A (Recommended):** Keep `RC_USART6_DMA_RING_BYTES = 32` unchanged (preserves `firmware-bsp/spec.md:53` and continuous zero-idle HT/TC fallback). Update doc comments in `rc_link.rs:423-428` and `ark_h7.rs:1501-1505` to state both STM32 IDLE-line wakeup (intermittent frames) and 16-byte HT/TC stride (continuous zero-idle fallback). Replace `measure_modeled_dma_override_latency_us` and `circular_dma_32b_ring_bounds_modeled_wakeup_under_2ms_for_all_frame_lengths_and_phases` (`rc_link.rs:2130-2334`) with `16`-byte half-ring chunk-split and idle-delimited override delivery tests across standard/extended CRSF (`26`, `64` B) and GHST (`14`, `18` B) frames and ring phases; update `openspec/specs/crsf-mux/spec.md:79`.
+- **Option A (Recommended):** Keep `RC_USART6_DMA_RING_BYTES = 32` unchanged (preserves `firmware-bsp/spec.md:53` and continuous zero-idle HT/TC fallback). Update doc comments in `rc_link.rs:423-428` and `ark_h7.rs:1501-1505` to state both STM32 IDLE-line wakeup (intermittent frames) and 16-byte HT/TC stride (continuous zero-idle fallback), and accurately state hardware evidence per `docs/hardware/bench-verification-m1b.md` §1–2 and `#156`. Replace `measure_modeled_dma_override_latency_us` and `circular_dma_32b_ring_bounds_modeled_wakeup_under_2ms_for_all_frame_lengths_and_phases` (`rc_link.rs:2130-2334`) with `16`-byte half-ring chunk-split and idle-delimited override delivery tests across all supported CRSF (`26..=64` B) and GHST (`14..=18` B) frame lengths and all `32` ring phases; update `openspec/specs/crsf-mux/spec.md:79`.
   - *Cost:* ~60 lines net deletion in `rc_link.rs`, doc comments in `rc_link.rs`/`ark_h7.rs`, 1-line spec update.
   - *Blast radius:* Zero firmware binary or runtime change; removes self-defined latency claims while preserving real chunk-split ingest coverage.
-  - *Forecloses:* Nothing; enlarging the ring stays a separate hardware-measured decision if bench #56 observes overruns.
+  - *Forecloses:* Nothing; enlarging the ring stays a separate hardware-measured decision if future bench testing (`#156`) observes overruns.
 - **Option B:** Resize `RC_USART6_DMA_RING_BYTES` (e.g., to `64`/`128` B) relying on IDLE-line wakeup alone.
   - *Cost:* Changes firmware DMA buffer, `firmware-bsp/spec.md`, and `crsf-mux/spec.md`.
   - *Blast radius:* Alters safety-path firmware outside #49's test-oracle scope and drops the continuous-stream HT/TC bound.
   - *Forecloses:* Continuous zero-idle `< 2 ms` HT/TC fallback.
-- **Adopter seam:** `RC_USART6_DMA_RING_BYTES` remains `32`; hardware override latency remains `measured` on bench (#56).
+- **Adopter seam:** `RC_USART6_DMA_RING_BYTES` remains `32`; bench `#56` (`docs/hardware/bench-verification-m1b.md` §1–2) measured sustained `55.5 Hz` `GHST` reception (`>50,000` frames, `0` overruns) without a frame-to-override latency trace, so physical end-to-end override latency remains unmeasured here and deferred to post-MVP bench issue `#156`.
 
 ### Decision 4: Knob-free negative controls in `run_soak` and `run_fault_campaign`
 - **Option A (Recommended, per judge ruling #1):**
@@ -76,7 +76,7 @@
 ## Risks / Trade-offs
 
 - **Standing rulings:** Preserves `#31`, `#32`, `#41`, and `docs/ARCHITECTURE.md` § 5 with zero vehicle behavior changes.
-- **Evidence level:** All checks are `modelled` (host tests, PX4 hardware UART captures, scoped `cargo mutants`) and `compile-checked` (`bsp-ark-h7` / `bsp-lucid-h7` ELFs); live STM32H743 `USART6` DMA override latency remains `measured` on bench (#56).
+- **Evidence level:** All checks in this change are `modelled` (host tests, PX4 hardware UART captures, scoped `cargo mutants`) and `compile-checked` (`bsp-ark-h7` / `bsp-lucid-h7` ELFs); bench `#56` (`docs/hardware/bench-verification-m1b.md` §1–2) measured sustained `55.5 Hz` `GHST` reception (`>50,000` frames, `0` overruns) with no frame-to-override latency trace, so live STM32H743 `USART6` end-to-end override latency remains unmeasured here and deferred to `#156`.
 - **Clean-room provenance:** Only Tier-1 BSD-3-Clause `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` is referenced, with full header and `THIRD_PARTY_NOTICES` attribution.
 
 ## Migration Plan
@@ -86,7 +86,4 @@
 
 ## Open Questions
 
-1. **Owner decision needed (`cargo-mutants` availability for Decision 5):** `cargo-mutants` is not installed on this host (`PATH`, `cargo --list`, `~/.cargo/bin`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin`, `/usr/local/bin` checked), and judge ruling #1 rightly requires keeping #49's scoped baseline-vs-replacement `cargo mutants` criterion open unless waived.
-   - **Option A (Recommended):** Install `cargo-mutants` on this host (for example `brew install cargo-mutants` or `cargo install --locked cargo-mutants`) or designate a host where `cargo mutants` can run on baseline and replacement `mux.rs` / `mixer.rs`.
-   - **Option B:** Explicitly waive #49's `cargo mutants` DoD in favor of `.agents/protocol.md` § 3's checksummed manual `cp` + `shasum -a 256` before/after mutation suite.
-2. **Proposal approval (Decisions 1–5):** Approving the current `ateam state spec-queue` digest adopts Option A on Decisions 1–5 (`Hold: OPEN-Q proposal awaits owner approval` stays open until approved).
+1. **Revised proposal approval (Round-1 review Finding 3 hardware-evidence correction):** `design.md` was updated after Round-1 review (`#issuecomment-7816250202`) to correct the `RC_USART6_DMA_RING_BYTES = 32` hardware evidence statements against `docs/hardware/bench-verification-m1b.md` §1–2 and `#156` (noting that `#56` measured sustained `55.5 Hz` `GHST` reception with `0` overruns and no frame-to-override latency trace, so physical end-to-end override latency remains unmeasured here and deferred to `#156`), align Decision 3's frame-length sweep (`26..=64` B CRSF, `14..=18` B GHST), and fix PX4 line references (`crsf.cpp:244-255`, `RCTest.cpp:115`). Approving the new `ateam state spec-queue` digest re-approves Option A on Decisions 1–5 (`Hold: OPEN-Q proposal awaits owner approval` stays open until approved).
