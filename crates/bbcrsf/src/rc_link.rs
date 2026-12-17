@@ -427,7 +427,9 @@ impl RcRxStep {
 /// - On continuous zero-idle byte streams where `IDLE` does not fire, DMA half/full transfer
 ///   interrupts deliver chunks every `16` bytes (`381 us` wire time at `420,000` baud 8N1).
 ///
-/// End-to-end hardware override latency on STM32H743 is measured on bench hardware (#56).
+/// Bench #56 (`docs/hardware/bench-verification-m1b.md` §1–2) measured sustained `55.5 Hz`
+/// `GHST` reception (`>50,000` frames, `0` overruns) with no frame-to-override latency trace;
+/// physical end-to-end override latency remains unmeasured here and deferred to `#156`.
 pub const RC_USART6_DMA_RING_BYTES: usize = 32;
 
 /// Unified zero-allocation `#![no_std]` MCU RC link endpoint (`GHST` + `CRSF` + disarmed-only `Auto` scan).
@@ -2129,14 +2131,15 @@ mod tests {
         &out[..total_len]
     }
 
-    /// Primes an armed `McuRcEndpoint` + `CommandMux` into `CompanionAutonomous` (override OFF).
+    /// Primes an armed `McuRcEndpoint` + `CommandMux` into `CompanionAutonomous` (arm HIGH, override OFF).
     fn prime_companion_autonomous_endpoint(
         bus: RcPhysicalBus,
-        prime_packets: &[&[u8]],
+        disarm_packets: &[&[u8]],
+        arm_idle_packet: &[u8],
     ) -> (McuRcEndpoint, CommandMux) {
         let mut ep = McuRcEndpoint::new_fixed(bus);
         let mut mux = CommandMux::new();
-        for (idx, pkt) in prime_packets.iter().enumerate() {
+        for (idx, pkt) in disarm_packets.iter().enumerate() {
             let _ = ingest_to_mux(&mut ep, &mut mux, 48_000 + (idx as u64) * 1_000, pkt);
         }
         mux.update_companion_command(
@@ -2154,10 +2157,10 @@ mod tests {
                 },
             },
         );
-        assert_eq!(
-            mux.step(50_000).authority(),
-            ControlAuthority::CompanionAutonomous
-        );
+        let _ = ingest_to_mux(&mut ep, &mut mux, 50_000, arm_idle_packet);
+        let out = mux.step(50_000);
+        assert!(out.armed, "primed endpoint must be armed before override");
+        assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
         (ep, mux)
     }
 
@@ -2173,6 +2176,12 @@ mod tests {
         let rc_normal_slice =
             encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, false, false), &mut rc_normal)
                 .unwrap();
+        let mut rc_arm_idle = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_arm_idle_slice = encode_rc_channels(
+            &crsf_channels(CRSF_TICKS_MIN, true, false),
+            &mut rc_arm_idle,
+        )
+        .unwrap();
         let ovr_ch = crsf_channels(CRSF_TICKS_MIN, true, true);
 
         let primary_idle = [GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID];
@@ -2196,24 +2205,33 @@ mod tests {
             &mut g_norm,
         )
         .unwrap();
+        let mut g_arm_idle = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &primary_idle,
+            &[1808, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut g_arm_idle,
+        )
+        .unwrap();
 
         let assert_delivery_on_final_chunk =
-            |bus: RcPhysicalBus, prime: &[&[u8]], ovr_pkt: &[u8]| {
+            |bus: RcPhysicalBus, disarm_prime: &[&[u8]], arm_idle: &[u8], ovr_pkt: &[u8]| {
                 // 1. Idle-delimited whole-frame delivery (STM32 IDLE interrupt on intermittent frame):
-                let (mut idle_ep, mut idle_mux) = prime_companion_autonomous_endpoint(bus, prime);
+                let (mut idle_ep, mut idle_mux) =
+                    prime_companion_autonomous_endpoint(bus, disarm_prime, arm_idle);
                 let step = ingest_to_mux(&mut idle_ep, &mut idle_mux, 100_000, ovr_pkt);
                 assert!(step.emitted_any());
-                assert_eq!(
-                    idle_mux.step(100_000).authority(),
-                    ControlAuthority::DirectCrsfOverride
-                );
+                let idle_out = idle_mux.step(100_000);
+                assert!(idle_out.armed);
+                assert_eq!(idle_out.authority(), ControlAuthority::DirectCrsfOverride);
 
                 // 2. Continuous 16-byte half-ring chunk-split delivery across all 32 ring phases:
                 //    non-sync 0x55 bytes pad the initial ring phase before `ovr_pkt`, and chunks
                 //    drain strictly at half-ring boundaries (`phase % 16 == 0`); override must stay
                 //    inactive until the exact chunk containing the final byte of `ovr_pkt`.
                 for start_phase in 0..RC_USART6_DMA_RING_BYTES {
-                    let (mut ep, mut mux) = prime_companion_autonomous_endpoint(bus, prime);
+                    let (mut ep, mut mux) =
+                        prime_companion_autonomous_endpoint(bus, disarm_prime, arm_idle);
                     let mut buf =
                         [0x55u8; RC_USART6_DMA_RING_BYTES + CRSF_MAX_PACKET_LEN + HALF_RING];
                     let frame_end = start_phase + ovr_pkt.len();
@@ -2230,11 +2248,12 @@ mod tests {
                         let chunk_contains_final_byte =
                             pos < frame_end && frame_end <= next_boundary;
                         let st = ingest_to_mux(&mut ep, &mut mux, t_us, chunk);
-                        let auth = mux.step(t_us).authority();
+                        let out = mux.step(t_us);
+                        assert!(out.armed);
                         if chunk_contains_final_byte {
                             assert!(st.emitted_any());
                             assert_eq!(
-                                auth,
+                                out.authority(),
                                 ControlAuthority::DirectCrsfOverride,
                                 "override must engage on the half-ring chunk delivering final byte (len={}, phase={start_phase})",
                                 ovr_pkt.len()
@@ -2243,7 +2262,7 @@ mod tests {
                             break;
                         }
                         assert_eq!(
-                            auth,
+                            out.authority(),
                             ControlAuthority::CompanionAutonomous,
                             "override engaged before final byte (len={}, phase={start_phase})",
                             ovr_pkt.len()
@@ -2255,17 +2274,18 @@ mod tests {
                 }
             };
 
-        // Check standard and maximal extended CRSF frames (26 B and 64 B) and GHST frames (14 B and 18 B):
-        for frame_len in [26usize, 40, CRSF_MAX_PACKET_LEN] {
+        // Sweep every supported CRSF frame length (26..=64 B) and GHST frame length (14..=18 B):
+        for frame_len in 26..=CRSF_MAX_PACKET_LEN {
             let mut ext_buf = [0u8; CRSF_MAX_PACKET_LEN];
             let ext_pkt = encode_extended_crsf_rc_channels(&ovr_ch, frame_len, &mut ext_buf);
             assert_delivery_on_final_chunk(
                 RcPhysicalBus::CrsfFullDuplexPc6Pc7,
                 &[ls_slice, rc_normal_slice],
+                rc_arm_idle_slice,
                 ext_pkt,
             );
         }
-        for frame_len in [14usize, 16, 18] {
+        for frame_len in 14..=18 {
             let mut g_ext_buf = [0u8; 18];
             let g_ext_pkt = encode_extended_ghst_rc_channels(
                 &primary_idle,
@@ -2276,6 +2296,7 @@ mod tests {
             assert_delivery_on_final_chunk(
                 RcPhysicalBus::GhstHalfDuplexPc6,
                 &[&g_ls, &g_norm],
+                &g_arm_idle,
                 g_ext_pkt,
             );
         }

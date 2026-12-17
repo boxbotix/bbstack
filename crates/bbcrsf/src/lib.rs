@@ -525,8 +525,8 @@ mod tests {
         // Curated hardware UART captures from Tier-1 BSD-3-Clause PX4/PX4-Autopilot
         // `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`),
         // retaining captured chunk splits (`chunk_lens`), independently unpacked 11-bit raw ticks,
-        // and PX4's `DECODED` PWM microsecond oracle (`src/lib/rc/crsf.cpp:217-228`, tolerance
-        // `<= 10 us` per `src/lib/rc/rc_tests/RCTest.cpp:132`).
+        // and PX4's `DECODED` PWM microsecond oracle (`src/lib/rc/crsf.cpp:244-255`, tolerance
+        // `<= 10 us` per `src/lib/rc/rc_tests/RCTest.cpp:115`).
         struct Px4CrsfCapture {
             label: &'static str,
             wire: [u8; 26],
@@ -537,7 +537,7 @@ mod tests {
 
         const CAPTURES: [Px4CrsfCapture; 6] = [
             Px4CrsfCapture {
-                label: "line 8 single-read baseline",
+                label: "lines 5-6 single-read baseline",
                 wire: [
                     0xC8, 0x18, 0x16, 0xAC, 0x00, 0x1F, 0xFA, 0xDA, 0x07, 0x3E, 0x56, 0xB0, 0x02,
                     0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0x67,
@@ -553,7 +553,7 @@ mod tests {
                 ],
             },
             Px4CrsfCapture {
-                label: "line 16 two-chunk split [20, 6]",
+                label: "lines 13-15 two-chunk split [20, 6]",
                 wire: [
                     0xC8, 0x18, 0x16, 0xAC, 0x08, 0x1F, 0xFA, 0xDA, 0x07, 0x3E, 0x56, 0xB0, 0x02,
                     0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xA5,
@@ -569,7 +569,7 @@ mod tests {
                 ],
             },
             Px4CrsfCapture {
-                label: "line 23 three-chunk split [1, 19, 6] starting with solo sync byte",
+                label: "lines 20-23 three-chunk split [1, 19, 6] starting with solo sync byte",
                 wire: [
                     0xC8, 0x18, 0x16, 0xAC, 0x08, 0xDF, 0xFA, 0xD6, 0x07, 0x3E, 0x56, 0xB0, 0x02,
                     0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xCA,
@@ -585,7 +585,7 @@ mod tests {
                 ],
             },
             Px4CrsfCapture {
-                label: "line 3370 ch0 high excursion (1809 ticks / 2010 us)",
+                label: "lines 3370-3371 ch0 high excursion (1809 ticks / 2010 us)",
                 wire: [
                     0xC8, 0x18, 0x16, 0x11, 0x0F, 0x1F, 0xFC, 0xD0, 0x07, 0x3E, 0x56, 0xB0, 0x02,
                     0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0x1F,
@@ -601,7 +601,7 @@ mod tests {
                 ],
             },
             Px4CrsfCapture {
-                label: "line 2565 split [23, 3] ch1 high + ch2 low excursion",
+                label: "lines 2559-2561 split [23, 3] ch1 high + ch2 low excursion",
                 wire: [
                     0xC8, 0x18, 0x16, 0xAC, 0x08, 0x72, 0x53, 0xD6, 0x07, 0x3E, 0x56, 0xB0, 0x02,
                     0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xD6,
@@ -617,7 +617,7 @@ mod tests {
                 ],
             },
             Px4CrsfCapture {
-                label: "line 3996 ch6 + ch7 high switches (1809 ticks / 2010 us)",
+                label: "lines 3988-3989 ch6 + ch7 high switches (1809 ticks / 2010 us)",
                 wire: [
                     0xC8, 0x18, 0x16, 0xAC, 0x08, 0x1F, 0xFC, 0xD6, 0x07, 0x3E, 0x56, 0x44, 0x3C,
                     0xE2, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xD5,
@@ -634,7 +634,7 @@ mod tests {
             },
         ];
 
-        // PX4 linear PWM scaling (`crsf.cpp:217-228`: [172, 1811] -> [988, 2012] us, truncated):
+        // PX4 linear PWM scaling (`crsf.cpp:244-255`: [172, 1811] -> [988, 2012] us, truncated):
         let px4_scale = (2012.0_f32 - 988.0) / (1811.0 - 172.0);
         let px4_offset = 988.0_f32 - 172.0 * px4_scale;
         let mut parser = CrsfParser::new();
@@ -685,7 +685,7 @@ mod tests {
             assert_eq!(parser.buffered_len(), 0);
 
             // 3. Independent PX4 DECODED PWM microsecond comparison (<= 10 us tolerance per
-            //    PX4 RCTest.cpp:132), kept separate from clamped [-1, 1] / [0, 1] normalization:
+            //    PX4 RCTest.cpp:115), kept separate from clamped [-1, 1] / [0, 1] normalization:
             for (ch_idx, (&ticks, &exp_us)) in cap
                 .expected_ticks
                 .iter()

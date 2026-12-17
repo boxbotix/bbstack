@@ -2467,24 +2467,62 @@ mod tests {
             }
         }
 
+        const fn cmd_rc(now_us: u64, lq: u8, arm: bool, ovr: bool, thr: f32) -> MuxCommand {
+            MuxCommand::DirectCrsfOverride(CrsfInput {
+                last_frame_us: now_us,
+                last_link_stats_us: now_us,
+                link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
+                link_quality: lq,
+                arm_switch_active: arm,
+                override_switch_active: ovr,
+                roll_norm: 0.25,
+                pitch_norm: -0.25,
+                yaw_norm: 0.1,
+                throttle_norm: thr,
+            })
+        }
+
+        const fn cmd_teleop(vx: f32, vy: f32, vz: f32, yaw: f32, deadman: bool) -> MuxCommand {
+            MuxCommand::CompanionTeleop {
+                velocity: VelocitySetpoint {
+                    vx_m_s: vx,
+                    vy_m_s: vy,
+                    vz_m_s: vz,
+                    yaw_rate_rad_s: yaw,
+                },
+                deadman_active: deadman,
+            }
+        }
+
+        const fn cmd_auto_vel(vx: f32, vy: f32, vz: f32, yaw: f32) -> MuxCommand {
+            MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(VelocitySetpoint {
+                vx_m_s: vx,
+                vy_m_s: vy,
+                vz_m_s: vz,
+                yaw_rate_rad_s: yaw,
+            }))
+        }
+
+        const fn cmd_fs(action: FailsafeAction) -> MuxCommand {
+            MuxCommand::McuFailsafe(action)
+        }
+
         // Hand-derived expectation row:
-        // (label, now_us, inputs, armed, launched, authority, deadman, failsafe_opt, transitions)
+        // (label, now_us, inputs, armed, launched, full MuxCommand payload, transitions)
         type Row<'a> = (
             &'a str,
             u64,
             &'a [Inp],
             bool,
             bool,
-            ControlAuthority,
-            bool,
-            Option<FailsafeAction>,
+            MuxCommand,
             MuxTransitions,
         );
 
         let run_table = |rows: &[Row<'_>]| {
             let mut mux = CommandMux::new();
             let mut seq = 1u32;
-            for &(label, now_us, inputs, armed, launched, auth, deadman, fs, exp_tr) in rows {
+            for &(label, now_us, inputs, armed, launched, exp_cmd, exp_tr) in rows {
                 for &inp in inputs {
                     match inp {
                         Inp::Rc(lq, a, o, t) => mux.update_crsf(rc_frame(now_us, lq, a, o, t)),
@@ -2541,48 +2579,36 @@ mod tests {
                     }
                 }
                 let out = mux.step(now_us);
-                let got_fs = match out.command {
-                    MuxCommand::McuFailsafe(a) => Some(a),
-                    _ => None,
-                };
                 assert_eq!(
-                    (
-                        out.armed,
-                        out.has_launched,
-                        out.authority(),
-                        out.teleop_deadman_active(),
-                        got_fs,
-                        mux.transitions(),
-                    ),
-                    (armed, launched, auth, deadman, fs, exp_tr),
+                    (out.armed, out.has_launched, out.command, mux.transitions()),
+                    (armed, launched, exp_cmd, exp_tr),
                     "row '{label}' at {now_us} us"
                 );
             }
         };
 
-        use ControlAuthority as A;
         use FailsafeAction as F;
 
         // Table A: Full Quadcopter (Required) authority lifecycle, deadman rising-edge counting,
         // 500 ms RC launch dwell, and airborne AutonomousDisarm -> 30 s LevelDescent -> Disarm.
         #[rustfmt::skip]
         run_table(&[
-            ("boot clean disarm", 10_000, &[Inp::Rc(95, false, false, 0.0)], false, false, A::McuFailsafe, false, Some(F::Disarm), tr(0, 0, 0, 0, 0, 0)),
-            ("arm idle 0.05 + AutoVel -> P3", 20_000, &[Inp::AutoVel(2.0), Inp::Rc(95, true, false, 0.05)], true, false, A::CompanionAutonomous, false, None, tr(1, 0, 0, 1, 0, 0)),
-            ("fresh Teleop (100 ms) -> P2", 40_000, &[Inp::Teleop(100_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, A::CompanionTeleop, false, None, tr(2, 0, 1, 1, 0, 0)),
-            ("exact 300_000 us stick age holds", 180_000, &[Inp::Teleop(300_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, A::CompanionTeleop, false, None, tr(2, 0, 1, 1, 0, 0)),
-            ("300_001 us activates deadman", 240_000, &[Inp::Teleop(300_001, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, A::CompanionTeleop, true, None, tr(2, 0, 1, 1, 0, 1)),
-            ("continued stale does not recount", 260_000, &[Inp::Teleop(320_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, A::CompanionTeleop, true, None, tr(2, 0, 1, 1, 0, 1)),
-            ("RC override starts 500 ms dwell", 280_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(3, 1, 1, 1, 0, 1)),
-            ("RC dwell keepalive 400 ms", 400_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(3, 1, 1, 1, 0, 1)),
-            ("RC dwell keepalive 520 ms", 520_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(3, 1, 1, 1, 0, 1)),
-            ("RC dwell keepalive 640 ms", 640_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(3, 1, 1, 1, 0, 1)),
-            ("499_999 us dwell not launched", 779_999, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(3, 1, 1, 1, 0, 1)),
-            ("500_000 us dwell latches launch", 780_000, &[Inp::Rc(95, true, true, 0.75)], true, true, A::DirectCrsfOverride, false, None, tr(3, 1, 1, 1, 0, 1)),
-            ("release override -> 2nd deadman", 820_000, &[Inp::Rc(95, true, false, 0.75), Inp::Teleop(350_000, 1.0)], true, true, A::CompanionTeleop, true, None, tr(4, 1, 2, 1, 0, 2)),
-            ("airborne AutoDisarm -> LevelDescent", 860_000, &[Inp::Rc(95, true, false, 0.75), Inp::AutoDisarm], true, true, A::McuFailsafe, false, Some(F::LevelDescent), tr(5, 1, 2, 1, 1, 2)),
-            ("exact 30 s failsafe stays LevelDescent", 30_860_000, &[Inp::AutoDisarm], true, true, A::McuFailsafe, false, Some(F::LevelDescent), tr(5, 1, 2, 1, 1, 2)),
-            ("30 s + 1 us disarms into P4 Disarm", 30_860_001, &[Inp::AutoDisarm], false, false, A::McuFailsafe, false, Some(F::Disarm), tr(5, 1, 2, 1, 1, 2)),
+            ("boot clean disarm", 10_000, &[Inp::Rc(95, false, false, 0.0)], false, false, cmd_fs(F::Disarm), tr(0, 0, 0, 0, 0, 0)),
+            ("arm idle 0.05 + AutoVel -> P3", 20_000, &[Inp::AutoVel(2.0), Inp::Rc(95, true, false, 0.05)], true, false, cmd_auto_vel(2.0, 0.0, 0.0, 0.0), tr(1, 0, 0, 1, 0, 0)),
+            ("fresh Teleop (100 ms) -> P2", 40_000, &[Inp::Teleop(100_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(1.0, -0.2, 0.0, 0.1, false), tr(2, 0, 1, 1, 0, 0)),
+            ("exact 300_000 us stick age holds", 180_000, &[Inp::Teleop(300_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(1.0, -0.2, 0.0, 0.1, false), tr(2, 0, 1, 1, 0, 0)),
+            ("300_001 us activates deadman", 240_000, &[Inp::Teleop(300_001, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(0.0, 0.0, 0.0, 0.0, true), tr(2, 0, 1, 1, 0, 1)),
+            ("continued stale does not recount", 260_000, &[Inp::Teleop(320_000, 1.0), Inp::Rc(95, true, false, 0.0)], true, false, cmd_teleop(0.0, 0.0, 0.0, 0.0, true), tr(2, 0, 1, 1, 0, 1)),
+            ("RC override starts 500 ms dwell", 280_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(280_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("RC dwell keepalive 400 ms", 400_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(400_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("RC dwell keepalive 520 ms", 520_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(520_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("RC dwell keepalive 640 ms", 640_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(640_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("499_999 us dwell not launched", 779_999, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(779_999, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("500_000 us dwell latches launch", 780_000, &[Inp::Rc(95, true, true, 0.75)], true, true, cmd_rc(780_000, 95, true, true, 0.75), tr(3, 1, 1, 1, 0, 1)),
+            ("release override -> 2nd deadman", 820_000, &[Inp::Rc(95, true, false, 0.75), Inp::Teleop(350_000, 1.0)], true, true, cmd_teleop(0.0, 0.0, 0.0, 0.0, true), tr(4, 1, 2, 1, 0, 2)),
+            ("airborne AutoDisarm -> LevelDescent", 860_000, &[Inp::Rc(95, true, false, 0.75), Inp::AutoDisarm], true, true, cmd_fs(F::LevelDescent), tr(5, 1, 2, 1, 1, 2)),
+            ("exact 30 s failsafe stays LevelDescent", 30_860_000, &[Inp::AutoDisarm], true, true, cmd_fs(F::LevelDescent), tr(5, 1, 2, 1, 1, 2)),
+            ("30 s + 1 us disarms into P4 Disarm", 30_860_001, &[Inp::AutoDisarm], false, false, cmd_fs(F::Disarm), tr(5, 1, 2, 1, 1, 2)),
         ]);
 
         // Table B: Ground 10 s auto-disarm (10_000_000 us inclusive vs 10_000_001 us disarm),
@@ -2590,7 +2616,9 @@ mod tests {
         {
             let mut mux = CommandMux::new();
             mux.update_crsf(rc_frame(10_000, 95, false, false, 0.0));
-            assert!(!mux.step(10_000).armed);
+            let s0 = mux.step(10_000);
+            assert!(!s0.armed);
+            assert_eq!(s0.command, cmd_fs(F::Disarm));
             mux.update_companion_command(
                 20_000,
                 CompanionCommand {
@@ -2602,7 +2630,12 @@ mod tests {
                 },
             );
             mux.update_crsf(rc_frame(20_000, 95, true, false, 0.0));
-            assert!(mux.step(20_000).armed);
+            let s1 = mux.step(20_000);
+            assert!(s1.armed);
+            assert_eq!(
+                s1.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+            );
 
             let mut seq = 2u32;
             for t in (120_000u64..=10_020_000).step_by(100_000) {
@@ -2620,8 +2653,17 @@ mod tests {
                 mux.update_crsf(rc_frame(t, 95, true, false, 0.0));
                 let s = mux.step(t);
                 assert!(s.armed && !s.has_launched, "must stay armed at {t} us");
+                assert_eq!(
+                    s.command,
+                    MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+                );
             }
-            assert!(!mux.step(10_020_001).armed);
+            let s_dis = mux.step(10_020_001);
+            assert!(!s_dis.armed);
+            assert_eq!(
+                s_dis.command,
+                MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition)
+            );
             assert!(!mux.seen_clean_disarm());
 
             mux.update_crsf(rc_frame(10_040_000, 95, true, false, 0.0));
@@ -2647,7 +2689,9 @@ mod tests {
             );
             seq += 1;
             mux.update_crsf(rc_frame(10_080_000, 95, true, false, 0.0));
-            assert!(mux.step(10_080_000).armed);
+            let s_rearm = mux.step(10_080_000);
+            assert!(s_rearm.armed);
+            assert_eq!(s_rearm.command, cmd_auto_vel(1.5, 0.0, 0.0, 0.0));
             mux.update_companion_command(
                 10_100_000,
                 CompanionCommand {
@@ -2665,10 +2709,7 @@ mod tests {
                 MuxCommand::CompanionAutonomous(AutonomousAction::Disarm)
             );
             let s_exp = mux.step(10_300_001);
-            assert_eq!(
-                s_exp.command,
-                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
-            );
+            assert_eq!(s_exp.command, cmd_fs(F::Disarm));
             assert_eq!(mux.transitions(), tr(2, 0, 0, 1, 1, 0));
         }
 
@@ -2676,23 +2717,23 @@ mod tests {
         // touchdown during airborne P4 LevelDescent disarms immediately.
         #[rustfmt::skip]
         run_table(&[
-            ("clean disarm P1", 10_000, &[Inp::Rc(95, false, true, 0.0)], false, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("arm P1", 20_000, &[Inp::Rc(95, true, true, 0.0)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("launch dwell 0 ms", 30_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("launch dwell 120 ms", 150_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("launch dwell 240 ms", 270_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("launch dwell 360 ms", 390_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("launch dwell 480 ms", 510_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("launch latches 500 ms", 530_000, &[Inp::Rc(95, true, true, 0.75)], true, true, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("controlled touchdown clears launch", 560_000, &[Inp::Rc(95, true, true, 0.0), Inp::Touchdown], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("re-launch 0 ms", 570_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("re-launch 120 ms", 690_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("re-launch 240 ms", 810_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("re-launch 360 ms", 930_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("re-launch 480 ms", 1_050_000, &[Inp::Rc(95, true, true, 0.75)], true, false, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("re-launch latches 500 ms", 1_070_000, &[Inp::Rc(95, true, true, 0.75)], true, true, A::DirectCrsfOverride, false, None, tr(1, 1, 0, 0, 0, 0)),
-            ("airborne RC loss -> LevelDescent", 1_090_000, &[Inp::Rc(0, true, true, 0.75)], true, true, A::McuFailsafe, false, Some(F::LevelDescent), tr(2, 1, 0, 0, 1, 0)),
-            ("touchdown in P4 disarms", 1_100_000, &[Inp::Touchdown], false, false, A::McuFailsafe, false, Some(F::Disarm), tr(2, 1, 0, 0, 1, 0)),
+            ("clean disarm P1", 10_000, &[Inp::Rc(95, false, true, 0.0)], false, false, cmd_rc(10_000, 95, false, true, 0.0), tr(1, 1, 0, 0, 0, 0)),
+            ("arm P1", 20_000, &[Inp::Rc(95, true, true, 0.0)], true, false, cmd_rc(20_000, 95, true, true, 0.0), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 0 ms", 30_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(30_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 120 ms", 150_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(150_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 240 ms", 270_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(270_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 360 ms", 390_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(390_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch dwell 480 ms", 510_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(510_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("launch latches 500 ms", 530_000, &[Inp::Rc(95, true, true, 0.75)], true, true, cmd_rc(530_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("controlled touchdown clears launch", 560_000, &[Inp::Rc(95, true, true, 0.0), Inp::Touchdown], true, false, cmd_rc(560_000, 95, true, true, 0.0), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 0 ms", 570_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(570_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 120 ms", 690_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(690_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 240 ms", 810_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(810_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 360 ms", 930_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(930_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch 480 ms", 1_050_000, &[Inp::Rc(95, true, true, 0.75)], true, false, cmd_rc(1_050_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("re-launch latches 500 ms", 1_070_000, &[Inp::Rc(95, true, true, 0.75)], true, true, cmd_rc(1_070_000, 95, true, true, 0.75), tr(1, 1, 0, 0, 0, 0)),
+            ("airborne RC loss -> LevelDescent", 1_090_000, &[Inp::Rc(0, true, true, 0.75)], true, true, cmd_fs(F::LevelDescent), tr(2, 1, 0, 0, 1, 0)),
+            ("touchdown in P4 disarms", 1_100_000, &[Inp::Touchdown], false, false, cmd_fs(F::Disarm), tr(2, 1, 0, 0, 1, 0)),
         ]);
     }
 
