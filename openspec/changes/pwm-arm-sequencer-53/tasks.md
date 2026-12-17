@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal approval — Hold: OPEN-Q proposal awaits owner approval (`proposal.md`, `design.md`, and `specs/firmware-bsp/spec.md` at the `ateam state spec-queue` digest; design questions ruled at `PR #155#issuecomment-7807293493`).
+- [x] 1. Proposal approval — Owner approved `proposal.md`, `design.md`, and `specs/firmware-bsp/spec.md` at `sha256:261099de3f37` (`Approve #53 at sha256:261099de3f37` in coordinator conversation `t19f`, 2026-12-17; design questions ruled at `PR #155#issuecomment-7807293493`).
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/pwm-arm-sequencer-53/design.md:19-65`. Acceptance: `Approved-by:` (or judge `Judged-by:` under `hold_my_beer`) carries approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification

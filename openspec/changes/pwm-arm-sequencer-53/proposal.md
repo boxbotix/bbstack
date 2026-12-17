@@ -3,7 +3,7 @@
 Track: `design` (removes unused arming code and boot-counter helper across safety-path and boot-path files `crates/bbcore/src/{actuator.rs,param.rs,lib.rs}` and `firmware/bbpilot/src/{main.rs,rc.rs,bsp/ark_h7.rs,bsp/lucid_h7.rs}`, and updates `openspec/specs/firmware-bsp/spec.md`)
 Addresses: #53
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-17) sha256:261099de3f37
 
 ## Decisions you are making by approving
 
