@@ -3,7 +3,10 @@
 //! Seeded 1 kHz multi-fault campaign: [`CompanionTrunkCore`] is the companion, the one simulated
 //! MCU is [`VirtualReflexNode`], and faults are injected as raw bytes beside the real traffic.
 
-use bbcore::{AutonomousAction, COMPANION_TIMEOUT_US, MuxCommand, SafeDemand, TELEOP_DEADMAN_US};
+use bbcore::{
+    AutonomousAction, COMPANION_TIMEOUT_US, MuxCommand, MuxOutput, SafeDemand, SafeEnvelope,
+    TELEOP_DEADMAN_US,
+};
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_TICKS_MAX, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics,
     encode_link_statistics,
@@ -111,6 +114,15 @@ impl CampaignReport {
 ///   version/schema-skew bursts, and `bbcrsf` CRC-8 / false-sync (`0xC8`) bursts
 /// - Corrupted non-finite (`NaN` / `±Inf`) companion velocity commands
 pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
+    run_fault_campaign_with_step(seed, ticks, |node, _tick, now_mcu_us| {
+        node.step_1khz(now_mcu_us)
+    })
+}
+
+fn run_fault_campaign_with_step<F>(seed: u64, ticks: u64, mut step_mcu: F) -> CampaignReport
+where
+    F: FnMut(&mut VirtualReflexNode, u64, u64) -> (MuxOutput, SafeEnvelope),
+{
     let mut rng = SplitMix64::new(seed);
     let mut node = VirtualReflexNode::new(VehicleDomain::Rover);
     let mut core = CompanionTrunkCore::new(
@@ -467,7 +479,7 @@ pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
         }
 
         // --- 3. Step 1 kHz MCU Reflex Loop (McuTelemetry every 4th tick, as the firmware) ---
-        let (out, safe_env) = node.step_1khz(now_mcu_us);
+        let (out, safe_env) = step_mcu(&mut node, tick, now_mcu_us);
 
         // --- 4. Verify Per-Tick Safety & Output Invariants ---
         if !safe_env.is_all_finite() {
@@ -699,5 +711,149 @@ mod tests {
             report_b.invariants_hold(),
             "secondary seed campaign violated safety invariants: {report_b:?}"
         );
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    #[test]
+    fn fault_campaign_negative_controls_reject_overdue_failsafe_missed_deadman_delayed_override_and_invalid_outputs()
+     {
+        use bbcore::{SafeAutonomousDemand, VelocitySetpoint};
+
+        let seed = 0xB07B_071C_5EED_0001;
+        let ticks = 10_000;
+
+        // Baseline: same seed and duration pass cleanly unaltered.
+        let baseline = run_fault_campaign(seed, ticks);
+        assert!(
+            baseline.invariants_hold(),
+            "unaltered 10k-tick baseline must pass: {baseline:?}"
+        );
+
+        let fake_vel = VelocitySetpoint {
+            vx_m_s: 1.4,
+            vy_m_s: -0.3,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.25,
+        };
+
+        // 1. Overdue blackout failsafe (> 200_000 + dt_us): suppress McuFailsafe for 5 ticks when
+        //    the first kill-9 blackout (last command at tick 1_480 -> expiry ~1_681) crosses 200 ms.
+        let mut suppressed_failsafe_ticks = 0u32;
+        let overdue_fs = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+            let (out, env) = node.step_1khz(now_mcu_us);
+            if (1_675..1_730).contains(&tick)
+                && out.authority() == ControlAuthority::McuFailsafe
+                && suppressed_failsafe_ticks < 5
+            {
+                suppressed_failsafe_ticks += 1;
+                let bogus_out = MuxOutput {
+                    armed: true,
+                    has_launched: true,
+                    command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(fake_vel)),
+                };
+                return (bogus_out, bogus_out.safe_envelope());
+            }
+            (out, env)
+        });
+        assert_eq!(suppressed_failsafe_ticks, 5);
+        assert!(overdue_fs.deadline_window_violations >= 5);
+        assert!(
+            overdue_fs.max_blackout_to_failsafe_us > 200_000 + u64::from(overdue_fs.max_loop_dt_us)
+        );
+        assert!(!overdue_fs.invariants_hold());
+
+        // 2. Missed stale-teleop deadman (> 300_000 + dt_us): keep non-zero velocity alive for
+        //    5 ticks after the 300 ms teleop stick deadman activates.
+        let mut suppressed_deadman_ticks = 0u32;
+        let missed_deadman = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+            let (out, env) = node.step_1khz(now_mcu_us);
+            if (3_750..3_850).contains(&tick)
+                && out.teleop_deadman_active()
+                && suppressed_deadman_ticks < 5
+            {
+                suppressed_deadman_ticks += 1;
+                let bogus_out = MuxOutput {
+                    armed: true,
+                    has_launched: true,
+                    command: MuxCommand::CompanionTeleop {
+                        velocity: fake_vel,
+                        deadman_active: false,
+                    },
+                };
+                return (bogus_out, bogus_out.safe_envelope());
+            }
+            (out, env)
+        });
+        assert_eq!(suppressed_deadman_ticks, 5);
+        assert!(missed_deadman.deadline_window_violations >= 5);
+        assert!(
+            missed_deadman.max_stale_teleop_to_zero_us
+                > 300_000 + u64::from(missed_deadman.max_loop_dt_us)
+        );
+        assert!(!missed_deadman.invariants_hold());
+
+        // 3. Delayed 1-tick CRSF override preemption: return CompanionAutonomous on the first
+        //    override tick in the rapid-toggle phase (4_200..5_200).
+        let mut delayed_override = false;
+        let late_override = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+            let (out, env) = node.step_1khz(now_mcu_us);
+            if (4_200..5_200).contains(&tick)
+                && out.authority() == ControlAuthority::DirectCrsfOverride
+                && !delayed_override
+            {
+                delayed_override = true;
+                let bogus_out = MuxOutput {
+                    armed: true,
+                    has_launched: true,
+                    command: MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition),
+                };
+                return (bogus_out, bogus_out.safe_envelope());
+            }
+            (out, env)
+        });
+        assert!(delayed_override);
+        assert!(late_override.max_override_preempt_ticks >= 1);
+        assert!(late_override.authority_cross_mix_violations >= 1);
+        assert!(!late_override.invariants_hold());
+
+        // 4a. Non-finite SafeEnvelope output on a single nominal tick.
+        let mut injected_nan = false;
+        let nan_out = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+            let (out, env) = node.step_1khz(now_mcu_us);
+            if tick == 500 {
+                injected_nan = true;
+                let nan_env = SafeEnvelope::companion_autonomous(SafeAutonomousDemand::Velocity(
+                    VelocitySetpoint {
+                        vx_m_s: f32::NAN,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                ));
+                return (out, nan_env);
+            }
+            (out, env)
+        });
+        assert!(injected_nan);
+        assert!(nan_out.nan_or_inf_outputs >= 1);
+        assert!(!nan_out.invariants_hold());
+
+        // 4b. Uncommanded motion while disarmed on a pre-arm tick.
+        let mut injected_disarmed_pulse = false;
+        let disarmed_pulse =
+            run_fault_campaign_with_step(seed, ticks, |node, _tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if !out.armed && !injected_disarmed_pulse {
+                    injected_disarmed_pulse = true;
+                    let bogus_env = SafeEnvelope::companion_autonomous(
+                        SafeAutonomousDemand::Velocity(fake_vel),
+                    );
+                    return (out, bogus_env);
+                }
+                (out, env)
+            });
+        assert!(injected_disarmed_pulse);
+        assert!(disarmed_pulse.uncommanded_disarmed_pulses >= 1);
+        assert!(!disarmed_pulse.invariants_hold());
     }
 }

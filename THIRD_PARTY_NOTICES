@@ -7,6 +7,10 @@ Portions of `bbcore`, `bbcrsf`, and `bbnav` incorporate mathematical derivations
    - EKF2 derivations (`crates/bbcore/src/ekf/generated/*`):
      `PX4/PX4-Autopilot` `src/modules/ekf2/EKF/python/ekf_derivation/derivation.py`
      @ `4817c0618a1286846116e90c6eb8919efaa013cf`
+   - Crossfire (`CRSF`) hardware UART capture test vectors (`crates/bbcrsf/src/lib.rs`):
+     `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt`
+     @ `1fb5353a6026b13282b281559142fa25395b1926`
+     Copyright (c) 2018 PX4 Development Team. All rights reserved.
    - ImmersionRC / Orqa Ghost (`GHST`) 420k single-wire RC & telemetry protocol (`crates/bbcrsf/src/ghst.rs`):
      `PX4/PX4-Autopilot` `src/lib/rc/ghst.hpp`, `src/lib/rc/ghst.cpp`,
      `src/drivers/rc/ghst_rc/ghst_telemetry.hpp`, `src/drivers/rc/ghst_rc/ghst_telemetry.cpp`,

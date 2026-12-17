@@ -1,4 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// Provenance (test captures): Hardware CRSF UART capture vectors in `mod tests` are taken from
+// Tier-1 permissive PX4-Autopilot (BSD-3-Clause).
+// Upstream Repository: PX4/PX4-Autopilot
+// Upstream Path:
+//   - test_data/crsf_rc_channels.txt
+// Upstream Commit:
+//   - 1fb5353a6026b13282b281559142fa25395b1926 (Crossfire UART RC channel captures & decoded PWM)
+//
+// Copyright (c) 2018 PX4 Development Team. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// 1. Redistributions of source code must retain the above copyright notice,
+//    this list of conditions and the following disclaimer.
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+// 3. Neither the name PX4 nor the names of its contributors may be used to
+//    endorse or promote products derived from this software without specific
+//    prior written permission.
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -485,6 +517,189 @@ mod tests {
         assert!(!ticks_to_switch_active(1499));
         assert!(ticks_to_switch_active(1500));
         assert!(ticks_to_switch_active(1811));
+    }
+
+    // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding
+    #[test]
+    fn px4_hardware_crsf_captures_decode_raw_ticks_and_match_pwm_oracle() {
+        // Curated hardware UART captures from Tier-1 BSD-3-Clause PX4/PX4-Autopilot
+        // `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`),
+        // retaining captured chunk splits (`chunk_lens`), independently unpacked 11-bit raw ticks,
+        // and PX4's `DECODED` PWM microsecond oracle (`src/lib/rc/crsf.cpp:244-255`, tolerance
+        // `<= 10 us` per `src/lib/rc/rc_tests/RCTest.cpp:115`).
+        struct Px4CrsfCapture {
+            label: &'static str,
+            wire: [u8; 26],
+            chunk_lens: &'static [usize],
+            expected_ticks: [u16; CRSF_NUM_CHANNELS],
+            expected_px4_pwm_us: [u16; CRSF_NUM_CHANNELS],
+        }
+
+        const CAPTURES: [Px4CrsfCapture; 6] = [
+            Px4CrsfCapture {
+                label: "lines 5-6 single-read baseline",
+                wire: [
+                    0xC8, 0x18, 0x16, 0xAC, 0x00, 0x1F, 0xFA, 0xDA, 0x07, 0x3E, 0x56, 0xB0, 0x02,
+                    0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0x67,
+                ],
+                chunk_lens: &[26],
+                expected_ticks: [
+                    172, 992, 1000, 1005, 992, 172, 172, 992, 172, 992, 992, 992, 992, 992, 992,
+                    992,
+                ],
+                expected_px4_pwm_us: [
+                    988, 1500, 1505, 1508, 1500, 988, 988, 1500, 988, 1500, 1500, 1500, 1500, 1500,
+                    1500, 1500,
+                ],
+            },
+            Px4CrsfCapture {
+                label: "lines 13-15 two-chunk split [20, 6]",
+                wire: [
+                    0xC8, 0x18, 0x16, 0xAC, 0x08, 0x1F, 0xFA, 0xDA, 0x07, 0x3E, 0x56, 0xB0, 0x02,
+                    0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xA5,
+                ],
+                chunk_lens: &[20, 6],
+                expected_ticks: [
+                    172, 993, 1000, 1005, 992, 172, 172, 992, 172, 992, 992, 992, 992, 992, 992,
+                    992,
+                ],
+                expected_px4_pwm_us: [
+                    988, 1500, 1505, 1508, 1500, 988, 988, 1500, 988, 1500, 1500, 1500, 1500, 1500,
+                    1500, 1500,
+                ],
+            },
+            Px4CrsfCapture {
+                label: "lines 20-23 three-chunk split [1, 19, 6] starting with solo sync byte",
+                wire: [
+                    0xC8, 0x18, 0x16, 0xAC, 0x08, 0xDF, 0xFA, 0xD6, 0x07, 0x3E, 0x56, 0xB0, 0x02,
+                    0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xCA,
+                ],
+                chunk_lens: &[1, 19, 6],
+                expected_ticks: [
+                    172, 993, 1003, 1003, 992, 172, 172, 992, 172, 992, 992, 992, 992, 992, 992,
+                    992,
+                ],
+                expected_px4_pwm_us: [
+                    988, 1500, 1507, 1507, 1500, 988, 988, 1500, 988, 1500, 1500, 1500, 1500, 1500,
+                    1500, 1500,
+                ],
+            },
+            Px4CrsfCapture {
+                label: "lines 3370-3371 ch0 high excursion (1809 ticks / 2010 us)",
+                wire: [
+                    0xC8, 0x18, 0x16, 0x11, 0x0F, 0x1F, 0xFC, 0xD0, 0x07, 0x3E, 0x56, 0xB0, 0x02,
+                    0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0x1F,
+                ],
+                chunk_lens: &[26],
+                expected_ticks: [
+                    1809, 993, 1008, 1000, 992, 172, 172, 992, 172, 992, 992, 992, 992, 992, 992,
+                    992,
+                ],
+                expected_px4_pwm_us: [
+                    2010, 1500, 1510, 1505, 1500, 988, 988, 1500, 988, 1500, 1500, 1500, 1500,
+                    1500, 1500, 1500,
+                ],
+            },
+            Px4CrsfCapture {
+                label: "lines 2559-2561 split [23, 3] ch1 high + ch2 low excursion",
+                wire: [
+                    0xC8, 0x18, 0x16, 0xAC, 0x08, 0x72, 0x53, 0xD6, 0x07, 0x3E, 0x56, 0xB0, 0x02,
+                    0x7C, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xD6,
+                ],
+                chunk_lens: &[23, 3],
+                expected_ticks: [
+                    172, 1601, 333, 1003, 992, 172, 172, 992, 172, 992, 992, 992, 992, 992, 992,
+                    992,
+                ],
+                expected_px4_pwm_us: [
+                    988, 1880, 1088, 1507, 1500, 988, 988, 1500, 988, 1500, 1500, 1500, 1500, 1500,
+                    1500, 1500,
+                ],
+            },
+            Px4CrsfCapture {
+                label: "lines 3988-3989 ch6 + ch7 high switches (1809 ticks / 2010 us)",
+                wire: [
+                    0xC8, 0x18, 0x16, 0xAC, 0x08, 0x1F, 0xFC, 0xD6, 0x07, 0x3E, 0x56, 0x44, 0x3C,
+                    0xE2, 0xAC, 0x00, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xD5,
+                ],
+                chunk_lens: &[26],
+                expected_ticks: [
+                    172, 993, 1008, 1003, 992, 172, 1809, 1809, 172, 992, 992, 992, 992, 992, 992,
+                    992,
+                ],
+                expected_px4_pwm_us: [
+                    988, 1500, 1510, 1507, 1500, 988, 2010, 2010, 988, 1500, 1500, 1500, 1500,
+                    1500, 1500, 1500,
+                ],
+            },
+        ];
+
+        // PX4 linear PWM scaling (`crsf.cpp:244-255`: [172, 1811] -> [988, 2012] us, truncated):
+        let px4_scale = (2012.0_f32 - 988.0) / (1811.0 - 172.0);
+        let px4_offset = 988.0_f32 - 172.0 * px4_scale;
+        let mut parser = CrsfParser::new();
+
+        for cap in &CAPTURES {
+            // 1. Exact single-frame decode + encoder round-trip parity on captured hardware bytes:
+            assert_eq!(
+                decode_packet(&cap.wire),
+                Ok(CrsfPacket::RcChannels(cap.expected_ticks)),
+                "decode_packet mismatch on PX4 capture '{}'",
+                cap.label
+            );
+            let mut reencoded = [0u8; CRSF_MAX_PACKET_LEN];
+            assert_eq!(
+                encode_rc_channels(&cap.expected_ticks, &mut reencoded).unwrap(),
+                &cap.wire,
+                "encode_rc_channels round-trip mismatch on PX4 capture '{}'",
+                cap.label
+            );
+
+            // 2. Streaming CrsfParser decode across the exact captured UART chunk boundaries:
+            let mut offset = 0usize;
+            let mut decoded = None;
+            for (chunk_idx, &len) in cap.chunk_lens.iter().enumerate() {
+                let chunk = &cap.wire[offset..offset + len];
+                offset += len;
+                let is_last_chunk = chunk_idx + 1 == cap.chunk_lens.len();
+                for (b_idx, &b) in chunk.iter().enumerate() {
+                    let res = parser.push_byte(b);
+                    if is_last_chunk && b_idx + 1 == chunk.len() {
+                        decoded = res;
+                    } else {
+                        assert_eq!(
+                            res, None,
+                            "premature emit in PX4 capture '{}' chunk {chunk_idx} byte {b_idx}",
+                            cap.label
+                        );
+                    }
+                }
+            }
+            assert_eq!(offset, cap.wire.len());
+            assert_eq!(
+                decoded,
+                Some(Ok(CrsfPacket::RcChannels(cap.expected_ticks))),
+                "streaming CrsfParser mismatch on PX4 capture '{}'",
+                cap.label
+            );
+            assert_eq!(parser.buffered_len(), 0);
+
+            // 3. Independent PX4 DECODED PWM microsecond comparison (<= 10 us tolerance per
+            //    PX4 RCTest.cpp:115), kept separate from clamped [-1, 1] / [0, 1] normalization:
+            for (ch_idx, (&ticks, &exp_us)) in cap
+                .expected_ticks
+                .iter()
+                .zip(cap.expected_px4_pwm_us.iter())
+                .enumerate()
+            {
+                let scaled_us = (px4_scale * f32::from(ticks) + px4_offset) as u16;
+                assert!(
+                    scaled_us.abs_diff(exp_us) <= 10,
+                    "PX4 capture '{}' ch {ch_idx}: ticks={ticks} scaled={scaled_us} us vs DECODED={exp_us} us",
+                    cap.label
+                );
+            }
+        }
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding

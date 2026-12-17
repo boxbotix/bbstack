@@ -420,12 +420,16 @@ impl RcRxStep {
     }
 }
 
-/// Circular DMA RX ring size (`32` bytes -> `16`-byte half-transfer / full-transfer IRQ stride =
-/// `381 us` at `420,000` baud 8N1) bounding modeled wire-plus-circular-DMA `RingBufferedUartRx`
-/// wakeup latency (`eager_reads: None`, zero per-byte `RXNE` interrupts) across all supported
-/// channel frame lengths (`10..=18`-byte `GHST` and `26..=64`-byte `CRSF`, worst modeled phase
-/// `64 + 15 = 79` bytes = `1,881 us < 2,000 us` from frame start, leaving `~119 us` margin for
-/// on-board DMA ISR and executor dispatch).
+/// Circular DMA RX ring size (`32` bytes -> `16`-byte half-transfer / full-transfer IRQ stride)
+/// for `embassy-stm32` `RingBufferedUartRx` (`eager_reads: None`, zero per-byte `RXNE` interrupts):
+/// - On normal intermittent `CRSF`/`GHST` frames separated by idle gaps (> 1 byte time), STM32
+///   `USART6` wakes on its hardware `IDLE` line interrupt (`IDLEIE`) immediately after each frame.
+/// - On continuous zero-idle byte streams where `IDLE` does not fire, DMA half/full transfer
+///   interrupts deliver chunks every `16` bytes (`381 us` wire time at `420,000` baud 8N1).
+///
+/// Bench #56 (`docs/hardware/bench-verification-m1b.md` §1–2) measured sustained `55.5 Hz`
+/// `GHST` reception (`>50,000` frames, `0` overruns) with no frame-to-override latency trace;
+/// physical end-to-end override latency remains unmeasured here and deferred to `#156`.
 pub const RC_USART6_DMA_RING_BYTES: usize = 32;
 
 /// Unified zero-allocation `#![no_std]` MCU RC link endpoint (`GHST` + `CRSF` + disarmed-only `Auto` scan).
@@ -2127,24 +2131,15 @@ mod tests {
         &out[..total_len]
     }
 
-    /// Modeled continuous-stream wire + circular-DMA ring wakeup simulator matching
-    /// `embassy-stm32 0.6.0` `RingBufferedUartRx` (`eager_reads: None`) at `420,000` baud 8N1
-    /// (`10` bit times/byte, zero UART idle gaps: reader wakes ONLY when the DMA write index crosses
-    /// `RING_BYTES / 2` or `RING_BYTES`). Models wire serialization + DMA half/full IRQ batching
-    /// independently of on-board Cortex-M7 ISR/executor dispatch latency.
-    fn measure_modeled_dma_override_latency_us<const RING_BYTES: usize>(
+    /// Primes an armed `McuRcEndpoint` + `CommandMux` into `CompanionAutonomous` (arm HIGH, override OFF).
+    fn prime_companion_autonomous_endpoint(
         bus: RcPhysicalBus,
-        prime_packets: &[&[u8]],
-        override_packet: &[u8],
-        start_phase: usize,
-    ) -> (u64, u64) {
-        let half = RING_BYTES / 2;
-        assert!(half > 0 && RING_BYTES.is_multiple_of(2));
-
+        disarm_packets: &[&[u8]],
+        arm_idle_packet: &[u8],
+    ) -> (McuRcEndpoint, CommandMux) {
         let mut ep = McuRcEndpoint::new_fixed(bus);
         let mut mux = CommandMux::new();
-
-        for (idx, pkt) in prime_packets.iter().enumerate() {
+        for (idx, pkt) in disarm_packets.iter().enumerate() {
             let _ = ingest_to_mux(&mut ep, &mut mux, 48_000 + (idx as u64) * 1_000, pkt);
         }
         mux.update_companion_command(
@@ -2162,64 +2157,18 @@ mod tests {
                 },
             },
         );
-        assert_eq!(
-            mux.step(50_000).authority(),
-            ControlAuthority::CompanionAutonomous
-        );
-
-        let mut ring = [0u8; RING_BYTES];
-        let mut write_pos = start_phase % RING_BYTES;
-        let mut read_pos = write_pos;
-        let mut unread = 0usize;
-
-        let override_start_us: u64 = 100_000;
-        let mut stream = [0u8; 384];
-        let ovr_len = override_packet.len();
-        let mut cursor = 0usize;
-        while cursor + ovr_len <= stream.len() {
-            stream[cursor..cursor + ovr_len].copy_from_slice(override_packet);
-            cursor += ovr_len;
-        }
-
-        let override_last_bit_us =
-            override_start_us + ((ovr_len as u64) * 10 * 1_000_000).div_ceil(420_000);
-
-        for (i, &byte) in stream[..cursor].iter().enumerate() {
-            ring[write_pos] = byte;
-            write_pos = (write_pos + 1) % RING_BYTES;
-            unread += 1;
-            let byte_done_us =
-                override_start_us + (((i + 1) as u64) * 10 * 1_000_000).div_ceil(420_000);
-
-            if write_pos == 0 || write_pos == half {
-                let mut chunk = [0u8; 64];
-                while unread > 0 {
-                    let take = unread.min(chunk.len());
-                    for slot in &mut chunk[..take] {
-                        *slot = ring[read_pos];
-                        read_pos = (read_pos + 1) % RING_BYTES;
-                    }
-                    unread -= take;
-                    let step = ingest_to_mux(&mut ep, &mut mux, byte_done_us, &chunk[..take]);
-                    if step.emitted_any() {
-                        let out = mux.step(byte_done_us);
-                        if out.authority() == ControlAuthority::DirectCrsfOverride {
-                            return (
-                                byte_done_us - override_start_us,
-                                byte_done_us.saturating_sub(override_last_bit_us),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        panic!("override frame never woke circular DMA reader");
+        let _ = ingest_to_mux(&mut ep, &mut mux, 50_000, arm_idle_packet);
+        let out = mux.step(50_000);
+        assert!(out.armed, "primed endpoint must be armed before override");
+        assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
+        (ep, mux)
     }
 
     // spec: crsf-mux / Pure `#![no_std]` MCU RC link endpoint and CRSF link-readiness tracker
     #[test]
-    fn circular_dma_32b_ring_bounds_modeled_wakeup_under_2ms_for_all_frame_lengths_and_phases() {
+    fn half_ring_chunk_split_and_idle_delimited_override_frames_preempt_on_final_chunk() {
         assert_eq!(RC_USART6_DMA_RING_BYTES, 32);
+        const HALF_RING: usize = RC_USART6_DMA_RING_BYTES / 2;
 
         let mut ls_wire = [0u8; CRSF_MAX_PACKET_LEN];
         let ls_slice = encode_link_statistics(&sample_crsf_stats(99), &mut ls_wire).unwrap();
@@ -2227,63 +2176,14 @@ mod tests {
         let rc_normal_slice =
             encode_rc_channels(&crsf_channels(CRSF_TICKS_MIN, false, false), &mut rc_normal)
                 .unwrap();
+        let mut rc_arm_idle = [0u8; CRSF_MAX_PACKET_LEN];
+        let rc_arm_idle_slice = encode_rc_channels(
+            &crsf_channels(CRSF_TICKS_MIN, true, false),
+            &mut rc_arm_idle,
+        )
+        .unwrap();
         let ovr_ch = crsf_channels(CRSF_TICKS_MIN, true, true);
 
-        let mut rc_26_buf = [0u8; CRSF_MAX_PACKET_LEN];
-        let rc_26 = encode_extended_crsf_rc_channels(&ovr_ch, 26, &mut rc_26_buf);
-        let mut rc_64_buf = [0u8; CRSF_MAX_PACKET_LEN];
-        let rc_64 = encode_extended_crsf_rc_channels(&ovr_ch, 64, &mut rc_64_buf);
-
-        // 1. Prove the modeled-latency oracle catches BOTH oversized ring failure modes:
-        //    - `256`-byte ring (`128`-byte stride) on standard `26`-byte CRSF at `phase = 0` (`3_048 us > 2_000 us`)
-        //    - `64`-byte ring (`32`-byte stride) on maximal `64`-byte extended CRSF at `phase = 1` (`95` bytes = `2_262 us > 2_000 us`)
-        let (ring256_e2e, ring256_post) = measure_modeled_dma_override_latency_us::<256>(
-            RcPhysicalBus::CrsfFullDuplexPc6Pc7,
-            &[ls_slice, rc_normal_slice],
-            rc_26,
-            0,
-        );
-        assert_eq!((ring256_e2e, ring256_post), (3_048, 2_428));
-
-        let (ring64_ext_e2e, _ring64_ext_post) = measure_modeled_dma_override_latency_us::<64>(
-            RcPhysicalBus::CrsfFullDuplexPc6Pc7,
-            &[ls_slice, rc_normal_slice],
-            rc_64,
-            1,
-        );
-        assert_eq!(ring64_ext_e2e, 2_262);
-        assert!(ring64_ext_e2e > 2_000);
-
-        // 2. Sweep ALL supported CRSF `0x16` channel frame lengths `26..=64` across ALL `32` ring
-        //    phases (`39 * 32 = 1_248` combinations): worst modeled wire+DMA latency is `79` bytes
-        //    (`1_881 us < 2_000 us`, `358 us` post-stop-bit), leaving `~119 us` headroom for ISR + executor!
-        let mut crsf_max_e2e_us = 0_u64;
-        let mut crsf_max_post_rx_us = 0_u64;
-        for frame_len in 26..=CRSF_MAX_PACKET_LEN {
-            let mut ext_buf = [0u8; CRSF_MAX_PACKET_LEN];
-            let ext_pkt = encode_extended_crsf_rc_channels(&ovr_ch, frame_len, &mut ext_buf);
-            for phase in 0..RC_USART6_DMA_RING_BYTES {
-                let (e2e_us, post_rx_us) =
-                    measure_modeled_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(
-                        RcPhysicalBus::CrsfFullDuplexPc6Pc7,
-                        &[ls_slice, rc_normal_slice],
-                        ext_pkt,
-                        phase,
-                    );
-                crsf_max_e2e_us = crsf_max_e2e_us.max(e2e_us);
-                crsf_max_post_rx_us = crsf_max_post_rx_us.max(post_rx_us);
-                assert!(
-                    e2e_us < 2_000,
-                    "CRSF len={frame_len} phase={phase} exceeded 2_000 us modeled budget: {e2e_us} us"
-                );
-            }
-        }
-        assert_eq!(crsf_max_e2e_us, 1_881);
-        assert!(crsf_max_post_rx_us <= 358);
-
-        // 3. Sweep ALL supported GHST `0x10` (`Ch 5–8`) channel frame lengths `14..=18` across ALL
-        //    `32` ring phases (`5 * 32 = 160` combinations): worst modeled wire+DMA latency is `33`
-        //    bytes (`786 us < 2_000 us`)!
         let primary_idle = [GHST_TICKS_MID, GHST_TICKS_MID, 172, GHST_TICKS_MID];
         let mut g_ls = [0u8; 14];
         encode_ghst_link_statistics(
@@ -2305,8 +2205,86 @@ mod tests {
             &mut g_norm,
         )
         .unwrap();
+        let mut g_arm_idle = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &primary_idle,
+            &[1808, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut g_arm_idle,
+        )
+        .unwrap();
 
-        let mut ghst_max_e2e_us = 0_u64;
+        let assert_delivery_on_final_chunk =
+            |bus: RcPhysicalBus, disarm_prime: &[&[u8]], arm_idle: &[u8], ovr_pkt: &[u8]| {
+                // 1. Idle-delimited whole-frame delivery (STM32 IDLE interrupt on intermittent frame):
+                let (mut idle_ep, mut idle_mux) =
+                    prime_companion_autonomous_endpoint(bus, disarm_prime, arm_idle);
+                let step = ingest_to_mux(&mut idle_ep, &mut idle_mux, 100_000, ovr_pkt);
+                assert!(step.emitted_any());
+                let idle_out = idle_mux.step(100_000);
+                assert!(idle_out.armed);
+                assert_eq!(idle_out.authority(), ControlAuthority::DirectCrsfOverride);
+
+                // 2. Continuous 16-byte half-ring chunk-split delivery across all 32 ring phases:
+                //    non-sync 0x55 bytes pad the initial ring phase before `ovr_pkt`, and chunks
+                //    drain strictly at half-ring boundaries (`phase % 16 == 0`); override must stay
+                //    inactive until the exact chunk containing the final byte of `ovr_pkt`.
+                for start_phase in 0..RC_USART6_DMA_RING_BYTES {
+                    let (mut ep, mut mux) =
+                        prime_companion_autonomous_endpoint(bus, disarm_prime, arm_idle);
+                    let mut buf =
+                        [0x55u8; RC_USART6_DMA_RING_BYTES + CRSF_MAX_PACKET_LEN + HALF_RING];
+                    let frame_end = start_phase + ovr_pkt.len();
+                    buf[start_phase..frame_end].copy_from_slice(ovr_pkt);
+                    // Pad through the next half-ring boundary after `frame_end`:
+                    let total_end = frame_end.div_ceil(HALF_RING) * HALF_RING;
+
+                    let mut pos = start_phase;
+                    let mut t_us = 100_000_u64;
+                    let mut preempted_at = None;
+                    while pos < total_end {
+                        let next_boundary = ((pos / HALF_RING) + 1) * HALF_RING;
+                        let chunk = &buf[pos..next_boundary];
+                        let chunk_contains_final_byte =
+                            pos < frame_end && frame_end <= next_boundary;
+                        let st = ingest_to_mux(&mut ep, &mut mux, t_us, chunk);
+                        let out = mux.step(t_us);
+                        assert!(out.armed);
+                        if chunk_contains_final_byte {
+                            assert!(st.emitted_any());
+                            assert_eq!(
+                                out.authority(),
+                                ControlAuthority::DirectCrsfOverride,
+                                "override must engage on the half-ring chunk delivering final byte (len={}, phase={start_phase})",
+                                ovr_pkt.len()
+                            );
+                            preempted_at = Some(next_boundary);
+                            break;
+                        }
+                        assert_eq!(
+                            out.authority(),
+                            ControlAuthority::CompanionAutonomous,
+                            "override engaged before final byte (len={}, phase={start_phase})",
+                            ovr_pkt.len()
+                        );
+                        pos = next_boundary;
+                        t_us += 400;
+                    }
+                    assert_eq!(preempted_at, Some(total_end));
+                }
+            };
+
+        // Sweep every supported CRSF frame length (26..=64 B) and GHST frame length (14..=18 B):
+        for frame_len in 26..=CRSF_MAX_PACKET_LEN {
+            let mut ext_buf = [0u8; CRSF_MAX_PACKET_LEN];
+            let ext_pkt = encode_extended_crsf_rc_channels(&ovr_ch, frame_len, &mut ext_buf);
+            assert_delivery_on_final_chunk(
+                RcPhysicalBus::CrsfFullDuplexPc6Pc7,
+                &[ls_slice, rc_normal_slice],
+                rc_arm_idle_slice,
+                ext_pkt,
+            );
+        }
         for frame_len in 14..=18 {
             let mut g_ext_buf = [0u8; 18];
             let g_ext_pkt = encode_extended_ghst_rc_channels(
@@ -2315,22 +2293,13 @@ mod tests {
                 frame_len,
                 &mut g_ext_buf,
             );
-            for phase in 0..RC_USART6_DMA_RING_BYTES {
-                let (e2e_us, _post_rx_us) =
-                    measure_modeled_dma_override_latency_us::<RC_USART6_DMA_RING_BYTES>(
-                        RcPhysicalBus::GhstHalfDuplexPc6,
-                        &[&g_ls, &g_norm],
-                        g_ext_pkt,
-                        phase,
-                    );
-                ghst_max_e2e_us = ghst_max_e2e_us.max(e2e_us);
-                assert!(
-                    e2e_us < 2_000,
-                    "GHST len={frame_len} phase={phase} exceeded 2_000 us modeled budget: {e2e_us} us"
-                );
-            }
+            assert_delivery_on_final_chunk(
+                RcPhysicalBus::GhstHalfDuplexPc6,
+                &[&g_ls, &g_norm],
+                &g_arm_idle,
+                g_ext_pkt,
+            );
         }
-        assert_eq!(ghst_max_e2e_us, 786);
     }
 
     // spec: crsf-mux / Pure `#![no_std]` MCU RC link endpoint and CRSF link-readiness tracker
