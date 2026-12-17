@@ -17,8 +17,8 @@
 - **THEN** `DirectCrsfOverride` engages on the current 1 kHz tick (`<= 1_000 us`), corrupted frames increment `McuTelemetry.crc_error_count` while version/schema/direction rejections increment `McuTelemetry.schema_mismatch_count` / `wrong_direction_count` without panicking, and zero `NaN` or uncommanded disarmed outputs occur on any tick
 
 #### Scenario: Knob-free negative controls demonstrate the multi-fault campaign rejects defective MCU responses
-- **WHEN** test-only faulty MCU wrappers inject an overdue blackout failsafe (`> 200_000 + dt_us`), a missed stale-teleop deadman (`> 300_000 + dt_us`), a missed 1-tick CRSF override preemption, or a non-finite/disarmed-motion envelope into the campaign loop without any production-code fault knob
-- **THEN** each negative-control run records the corresponding violation and returns `CampaignReport::invariants_hold() == false`
+- **WHEN** an otherwise passing seeded campaign encounters an injected overdue blackout failsafe (`> 200_000 + dt_us`), a missed stale-teleop deadman (`> 300_000 + dt_us`), a delayed 1-tick CRSF override preemption, or a non-finite/disarmed-motion envelope with no production-code fault knob
+- **THEN** each fault increments its specific violation counter and causes `CampaignReport::invariants_hold()` to return `false` while the unaltered run at the same seed and duration passes
 
 ### Requirement: Companion soak runner and failsafe deadline verification
 `bbnav` SHALL expose `bbnav soak` running `CompanionTrunkCore` against `bbsim::VirtualReflexNode` over `SoakTransport` (`SoakRxChunk`) with genuine transport-scheduled arrivals and no production-code test knob on `SimulatedLink`, tracking `ClockSync` RTT/offset and MCU health counters, requiring recent pre-blackout authority and a bracketed fresh blackout failsafe increment, and exiting non-zero on deadline, observation, lock, or safety failure.

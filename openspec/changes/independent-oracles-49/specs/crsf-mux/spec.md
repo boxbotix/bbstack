@@ -5,7 +5,7 @@
 
 #### Scenario: Golden-vector 11-bit RC channel decode and normalization
 - **WHEN** captured hardware `RC_CHANNELS_PACKED` (`0x16`) UART frames from Tier-1 `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (single-read and split-read) and boundary packets addressed to `0xC8` or broadcast `0x00` (with or without extension bytes inside declared CRC-valid length) carrying `172`, `992`, and `1811` are decoded via `decode_packet` or `CrsfParser`
-- **THEN** all 16 channel ticks match the independent PX4 capture expectations and boundary ticks intact, mapping `172 -> -1.0` (`0.0` unipolar), `992 -> 0.0` (`0.5` unipolar), and `1811 -> +1.0` (`1.0` unipolar) within `1e-5`
+- **THEN** exact 11-bit raw channel ticks match the independent captures and boundary literals, linear PWM scaling matches PX4 `DECODED` µs values within `10 us`, and clamped normalization maps `172 -> -1.0` (`0.0` unipolar), `992 -> 0.0` (`0.5` unipolar), and `1811 -> +1.0` (`1.0` unipolar) within `1e-5`
 
 #### Scenario: Corrupted CRC-8 rejection and sliding mid-stream resynchronization
 - **WHEN** corrupted bytes (including a false `0xC8` sync byte) immediately precede a valid CRSF packet in the byte stream

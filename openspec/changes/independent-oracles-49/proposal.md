@@ -10,10 +10,10 @@ Approved-by:
 Approving accepts the recommended option of each decision unless you name another.
 
 - **When command arbitration or multi-domain mixing logic changes:** mirror-model tests that restate production branches and formulas are replaced by hand-derived literal tables so regressions in gains, signs, timeouts, or transitions fail immediately; physical vehicle behaviour does not change.
-- **When radio channel decoding is checked against golden packets:** curated hardware Crossfire captures from permissive upstream test data are added alongside boundary vectors with full third-party attribution; physical vehicle behaviour does not change.
+- **When radio channel decoding is checked against golden packets:** curated hardware Crossfire captures from permissive upstream test data are added alongside boundary vectors with separate raw-tick and scaled-pulse expectations plus full third-party attribution; physical vehicle behaviour does not change.
 - **When a radio override frame arrives on the flight controller serial link:** the receiver buffer size and physical vehicle behaviour stay unchanged (intermittent frames wake on idle line while continuous streams fall back to half-buffer interrupts), comments document both wakeup paths, and the self-defined latency loop is replaced by chunk-split override delivery checks without claiming host arithmetic measures hardware latency.
-- **When the companion soak or multi-fault reflex campaign runs:** the public test-only fault knob is removed from production soak code, and both soak harnesses gain test-only negative controls catching overdue failsafes, missed deadmen, delayed overrides, and invalid outputs; live vehicle and tool behaviour does not change.
-- **When mutation survival is compared on the multiplexer and mixer after removing the mirror tests:** because the automated Rust mutation binary is absent on this host, before-and-after survival is checked with non-destructive checksummed file copies rather than waiting on a new tool installation.
+- **When the companion soak or multi-fault reflex campaign runs:** the public test-only fault knob is removed from production soak code while keeping arm-gate tracking, the companion soak test injects one delayed refresh during blackout to assert a bracketed overdue failure, and the multi-fault campaign passes only its step callback to a private loop so test closures can inject observable faults against the live detectors; live vehicle and tool behaviour does not change.
+- **When mutation survival is compared on the multiplexer and mixer after removing the mirror tests:** scoped automated mutation runs on both the baseline and the replacement remain required with no increase in survivors before closing the issue, requiring the mutation tool on a host (or an explicit owner waiver).
 
 ## Why
 
@@ -26,10 +26,10 @@ Several test suites named as independent oracles mirror the implementation they 
 
 ## What Changes
 
-- Replace the mirror reference test in `mux.rs` and every formula-restating expectation in `mixer.rs` with hand-derived literal tables; confirm same or fewer survivors on scoped before-and-after mutation checks.
-- Embed representative single-read and split-read captures from `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`) in `crates/bbcrsf/src/lib.rs` with BSD-3-Clause header and `THIRD_PARTY_NOTICES` entry.
+- Replace the mirror reference test in `mux.rs` and every formula-restating expectation in `mixer.rs` with hand-derived literal tables; run scoped `cargo mutants` on both baseline and replacement on `mux.rs` and `mixer.rs` with no increase in survivors.
+- Embed representative single-read and split-read captures from `PX4/PX4-Autopilot` `test_data/crsf_rc_channels.txt` (`1fb5353a6026b13282b281559142fa25395b1926`) in `crates/bbcrsf/src/lib.rs` with separate exact raw-tick and PX4 PWM comparison checks, BSD-3-Clause header, and `THIRD_PARTY_NOTICES` entry.
 - Keep `RC_USART6_DMA_RING_BYTES = 32`, document STM32 IDLE-line wakeup alongside continuous HT/TC fallback in `rc_link.rs` and `ark_h7.rs`, and replace the self-defined latency loop in `rc_link.rs` with chunk-split and idle-delimited override delivery checks.
-- Delete `SimulatedLink::with_artificial_heartbeat_hold_us` (`soak.rs`), replace its caller with a `#[cfg(test)]` `SoakTransport` wrapper, and add a private `CampaignMcu` seam plus `#[cfg(test)]` negative controls to `crates/bbnav/src/soak/fault.rs`.
+- Delete `SimulatedLink::with_artificial_heartbeat_hold_us` (`soak.rs`) while retaining command-seen arm-gate state, replace its caller with a `#[cfg(test)]` `SoakTransport` injecting one fresh advancing command ~30 ms into blackout and asserting bracketed age `> 200_000 + 4 * max_loop_dt_us`, and pass only the step callback to a private campaign loop in `fault.rs` for `#[cfg(test)]` negative controls.
 
 Out of scope: changing vehicle safety-path behaviour, resizing the `USART6` DMA ring, or altering `bbnav soak` / `bbnav fault-soak` CLI flags.
 
