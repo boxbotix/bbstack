@@ -4,6 +4,7 @@ Track: `design` (adds a new `fault-soak` spec Requirement and exported `bbnav hi
 Addresses: #9
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:ef3964e2270b
 
 ## Decisions you are making by approving
 

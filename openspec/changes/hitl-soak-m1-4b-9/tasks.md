@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal and design approval — Hold: OPEN-Q proposal awaits owner approval
+- [ ] 1. Proposal and design approval
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `.agents/skills/design/SKILL.md:28-30`, judge rulings `PR #159#issuecomment-7814418791` and `#issuecomment-7815526913`, and 2026-12-17 owner deadline ruling. Acceptance: `Approved-by:` (or hold-my-beer judge `Judged-by:`) records the current `ateam state spec-queue` digest covering `proposal.md`, `design.md`, and `specs/fault-soak/spec.md`, this hold is removed, and `ateam state spec-check` passes. Planned gate files touched by this change: `none`.
 
 ## Implementation and host verification
