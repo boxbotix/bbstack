@@ -25,5 +25,5 @@ Evidence (tasks 2–5):
 
 ## Verification and closeout
 
-- [ ] 6. Run `task verify`, confirm CI green after marking ready, complete cross-provider review, and archive `bench-verification-56` under `openspec/changes/archive/` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when released by the coordinator.
+- [x] 6. Run `task verify`, confirm CI green after marking ready, complete cross-provider review, and archive `bench-verification-56` under `openspec/changes/archive/` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when released by the coordinator.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits 0, all required CI checks pass, approving `reviewed-by:` record is posted, and the archive commit passes `ateam state spec-check`.
