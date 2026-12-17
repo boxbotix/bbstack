@@ -4,7 +4,7 @@
 Defines the deterministic, seeded 1 kHz host fault-injection campaign (`bbsim`) and companion `bbnav soak` runner that exercise `bbwire`, `bbcrsf`, and `bbcore::CommandMux` together under compound link faults and verify bounded failsafe, deadman, override preemption, and finite-output invariants.
 ## Requirements
 ### Requirement: Seeded 1 kHz multi-fault reflex campaign
-`bbnav` SHALL provide a seeded `FaultCampaign` (`bbnav fault-soak`) driving `CompanionTrunkCore` with raw-byte fault injection against `bbsim::VirtualReflexNode` across `100,000+` ticks of blackouts, counted dead-producer outages with live `Ping`/`Pong`, wire pulls, loopback echoes, schema/CRC/COBS faults, clock skews, non-finite setpoints, and CRSF overrides, recording raw transition ages, failing closed if dead-producer never ran, and backed by knob-free negative controls.
+`bbnav` SHALL provide a seeded `FaultCampaign` (`bbnav fault-soak`) driving `CompanionTrunkCore` with raw-byte faults against `bbsim::VirtualReflexNode` across `100,000+` ticks of blackouts, counted dead-producer outages with live `Ping`/`Pong`, wire pulls, echoes, schema/CRC/COBS faults, clock skews, non-finite setpoints, and CRSF overrides, queuing MCU replies in FIFO order until arrival, recording transition ages, failing closed if dead-producer never ran, with knob-free negative controls.
 
 #### Scenario: Companion blackout, wire pull, or echoed MCU loopback enters domain McuFailsafe on the first discrete tick past 200 ms
 - **WHEN** companion `CompanionCommand` traffic halts (`kill -9`, dead producer while `40 Hz` `Ping`s continue, wire pull, or echoed MCU `McuTelemetry`/`Pong` loopback) while `VirtualReflexNode` runs in `CompanionAutonomous` or `CompanionTeleop` without CRSF override stepping by `step_dt_us`
@@ -15,6 +15,11 @@ Defines the deterministic, seeded 1 kHz host fault-injection campaign (`bbsim`) 
 - **WHEN** `run_fault_campaign` suppresses only nominal `CompanionCommand` frames during its dead-producer phase while `40 Hz` `Ping`/`Pong` and `1 Hz` `Hello` continue on schedule against `VirtualReflexNode`
 - **THEN** each scheduled `Ping` is sent and advances matched `ClockSync` `valid_clock_samples` by one across RX (even on empty RX), zero commands are sent, `Hello` fires, companion authority holds through `<= 200_000 us`, zero-motion `McuFailsafe` starts within `(200_000, 200_000 + step_dt_us]` from the last valid producer stamp and holds thereafter
 - **AND** `CampaignReport` increments `dead_producer_phases` only on clean phase completion, keeps failures sticky across cycles in `deadline_window_violations`, and returns `invariants_hold() == false` if `dead_producer_phases == 0` or any deadline, continuity, or failsafe check fails
+
+#### Scenario: Delayed MCU replies stay hidden until their modelled arrival tick in FIFO transport order
+- **WHEN** `run_fault_campaign` schedules outbound MCU replies with nominal (`90 us`) or scheduling-spike (`7_500 us`) return delays against `CompanionTrunkCore`
+- **THEN** each reply chunk stays queued with a monotonically non-decreasing `rx_companion_us` in FIFO serial order and is released to `CompanionTrunkCore::ingest_rx_bytes` only once `now_comp_us >= rx_companion_us`
+- **AND** across a deterministic delay spike, neither the delayed reply nor any later reply queued behind it becomes visible to `CompanionTrunkCore` (`rx_frames_ok`, telemetry, or `Pong` / `ClockSync` counters) before the arrival tick, and all due replies become visible in FIFO order on the arrival tick without MCU uptime regression
 
 #### Scenario: Stale mesh teleop sticks zero on the first discrete tick past 300 ms while heartbeat stays alive
 - **WHEN** an alive companion teleop relay continues delivering advancing `CompanionCommand(TeleopVelocity)` frames within `200_000 us` whose relative `source_age_us` grows with the age of an unrefreshed operator stick sample across discrete ticks stepping by `step_dt_us`

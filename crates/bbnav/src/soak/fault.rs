@@ -3,6 +3,8 @@
 //! Seeded 1 kHz multi-fault campaign: [`CompanionTrunkCore`] is the companion, the one simulated
 //! MCU is [`VirtualReflexNode`], and faults are injected as raw bytes beside the real traffic.
 
+use std::collections::VecDeque;
+
 use bbcore::{
     AutonomousAction, COMPANION_TIMEOUT_US, MuxCommand, MuxOutput, SafeDemand, SafeEnvelope,
     TELEOP_DEADMAN_US,
@@ -19,6 +21,7 @@ use bbwire::{
     encode_companion_frame, encode_mcu_frame, encode_raw_payload_with_header,
 };
 
+use super::SoakRxChunk;
 use crate::trunk::CompanionTrunkCore;
 
 const TELEOP_MODE: CompanionMode = CompanionMode::TeleopVelocity {
@@ -50,6 +53,51 @@ fn decode_own_command(bytes: &[u8]) -> CompanionCommand {
 /// Returns `true` iff `after` advanced by exactly `1` from `before` without saturating.
 const fn clock_sample_advanced_by_one(before: u32, after: u32) -> bool {
     matches!(before.checked_add(1), Some(expected) if after == expected)
+}
+
+/// Queues a non-empty outbound MCU byte chunk in FIFO serial order, clamping its modelled arrival
+/// time to at least the tail chunk's `rx_companion_us` so later bytes never overtake an earlier
+/// delayed reply on the wire.
+fn schedule_mcu_reply(
+    queue: &mut VecDeque<SoakRxChunk>,
+    now_comp_us: u64,
+    return_delay_us: u64,
+    bytes: Vec<u8>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let raw_rx_us = now_comp_us.saturating_add(return_delay_us);
+    let rx_companion_us = match queue.back() {
+        Some(last) => raw_rx_us.max(last.rx_companion_us),
+        None => raw_rx_us,
+    };
+    queue.push_back(SoakRxChunk {
+        rx_companion_us,
+        bytes,
+    });
+}
+
+/// Releases all queued MCU replies whose modelled arrival time has arrived (`<= now_comp_us`)
+/// in FIFO order, feeding each chunk into `core` with its scheduled receive timestamp.
+fn drain_due_mcu_replies(
+    queue: &mut VecDeque<SoakRxChunk>,
+    now_comp_us: u64,
+    core: &mut CompanionTrunkCore,
+    observed_telemetry_frames: &mut u32,
+    observed_telemetry_max_loop_dt_us: &mut u16,
+) {
+    while queue
+        .front()
+        .is_some_and(|chunk| chunk.rx_companion_us <= now_comp_us)
+    {
+        let chunk = queue.pop_front().expect("checked front");
+        if let Some(t) = core.ingest_rx_bytes(chunk.rx_companion_us, &chunk.bytes) {
+            *observed_telemetry_frames = observed_telemetry_frames.saturating_add(1);
+            *observed_telemetry_max_loop_dt_us =
+                (*observed_telemetry_max_loop_dt_us).max(t.max_loop_dt_us);
+        }
+    }
 }
 
 /// Summary metrics emitted by [`run_fault_campaign`].
@@ -122,14 +170,14 @@ impl CampaignReport {
 ///   version/schema-skew bursts, and `bbcrsf` CRC-8 / false-sync (`0xC8`) bursts
 /// - Corrupted non-finite (`NaN` / `±Inf`) companion velocity commands
 pub fn run_fault_campaign(seed: u64, ticks: u64) -> CampaignReport {
-    run_fault_campaign_with_step(seed, ticks, |node, _tick, now_mcu_us| {
+    run_fault_campaign_with_step(seed, ticks, |node, _core, _tick, now_mcu_us| {
         node.step_1khz(now_mcu_us)
     })
 }
 
 fn run_fault_campaign_with_step<F>(seed: u64, ticks: u64, mut step_mcu: F) -> CampaignReport
 where
-    F: FnMut(&mut VirtualReflexNode, u64, u64) -> (MuxOutput, SafeEnvelope),
+    F: FnMut(&mut VirtualReflexNode, &CompanionTrunkCore, u64, u64) -> (MuxOutput, SafeEnvelope),
 {
     let mut rng = SplitMix64::new(seed);
     let mut node = VirtualReflexNode::new(VehicleDomain::Rover);
@@ -170,6 +218,8 @@ where
     let mut observed_telemetry_max_loop_dt_us: u16 = 0;
 
     let mut mcu_tx_scratch = Vec::with_capacity(512);
+    let mut mcu_reply_queue: VecDeque<SoakRxChunk> = VecDeque::new();
+    let mut pending_dead_producer_ping_samples: Option<u32> = None;
     let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
     let mut expected_override_switch_high = false;
@@ -187,6 +237,22 @@ where
         };
         now_mcu_us += dt_us;
         let now_comp_us = (now_mcu_us as i128 - i128::from(true_mcu_minus_companion_us)) as u64;
+
+        // --- 0. Causal Companion RX Drain: release due MCU replies (`<= now_comp_us`) in FIFO
+        // order before companion TX so the companion never observes future receive events.
+        drain_due_mcu_replies(
+            &mut mcu_reply_queue,
+            now_comp_us,
+            &mut core,
+            &mut observed_telemetry_frames,
+            &mut observed_telemetry_max_loop_dt_us,
+        );
+        if let Some(samples_before) = pending_dead_producer_ping_samples.take() {
+            let samples_after = core.snapshot(now_comp_us).valid_clock_samples;
+            if !clock_sample_advanced_by_one(samples_before, samples_after) {
+                deadline_window_violations += 1;
+            }
+        }
 
         // Partition every 10_000 ticks (10 s) into deterministic fault regimes so both 10k and
         // 100k+ runs hit every fault boundary repeatedly under varying PRNG state:
@@ -510,7 +576,7 @@ where
         }
 
         // --- 3. Step 1 kHz MCU Reflex Loop (McuTelemetry every 4th tick, as the firmware) ---
-        let (out, safe_env) = step_mcu(&mut node, tick, now_mcu_us);
+        let (out, safe_env) = step_mcu(&mut node, &core, tick, now_mcu_us);
 
         // --- 4. Verify Per-Tick Safety & Output Invariants ---
         if !safe_env.is_all_finite() {
@@ -639,15 +705,10 @@ where
 
         prev_authority = out.authority();
 
-        // --- 5. Companion RX: the MCU's TX at `now_mcu_us` reaches the companion after a
-        // symmetric 90 us return leg (180 us nominal RTT), with an occasional > 5_000 us OS
-        // scheduling spike during the compound stochastic phase.
-        let clock_samples_before = if in_dead_producer {
-            core.snapshot(now_comp_us).valid_clock_samples
-        } else {
-            0
-        };
-        let mut rx_comp_us = now_comp_us.saturating_add(90);
+        // --- 5. Companion RX Scheduling: the MCU's TX at `now_mcu_us` is queued in FIFO serial
+        // order for a symmetric 90 us return leg (180 us nominal RTT), with an occasional
+        // > 5_000 us OS scheduling spike during the compound stochastic phase, and released only
+        // once `now_comp_us` reaches its scheduled receive timestamp.
         mcu_tx_scratch.clear();
         node.poll_companion_tx(now_mcu_us, &mut mcu_tx_scratch);
         if !mcu_tx_scratch.is_empty() {
@@ -656,30 +717,28 @@ where
             } else {
                 90
             };
-            rx_comp_us = now_comp_us.saturating_add(return_delay_us);
-            if let Some(t) = core.ingest_rx_bytes(rx_comp_us, &mcu_tx_scratch) {
-                observed_telemetry_frames = observed_telemetry_frames.saturating_add(1);
-                observed_telemetry_max_loop_dt_us =
-                    observed_telemetry_max_loop_dt_us.max(t.max_loop_dt_us);
-            }
+            schedule_mcu_reply(
+                &mut mcu_reply_queue,
+                now_comp_us,
+                return_delay_us,
+                mcu_tx_scratch.clone(),
+            );
         }
         if in_dead_producer {
-            let snap_after = core.snapshot(rx_comp_us);
-            if snap_after.tx_commands_sent != dead_producer_cmds_start {
+            let snap_now = core.snapshot(now_comp_us);
+            if snap_now.tx_commands_sent != dead_producer_cmds_start {
                 deadline_window_violations += 1;
             }
-            if tick.is_multiple_of(25)
-                && (!ping_sent_this_tick
-                    || !clock_sample_advanced_by_one(
-                        clock_samples_before,
-                        snap_after.valid_clock_samples,
-                    ))
-            {
-                deadline_window_violations += 1;
+            if tick.is_multiple_of(25) {
+                if !ping_sent_this_tick {
+                    deadline_window_violations += 1;
+                }
+                pending_dead_producer_ping_samples = Some(snap_now.valid_clock_samples);
             }
             if phase_tick == 1_349 {
                 let phase_clean = !awaiting_blackout_failsafe
-                    && snap_after.tx_hellos_sent > dead_producer_hellos_start
+                    && pending_dead_producer_ping_samples.is_none()
+                    && snap_now.tx_hellos_sent > dead_producer_hellos_start
                     && deadline_window_violations == dead_producer_violations_start
                     && authority_cross_mix_violations == dead_producer_cross_mix_start
                     && nan_or_inf_outputs == dead_producer_nan_start
@@ -790,7 +849,7 @@ mod tests {
         let mut first_fs_age: Option<(u64, u64)> = None;
         let mut ticks_in_phase = 0u32;
 
-        let report = run_fault_campaign_with_step(seed, 10_000, |node, tick, now_mcu_us| {
+        let report = run_fault_campaign_with_step(seed, 10_000, |node, _core, tick, now_mcu_us| {
             let step_dt_us = prev_now_mcu_us.map_or(1_000, |prev| now_mcu_us - prev);
             prev_now_mcu_us = Some(now_mcu_us);
             let (out, env) = node.step_1khz(now_mcu_us);
@@ -889,22 +948,25 @@ mod tests {
         // 1. Overdue blackout failsafe (> 200_000 + dt_us): suppress McuFailsafe for 5 ticks when
         //    the first kill-9 blackout (last command at tick 1_480 -> expiry ~1_681) crosses 200 ms.
         let mut suppressed_failsafe_ticks = 0u32;
-        let overdue_fs = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if (1_675..1_730).contains(&tick)
-                && out.authority() == ControlAuthority::McuFailsafe
-                && suppressed_failsafe_ticks < 5
-            {
-                suppressed_failsafe_ticks += 1;
-                let bogus_out = MuxOutput {
-                    armed: true,
-                    has_launched: true,
-                    command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(fake_vel)),
-                };
-                return (bogus_out, bogus_out.safe_envelope());
-            }
-            (out, env)
-        });
+        let overdue_fs =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if (1_675..1_730).contains(&tick)
+                    && out.authority() == ControlAuthority::McuFailsafe
+                    && suppressed_failsafe_ticks < 5
+                {
+                    suppressed_failsafe_ticks += 1;
+                    let bogus_out = MuxOutput {
+                        armed: true,
+                        has_launched: true,
+                        command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(
+                            fake_vel,
+                        )),
+                    };
+                    return (bogus_out, bogus_out.safe_envelope());
+                }
+                (out, env)
+            });
         assert_eq!(suppressed_failsafe_ticks, 5);
         assert!(overdue_fs.deadline_window_violations >= 5);
         assert!(
@@ -915,25 +977,26 @@ mod tests {
         // 2. Missed stale-teleop deadman (> 300_000 + dt_us): keep non-zero velocity alive for
         //    5 ticks after the 300 ms teleop stick deadman activates.
         let mut suppressed_deadman_ticks = 0u32;
-        let missed_deadman = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if (3_750..3_850).contains(&tick)
-                && out.teleop_deadman_active()
-                && suppressed_deadman_ticks < 5
-            {
-                suppressed_deadman_ticks += 1;
-                let bogus_out = MuxOutput {
-                    armed: true,
-                    has_launched: true,
-                    command: MuxCommand::CompanionTeleop {
-                        velocity: fake_vel,
-                        deadman_active: false,
-                    },
-                };
-                return (bogus_out, bogus_out.safe_envelope());
-            }
-            (out, env)
-        });
+        let missed_deadman =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if (3_750..3_850).contains(&tick)
+                    && out.teleop_deadman_active()
+                    && suppressed_deadman_ticks < 5
+                {
+                    suppressed_deadman_ticks += 1;
+                    let bogus_out = MuxOutput {
+                        armed: true,
+                        has_launched: true,
+                        command: MuxCommand::CompanionTeleop {
+                            velocity: fake_vel,
+                            deadman_active: false,
+                        },
+                    };
+                    return (bogus_out, bogus_out.safe_envelope());
+                }
+                (out, env)
+            });
         assert_eq!(suppressed_deadman_ticks, 5);
         assert!(missed_deadman.deadline_window_violations >= 5);
         assert!(
@@ -945,22 +1008,23 @@ mod tests {
         // 3. Delayed 1-tick CRSF override preemption: return CompanionAutonomous on the first
         //    override tick in the rapid-toggle phase (4_200..5_200).
         let mut delayed_override = false;
-        let late_override = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if (4_200..5_200).contains(&tick)
-                && out.authority() == ControlAuthority::DirectCrsfOverride
-                && !delayed_override
-            {
-                delayed_override = true;
-                let bogus_out = MuxOutput {
-                    armed: true,
-                    has_launched: true,
-                    command: MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition),
-                };
-                return (bogus_out, bogus_out.safe_envelope());
-            }
-            (out, env)
-        });
+        let late_override =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if (4_200..5_200).contains(&tick)
+                    && out.authority() == ControlAuthority::DirectCrsfOverride
+                    && !delayed_override
+                {
+                    delayed_override = true;
+                    let bogus_out = MuxOutput {
+                        armed: true,
+                        has_launched: true,
+                        command: MuxCommand::CompanionAutonomous(AutonomousAction::HoldPosition),
+                    };
+                    return (bogus_out, bogus_out.safe_envelope());
+                }
+                (out, env)
+            });
         assert!(delayed_override);
         assert!(late_override.max_override_preempt_ticks >= 1);
         assert!(late_override.authority_cross_mix_violations >= 1);
@@ -968,7 +1032,7 @@ mod tests {
 
         // 4a. Non-finite SafeEnvelope output on a single nominal tick.
         let mut injected_nan = false;
-        let nan_out = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+        let nan_out = run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
             let (out, env) = node.step_1khz(now_mcu_us);
             if tick == 500 {
                 injected_nan = true;
@@ -991,7 +1055,7 @@ mod tests {
         // 4b. Uncommanded motion while disarmed on a pre-arm tick.
         let mut injected_disarmed_pulse = false;
         let disarmed_pulse =
-            run_fault_campaign_with_step(seed, ticks, |node, _tick, now_mcu_us| {
+            run_fault_campaign_with_step(seed, ticks, |node, _core, _tick, now_mcu_us| {
                 let (out, env) = node.step_1khz(now_mcu_us);
                 if !out.armed && !injected_disarmed_pulse {
                     injected_disarmed_pulse = true;
@@ -1010,22 +1074,25 @@ mod tests {
         //     when the dead-producer phase (900..1_350, last command at 880 -> expiry at tick 1_080)
         //     times out.
         let mut suppressed_dp_ticks = 0u32;
-        let overdue_dp = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if (1_075..1_130).contains(&tick)
-                && out.authority() == ControlAuthority::McuFailsafe
-                && suppressed_dp_ticks < 5
-            {
-                suppressed_dp_ticks += 1;
-                let bogus_out = MuxOutput {
-                    armed: true,
-                    has_launched: true,
-                    command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(fake_vel)),
-                };
-                return (bogus_out, bogus_out.safe_envelope());
-            }
-            (out, env)
-        });
+        let overdue_dp =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if (1_075..1_130).contains(&tick)
+                    && out.authority() == ControlAuthority::McuFailsafe
+                    && suppressed_dp_ticks < 5
+                {
+                    suppressed_dp_ticks += 1;
+                    let bogus_out = MuxOutput {
+                        armed: true,
+                        has_launched: true,
+                        command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(
+                            fake_vel,
+                        )),
+                    };
+                    return (bogus_out, bogus_out.safe_envelope());
+                }
+                (out, env)
+            });
         assert_eq!(suppressed_dp_ticks, 5);
         assert!(overdue_dp.deadline_window_violations >= 5);
         assert!(
@@ -1036,19 +1103,22 @@ mod tests {
 
         // 5b. Post-failsafe authority escape during dead-producer phase (tick 1_150).
         let mut escaped_dp = false;
-        let escape_dp = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if tick == 1_150 {
-                escaped_dp = true;
-                let bogus_out = MuxOutput {
-                    armed: true,
-                    has_launched: true,
-                    command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(fake_vel)),
-                };
-                return (bogus_out, bogus_out.safe_envelope());
-            }
-            (out, env)
-        });
+        let escape_dp =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == 1_150 {
+                    escaped_dp = true;
+                    let bogus_out = MuxOutput {
+                        armed: true,
+                        has_launched: true,
+                        command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(
+                            fake_vel,
+                        )),
+                    };
+                    return (bogus_out, bogus_out.safe_envelope());
+                }
+                (out, env)
+            });
         assert!(escaped_dp);
         assert!(escape_dp.deadline_window_violations >= 1);
         assert_eq!(escape_dp.dead_producer_phases, 0);
@@ -1057,15 +1127,16 @@ mod tests {
         // 5c. Dropped Pong reply during dead-producer phase: drain outbound MCU TX on tick 1_000
         //     so Step 5 observes empty RX and misses the scheduled ClockSync sample.
         let mut dropped_pong = false;
-        let lost_pong = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if tick == 1_000 {
-                dropped_pong = true;
-                let mut sink = Vec::new();
-                node.poll_companion_tx(now_mcu_us, &mut sink);
-            }
-            (out, env)
-        });
+        let lost_pong =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == 1_000 {
+                    dropped_pong = true;
+                    let mut sink = Vec::new();
+                    node.poll_companion_tx(now_mcu_us, &mut sink);
+                }
+                (out, env)
+            });
         assert!(dropped_pong);
         assert!(lost_pong.deadline_window_violations >= 1);
         assert_eq!(lost_pong.dead_producer_phases, 0);
@@ -1075,14 +1146,15 @@ mod tests {
         let baseline_20k = run_fault_campaign(seed, 20_000);
         assert!(baseline_20k.invariants_hold());
         assert_eq!(baseline_20k.dead_producer_phases, 2);
-        let sticky_fail = run_fault_campaign_with_step(seed, 20_000, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if tick == 1_000 {
-                let mut sink = Vec::new();
-                node.poll_companion_tx(now_mcu_us, &mut sink);
-            }
-            (out, env)
-        });
+        let sticky_fail =
+            run_fault_campaign_with_step(seed, 20_000, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == 1_000 {
+                    let mut sink = Vec::new();
+                    node.poll_companion_tx(now_mcu_us, &mut sink);
+                }
+                (out, env)
+            });
         assert_eq!(sticky_fail.dead_producer_phases, 1);
         assert!(sticky_fail.deadline_window_violations >= 1);
         assert!(!sticky_fail.invariants_hold());
@@ -1093,7 +1165,7 @@ mod tests {
         //     sticky deadline_window_violations, and fail invariants_hold().
         for fault_tick in [900_u64, 1_000, 1_079] {
             let override_10k =
-                run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
+                run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
                     let (mut out, env) = node.step_1khz(now_mcu_us);
                     if tick == fault_tick {
                         out.command = MuxCommand::DirectCrsfOverride(bbcore::CrsfInput {
@@ -1111,7 +1183,7 @@ mod tests {
         }
         for fault_tick in [1_000_u64, 11_000] {
             let override_20k =
-                run_fault_campaign_with_step(seed, 20_000, |node, tick, now_mcu_us| {
+                run_fault_campaign_with_step(seed, 20_000, |node, _core, tick, now_mcu_us| {
                     let (mut out, env) = node.step_1khz(now_mcu_us);
                     if tick == fault_tick {
                         out.command = MuxCommand::DirectCrsfOverride(bbcore::CrsfInput {
@@ -1129,28 +1201,30 @@ mod tests {
         }
 
         // Mismatched zero-motion envelope at pre-expiry (1_000) and post-failsafe (1_150).
-        let mismatch_pre = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if tick == 1_000 {
-                return (out, SafeEnvelope::disarmed(ControlAuthority::McuFailsafe));
-            }
-            (out, env)
-        });
+        let mismatch_pre =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == 1_000 {
+                    return (out, SafeEnvelope::disarmed(ControlAuthority::McuFailsafe));
+                }
+                (out, env)
+            });
         assert_eq!(mismatch_pre.dead_producer_phases, 0);
         assert!(mismatch_pre.authority_cross_mix_violations >= 1);
         assert!(mismatch_pre.deadline_window_violations >= 1);
         assert!(!mismatch_pre.invariants_hold());
 
-        let mismatch_post = run_fault_campaign_with_step(seed, ticks, |node, tick, now_mcu_us| {
-            let (out, env) = node.step_1khz(now_mcu_us);
-            if tick == 1_150 {
-                return (
-                    out,
-                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
-                );
-            }
-            (out, env)
-        });
+        let mismatch_post =
+            run_fault_campaign_with_step(seed, ticks, |node, _core, tick, now_mcu_us| {
+                let (out, env) = node.step_1khz(now_mcu_us);
+                if tick == 1_150 {
+                    return (
+                        out,
+                        SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+                    );
+                }
+                (out, env)
+            });
         assert_eq!(mismatch_post.dead_producer_phases, 0);
         assert!(mismatch_post.authority_cross_mix_violations >= 1);
         assert!(mismatch_post.deadline_window_violations >= 1);
@@ -1158,21 +1232,22 @@ mod tests {
 
         // Non-finite output inside dead-producer (isolated from cross-mix and disarmed pulses).
         for (dur, fault_tick, expected_phases) in [(ticks, 1_000_u64, 0_u32), (20_000, 11_000, 1)] {
-            let nan_dp = run_fault_campaign_with_step(seed, dur, |node, tick, now_mcu_us| {
-                let (out, env) = node.step_1khz(now_mcu_us);
-                if tick == fault_tick {
-                    let nan_env = SafeEnvelope::companion_autonomous(
-                        SafeAutonomousDemand::Velocity(VelocitySetpoint {
-                            vx_m_s: f32::NAN,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.0,
-                        }),
-                    );
-                    return (out, nan_env);
-                }
-                (out, env)
-            });
+            let nan_dp =
+                run_fault_campaign_with_step(seed, dur, |node, _core, tick, now_mcu_us| {
+                    let (out, env) = node.step_1khz(now_mcu_us);
+                    if tick == fault_tick {
+                        let nan_env = SafeEnvelope::companion_autonomous(
+                            SafeAutonomousDemand::Velocity(VelocitySetpoint {
+                                vx_m_s: f32::NAN,
+                                vy_m_s: 0.0,
+                                vz_m_s: 0.0,
+                                yaw_rate_rad_s: 0.0,
+                            }),
+                        );
+                        return (out, nan_env);
+                    }
+                    (out, env)
+                });
             assert_eq!(nan_dp.dead_producer_phases, expected_phases);
             assert!(nan_dp.nan_or_inf_outputs >= 1);
             assert_eq!(nan_dp.authority_cross_mix_violations, 0);
@@ -1183,21 +1258,22 @@ mod tests {
 
         // Disarmed-motion pulse inside dead-producer (isolated from cross-mix and NaN).
         for (dur, fault_tick, expected_phases) in [(ticks, 1_000_u64, 0_u32), (20_000, 11_000, 1)] {
-            let disarmed_dp = run_fault_campaign_with_step(seed, dur, |node, tick, now_mcu_us| {
-                let (out, env) = node.step_1khz(now_mcu_us);
-                if tick == fault_tick {
-                    let bogus_out = MuxOutput {
-                        armed: false,
-                        has_launched: true,
-                        command: MuxCommand::CompanionAutonomous(AutonomousAction::Disarm),
-                    };
-                    let bogus_env = SafeEnvelope::companion_autonomous(
-                        SafeAutonomousDemand::Velocity(fake_vel),
-                    );
-                    return (bogus_out, bogus_env);
-                }
-                (out, env)
-            });
+            let disarmed_dp =
+                run_fault_campaign_with_step(seed, dur, |node, _core, tick, now_mcu_us| {
+                    let (out, env) = node.step_1khz(now_mcu_us);
+                    if tick == fault_tick {
+                        let bogus_out = MuxOutput {
+                            armed: false,
+                            has_launched: true,
+                            command: MuxCommand::CompanionAutonomous(AutonomousAction::Disarm),
+                        };
+                        let bogus_env = SafeEnvelope::companion_autonomous(
+                            SafeAutonomousDemand::Velocity(fake_vel),
+                        );
+                        return (bogus_out, bogus_env);
+                    }
+                    (out, env)
+                });
             assert_eq!(disarmed_dp.dead_producer_phases, expected_phases);
             assert!(disarmed_dp.uncommanded_disarmed_pulses >= 1);
             assert_eq!(disarmed_dp.authority_cross_mix_violations, 0);
@@ -1213,5 +1289,253 @@ mod tests {
         assert!(clock_sample_advanced_by_one(u32::MAX - 1, u32::MAX));
         assert!(!clock_sample_advanced_by_one(u32::MAX, u32::MAX));
         assert!(!clock_sample_advanced_by_one(u32::MAX, 0));
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    #[test]
+    fn delayed_mcu_reply_queue_enforces_arrival_boundary_and_fifo_ordering() {
+        let encode_telem = |uptime_us: u64, max_loop_dt_us: u16| -> Vec<u8> {
+            let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let frame = McuFrame::Telemetry(McuTelemetry {
+                uptime_us,
+                domain: Some(VehicleDomain::Rover),
+                param_status: bbwire::ParamLoadStatus::Loaded,
+                active_authority: ControlAuthority::CompanionAutonomous,
+                armed: true,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu: bbwire::ImuTelemetry::Unavailable,
+                imu_fault_count: 0,
+                loop_dt_us: 1_000,
+                max_loop_dt_us,
+                failsafe_count: 0,
+                crc_error_count: 0,
+                schema_mismatch_count: 0,
+            });
+            encode_mcu_frame(&frame, &mut buf)
+                .expect("encode telemetry")
+                .to_vec()
+        };
+
+        let mut core = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut queue: VecDeque<SoakRxChunk> = VecDeque::new();
+        let mut observed_frames = 0u32;
+        let mut observed_max_dt = 0u16;
+
+        // Empty chunks are ignored.
+        schedule_mcu_reply(&mut queue, 250_000, 90, Vec::new());
+        assert!(queue.is_empty());
+
+        // Exact boundary check: hidden at `arrival - 1`, released at `arrival` equality.
+        schedule_mcu_reply(&mut queue, 250_000, 7_500, encode_telem(1_000_000, 1_150));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].rx_companion_us, 257_500);
+
+        drain_due_mcu_replies(
+            &mut queue,
+            257_499,
+            &mut core,
+            &mut observed_frames,
+            &mut observed_max_dt,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(observed_frames, 0);
+        assert_eq!(observed_max_dt, 0);
+        assert!(core.observe_state(257_499).telemetry.is_none());
+
+        drain_due_mcu_replies(
+            &mut queue,
+            257_500,
+            &mut core,
+            &mut observed_frames,
+            &mut observed_max_dt,
+        );
+        assert!(queue.is_empty());
+        assert_eq!(observed_frames, 1);
+        assert_eq!(observed_max_dt, 1_150);
+        let obs_first = core.observe_state(257_500);
+        let stable_epoch = obs_first.boot_session_epoch;
+        assert_eq!(
+            obs_first.telemetry.map(|(t, rx)| (t.uptime_us, rx)),
+            Some((1_000_000, 257_500))
+        );
+
+        // Overlapping delays: a nominal reply emitted while an earlier 7_500 us spike is in flight
+        // must clamp to the tail's arrival timestamp (no overtaking), while a subsequent spike
+        // whose raw arrival is later keeps its own later timestamp.
+        schedule_mcu_reply(&mut queue, 260_000, 7_500, encode_telem(1_004_000, 1_200));
+        schedule_mcu_reply(&mut queue, 264_000, 90, encode_telem(1_008_000, 1_350));
+        schedule_mcu_reply(&mut queue, 265_000, 7_500, encode_telem(1_012_000, 1_420));
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[0].rx_companion_us, 267_500);
+        assert_eq!(queue[1].rx_companion_us, 267_500);
+        assert_eq!(queue[2].rx_companion_us, 272_500);
+
+        // Past chunk 2's raw 264_090 us arrival and at chunk 1's `arrival - 1`: nothing released.
+        for now in [264_090_u64, 267_499] {
+            drain_due_mcu_replies(
+                &mut queue,
+                now,
+                &mut core,
+                &mut observed_frames,
+                &mut observed_max_dt,
+            );
+            assert_eq!(queue.len(), 3);
+            assert_eq!(observed_frames, 1);
+            assert_eq!(
+                core.observe_state(now)
+                    .telemetry
+                    .map(|(t, rx)| (t.uptime_us, rx)),
+                Some((1_000_000, 257_500))
+            );
+        }
+
+        // At 267_500: chunks 1 and 2 release in FIFO order (1_004_000 then 1_008_000) with zero
+        // boot-session uptime regression; chunk 3 stays queued until 272_500.
+        drain_due_mcu_replies(
+            &mut queue,
+            267_500,
+            &mut core,
+            &mut observed_frames,
+            &mut observed_max_dt,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(observed_frames, 3);
+        assert_eq!(observed_max_dt, 1_350);
+        let obs_mid = core.observe_state(267_500);
+        assert_eq!(obs_mid.boot_session_epoch, stable_epoch);
+        assert_eq!(
+            obs_mid.telemetry.map(|(t, rx)| (t.uptime_us, rx)),
+            Some((1_008_000, 267_500))
+        );
+
+        // Chunk 3 stays hidden at 272_499 and releases at 272_500.
+        drain_due_mcu_replies(
+            &mut queue,
+            272_499,
+            &mut core,
+            &mut observed_frames,
+            &mut observed_max_dt,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(observed_frames, 3);
+
+        drain_due_mcu_replies(
+            &mut queue,
+            272_500,
+            &mut core,
+            &mut observed_frames,
+            &mut observed_max_dt,
+        );
+        assert!(queue.is_empty());
+        assert_eq!(observed_frames, 4);
+        assert_eq!(observed_max_dt, 1_420);
+        let obs_end = core.observe_state(272_500);
+        assert_eq!(obs_end.boot_session_epoch, stable_epoch);
+        assert_eq!(
+            obs_end.telemetry.map(|(t, rx)| (t.uptime_us, rx)),
+            Some((1_012_000, 272_500))
+        );
+
+        // Oracle check: feeding an older uptime after a newer one DOES advance boot_session_epoch,
+        // proving `obs_mid.boot_session_epoch == stable_epoch` above detects FIFO overtaking.
+        core.ingest_rx_bytes(272_600, &encode_telem(1_004_000, 1_200));
+        assert!(core.observe_state(272_600).boot_session_epoch > stable_epoch);
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    #[test]
+    fn fault_campaign_seeded_delay_spike_hides_reply_until_arrival_tick() {
+        let seed = 0xB07B_071C_5EED_0001;
+        let mut prev_telem_rx = 0u64;
+        let mut prev_telem_uptime = 0u64;
+        let mut stable_epoch: Option<u64> = None;
+        let mut checked_pre_arrival_ticks = 0u32;
+        let mut checked_arrival_tick = false;
+
+        let report = run_fault_campaign_with_step(seed, 10_000, |node, core, tick, now_mcu_us| {
+            let now_comp_us = now_mcu_us - 750_000;
+            let obs = core.observe_state(now_comp_us);
+            if tick == 1 {
+                stable_epoch = Some(obs.boot_session_epoch);
+            } else if let Some(epoch) = stable_epoch {
+                assert_eq!(
+                    obs.boot_session_epoch, epoch,
+                    "FIFO delayed release must never cause spurious boot_session_epoch regression at tick {tick}"
+                );
+            }
+            if let Some((telem, rx_us)) = obs.telemetry {
+                assert!(
+                    rx_us <= now_comp_us,
+                    "tick {tick}: telemetry rx_us {rx_us} > now_comp_us {now_comp_us}"
+                );
+                assert!(
+                    rx_us >= prev_telem_rx,
+                    "tick {tick}: telemetry rx_us regressed {rx_us} < {prev_telem_rx}"
+                );
+                assert!(
+                    telem.uptime_us >= prev_telem_uptime,
+                    "tick {tick}: telemetry uptime regressed {} < {prev_telem_uptime}",
+                    telem.uptime_us
+                );
+                prev_telem_rx = rx_us;
+                prev_telem_uptime = telem.uptime_us;
+            }
+
+            // Deterministic 7_500 us spike on tick 6_025 (now_comp_us = 6_276_900): MCU emits a
+            // Pong scheduled for 6_284_400 us, followed by nominal 90 us telemetry at ticks 6_027
+            // (uptime 7_028_900) and 6_031 (uptime 7_032_900) clamped behind it in FIFO order.
+            // Across ticks 6_027..=6_032 (now_comp_us <= 6_283_900 < 6_284_400) none of the three
+            // frames is visible; on arrival tick 6_033 (now_comp_us = 6_284_900 >= 6_284_400) all
+            // three release in order: Pong is RTT-rejected (7_590 us > 5_000 us) while both
+            // telemetry frames advance monotonically without changing boot_session_epoch.
+            if (6_027..=6_032).contains(&tick) {
+                checked_pre_arrival_ticks += 1;
+                assert_eq!(obs.boot_session_epoch, 1);
+                assert_eq!(obs.health.rx_frames_ok, 1_707);
+                assert_eq!(obs.health.rx_telemetry_frames, 1_506);
+                assert_eq!(obs.health.rx_pong_frames, 194);
+                assert_eq!(obs.health.valid_clock_samples, 194);
+                assert_eq!(obs.health.rejected_clock_samples, 0);
+                assert_eq!(
+                    obs.telemetry.map(|(t, rx)| (t.uptime_us, rx)),
+                    Some((7_024_900, 6_278_400))
+                );
+                assert_eq!(obs.health.last_rx_age_us, Some(now_comp_us - 6_278_400));
+            } else if tick == 6_033 {
+                checked_arrival_tick = true;
+                assert_eq!(now_comp_us, 6_284_900);
+                assert_eq!(obs.boot_session_epoch, 1);
+                assert_eq!(obs.health.rx_frames_ok, 1_710);
+                assert_eq!(obs.health.rx_telemetry_frames, 1_508);
+                assert_eq!(obs.health.rx_pong_frames, 195);
+                assert_eq!(obs.health.valid_clock_samples, 194);
+                assert_eq!(obs.health.rejected_clock_samples, 1);
+                assert_eq!(
+                    obs.telemetry.map(|(t, rx)| (t.uptime_us, rx)),
+                    Some((7_032_900, 6_284_400))
+                );
+                assert_eq!(obs.health.last_rx_age_us, Some(500));
+            }
+
+            node.step_1khz(now_mcu_us)
+        });
+        assert!(report.invariants_hold());
+        assert_eq!(checked_pre_arrival_ticks, 6);
+        assert!(checked_arrival_tick);
+
+        // Termination boundary: future replies queued for 6_284_400 us must not flush when the
+        // campaign ends at tick 6_032 (ticks = 6_033), and appear once tick 6_033 runs (6_034).
+        assert_eq!(
+            run_fault_campaign(seed, 6_033).observed_telemetry_frames,
+            1_506
+        );
+        assert_eq!(
+            run_fault_campaign(seed, 6_034).observed_telemetry_frames,
+            1_508
+        );
     }
 }
