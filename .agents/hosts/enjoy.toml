@@ -18,7 +18,7 @@
 # reviewer inherits within the parent session's permission ceiling and never
 # requests broader permissions than a restricted parent allows.
 # bbstack effort floor: enforce at least 'high' reasoning on every review launch
-# (both default codex:gpt-6.2-astra and cross-provider fallbacks) whenever
+# (both the default cross-provider reviewer and fallbacks) whenever
 # {effort} resolves to a low/mid band value (none, minimal, low, medium, default).
 
 [launch]
