@@ -13,7 +13,7 @@
 Legacy robotics and autopilot stacks carry 15+ years of architectural debt: POSIX RTOS bloat on microcontrollers, DDS/ROS 2 multicast middleware, tangled single-domain state machines, and closed or GPL-encumbered motor-control wrappers.
 
 **`bbstack`** eliminates this baggage across legged, surface, and aerial domains through four strict architectural boundaries:
-1. **Lobotomize the Microcontroller (Unified BrainBox):** Standardize every vehicle around the **`ARK Just A Pi` (Raspberry Pi CM5) + `ARK FPV` (`STM32H743II`)** BrainBox. The STM32H7 MCU is a deterministic **Reflex, Safety & Joint/Actuator Bus Engine** (`#![no_std]` Rust via Embassy). The Linux Companion is the **Policy, Mission & Network Brain** (`std` Rust via Tokio + `50 Hz` `tract-onnx`).
+1. **Lobotomize the Microcontroller (Unified BrainBox):** Standardize every vehicle around the **`ARK Just A Pi` (Raspberry Pi CM5) + `ARK FPV` (`STM32H743II`)** BrainBox. The STM32H7 MCU is a deterministic **Reflex, Safety & Joint/Actuator Bus Engine** (`#![no_std]` Rust via `embassy-executor`: single `executor-thread` today, with Embassy `InterruptExecutor` planned for the 4 kHz rate loop per `#50`; RTIC is not adopted). The Linux Companion is the **Policy, Mission & Network Brain** (`std` Rust via Tokio + `50 Hz` `tract-onnx`).
 2. **Zero ROS 2:** Replace DDS multicast, `colcon`, and CMake wrappers with native Rust workspaces, `3,000,000`-bps `postcard` + COBS board-to-board framing (`bbwire`), `.mcap` blackbox logging, and Foxglove Studio WebSocket telemetry.
 3. **Permissive IP Only:** Zero GPLv3 code (no ArduPilot, Betaflight, INAV, or LGPL `qpOASES`). Legged kinematics and proprioceptive estimation draw from MIT `Cheetah-Software` and Apache-2.0 `mjbots/moteus` / `mjbots/quad`; policy inference runs on Apache-2.0/MIT `tract-onnx`; surface/aerial GNC draws from BSD-3 `PX4` / `SymForce` and MIT `QUICKSILVER`.
 4. **Modular Multi-Domain Actuation:** Legged robots, rovers, surface boats, and quadcopters share 100% of IMU ingestion, `bbwire` clock sync, `bbcrsf` 2.4 GHz safety radio override, `CommandMux` arbitration, and `bblink` Reticulum C2—diverging below `SafeEnvelope` into two clean output families: **`JointBus`** (`MoteusCanBus` / `DxlUartBus` up to `16` smart axes) and **`RigidBodyWrench`** (`TIM5`/`TIM8`/`TIM4` PWM/BDShot).
@@ -29,11 +29,11 @@ Legacy robotics and autopilot stacks carry 15+ years of architectural debt: POSI
 | **`bbcrsf`** | `#![no_std]` | Zero-allocation `420,000`-baud `GHST` (1-wire) & `CRSF` (2-wire) safety-radio parser, pre-arm-safe link tracker, `aux_posture_stand` switch decode, and return telemetry packer. |
 | **`bbmoteus`** *(Gate 2+)* | `#![no_std]` | Zero-allocation `moteus` CAN-FD multiplex codec (`1 Mbps` arbitration / `5 Mbps` BRS): compact `16–24 B` `i16` cyclic register queries (`IDs 1..16`) and `f32` flux-brake / regen safety writes. |
 | **`bbdxl`** *(Gate 1)* | `#![no_std]` | Zero-allocation DYNAMIXEL Protocol 2.0 codec (`CRC-16` `0x8005`, `Sync Write 0x83`, `Sync Read 0x82`) for `2,000,000`-baud `XL430-W250-T` joint buses. |
-| **`bbpilot`** | `#![no_std]` | MCU reflex binary (`firmware/bbpilot`, `embassy-stm32` on `ARK FPV` `STM32H743II`). Drives `SPI1` DMA IMU, `UART7` `3 Mbps` companion trunk, `USART6` RC, `FDCAN1` `5 Mbps` `MoteusCanBus`, `USART1` `2 Mbps` `DxlUartBus`, `TIM5`/`TIM8`/`TIM4` PWM, and Bank 2 Flash `ParamStore`. |
+| **`bbpilot`** | `#![no_std]` | MCU reflex binary (`firmware/bbpilot`, `embassy-stm32` + `embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for 4 kHz per `#50`, on `ARK FPV` `STM32H743II`). Drives `SPI1` DMA IMU, `UART7` `3 Mbps` companion trunk, `USART6` RC, `FDCAN1` `5 Mbps` `MoteusCanBus`, `USART1` `2 Mbps` `DxlUartBus`, `TIM5`/`TIM8`/`TIM4` PWM, and Bank 2 Flash `ParamStore`. |
 | **`bbpolicy`** *(Gate 1+)* | Linux `std` | Deterministic `50 Hz` (`20 ms`) `tract-onnx` RL locomotion policy runner consuming true-joint-space proprioceptive observations exported from `MuJoCo MJX`. |
 | **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Supervises `bbpolicy` / surface guidance, `.mcap` recorder, Foxglove WebSocket server, and `0xB1` MAVLink v2 edge for `bbops`. |
 | **`bblink`** | Linux `std` | Reticulum mesh transport daemon managing adaptive velocity-twist teleop (`300 ms` deadman) and supervisory posture/mission C2 over Wi-Fi, `925 MHz` HaLow (`GW16170`), and US915 LoRa. |
-| **`bbsim`** | Host `std` | Host rigid-body Quad/Rover/Boat physics + `VirtualReflexNode` simulated MCU, extended with an external lockstep `MuJoCo` multibody `JointBus` stepper bridge for 12/13-DoF sim-to-real testing. |
+| **`bbsim`** | Host `std` | Host rigid-body Quad/Rover/Boat physics (no inertia-tensor coupling, motor lag, or sensor noise) + `VirtualReflexNode` simulated MCU, extended with an external lockstep `MuJoCo` multibody `JointBus` stepper bridge for 12/13-DoF sim-to-real testing. |
 
 ---
 
@@ -57,7 +57,7 @@ Legacy robotics and autopilot stacks carry 15+ years of architectural debt: POSI
                                      |      [bbwire: <=256B COBS, 16-Axis Fixed-LE i16]
                                      v                        v
 +------------------------------------------------------------------------------+
-| ARK FPV STM32H743II [bbpilot: Embassy]                                       |
+| ARK FPV STM32H743II [bbpilot: Embassy (thread -> InterruptExecutor #50)]     |
 |                                                                              |
 |  +------------------------------------------------------------------------+  |
 |  | [bbcore] 4-State Deterministic Command Multiplexer (1 kHz)             |  |

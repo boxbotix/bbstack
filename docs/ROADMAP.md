@@ -4,10 +4,10 @@ Standardizes bench bring-up, legged QDD locomotion, and multi-domain field deplo
 
 ---
 
-## Phase 0 & Phase 1: Workspace Bootstrap, SITL & BrainBox Trunk Foundation (Completed / Closing `M1b`)
-**Hardware:** `ARK FPV` (`STM32H743IIK6`) + `ARK Just A Pi` (CM5) + `ARK PAB Power` + `STLINK-V3MINIE` + 2.4 GHz `GHST` / `CRSF` RX
+## Phase 0 & Phase 1: Workspace Bootstrap, SITL & BrainBox Trunk Foundation (`Completed`: `M0` / `M1` / `M1b` / `M1.5`)
+**Hardware:** `ARK FPV` (`STM32H743IIK6`) + `ARK Just A Pi` (CM5) + `ARK PAB Power` + `STLINK-V3MINIE` + 2.4 GHz `GHST` RX (Orqa Ghost Átto)
 * **M0 / M1.5 — Workspace, Multi-Domain SITL & `0xB1` MAVLink Edge (`Done`):** `#![no_std]` / `#![forbid(unsafe_code)]` Cargo workspace (`bbcore`, `bbwire`, `bbcrsf`, `bbsim`, `bbnav`, `bblink`, `firmware/bbpilot`), `.mcap` + Foxglove telemetry, and signed/loopback `0xB1` MAVLink UDP edge for `bbops`.
-* **M1 / M1b — ARK FPV H7 BSP, `bbwire` Trunk & `bbcrsf` Safety Mux (`Closing`):** `SPI1` DMA `IIM-42653`/`LSM6DSV32X` IMU, Bank 2 A/B ECC Flash `ParamStore`, `UART7` ↔ `UART3` `RTS`/`CTS` COBS+`CRC-32C` trunk with `100 ppm` `ClockSync`, `420k` `GHST`/`CRSF` link tracking, and fault-injection harnesses.
+* **M1 / M1b — ARK FPV H7 BSP, `bbwire` Trunk & `bbcrsf` Safety Mux (`Done`):** `SPI1` DMA `IIM-42653`/`LSM6DSV32X` IMU, Bank 2 A/B ECC Flash `ParamStore`, `UART7` ↔ `UART3` `RTS`/`CTS` COBS+`CRC-32C` trunk with `100 ppm` `ClockSync`, `420k` 1-wire `GHST` hardware qualification (modelled `< 2 ms` DMA-to-mux latency; 2-wire `CRSF` host-tested only, `#156` closed not planned), and live serial-trunk `bbnav hitl-soak` 5-minute blackout qualification (`#9` / PR `#159`; 24-hour continuous burn-in deferred to `#185` in `M6`).
 
 ---
 
@@ -43,6 +43,6 @@ Standardizes bench bring-up, legged QDD locomotion, and multi-domain field deplo
 
 ---
 
-## Modular Multi-Domain Tracks (`M6a` / `M6b` — Preserved On Demand)
+## Modular Multi-Domain Tracks (`M6` — Preserved On Demand)
 * **M6a — Outdoor GNSS & 24-State SymForce EKF (`bbcore`, `bbnav`):** Reproducible SymForce covariance/GNSS/Baro/Mag fusion kernels (`#45`), `BodyRateSetpoint` controller refactor (`#46`), and optional generic-GCS read-only MAVLink telemetry (`#108`) for outdoor `SurfaceBoat`, `Rover`, and `Quadcopter` missions.
-* **M6b — 4 kHz Gyro DSP & Bidirectional DShot Airborne Quad (`bbpilot`, `bbcore`):** `InterruptExecutor` 4 kHz `SPI1` DMA rate loop (`#50`), QUICKSILVER dynamic notch + BDShot eRPM harmonics, pre-launch/touchdown quad latches (`#84, #86, #87`), and free-flight multirotor trials.
+* **M6b — 4 kHz Gyro DSP, BDShot Airborne Quad & 24-Hour Burn-In (`bbpilot`, `bbcore`, `bbnav`):** `InterruptExecutor` 4 kHz `SPI1` DMA rate loop (`#50`), QUICKSILVER dynamic notch + BDShot eRPM harmonics, pre-launch/touchdown quad latches (`#84, #86, #87`), free-flight multirotor trials, and the 24-hour continuous live serial-trunk HITL burn-in (`#185`).

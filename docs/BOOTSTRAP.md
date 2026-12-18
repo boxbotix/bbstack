@@ -16,7 +16,7 @@ cargo install probe-rs-tools --locked
 
 > For complete bench power isolation rules, zero-squint tactile connector maps, stock 64-bit Raspberry Pi OS Lite `/boot/firmware/config.txt` carrier setup, and CM5 eMMC `rpiboot` flashing steps, see [`docs/hardware/bench-wiring.md`](hardware/bench-wiring.md).
 
-Use these verified pin mappings (from ARK Electronics documentation & BSD-3 `PX4/PX4-Autopilot` `boards/ark/fpv/`) in `firmware/bbpilot/src/bsp/ark_h7.rs`:
+Use these vendor-documented pin mappings (from ARK Electronics documentation & BSD-3 `PX4/PX4-Autopilot` `boards/ark/fpv/`) in `firmware/bbpilot/src/bsp/ark_h7.rs`:
 * **Clocks:** `16 MHz` HSE crystal (`PH0`/`PH1`), `32.768 kHz` LSE -> `480 MHz` SYSCLK (`VOS0`), `240 MHz` HCLK.
 * **`TELEM` (`UART7` -> `ARK Just A Pi` `UART3` `/dev/ttyAMA3` Companion Trunk):** `PE8` (`TX`), `PF6` (`RX`), `PF8` (`RTS`), `PE10` (`CTS`).
   * **Null-Modem & 5V Isolation Rule:** Both `ARK FPV` `TELEM` and `ARK Just A Pi` `UART3` (`GPIO8`–`GPIO11`, `dtoverlay=uart3,ctsrts`) use Pixhawk DTE pinout (`Pin 2 = TX`, `Pin 3 = RX`, `Pin 4 = CTS`, `Pin 5 = RTS`, `Pin 1 = 5V`). Wire a **5-conductor crossover JST-GH cable** (`2 <-> 3`, `4 <-> 5`, `6 -> 6` `GND`) and **leave Pin 1 (`5V`) unpopulated** so independent USB-C / `ARK PAB Power` 5V rails never back-feed.

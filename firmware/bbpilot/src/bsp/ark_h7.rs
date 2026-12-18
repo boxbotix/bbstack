@@ -1469,10 +1469,14 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
 }
 
 /// `ARK FPV` `RC` (`USART6`) ring-buffered DMA RX capacity (`32` bytes -> `16`-byte half-transfer
-/// / full-transfer IRQ stride = `381 us` at `420,000` baud 8N1) placed in DMA-reachable `D1 AXISRAM`
-/// (`0x2400_0000`, enforced by `firmware/bbpilot/build.rs`), bounding modeled wire-plus-DMA wakeup
-/// (`eager_reads: None`, zero per-byte `RXNE` interrupts) to `<= 1,881 us < 2,000 us` even for maximal
-/// `64`-byte extended `CRSF` frames, leaving `~119 us` headroom for on-board ISR/executor dispatch.
+/// / full-transfer IRQ stride) placed in DMA-reachable `D1 AXISRAM` (`0x2400_0000`, enforced by
+/// `firmware/bbpilot/build.rs`). With `embassy-stm32` `RingBufferedUartRx` (`eager_reads: None`),
+/// intermittent `CRSF`/`GHST` frames wake on STM32's hardware `IDLE` line interrupt (`IDLEIE`),
+/// while continuous zero-idle byte streams fall back to `16`-byte DMA half/full transfer interrupts
+/// (`381 us` wire time at `420,000` baud 8N1). Bench #56 (`docs/hardware/bench-verification-m1b.md`
+/// §1–2) measured sustained `55.5 Hz` `GHST` reception (`>50,000` frames, `0` overruns) with no
+/// frame-to-override latency trace; physical end-to-end override latency remains unmeasured on
+/// hardware (`#156` for 2-wire ELRS/CRSF was closed as not planned).
 pub const USART6_DMA_RX_RING_BYTES: usize = bbcrsf::RC_USART6_DMA_RING_BYTES;
 
 /// Bounded idle poll interval (`50 ms`) inside `usart6_rc_rx_task` so passive `Auto` bus scanning

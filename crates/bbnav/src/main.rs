@@ -3,8 +3,9 @@
 use bbnav::mcap_log::{McapRecorder, spawn_mcap_recorder, start_foxglove_live};
 use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
-    CompanionTrunkHandle, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or, parse_soak_args,
-    parse_trunk_args, run_fault_campaign, run_soak, spawn_serial_trunk, start_trunk_mavlink_udp,
+    CompanionTrunkHandle, HitlSoakConfig, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or,
+    format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args, parse_trunk_args,
+    run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_mavlink_udp,
 };
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
@@ -270,13 +271,58 @@ fn run_sitl_cli(cfg: &SitlRunConfig) -> ExitCode {
     })
 }
 
+fn run_hitl_soak_cli(cfg: &HitlSoakConfig) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("bbnav hitl-soak runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    runtime.block_on(async move {
+        let handle = match spawn_serial_trunk(cfg.trunk_config()) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!(
+                    "bbnav hitl-soak open error ({} @ {} baud): {err}",
+                    cfg.serial_port, cfg.baud_rate
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        run_hitl_soak_session(cfg, handle, shutdown_signal()).await
+    })
+}
+
+async fn run_hitl_soak_session<S>(
+    cfg: &HitlSoakConfig,
+    handle: CompanionTrunkHandle,
+    stop: S,
+) -> ExitCode
+where
+    S: std::future::Future<Output = ()>,
+{
+    let summary = run_hitl_soak(handle, cfg, stop, |line| println!("{line}")).await;
+    println!("{}", format_hitl_soak_summary(cfg, &summary));
+    if summary.passed() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("fault-soak") => {
             let report = run_fault_campaign(0xB07B_071C_5EED_0001, 100_000);
             println!(
-                "bbnav fault-soak: ticks={} max_blackout_us={} max_deadman_us={} failsafes={} crc_errs={} schema_errs={} max_dt_us={} ok={}",
+                "bbnav fault-soak [IN-PROCESS SIMULATION / NO UART]: ticks={} max_blackout_us={} max_deadman_us={} failsafes={} crc_errs={} schema_errs={} max_dt_us={} ok={}",
                 report.ticks_executed,
                 report.max_blackout_to_failsafe_us,
                 report.max_stale_teleop_to_zero_us,
@@ -305,7 +351,7 @@ fn main() -> ExitCode {
             summary.envelope_violations += endpoint.envelope_violations();
 
             println!(
-                "bbnav soak: ticks={} clock_locked={} rtt_us={} offset_us={} rtt_rejects={} telemetry_frames={} failsafe_count={} crc_error_count={} max_loop_dt_us={} blackout_to_failsafe_us={} recovered={} passed={}",
+                "bbnav soak [IN-PROCESS SIMULATION / NO UART]: ticks={} clock_locked={} rtt_us={} offset_us={} rtt_rejects={} telemetry_frames={} failsafe_count={} crc_error_count={} max_loop_dt_us={} blackout_to_failsafe_us={} recovered={} passed={}",
                 summary.ticks,
                 summary.clock_locked,
                 summary.last_rtt_us.unwrap_or(0),
@@ -326,6 +372,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("hitl-soak") => match parse_hitl_soak_args(&args[1..]) {
+            Ok(cfg) => run_hitl_soak_cli(&cfg),
+            Err(err) => {
+                eprintln!("bbnav hitl-soak argument error: {err}");
+                ExitCode::from(2)
+            }
+        },
         Some("sitl") => match parse_sitl_args(&args[1..]) {
             Ok(cfg) => run_sitl_cli(&cfg),
             Err(err) => {
@@ -483,5 +536,58 @@ mod tests {
 
         drop(occupied);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
+    #[test]
+    fn hitl_soak_cli_fails_on_unopenable_serial_port_and_bad_args() {
+        let cfg = HitlSoakConfig {
+            serial_port: "/dev/bbstack-nonexistent-serial-port-hitl-test".to_string(),
+            duration_ms: 5_000,
+            blackout_interval_ms: 1_000,
+            blackout_ms: 500,
+            warmup_ms: 1_000,
+            ..HitlSoakConfig::default()
+        };
+        assert_eq!(run_hitl_soak_cli(&cfg), ExitCode::FAILURE);
+
+        for bad_args in [
+            vec!["--baud".to_string(), "115200".to_string()],
+            vec!["--duration-s".to_string(), "0".to_string()],
+            vec!["--blackout-ms".to_string(), "299".to_string()],
+            vec![
+                "--duration-s".to_string(),
+                "5".to_string(),
+                "--blackout-interval-s".to_string(),
+                "5".to_string(),
+            ],
+            vec!["--max-loop-dt-us".to_string(), "999".to_string()],
+            vec!["--unknown-flag".to_string(), "1".to_string()],
+            vec!["--mcap-out".to_string(), "/tmp/x.mcap".to_string()],
+            vec!["--duration-s".to_string()],
+        ] {
+            assert!(
+                parse_hitl_soak_args(&bad_args).is_err(),
+                "expected argument error for {bad_args:?}"
+            );
+        }
+    }
+
+    // spec: fault-soak / Live serial-trunk HITL soak runner and bracketed failsafe deadline verification
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hitl_soak_session_exits_failure_on_early_shutdown_signal() {
+        let cfg = HitlSoakConfig {
+            duration_ms: 5_000,
+            blackout_interval_ms: 1_000,
+            blackout_ms: 500,
+            warmup_ms: 1_000,
+            report_interval_ms: 0,
+            ..HitlSoakConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg.trunk_config());
+        assert_eq!(
+            run_hitl_soak_session(&cfg, handle, async {}).await,
+            ExitCode::FAILURE
+        );
     }
 }
