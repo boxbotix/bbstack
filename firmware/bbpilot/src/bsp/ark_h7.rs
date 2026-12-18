@@ -1475,8 +1475,8 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
 /// while continuous zero-idle byte streams fall back to `16`-byte DMA half/full transfer interrupts
 /// (`381 us` wire time at `420,000` baud 8N1). Bench #56 (`docs/hardware/bench-verification-m1b.md`
 /// §1–2) measured sustained `55.5 Hz` `GHST` reception (`>50,000` frames, `0` overruns) with no
-/// frame-to-override latency trace; physical end-to-end override latency remains unmeasured here
-/// and deferred to `#156`.
+/// frame-to-override latency trace; physical end-to-end override latency remains unmeasured on
+/// hardware (`#156` for 2-wire ELRS/CRSF was closed as not planned).
 pub const USART6_DMA_RX_RING_BYTES: usize = bbcrsf::RC_USART6_DMA_RING_BYTES;
 
 /// Bounded idle poll interval (`50 ms`) inside `usart6_rc_rx_task` so passive `Auto` bus scanning

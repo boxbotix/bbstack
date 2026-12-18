@@ -17,8 +17,8 @@ Standardizes bench bring-up and field deployment directly on NDAA-compliant conn
 **Hardware Required:** `ARK FPV` (`STM32H743IIK6`) + `ARK Just A Pi` (CM5 eMMC or Lite) + `ARK PAB Power` + `STLINK-V3MINIE` / `ARK Pixhawk Debug Adapter` + 2.4 GHz `GHST` / `CRSF` RX (Orqa Ghost Atto / ELRS 2.4)
 * **M1.1 — `bbpilot` ARK H7 BSP:** Bring up `embassy-stm32` (`stm32h743ii`) on `ARK FPV` at 480 MHz: `defmt-rtt` over SWD, `SPI1` DMA `IIM-42653` / `LSM6DSV32X` IMU driver, CRC32 internal Flash parameter store, and 9 direct hardware timer outputs (`TIM5` / `TIM8` / `TIM4`).
 * **M1.2 — `bbwire` Companion Trunk:** Wire `ARK Just A Pi` `UART3` (`/dev/ttyAMA3`) via 5-conductor null-modem JST-GH crossover (Pin 1 `5V` omitted) to `ARK FPV` `TELEM` (`UART7`, hardware `RTS`/`CTS` flow control) using `postcard` + COBS framing and ping-pong microsecond clock sync.
-* **M1.3 — `bbcrsf` (`CRSF` + `GHST`) & 4-State Command Mux:** Connect 2.4 GHz `GHST` (Orqa Ghost Atto 1-wire half-duplex on `ARK FPV` `RC` Pin 3 `PC6`) or 2-wire `CRSF` (`PC6`/`PC7`) RX to `USART6` at 420k baud; verify < 2 ms hardware-isolated override.
-* **M1.4 — Fault-Injection Campaign:** Pull UART wires and `kill -9` `bbnav` under load; verify deterministic `MCU_FAILSAFE` transition within 200 ms over a 24-hour HITL burn-in.
+* **M1.3 — `bbcrsf` (`CRSF` + `GHST`) & 4-State Command Mux:** Connect 2.4 GHz `GHST` (Orqa Ghost Atto 1-wire half-duplex on `ARK FPV` `RC` Pin 3 `PC6`) or 2-wire `CRSF` (`PC6`/`PC7`) RX to `USART6` at 420k baud; measure `< 2 ms` hardware-isolated override (currently modelled only).
+* **M1.4 — Fault-Injection Campaign:** Pull UART wires and `kill -9` `bbnav` under load; measure deterministic `MCU_FAILSAFE` transition within 200 ms over a 24-hour HITL burn-in.
 
 ---
 

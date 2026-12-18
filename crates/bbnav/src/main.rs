@@ -322,7 +322,7 @@ fn main() -> ExitCode {
         Some("fault-soak") => {
             let report = run_fault_campaign(0xB07B_071C_5EED_0001, 100_000);
             println!(
-                "bbnav fault-soak: ticks={} max_blackout_us={} max_deadman_us={} failsafes={} crc_errs={} schema_errs={} max_dt_us={} ok={}",
+                "bbnav fault-soak [IN-PROCESS SIMULATION / NO UART]: ticks={} max_blackout_us={} max_deadman_us={} failsafes={} crc_errs={} schema_errs={} max_dt_us={} ok={}",
                 report.ticks_executed,
                 report.max_blackout_to_failsafe_us,
                 report.max_stale_teleop_to_zero_us,
@@ -351,7 +351,7 @@ fn main() -> ExitCode {
             summary.envelope_violations += endpoint.envelope_violations();
 
             println!(
-                "bbnav soak: ticks={} clock_locked={} rtt_us={} offset_us={} rtt_rejects={} telemetry_frames={} failsafe_count={} crc_error_count={} max_loop_dt_us={} blackout_to_failsafe_us={} recovered={} passed={}",
+                "bbnav soak [IN-PROCESS SIMULATION / NO UART]: ticks={} clock_locked={} rtt_us={} offset_us={} rtt_rejects={} telemetry_frames={} failsafe_count={} crc_error_count={} max_loop_dt_us={} blackout_to_failsafe_us={} recovered={} passed={}",
                 summary.ticks,
                 summary.clock_locked,
                 summary.last_rtt_us.unwrap_or(0),

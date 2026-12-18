@@ -11,12 +11,16 @@ compile_error!("Enable one board feature: `bsp-ark-h7` (default) or `bsp-lucid-h
 #[cfg(feature = "bsp-ark-h7")]
 pub mod ark_h7;
 #[cfg(feature = "bsp-ark-h7")]
-pub use ark_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, emergency_safe_actuators, init};
+pub use ark_h7::{
+    BOARD_NAME, Board, HSE_FREQ_HZ, ImuHealth, ParamFlashError, emergency_safe_actuators, init,
+};
 
 #[cfg(feature = "bsp-lucid-h7")]
 pub mod lucid_h7;
 #[cfg(feature = "bsp-lucid-h7")]
-pub use lucid_h7::{BOARD_NAME, Board, ImuHealth, ParamFlashError, emergency_safe_actuators, init};
+pub use lucid_h7::{
+    BOARD_NAME, Board, HSE_FREQ_HZ, ImuHealth, ParamFlashError, emergency_safe_actuators, init,
+};
 
 pub use bbcore::decode_vehicle_domain;
 use bbwire::{
@@ -68,6 +72,85 @@ impl ResetCause {
     #[must_use]
     pub const fn is_abnormal_fault_or_watchdog(&self) -> bool {
         !self.por && (self.iwdg1 || self.wwdg1 || self.software || self.low_power)
+    }
+}
+
+/// Live snapshot of `STM32H743` `RCC` clock-configuration registers read directly from silicon
+/// (`RM0433 §8.7`). Reports active source, oscillator/PLL readiness, PLL1 source/dividers/enables,
+/// fractional settings, and D1 core/AHB prescaler bitfields without assuming or claiming a
+/// physically measured oscillator frequency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RccBootSnapshot {
+    pub sws: pac::rcc::vals::Sw,
+    pub hse_rdy: bool,
+    pub hsi_rdy: bool,
+    pub csi_rdy: bool,
+    pub pll1_rdy: bool,
+    pub hsidiv_raw: u8,
+    pub pll_src: pac::rcc::vals::Pllsrc,
+    pub divm1: u8,
+    pub pll1_n_raw: u16,
+    pub pll1_p_raw: u8,
+    pub pll1_q_raw: u8,
+    pub divp1_en: bool,
+    pub divq1_en: bool,
+    pub pll1_frac_en: bool,
+    pub pll1_fracn: u16,
+    pub d1cpre_raw: u8,
+    pub hpre_raw: u8,
+}
+
+impl RccBootSnapshot {
+    #[must_use]
+    pub const fn sws_label(&self) -> &'static str {
+        match self.sws {
+            pac::rcc::vals::Sw::HSI => "HSI",
+            pac::rcc::vals::Sw::CSI => "CSI",
+            pac::rcc::vals::Sw::HSE => "HSE",
+            pac::rcc::vals::Sw::PLL1_P => "PLL1_P",
+            _ => "UNKNOWN",
+        }
+    }
+
+    #[must_use]
+    pub const fn pll_src_label(&self) -> &'static str {
+        match self.pll_src {
+            pac::rcc::vals::Pllsrc::HSI => "HSI",
+            pac::rcc::vals::Pllsrc::CSI => "CSI",
+            pac::rcc::vals::Pllsrc::HSE => "HSE",
+            pac::rcc::vals::Pllsrc::DISABLE => "DISABLE",
+        }
+    }
+}
+
+/// Reads the active `STM32H743` `RCC` clock-tree registers directly via typed PAC accessors.
+#[must_use]
+pub fn read_rcc_boot_snapshot() -> RccBootSnapshot {
+    let cr = pac::RCC.cr().read();
+    let cfgr = pac::RCC.cfgr().read();
+    let d1cfgr = pac::RCC.d1cfgr().read();
+    let pllckselr = pac::RCC.pllckselr().read();
+    let pllcfgr = pac::RCC.pllcfgr().read();
+    let pll1divr = pac::RCC.plldivr(0).read();
+    let pll1fracr = pac::RCC.pllfracr(0).read();
+    RccBootSnapshot {
+        sws: cfgr.sws(),
+        hse_rdy: cr.hserdy(),
+        hsi_rdy: cr.hsirdy(),
+        csi_rdy: cr.csirdy(),
+        pll1_rdy: cr.pllrdy(0),
+        hsidiv_raw: cr.hsidiv().to_bits(),
+        pll_src: pllckselr.pllsrc(),
+        divm1: pllckselr.divm(0).to_bits(),
+        pll1_n_raw: pll1divr.plln().to_bits(),
+        pll1_p_raw: pll1divr.pllp().to_bits(),
+        pll1_q_raw: pll1divr.pllq().to_bits(),
+        divp1_en: pllcfgr.divpen(0),
+        divq1_en: pllcfgr.divqen(0),
+        pll1_frac_en: pllcfgr.pllfracen(0),
+        pll1_fracn: pll1fracr.fracn(),
+        d1cpre_raw: d1cfgr.d1cpre().to_bits(),
+        hpre_raw: d1cfgr.hpre().to_bits(),
     }
 }
 

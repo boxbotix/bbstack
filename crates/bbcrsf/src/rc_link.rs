@@ -429,7 +429,8 @@ impl RcRxStep {
 ///
 /// Bench #56 (`docs/hardware/bench-verification-m1b.md` §1–2) measured sustained `55.5 Hz`
 /// `GHST` reception (`>50,000` frames, `0` overruns) with no frame-to-override latency trace;
-/// physical end-to-end override latency remains unmeasured here and deferred to `#156`.
+/// physical end-to-end override latency remains unmeasured on hardware (`#156` for 2-wire
+/// ELRS/CRSF was closed as not planned).
 pub const RC_USART6_DMA_RING_BYTES: usize = 32;
 
 /// Unified zero-allocation `#![no_std]` MCU RC link endpoint (`GHST` + `CRSF` + disarmed-only `Auto` scan).
@@ -1160,9 +1161,10 @@ mod tests {
             ControlAuthority::CompanionAutonomous
         );
 
-        // Hardware override + arm frame completes at `655_619 us` (`26` bytes @ `420,000` baud = `619 us`),
-        // and next `1 kHz` tick at `656_000 us` (`381 us` later, total `1_000 us < 2_000 us`) preempts
-        // `CompanionAutonomous` into `DirectCrsfOverride`!
+        // Modelled timing (unmeasured on hardware): override + arm frame completes at `655_619 us`
+        // (`26` bytes @ `420,000` baud = `619 us`), and next modelled `1 kHz` tick at `656_000 us`
+        // (`381 us` later, total `1_000 us < 2_000 us`) preempts `CompanionAutonomous` into
+        // `DirectCrsfOverride`.
         let ovr_step = ingest_to_mux(&mut ep, &mut mux, 655_619, &rc_override_wire[..rc_ovr_len]);
         let ovr_snap = ovr_step
             .latest_healthy_snapshot()

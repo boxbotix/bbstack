@@ -195,7 +195,7 @@ pub fn init() -> Board {
             corrupt_slots_skipped: 0,
         },
     };
-    defmt::info!("lucid_h7 init: 480MHz clock tree online (M3.1 pin map stub)");
+    defmt::info!("lucid_h7 init: M3.1 pin map stub");
     Board {
         config,
         boot_state,

@@ -165,9 +165,28 @@ async fn main(spawner: Spawner) {
     let mut cmd_rx = trunk::subscribe_companion_commands()
         .expect("COMPANION_CMD_WATCH receiver slot available for 1 kHz reflex loop");
 
+    let rcc_snap = bsp::read_rcc_boot_snapshot();
     defmt::info!(
-        "bbpilot booted on {} (SYSCLK=480MHz, PLL1_Q=160MHz, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_status={}, param_gen={}, reset={}, IWDG1={}us, SAFE_DISARMED)",
+        "bbpilot booted on {} (rcc_sws={}, hse_rdy={}, hsi_rdy={}, csi_rdy={}, pll1_rdy={}, hsidiv_raw={}, pll_src={}, divm1={}, pll1_n_raw={}, pll1_p_raw={}, pll1_q_raw={}, divp1_en={}, divq1_en={}, pll1_frac_en={}, pll1_fracn={}, d1cpre_raw={}, hpre_raw={}, hse_nom_hz={}, IMU={}, RC_USART6={}@{}bps, TELEM_UART7={}@{}bps, session_nonce=0x{:08x}, param_status={}, param_gen={}, reset={}, IWDG1={}us, armed={})",
         bsp::BOARD_NAME,
+        rcc_snap.sws_label(),
+        rcc_snap.hse_rdy,
+        rcc_snap.hsi_rdy,
+        rcc_snap.csi_rdy,
+        rcc_snap.pll1_rdy,
+        rcc_snap.hsidiv_raw,
+        rcc_snap.pll_src_label(),
+        rcc_snap.divm1,
+        rcc_snap.pll1_n_raw,
+        rcc_snap.pll1_p_raw,
+        rcc_snap.pll1_q_raw,
+        rcc_snap.divp1_en,
+        rcc_snap.divq1_en,
+        rcc_snap.pll1_frac_en,
+        rcc_snap.pll1_fracn,
+        rcc_snap.d1cpre_raw,
+        rcc_snap.hpre_raw,
+        bsp::HSE_FREQ_HZ,
         variant_name,
         rc_online,
         CRSF_BAUDRATE,
@@ -178,6 +197,7 @@ async fn main(spawner: Spawner) {
         board.param_generation(),
         reset_cause,
         bsp::CONTROL_LOOP_WATCHDOG_TIMEOUT_US,
+        board.is_armed(),
     );
 
     let mut tick_1khz: u32 = 0;
@@ -192,8 +212,8 @@ async fn main(spawner: Spawner) {
     loop {
         // Service `RC_MUX_WAKE` concurrently while awaiting `step_imu_1khz()` (or the `1 ms`
         // fallback timer when no IMU is present) without dropping the in-flight `SPI1` / `DRDY`
-        // future, so an RC override or disconnect preempts `CommandMux` immediately (`< 2 ms`)
-        // even if a detected IMU stalls for its full `2 ms` `DRDY` timeout + SPI status check.
+        // future, targeting the modelled `< 2 ms` RC override/disconnect preemption budget
+        // (unmeasured on hardware) even if a detected IMU stalls for its `2 ms` `DRDY` timeout.
         let imu_sample = if imu_variant.is_some() {
             board
                 .step_imu_1khz_servicing_rc(|| {

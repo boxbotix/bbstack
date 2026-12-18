@@ -3663,7 +3663,7 @@ mod tests {
     }
 
     // spec: param-store / Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
-    // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and `< 2 ms` `1 kHz` `CommandMux` bridge
+    // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge
     #[test]
     fn rc_receiver_mode_roundtrip_and_bbpm_v1_zero_byte_compatibility() {
         let factory_mode = RcReceiverMode::GhstHalfDuplexPc6;

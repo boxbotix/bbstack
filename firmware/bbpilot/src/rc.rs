@@ -12,8 +12,9 @@
 //!   overflow ceiling.
 //! - [`poll_rc_bus_switch`] checks `mux.is_armed() || board_arm_inhibit` directly under the same
 //!   lock so `Auto` scan unlock/switching is unconditionally inhibited while armed.
-//! - [`RC_MUX_WAKE`] wakes `main` immediately when an RC update arrives so `CommandMux` arbitrates
-//!   within `< 2 ms` even if the `SPI1` IMU stops generating `PF2` `DRDY` edges.
+//! - [`RC_MUX_WAKE`] wakes `main` immediately when an RC update arrives, targeting a modelled
+//!   `< 2 ms` preemption budget even if the `SPI1` IMU stops generating `PF2` `DRDY` edges
+//!   (physical end-to-end override latency remains unmeasured on hardware).
 //! - [`RC_SNAPSHOT_WATCH`] continues broadcasting the latest [`RcMuxSnapshot`] for auxiliary
 //!   subscribers / diagnostics.
 
