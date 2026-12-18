@@ -1574,12 +1574,20 @@ mod tests {
                     snap.tx_commands_sent, 0,
                     "unlocked scheduled command opportunity at tick {tick} must emit zero commands"
                 );
+                assert!(
+                    node.last_command().is_none(),
+                    "simulated MCU must have received no command at unlocked tick {tick}"
+                );
                 unlocked_opportunities_checked += 1;
             } else if tick == 26 {
                 assert!(snap.clock_locked, "tick 26 must lock after tick 25 Pong");
                 assert_eq!(
                     snap.tx_commands_sent, 0,
                     "no command is scheduled between tick 20 and tick 40"
+                );
+                assert!(
+                    node.last_command().is_none(),
+                    "simulated MCU must still have received no command before tick 40"
                 );
                 saw_lock_before_first_cmd = true;
             } else if tick == 40 {
@@ -1588,6 +1596,14 @@ mod tests {
                     snap.tx_commands_sent, 1,
                     "first post-lock scheduled nominal command opportunity must emit one command"
                 );
+                let (rx_mcu_us, cmd) = node
+                    .last_command()
+                    .expect("simulated MCU must receive nominal command at tick 40");
+                assert_eq!(
+                    rx_mcu_us, now_mcu_us,
+                    "tick 40 nominal command must be stamped with receive time now_mcu_us"
+                );
+                assert_eq!(cmd.mode, AUTO_MODE);
                 saw_locked_command = true;
             }
             node.step_1khz(now_mcu_us)
