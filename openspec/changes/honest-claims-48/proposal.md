@@ -4,6 +4,7 @@ Track: `design` (touches firmware boot path `firmware/bbpilot/src/{main.rs,bsp/{
 Addresses: #48
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:473ac6407bb7
 
 ## Decisions you are making by approving
 
