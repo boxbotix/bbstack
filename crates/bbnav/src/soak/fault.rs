@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Seeded 1 kHz multi-fault campaign: [`CompanionTrunkCore`] is the companion, the one simulated
-//! MCU is [`VirtualReflexNode`], and faults are injected as raw bytes beside the real traffic.
+//! Seeded 1 kHz host-simulated multi-fault campaign (modelled, no UART hardware):
+//! [`CompanionTrunkCore`] is the companion, the one simulated MCU is [`VirtualReflexNode`], and
+//! faults are injected as raw bytes beside the simulated traffic across repeats of a 10 s schedule.
 
 use std::collections::VecDeque;
 
@@ -155,17 +156,19 @@ impl CampaignReport {
     }
 }
 
-/// Executes a deterministic 1 kHz multi-fault reflex campaign for `ticks` (`>= 10_000` recommended;
-/// `100,000+` for full `M1.4a` soak).
+/// Executes a deterministic 1 kHz host-simulated multi-fault reflex campaign (modelled, no UART
+/// hardware) for `ticks` (`>= 10_000` recommended; `100,000` runs ten repeats of the 10 s fault
+/// schedule under varying PRNG state).
 ///
 /// Injects:
-/// - Clean CRSF pre-arm + arm sequence and periodic `LinkStatistics` + `RC_CHANNELS_PACKED`
-/// - `Ping`/`Pong` `ClockSync` lock with companion clock offset + scheduling skew spikes
+/// - Clean simulated CRSF pre-arm + arm sequence and periodic `LinkStatistics` + `RC_CHANNELS_PACKED`
+/// - `Ping`/`Pong` `ClockSync` lock with companion clock offset + scheduling skew spikes (no
+///   true-time fallback: `CompanionTrunkCore` emits zero commands while `ClockSync` is unlocked)
 /// - Simulated `kill -9` companion blackouts WITH `250 Hz` (`4 ms`) echoed `McuFrame` loopback,
 ///   dead-producer command-only outages while `40 Hz` `Ping`/`Pong` and `1 Hz` `Hello` continue,
 ///   and mid-frame UART wire pulls
 /// - Stale mesh `TeleopVelocity` freeze (`> 300 ms`) while companion heartbeats stay alive
-/// - Rapid hardware `DirectCrsfOverride` switch toggles during active companion velocity tracking
+/// - Rapid simulated `DirectCrsfOverride` switch toggles during active companion velocity tracking
 /// - Corrupted `bbwire` CRC-32C / truncated COBS / `> 256`-byte overflow bursts, pre-deserialize
 ///   version/schema-skew bursts, and `bbcrsf` CRC-8 / false-sync (`0xC8`) bursts
 /// - Corrupted non-finite (`NaN` / `±Inf`) companion velocity commands
@@ -1537,5 +1540,62 @@ mod tests {
             run_fault_campaign(seed, 6_034).observed_telemetry_frames,
             1_508
         );
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Seeded 1 kHz multi-fault reflex campaign
+    #[test]
+    fn fault_campaign_emits_no_command_at_unlocked_opportunity_and_sends_after_lock() {
+        let seed = 0xB07B_071C_5EED_0001;
+        let mut unlocked_opportunities_checked = 0u32;
+        let mut saw_lock_before_first_cmd = false;
+        let mut saw_locked_command = false;
+
+        let report = run_fault_campaign_with_step(seed, 100, |node, core, tick, now_mcu_us| {
+            let now_comp_us = now_mcu_us - 750_000;
+            let snap = core.snapshot(now_comp_us);
+            // Hello fires at tick 0 (HelloAck arrives at tick 1); the first post-handshake Ping
+            // fires at tick 25 and its 90 us Pong locks ClockSync on tick 26. Ticks 0 and 20 hit
+            // the 50 Hz (`tick % 20 == 0`) nominal command schedule while ClockSync is unlocked
+            // (at tick 20 HelloAck is already complete); CompanionTrunkCore must emit zero command
+            // frames (no true-time fallback), then emit a command at tick 40 once locked.
+            if matches!(tick, 0 | 20) {
+                if tick == 20 {
+                    assert_eq!(
+                        core.observe_state(now_comp_us).boot_session_epoch,
+                        1,
+                        "HelloAck must already be active at tick 20 so only ClockSync unlock blocks commands"
+                    );
+                }
+                assert!(
+                    !snap.clock_locked,
+                    "tick {tick} must be unlocked before tick 26 Pong arrives"
+                );
+                assert_eq!(
+                    snap.tx_commands_sent, 0,
+                    "unlocked scheduled command opportunity at tick {tick} must emit zero commands"
+                );
+                unlocked_opportunities_checked += 1;
+            } else if tick == 26 {
+                assert!(snap.clock_locked, "tick 26 must lock after tick 25 Pong");
+                assert_eq!(
+                    snap.tx_commands_sent, 0,
+                    "no command is scheduled between tick 20 and tick 40"
+                );
+                saw_lock_before_first_cmd = true;
+            } else if tick == 40 {
+                assert!(snap.clock_locked, "tick 40 must remain locked");
+                assert_eq!(
+                    snap.tx_commands_sent, 1,
+                    "first post-lock scheduled nominal command opportunity must emit one command"
+                );
+                saw_locked_command = true;
+            }
+            node.step_1khz(now_mcu_us)
+        });
+
+        assert_eq!(report.ticks_executed, 100);
+        assert_eq!(unlocked_opportunities_checked, 2);
+        assert!(saw_lock_before_first_cmd);
+        assert!(saw_locked_command);
     }
 }

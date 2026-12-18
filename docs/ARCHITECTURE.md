@@ -12,7 +12,7 @@
 Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS abstractions on microcontrollers, secondary IO co-processors, dynamic string-matched pub/sub buses, hundreds of obsolete sensor drivers, and tangled fixed-wing/VTOL state machines.
 
 **`bbstack`** eliminates this baggage through four strict architectural boundaries:
-1. **Lobotomize the Microcontroller:** Split hard real-time physics from high-level mission logic. The MCU is a deterministic **Reflex & Stabilization Engine** (`#![no_std]` Rust via Embassy/RTIC). The Linux Companion is the **Mission & Network Brain** (`std` Rust via Tokio).
+1. **Lobotomize the Microcontroller:** Split hard real-time physics from high-level mission logic. The MCU is a deterministic **Reflex & Stabilization Engine** (`#![no_std]` Rust via `embassy-executor`: single `executor-thread` today, with Embassy `InterruptExecutor` planned for the 4 kHz rate loop per #50; RTIC is not adopted). The Linux Companion is the **Mission & Network Brain** (`std` Rust via Tokio).
 2. **Zero ROS 2:** Replace DDS multicast bloat, `colcon`, and CMake wrappers with native Rust workspaces, `postcard` + COBS board-to-board framing, `.mcap` blackbox logging, and Foxglove Studio WebSocket telemetry.
 3. **Permissive IP Only:** Zero GPLv3 code (no ArduPilot, Betaflight, or INAV code). Inner-loop DSP draws from open control theory and MIT-licensed bare-metal designs (BossHobby `QUICKSILVER`); state estimation and outer-loop control draw from BSD-3-Clause math (`PX4` / `SymForce`) implemented natively in `nalgebra`.
 4. **Unified Multi-Domain GNC:** Quadcopters, rovers, and surface boats share 100% of sensor fusion, comms, and safety muxing, diverging only at the vehicle controller trait and static actuator mixing matrix.
@@ -26,7 +26,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 | **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines: 24-state EKF, cascaded PIDs, dynamic biquad notch filters, quad/rover/boat mixers, 4-state Command Mux. Compiles on host (SITL) and Cortex-M. |
 | **`bbwire`** | `#![no_std]` | Shared wire schemas serialized via `postcard` + COBS framing with CRC32 integrity and ping-pong microsecond clock sync. |
 | **`bbcrsf`** | `#![no_std]` | Zero-allocation 420,000-baud CRSF (2-wire) & Orqa/ImmersionRC Ghost `GHST` (1-wire half-duplex) parser, pre-arm-safe link tracker, and telemetry injector (RC channels, Link Quality, RSSI, battery/GPS return packets). |
-| **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + RTIC). Houses board support modules (`bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`FDCAN`). |
+| **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + `embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for 4 kHz per #50). Houses board support modules (`bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`FDCAN`). |
 | **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Runs trajectory planners, Pure Pursuit / L1 surface guidance, `.mcap` flight recorder, Foxglove live server, and optional MAVLink GCS bridge. |
 | **`bblink`** | Linux `std` | Reticulum mesh transport daemon. Manages adaptive manual teleop rate-limiting and telemetry compression across Wi-Fi, 900 MHz HaLow, and LoRa. |
 | **`bbsim`** | Host `std` | Lightweight rigid-body multi-domain SITL physics harness (Quad aerodynamics, kinematic-bicycle Rover with tire slip damping, USV hydrodynamic drag + current drift) feeding `bbcore`. Limits: no inertia tensor or gyroscopic coupling, no motor lag, linear drag, flat ground/water, and perfect noise-free state fed to controllers. |
@@ -62,7 +62,7 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
                                     |      [bbwire: postcard+COBS]
                                     v                 v
 +------------------------------------------------------------------+
-| STM32H7 MCU [bbpilot: Embassy + RTIC]                            |
+| STM32H7 MCU [bbpilot: Embassy (thread -> InterruptExecutor #50)]   |
 | (Primary: ARK FPV STM32H743II  /  Alt: Lucid STM32H743VI)        |
 |                                                                  |
 |  +------------------------------------------------------------+  |
