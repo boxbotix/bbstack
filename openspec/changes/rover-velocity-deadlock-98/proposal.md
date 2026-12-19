@@ -4,6 +4,7 @@ Track: `design` (alters behavior on safety-path file `crates/bbcore/src/mixer.rs
 Addresses: #98
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:c47d574baad1
 
 ## Decisions you are making by approving
 

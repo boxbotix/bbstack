@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal approval — `Hold: OPEN-Q proposal awaits owner approval` on `proposal.md`, `design.md` (`OPEN-Q-1`, `OPEN-Q-2`), and `specs/sitl-physics/spec.md`.
+- [x] 1. Proposal approval on `proposal.md`, `design.md` (`OPEN-Q-1`, `OPEN-Q-2`), and `specs/sitl-physics/spec.md`.
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/rover-velocity-deadlock-98/design.md:26-67`. Acceptance: `Approved-by:` (or judge `Judged-by:` under `hold_my_beer`) carries approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification
