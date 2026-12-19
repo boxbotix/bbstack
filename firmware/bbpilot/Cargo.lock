@@ -73,11 +73,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbdrv"
+version = "0.1.0"
+dependencies = [
+ "bbcore",
+]
+
+[[package]]
 name = "bbpilot"
 version = "0.1.0"
 dependencies = [
  "bbcore",
  "bbcrsf",
+ "bbdrv",
  "bbwire",
  "cortex-m",
  "cortex-m-rt",
