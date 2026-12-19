@@ -3,8 +3,9 @@
 # Prints a plan by default; deletes only with --yes, and only through `cargo clean`.
 # Usage: tools/clean_cache.sh [--yes] [--idle-min N]   (N: 1-99999 minutes, default 60)
 set -euo pipefail
-# Set inside git hooks; they would point every `git -C` below at one repository.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+# Inherited Git settings (set inside hooks, for example) can point every `git -C`
+# below at one repository, or turn the pathspec in keep_reason into plain text.
+unset ${!GIT_@}
 
 yes=0
 idle=60
@@ -41,6 +42,8 @@ keep_reason() {
   local wt="$1" rel="$2" dir="$1/$2" found status=0
   # A symlink could lead the delete outside this worktree.
   if [ "$(cd "$dir" && pwd -P)" != "$dir" ]; then echo "symlinked path"; return; fi
+  # Cargo expands {templates} in its build directory, so it would delete elsewhere.
+  case "$dir" in *[{}]*) echo "braces in path"; return ;; esac
   # Cargo writes this tag; without it the directory may not be build output.
   if [ ! -f "$dir/CACHEDIR.TAG" ]; then echo "no CACHEDIR.TAG"; return; fi
   # icase: on a case-insensitive volume a tracked Target/ is this directory.
@@ -68,7 +71,7 @@ visit() {
     dir="$wt/$rel"
     [ -d "$dir" ] || continue
     reason="$(keep_reason "$wt" "$rel")"
-    mb="$(du -sm "$dir" | cut -f1)"
+    mb="$(cd "$dir" && du -sm . | cut -f1)"
     if [ -n "$reason" ]; then
       printf 'keep   %6s MB  %s (%s)\n' "$mb" "$dir" "$reason"
       continue
