@@ -63,12 +63,12 @@ Startup SHALL configure static vehicle routes where each nonzero `dest_hash[16]`
 - **WHEN** startup configures duplicate `sysid` in two domains, duplicate `dest_hash`, or `[0;16]` as a vehicle route, or runtime sends an unmapped `sysid` or peer hash
 - **THEN** invalid startup configs fail closed before listening, unmapped runtime frames are rejected without forwarding, and `LinkState` updates tier without altering route identity
 
-### Requirement: Creation-time monotonic deadlines and pre-recovery velocity discard
-Command expiry SHALL start at creation on the shared host `CLOCK_MONOTONIC` (`0 < deadline - created <= 300_000 us` for velocity, `<= 2_000_000 us` for supervisory); `bblink` SHALL discard expired commands before dispatch and forward only remaining lifetime. `bblink` SHALL reject velocity throughout LoRa/`Unavailable`, record `last_high_rate_entry_mono_us`, and discard any `TeleopVelocity` with `created_mono_us < last_high_rate_entry_mono_us` even across delayed UDS reads.
+### Requirement: Creation-time monotonic deadlines and total RF lifetime conversion
+Expiry for `TeleopVelocity` (`<=300_000 us`) and `SupervisoryCmd` (`<=2_000_000 us`) SHALL start at creation on host `CLOCK_MONOTONIC` (`0 < deadline - created`). `bblink` SHALL reject `created_mono_us > read_mono_us`; at RF dispatch drop expired commands, set `remaining_ttl_ms = floor((deadline_mono_us - tx_now_us) / 1000)`, and drop zero without transmitting. Velocity SHALL be rejected on LoRa/`Unavailable` and dropped if `created_mono_us < last_high_rate_entry_mono_us`.
 
-#### Scenario: Delayed socket reads across cutover and recovery never emit stale velocity
-- **WHEN** a `TeleopVelocity` sits behind `350 ms` of delay or sits unread in the Unix stream across `MeshHighRate -> MeshSupervisory -> MeshHighRate`
-- **THEN** both the `350 ms`-old velocity and any pre-recovery velocity (`created < last_high_rate_entry`) are discarded before dispatch and never sent over RF
+#### Scenario: Total deadline flooring, future creation rejection, and delayed pre-recovery discard
+- **WHEN** either command carries `created_mono_us > read_mono_us`, dispatches with `999 us` vs `1000 us` remaining, or a `TeleopVelocity` sits behind `350 ms` delay or unread across `MeshHighRate -> MeshSupervisory -> MeshHighRate`
+- **THEN** future creation timestamps fail closed, `999 us` floors to `0` and drops without transmitting, `1000 us` encodes `remaining_ttl_ms = 1`, and expired or pre-recovery velocity is discarded before RF dispatch
 
 ### Requirement: Writer bulk backlog bound and non-blocking UDS bulk drain
 Before writing any `ch=0x01` `CopEnvelope`, `bbops` SHALL flush all pending `ch=0x00` P0 frames and bound outstanding buffered `ch=0x01` bytes in the Unix stream to `<= 8 KiB` (`< 1 ms` local write against the `33 ms` `30 Hz` P0 service interval). `bblink`'s UDS reader SHALL continuously drain and drop excess or suppressed `ch=0x01` frames immediately on read without waiting for RF capacity so bulk backlog never stalls P0 reads.
@@ -84,12 +84,23 @@ Per vehicle, `TeleopVelocity` and `SupervisoryCmd` SHALL each have depth `1`. A 
 - **WHEN** `Disarm` arrives behind pending `Arm`, `NudgeHeading` arrives behind pending `Hold` or `RTL`, or `P2` overflows past `16` peers
 - **THEN** `Disarm` cancels `Arm` so `Arm` never sends, non-stop behind `Hold` or a full slot rejects explicitly, and `P2` overwrites per peer or evicts the oldest-arrived peer at cap
 
-### Requirement: Deadline-aware TX admission and event-driven two-sided PLI suppression
-`bblink` SHALL serve ready P0 first and admit a `P1`/`P2` RF packet ONLY if `now + t_air <= t_next_p0` (granting `cop_budget_bps = 0` when spare time is unknown or link `Unavailable`). `bblink` SHALL emit `LinkState` (`link_tier` in `{2=HaLow, 3=LoRa, 0xFF=Unavail}`, `max_cop_payload` in `{0, 382, 4096}`, `pli_suppressed = 1` on LoRa and `Unavailable`) once after `Ready` and on change only; `bbops` SHALL halt `P2` immediately on `pli_suppressed = 1` and `bblink` enforces unilaterally.
+### Requirement: Reserved P0 service admission across shared radios
+On each shared radio, `t_next_p0` SHALL be the earliest reserved C2 or health service time, including when P0 is currently empty, reserving service at the active `10-30 Hz` HaLow cadence and at `1 Hz` on LoRa. At each packet or fragment, `bblink` SHALL serve ready P0 first and SHALL defer or drop bulk (`P1`/`P2`) if the reservation or full occupied time (`t_air`) is unknown (`cop_budget_bps = 0`), or if transmission would finish after `t_next_p0`.
 
-#### Scenario: P0 arrival during P1, unknown spare time, and LoRa/Unavailable suppression
-- **WHEN** P0 arrives during an admitted `P1` send, spare airtime is unknown or link becomes `Unavailable`, or LoRa cutover hits while a lagging `bbops` still emits `P2`
-- **THEN** the in-flight `P1` finishes before `t_next_p0`, P0 preempts remaining `P1`, unknown/unavailable links hold `cop_budget_bps = 0`, `LinkState` fires only after `Ready` and on change, and both sides suppress `P2`
+#### Scenario: Empty-P0 900 ms LoRa reservation defers P1 so a 950 ms command runs at 1000 ms
+- **WHEN** the last LoRa P0 service ran at `0 ms` (reserving `t_next_p0 = 1000 ms` with P0 empty), a `P1` packet occupying `900-1100 ms` seeks admission at `900 ms`, and a P0 command arrives at `950 ms`
+- **THEN** `bblink` defers (or drops on expiry) the `P1` packet at `900 ms` because `900 + 200 > 1000`, and serves the `950 ms` P0 command at the `1000 ms` slot
+
+#### Scenario: P0 arrival during admitted P1 and unknown reservation protect P0 deadlines
+- **WHEN** a P0 command arrives during an admitted `P1` packet whose transmission finishes at or before `t_next_p0`, or the reservation or `t_air` is unknown
+- **THEN** the admitted `P1` finishes before `t_next_p0`, P0 preempts all remaining queued `P1` packets/fragments, and unknown reservation or occupied time grants `cop_budget_bps = 0`
+
+### Requirement: Event-driven LinkState and two-sided PLI suppression
+`bblink` SHALL emit `Control::LinkState` (`dest_hash[16]`, `link_tier: u8` in `{2=MeshHighRate, 3=MeshSupervisory, 0xFF=Unavailable}`, `pli_suppressed: u8`, `max_cop_payload: u16` in `{0, 382, 4096}`, `cop_budget_bps: u32`) once after `Ready` and on change only, with no periodic refresh, duplicate state names, or unused counters. `pli_suppressed` SHALL be `1` on LoRa (`3`) and `Unavailable` (`0xFF`); `bbops` SHALL halt `P2` immediately on `pli_suppressed = 1` and `bblink` drops `P2`.
+
+#### Scenario: Both peers suppress PLI on LoRa and Unavailable and emit LinkState only on change
+- **WHEN** the active link runs on `MeshHighRate`, cuts over to `MeshSupervisory` or `Unavailable`, and returns to `MeshHighRate` while a lagging `bbops` client still emits `P2`
+- **THEN** `LinkState` fires once after `Ready` and once per change with `pli_suppressed = 1` on LoRa and `Unavailable`, `bbops` halts `P2`, and `bblink` drops lagging `P2` unilaterally
 
 ### Requirement: Distinct RF kind bytes and HaLow 374 B fragmentation
 RF payloads SHALL fit `383 B` (`RNS ENCRYPTED_MDU` within `500 B` MTU; all fields LE). P0 and LoRa `P1` stay single-packet (`rf_kind`: `0x01`=single `P1` `<=382 B`, `0x02`=single `P2` `<=382 B` HaLow-only). On `MeshHighRate`, `CopEnvelope` `382 < N <= 4096` SHALL split with a `9 B` header (`rf_kind:u8` `0x11=frag P1|0x12=frag P2`, `msg_id:u32`, 0-based `frag_idx:u8`, `frag_total:u8` `2..=11`, `total_len:u16`), nonfinal chunks `== 374 B`, and final chunk `== total_len - 374*(frag_total-1)`.
