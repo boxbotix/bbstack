@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection
-`bbcore::actuator` SHALL provide `ActuatorConfig::all_zero_safe()` setting all `ACTUATOR_CHANNELS` (`9`) PWM slots to `ChannelProfile::ZeroOutput` (`0 us` / `0` ticks regardless of `armed`, with each BSP asserting `BOARD_PWM_CHANNELS <= ACTUATOR_CHANNELS`), and `bbcore::mixer::domain_actuator_config` SHALL configure `400 Hz` (`2_500 us`) for `Quadcopter` (Ch 1–4 `UnipolarMotor`) and `50 Hz` (`20_000 us`) for `Rover`/`SurfaceBoat` (Ch 1–2 `BipolarServo`), remaining slots `ZeroOutput`.
+`bbcore::actuator` SHALL provide `ActuatorConfig::all_zero_safe()` setting all `ACTUATOR_CHANNELS` (`9`) core PWM slots to `ChannelProfile::ZeroOutput` (`0 us` / `0` ticks regardless of `armed`, with ARK's typed `max_duties` array checking the 9-slot map at compile time), and `bbcore::mixer::domain_actuator_config` SHALL set `400 Hz` (`2_500 us`) for `Quadcopter` (Ch 1–4 `UnipolarMotor`) and `50 Hz` (`20_000 us`) for `Rover`/`SurfaceBoat` (Ch 1–2 `BipolarServo`), unused slots `ZeroOutput`.
 
 #### Scenario: Pre-parameter safe config emits `0 us` and `0` compare ticks across all 9 channels
 - **WHEN** `ActuatorOutputs::new_disarmed(ActuatorConfig::all_zero_safe(), max_duties)` (or `compute` with `armed == false` or `armed == true` and `[1.0; 9]`) evaluates outputs
