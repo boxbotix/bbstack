@@ -4,6 +4,7 @@ Track: `design` (adds new capability spec `openspec/specs/bblink-ipc/spec.md`, d
 Addresses: #128
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:76cbf47f73b5
 
 ## Decisions you are making by approving
 
