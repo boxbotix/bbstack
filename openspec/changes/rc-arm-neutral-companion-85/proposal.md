@@ -4,6 +4,7 @@ Track: `design` (alters arming and actuator-output gating in safety-path file `c
 Addresses: #85
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:3c4faf4f9f1e
 
 ## Decisions you are making by approving
 

@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal and design approved by judge.
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/rc-arm-neutral-companion-85/{proposal.md,design.md,specs/crsf-mux/spec.md}` (no gate files modified by this change). Acceptance: owner or Hold-my-beer judge records `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest, removes this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Failing-First Per-Domain Probe
