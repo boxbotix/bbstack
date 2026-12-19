@@ -724,6 +724,13 @@ mod tests {
             encode_companion_frame(&pre_arm_hold, &mut wire_buf).unwrap(),
         );
         let _ = node.step_1khz(299_500);
+        // Complete the neutral RC-switch arming step (#85) before delivering live TeleopVelocity.
+        node.feed_rc_bytes(
+            299_750,
+            &rc_with_stats(992, 992, 172, 992, true, false, &mut crsf_buf),
+        );
+        let (arm_out, _) = node.step_1khz(299_750);
+        assert!(arm_out.armed);
         now_us = 300_000;
         let teleop_frame = CompanionFrame::Command(CompanionCommand {
             seq: 3,

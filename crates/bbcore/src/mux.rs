@@ -965,6 +965,7 @@ pub struct CommandMux {
     launch_since_us: Option<u64>,
     launch_interrupted_at_us: Option<u64>,
     pending_ground_rc_loss_p4: bool,
+    pending_rc_companion_arm_check: bool,
     has_launched: bool,
     failsafe_started_us: Option<u64>,
     active_authority: ControlAuthority,
@@ -1028,6 +1029,7 @@ impl CommandMux {
             launch_since_us: None,
             launch_interrupted_at_us: None,
             pending_ground_rc_loss_p4: false,
+            pending_rc_companion_arm_check: false,
             has_launched: false,
             failsafe_started_us: None,
             active_authority: ControlAuthority::McuFailsafe,
@@ -1135,6 +1137,7 @@ impl CommandMux {
         self.launch_since_us = None;
         self.launch_interrupted_at_us = None;
         self.pending_ground_rc_loss_p4 = false;
+        self.pending_rc_companion_arm_check = false;
         self.has_launched = false;
         self.failsafe_started_us = None;
         self.seen_companion_disarm = false;
@@ -1344,6 +1347,7 @@ impl CommandMux {
         self.launch_since_us = None;
         self.launch_interrupted_at_us = None;
         self.pending_ground_rc_loss_p4 = false;
+        self.pending_rc_companion_arm_check = false;
         self.has_launched = false;
         self.failsafe_started_us = None;
         self.seen_companion_disarm = false;
@@ -1418,6 +1422,7 @@ impl CommandMux {
                 self.launch_since_us = None;
                 self.launch_interrupted_at_us = None;
                 self.pending_ground_rc_loss_p4 = false;
+                self.pending_rc_companion_arm_check = !rc.override_switch_active;
                 self.has_launched = false;
                 self.failsafe_started_us = None;
                 self.seen_companion_disarm = false;
@@ -1559,6 +1564,12 @@ impl CommandMux {
         }
 
         let forced_ground_rc_p4 = core::mem::take(&mut self.pending_ground_rc_loss_p4);
+        let check_rc_companion_arm = core::mem::take(&mut self.pending_rc_companion_arm_check);
+        if check_rc_companion_arm && self.armed && !self.has_fresh_neutral_companion_command(now_us)
+        {
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+        }
         let companion_allowed = !forced_ground_rc_p4
             && (!self.armed || fresh_crsf.is_some() || rc_policy == RcPolicy::Optional);
 
