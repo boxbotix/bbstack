@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#[cfg(all(feature = "bsp-ark-h7", feature = "bsp-lucid-h7"))]
-compile_error!(
-    "Enable only one board feature (`bsp-ark-h7` or `bsp-lucid-h7`); pass `--no-default-features` when selecting `bsp-lucid-h7`."
-);
-
-#[cfg(not(any(feature = "bsp-ark-h7", feature = "bsp-lucid-h7")))]
-compile_error!("Enable one board feature: `bsp-ark-h7` (default) or `bsp-lucid-h7`.");
+#[cfg(not(feature = "bsp-ark-h7"))]
+compile_error!("Enable a supported board feature: `bsp-ark-h7` (default).");
 
 #[cfg(feature = "bsp-ark-h7")]
 pub mod ark_h7;
@@ -15,14 +10,6 @@ pub use ark_h7::{
     BOARD_NAME, Board, HSE_FREQ_HZ, ImuHealth, ParamFlashError, emergency_safe_actuators, init,
 };
 
-#[cfg(feature = "bsp-lucid-h7")]
-pub mod lucid_h7;
-#[cfg(feature = "bsp-lucid-h7")]
-pub use lucid_h7::{
-    BOARD_NAME, Board, HSE_FREQ_HZ, ImuHealth, ParamFlashError, emergency_safe_actuators, init,
-};
-
-pub use bbcore::decode_vehicle_domain;
 use bbwire::{
     BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BootEntropyError, BootEntropyPoll,
     BootEntropySource, collect_bounded_boot_entropy,

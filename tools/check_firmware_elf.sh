@@ -38,12 +38,6 @@ if [ "${1:-}" = "--source-gates" ]; then
         exit 1
     fi
 
-    if ! cargo tree --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf \
-        -e features -i defmt-rtt --no-default-features --features bsp-lucid-h7 | grep -q 'defmt-rtt feature "disable-blocking-mode"'; then
-        echo "check_firmware_elf: defmt-rtt/disable-blocking-mode missing on bsp-lucid-h7" >&2
-        exit 1
-    fi
-
     if grep -Eq 'apb1lfzr1|apb2fzr1|set_tim[0-9]' firmware/bbpilot/src/bsp/mod.rs; then
         echo "check_firmware_elf: DBGMCU must not freeze PWM timers (TIM4/TIM5/TIM8) on SWD halt" >&2
         exit 1
