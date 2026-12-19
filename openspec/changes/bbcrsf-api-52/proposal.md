@@ -4,6 +4,7 @@ Track: `design` (changes RC channel mapping, switch thresholds, and bus-wiring A
 Addresses: #52
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, high) sha256:4f1e5f3a6eb7
 
 ## Decisions you are making by approving
 
