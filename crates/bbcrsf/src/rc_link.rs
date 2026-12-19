@@ -259,6 +259,8 @@ impl RcChannelMap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RcMuxSnapshot {
     pub protocol: RcWireProtocol,
+    /// Actual MCU receive timestamp of the packet that emitted this snapshot.
+    pub last_rx_us: u64,
     /// Real MCU receive timestamp of the required RC channel frame (`0x16` CRSF / `0x10` GHST) or disconnect.
     pub last_frame_us: u64,
     /// Real MCU receive timestamp of the required link-statistics frame (`0x14` CRSF / `0x13` GHST) or disconnect.
@@ -278,6 +280,7 @@ impl RcMuxSnapshot {
         link_stats_timeout: bbcore::RcLinkStatsTimeout,
     ) -> bbcore::CrsfInput {
         bbcore::CrsfInput {
+            rx_us: self.last_rx_us,
             last_frame_us: self.last_frame_us,
             last_link_stats_us: self.last_link_stats_us,
             link_stats_timeout,
@@ -292,10 +295,11 @@ impl RcMuxSnapshot {
     }
 
     /// The one mapping from a raw RC snapshot to the [`bbcore::CrsfInput`] fed to `CommandMux`,
-    /// parameterized by `map`. Derives `link_stats_timeout` from `self.protocol`, fails closed
-    /// (`link_quality = 0`, switches `false`, zeroed sticks) whenever `self.link_quality == 0` or
-    /// any mapped `Ch 9–16` bank is unseen/expired, and sets `last_frame_us` to the oldest
-    /// required bank timestamp so inter-packet expiry covers every mapped channel.
+    /// parameterized by `map`. Derives `link_stats_timeout` from `self.protocol`, preserves the
+    /// actual packet receive time in `rx_us`, fails closed (`link_quality = 0`, switches `false`,
+    /// zeroed sticks) whenever `self.link_quality == 0` or any mapped `Ch 9–16` bank is
+    /// unseen/expired, and sets `last_frame_us` to the oldest required bank timestamp so
+    /// inter-packet expiry covers every mapped channel.
     #[inline]
     #[must_use]
     pub fn to_crsf_input(&self, map: &RcChannelMap) -> bbcore::CrsfInput {
@@ -322,6 +326,7 @@ impl RcMuxSnapshot {
         }
 
         bbcore::CrsfInput {
+            rx_us: self.last_rx_us,
             last_frame_us: effective_frame_us,
             last_link_stats_us: self.last_link_stats_us,
             link_stats_timeout,
@@ -350,6 +355,7 @@ impl RcMuxSnapshot {
     pub const fn disconnect(protocol: RcWireProtocol, now_us: u64) -> Self {
         Self {
             protocol,
+            last_rx_us: now_us,
             last_frame_us: now_us,
             last_link_stats_us: now_us,
             last_ch9_to_12_us: None,
@@ -359,8 +365,9 @@ impl RcMuxSnapshot {
         }
     }
 
-    /// Converts a [`GhstMuxSnapshot`] into [`RcMuxSnapshot`], preserving the tracker's optional
-    /// auxiliary bank timestamps (`last_ch9_to_12_us`, `last_ch13_to_16_us`).
+    /// Converts a [`GhstMuxSnapshot`] into [`RcMuxSnapshot`], preserving the tracker's packet
+    /// receive timestamp (`last_rx_us`) and optional auxiliary bank timestamps
+    /// (`last_ch9_to_12_us`, `last_ch13_to_16_us`).
     #[must_use]
     pub const fn from_ghst(snap: &GhstMuxSnapshot) -> Self {
         const {
@@ -368,6 +375,7 @@ impl RcMuxSnapshot {
         }
         Self {
             protocol: RcWireProtocol::Ghst,
+            last_rx_us: snap.last_rx_us,
             last_frame_us: snap.last_frame_us,
             last_link_stats_us: snap.last_link_stats_us,
             last_ch9_to_12_us: snap.last_ch9_to_12_us,
@@ -379,6 +387,7 @@ impl RcMuxSnapshot {
 
     #[must_use]
     const fn from_crsf_channels(
+        last_rx_us: u64,
         last_frame_us: u64,
         last_link_stats_us: u64,
         link_quality: u8,
@@ -391,6 +400,7 @@ impl RcMuxSnapshot {
         };
         Self {
             protocol: RcWireProtocol::Crsf,
+            last_rx_us,
             last_frame_us,
             last_link_stats_us,
             last_ch9_to_12_us: aux_us,
@@ -479,8 +489,9 @@ impl CrsfLinkTracker {
                 // Rollback emits reset raw-midpoint channels (`[CRSF_TICKS_MID; 16]`: bipolar axes
                 // `0.0`, switches `false`, unipolar midpoint throttle `0.5`) with `link_quality == 0`
                 // so `CommandMux` treats it as immediate RC link loss and never commands motion.
-                return emit_disconnect
-                    .then(|| RcMuxSnapshot::from_crsf_channels(now_us, now_us, 0, self.channels));
+                return emit_disconnect.then(|| {
+                    RcMuxSnapshot::from_crsf_channels(now_us, now_us, now_us, 0, self.channels)
+                });
             }
             if now_us - prev_us > CRSF_RC_TIMEOUT_US {
                 let disconnect_owed = self.state.disconnect_owed();
@@ -508,7 +519,7 @@ impl CrsfLinkTracker {
                     self.last_link_stats = Some(*stats);
                     self.state.clear_on_disconnect_emitted();
                     return emit_disconnect
-                        .then(|| RcMuxSnapshot::from_crsf_channels(now_us, now_us, 0, ch));
+                        .then(|| RcMuxSnapshot::from_crsf_channels(now_us, now_us, now_us, 0, ch));
                 }
                 self.last_link_stats = Some(*stats);
                 self.state.on_healthy_stats(*stats, now_us);
@@ -530,6 +541,7 @@ impl CrsfLinkTracker {
                 stats_us,
                 channels_us,
             } => Some(RcMuxSnapshot::from_crsf_channels(
+                now_us,
                 channels_us,
                 stats_us,
                 stats.uplink_link_quality,
@@ -2836,7 +2848,7 @@ mod tests {
         crsf_1811[7] = 1810;
         crsf_1811[8] = 1811;
         crsf_1811[12] = 1811;
-        let crsf_snap = RcMuxSnapshot::from_crsf_channels(30_000, 30_000, 99, crsf_1811);
+        let crsf_snap = RcMuxSnapshot::from_crsf_channels(30_000, 30_000, 30_000, 99, crsf_1811);
         let crsf_at_1811 = crsf_snap.to_crsf_input(&map_1811);
         assert!(crsf_at_1811.arm_switch_active);
         assert!(!crsf_at_1811.override_switch_active);
@@ -3100,5 +3112,349 @@ mod tests {
             skew_ch13_snap.to_crsf_input(&ch9_only_map).last_frame_us,
             870_000
         );
+    }
+
+    // spec: crsf-mux / Configurable board-neutral RC channel mapping and wiring topology API
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn custom_ghst_map_returning_arm_high_after_bank_loss_blocks_hot_arm_and_preserves_post_launch_and_aetr()
+     {
+        let primary = [
+            GHST_TICKS_MID,
+            GHST_TICKS_MID,
+            CRSF_TICKS_MIN,
+            GHST_TICKS_MID,
+        ];
+        let stats = GhstLinkStatistics {
+            link_quality: 99,
+            rssi_neg_dbm: 40,
+            rf_mode: 5,
+            tx_power_dbm: 20,
+        };
+        let encode_ls = || {
+            let mut b = [0u8; 14];
+            encode_ghst_link_statistics(&primary, &stats, &mut b).unwrap();
+            b
+        };
+        let encode_bank = |bank: GhstAuxBank, aux: [u16; 4]| {
+            let mut b = [0u8; 14];
+            encode_ghst_rc_channels(bank, &primary, &aux, &mut b).unwrap();
+            b
+        };
+
+        let ls_pkt = encode_ls();
+        let ch5_8_ovr_high = encode_bank(
+            GhstAuxBank::Ch5To8,
+            [176, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+        );
+
+        let run_case = |bank: GhstAuxBank,
+                        arm_ch: u8,
+                        return_us: u64,
+                        step_through_us: Option<u64>|
+         -> (bool, bool) {
+            let map = RcChannelMap::new(0, 1, 2, 3, arm_ch, 5, 1500, 1500).unwrap();
+            let arm_low = encode_bank(bank, [176, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID]);
+            let arm_high =
+                encode_bank(bank, [1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID]);
+
+            let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+            let mut mux = CommandMux::new();
+            let feed = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                    mux.update_crsf(snap.to_crsf_input(&map));
+                });
+            };
+
+            feed(&mut ep, &mut mux, 1_000, &ls_pkt);
+            feed(&mut ep, &mut mux, 5_000, &ch5_8_ovr_high);
+            feed(&mut ep, &mut mux, 10_000, &arm_low);
+            assert!(mux.seen_clean_disarm());
+            if let Some(end_step) = step_through_us {
+                for t in (11_000..=100_000).step_by(1_000) {
+                    let _ = mux.step(t);
+                }
+                feed(&mut ep, &mut mux, 100_000, &ls_pkt);
+                for t in (101_000..=110_000).step_by(1_000) {
+                    let _ = mux.step(t);
+                }
+                feed(&mut ep, &mut mux, 110_000, &ch5_8_ovr_high);
+                for t in (111_000..=end_step).step_by(1_000) {
+                    let _ = mux.step(t);
+                }
+            } else {
+                feed(&mut ep, &mut mux, 100_000, &ls_pkt);
+                feed(&mut ep, &mut mux, 110_000, &ch5_8_ovr_high);
+            }
+
+            feed(&mut ep, &mut mux, return_us, &arm_high);
+            let at_return = mux.step(return_us);
+            let after_step = mux.step(return_us.max(161_000));
+            (at_return.armed && after_step.armed, mux.seen_clean_disarm())
+        };
+
+        for (bank, arm_ch) in [(GhstAuxBank::Ch9To12, 8_u8), (GhstAuxBank::Ch13To16, 12_u8)] {
+            // Inclusive 150,000 us gap (10_000 -> 160_000) allows arming:
+            let (armed_inclusive, _) = run_case(bank, arm_ch, 160_000, Some(160_000));
+            assert!(
+                armed_inclusive,
+                "inclusive 150_000 us gap on {bank:?} must arm"
+            );
+
+            // First-expired 150,001 us gap (10_000 -> 160_001) after stepping only through 160_000
+            // MUST block hot-arming and clear `seen_clean_disarm`:
+            let (armed_expired, clean_after_expired) =
+                run_case(bank, arm_ch, 160_001, Some(160_000));
+            assert!(
+                !armed_expired && !clean_after_expired,
+                "150_001 us gap on {bank:?} must block arming and require a new clean cycle"
+            );
+
+            // Unstepped burst (no intermediate step() calls) at 160_001 MUST also block arming:
+            let (armed_unstepped, clean_unstepped) = run_case(bank, arm_ch, 160_001, None);
+            assert!(
+                !armed_unstepped && !clean_unstepped,
+                "unstepped 150_001 us gap on {bank:?} must block arming"
+            );
+
+            // Post-step expiry (step at 161_000 observes expiry before return at 161_001) blocks:
+            let (armed_post_step, clean_post_step) = run_case(bank, arm_ch, 161_001, Some(161_000));
+            assert!(!armed_post_step && !clean_post_step);
+
+            // Post-launch #31 recovery: an already-launched quad experiencing the same 150,001 us
+            // gap on `bank` stays armed and immediately regains DirectCrsfOverride on return:
+            let map = RcChannelMap::new(0, 1, 2, 3, arm_ch, 5, 1500, 1500).unwrap();
+            let arm_low = encode_bank(bank, [176, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID]);
+            let arm_high =
+                encode_bank(bank, [1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID]);
+            let primary_climb = [GHST_TICKS_MID, GHST_TICKS_MID, 1400, GHST_TICKS_MID];
+            let mut climb_ls = [0u8; 14];
+            encode_ghst_link_statistics(&primary_climb, &stats, &mut climb_ls).unwrap();
+            let mut climb_ch5_8 = [0u8; 14];
+            encode_ghst_rc_channels(
+                GhstAuxBank::Ch5To8,
+                &primary_climb,
+                &[176, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+                &mut climb_ch5_8,
+            )
+            .unwrap();
+            let mut climb_arm_high = [0u8; 14];
+            encode_ghst_rc_channels(
+                bank,
+                &primary_climb,
+                &[1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+                &mut climb_arm_high,
+            )
+            .unwrap();
+            let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+            let mut mux = CommandMux::new();
+            let feed_m = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                    mux.update_crsf(snap.to_crsf_input(&map));
+                });
+            };
+            feed_m(&mut ep, &mut mux, 1_000, &ls_pkt);
+            feed_m(&mut ep, &mut mux, 5_000, &ch5_8_ovr_high);
+            feed_m(&mut ep, &mut mux, 10_000, &arm_low);
+            feed_m(&mut ep, &mut mux, 12_000, &arm_high);
+            assert!(mux.step(12_000).armed);
+            for t in (100_000..=600_000).step_by(100_000) {
+                feed_m(&mut ep, &mut mux, t, &climb_ls);
+                feed_m(&mut ep, &mut mux, t, &climb_ch5_8);
+                feed_m(&mut ep, &mut mux, t, &climb_arm_high);
+                let _ = mux.step(t);
+            }
+            assert!(mux.has_launched());
+            // Keep stats & Ch5-8 fresh through 710_000, step through 750_000, return `bank` at 750_001:
+            feed_m(&mut ep, &mut mux, 700_000, &ls_pkt);
+            feed_m(&mut ep, &mut mux, 710_000, &ch5_8_ovr_high);
+            assert_eq!(
+                mux.step(750_000).authority(),
+                ControlAuthority::DirectCrsfOverride
+            );
+            feed_m(&mut ep, &mut mux, 750_001, &arm_high);
+            let rec_out = mux.step(750_001);
+            assert!(
+                rec_out.armed,
+                "#31 launched vehicle must stay armed on return"
+            );
+            assert_eq!(
+                rec_out.authority(),
+                ControlAuthority::DirectCrsfOverride,
+                "#31 launched vehicle must recover P1 immediately without switch cycle"
+            );
+        }
+
+        // Unmapped bank loss (0x11 and 0x12 absent for 150_001 us) MUST leave AETR_DEFAULT unaffected:
+        let ch5_8_arm_low = encode_bank(
+            GhstAuxBank::Ch5To8,
+            [176, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+        );
+        let ch5_8_arm_high = encode_bank(
+            GhstAuxBank::Ch5To8,
+            [1808, 1808, GHST_TICKS_MID, GHST_TICKS_MID],
+        );
+        let unmapped_ch9 = encode_bank(
+            GhstAuxBank::Ch9To12,
+            [1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+        );
+        let unmapped_ch13 = encode_bank(
+            GhstAuxBank::Ch13To16,
+            [1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+        );
+        let mut aetr_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+        let mut aetr_mux = CommandMux::new();
+        let feed_aetr = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+            let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                mux.update_crsf(snap.to_crsf_input(&RcChannelMap::AETR_DEFAULT));
+            });
+        };
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 1_000, &ls_pkt);
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 5_000, &ch5_8_arm_low);
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 10_000, &unmapped_ch9);
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 10_000, &unmapped_ch13);
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 100_000, &ls_pkt);
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 110_000, &ch5_8_arm_low);
+        let _ = aetr_mux.step(160_000);
+        // Both unmapped banks return after 150,001 us gap -> AETR stays connected and arms on Ch5 high:
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 160_001, &unmapped_ch9);
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 160_001, &unmapped_ch13);
+        assert!(aetr_mux.seen_clean_disarm());
+        feed_aetr(&mut aetr_ep, &mut aetr_mux, 160_500, &ch5_8_arm_high);
+        assert!(aetr_mux.step(161_000).armed);
+    }
+
+    // spec: crsf-mux / Configurable board-neutral RC channel mapping and wiring topology API
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn custom_ghst_map_arm_edge_rejects_expired_companion_command_at_200_001_us_and_allows_200_000_us()
+     {
+        let primary = [
+            GHST_TICKS_MID,
+            GHST_TICKS_MID,
+            CRSF_TICKS_MIN,
+            GHST_TICKS_MID,
+        ];
+        let stats = GhstLinkStatistics {
+            link_quality: 99,
+            rssi_neg_dbm: 40,
+            rf_mode: 5,
+            tx_power_dbm: 20,
+        };
+        let mut ls_pkt = [0u8; 14];
+        encode_ghst_link_statistics(&primary, &stats, &mut ls_pkt).unwrap();
+        let mut ch5_8_low = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &primary,
+            &[176, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut ch5_8_low,
+        )
+        .unwrap();
+        let mut ch5_8_arm_high = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &primary,
+            &[1808, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut ch5_8_arm_high,
+        )
+        .unwrap();
+        let mut ch9_12_low = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch9To12,
+            &primary,
+            &[176, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut ch9_12_low,
+        )
+        .unwrap();
+        let mut ch13_16_low = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch13To16,
+            &primary,
+            &[176, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+            &mut ch13_16_low,
+        )
+        .unwrap();
+
+        let maps = [
+            RcChannelMap::AETR_DEFAULT,
+            RcChannelMap::new(0, 1, 2, 3, 4, 8, 1500, 1500).unwrap(),
+            RcChannelMap::new(0, 1, 2, 3, 4, 12, 1500, 1500).unwrap(),
+        ];
+
+        let run_arm_edge = |map: RcChannelMap, arm_us: u64| -> (bool, bool) {
+            let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+            let mut mux = CommandMux::new();
+            let feed = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                    mux.update_crsf(snap.to_crsf_input(&map));
+                });
+            };
+            mux.update_companion_command(
+                1_000,
+                bbwire::CompanionCommand {
+                    seq: 1,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 1_000,
+                    source_age_us: 0,
+                    mode: bbwire::CompanionMode::HoldPosition,
+                },
+            );
+            for t in (2_000..=100_000).step_by(1_000) {
+                let _ = mux.step(t);
+            }
+            feed(&mut ep, &mut mux, 100_000, &ls_pkt);
+            for t in (101_000..=105_000).step_by(1_000) {
+                let _ = mux.step(t);
+            }
+            feed(&mut ep, &mut mux, 105_000, &ch5_8_low);
+            for t in (106_000..=110_000).step_by(1_000) {
+                let _ = mux.step(t);
+            }
+            feed(&mut ep, &mut mux, 110_000, &ch9_12_low);
+            for t in (111_000..=115_000).step_by(1_000) {
+                let _ = mux.step(t);
+            }
+            feed(&mut ep, &mut mux, 115_000, &ch13_16_low);
+            for t in (116_000..=201_000).step_by(1_000) {
+                let _ = mux.step(t);
+            }
+
+            // Raise Ch5 arm at `arm_us` with override OFF:
+            feed(&mut ep, &mut mux, arm_us, &ch5_8_arm_high);
+            let armed_immediately = mux.is_armed();
+            // Follow with a fresh HoldPosition at 201_750 and step at 202_000:
+            mux.update_companion_command(
+                201_750,
+                bbwire::CompanionCommand {
+                    seq: 2,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 201_750,
+                    source_age_us: 0,
+                    mode: bbwire::CompanionMode::HoldPosition,
+                },
+            );
+            let out_202 = mux.step(202_000);
+            (armed_immediately, out_202.armed)
+        };
+
+        for map in maps {
+            // Exact 200,000 us command age (1_000 -> 201_000) allows arming:
+            let (armed_ok, stayed_armed) = run_arm_edge(map, 201_000);
+            assert!(
+                armed_ok && stayed_armed,
+                "inclusive 200_000 us command age must arm for override ch {}",
+                map.override_sw()
+            );
+
+            // First-expired 200,001 us command age (1_000 -> 201_001) MUST reject arming and stay
+            // disarmed even after a subsequent HoldPosition at 201_750:
+            let (armed_bad, armed_after_new_cmd) = run_arm_edge(map, 201_001);
+            assert!(
+                !armed_bad && !armed_after_new_cmd,
+                "expired 200_001 us command must not arm for override ch {}",
+                map.override_sw()
+            );
+        }
     }
 }

@@ -2896,6 +2896,7 @@ mod tests {
         use core::future::poll_fn;
 
         let rc_frame = |ts_us: u64, lq: u8, arm: bool, ovr: bool, throttle: f32| CrsfInput {
+            rx_us: ts_us,
             last_frame_us: ts_us,
             last_link_stats_us: ts_us,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,

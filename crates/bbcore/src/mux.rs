@@ -70,6 +70,11 @@ impl RcLinkStatsTimeout {
 /// Normalized RC link snapshot fed into [`CommandMux`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CrsfInput {
+    /// Actual MCU receive timestamp of the packet that produced this snapshot (independent of the
+    /// oldest required channel sample `last_frame_us` and link-statistics timestamp
+    /// `last_link_stats_us`, so skewed multi-bank packets advance `eval_now_us` accurately without
+    /// renewing older sample timestamps).
+    pub rx_us: u64,
     pub last_frame_us: u64,
     pub last_link_stats_us: u64,
     pub link_stats_timeout: RcLinkStatsTimeout,
@@ -92,16 +97,21 @@ impl CrsfInput {
             && self.throttle_norm.is_finite()
     }
 
-    /// Newer of the real channel-frame and link-statistics receive timestamps, used solely to
-    /// advance evaluation time without renewing the older timestamp.
+    /// Newest of the actual packet receive timestamp (`rx_us`), channel-frame timestamp
+    /// (`last_frame_us`), and link-statistics timestamp (`last_link_stats_us`), used solely to
+    /// advance evaluation time without renewing older sample timestamps.
     #[inline]
     #[must_use]
     pub const fn latest_timestamp_us(&self) -> u64 {
-        if self.last_frame_us >= self.last_link_stats_us {
+        let mut latest = if self.last_frame_us >= self.last_link_stats_us {
             self.last_frame_us
         } else {
             self.last_link_stats_us
+        };
+        if self.rx_us > latest {
+            latest = self.rx_us;
         }
+        latest
     }
 
     /// Returns `true` iff both `last_frame_us` (`<= CRSF_TIMEOUT_US`) and
@@ -914,6 +924,7 @@ enum CandidateCmd {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ValidCrsfStamps {
+    rx_us: u64,
     frame_us: u64,
     link_stats_us: u64,
     link_stats_timeout: RcLinkStatsTimeout,
@@ -923,6 +934,7 @@ impl ValidCrsfStamps {
     #[inline]
     const fn from_input(rc: &CrsfInput) -> Self {
         Self {
+            rx_us: rc.latest_timestamp_us(),
             frame_us: rc.last_frame_us,
             link_stats_us: rc.last_link_stats_us,
             link_stats_timeout: rc.link_stats_timeout,
@@ -931,11 +943,7 @@ impl ValidCrsfStamps {
 
     #[inline]
     const fn latest_us(self) -> u64 {
-        if self.frame_us >= self.link_stats_us {
-            self.frame_us
-        } else {
-            self.link_stats_us
-        }
+        self.rx_us
     }
 
     #[inline]
@@ -1391,12 +1399,9 @@ impl CommandMux {
         let connected_without_gap = matches!(
             self.last_valid_crsf,
             Some(prev)
-                if is_fresh(rc.last_frame_us, prev.frame_us, CRSF_TIMEOUT_US)
-                    && is_fresh(
-                        rc.last_link_stats_us,
-                        prev.link_stats_us,
-                        prev.link_stats_timeout.as_us(),
-                    )
+                if prev.is_fresh_at(eval_now_us)
+                    && rc.last_frame_us >= prev.frame_us
+                    && rc.last_link_stats_us >= prev.link_stats_us
         );
         let prev_override_idle = connected_without_gap
             && matches!(
@@ -1819,6 +1824,7 @@ mod tests {
         throttle_norm: f32,
     ) -> CrsfInput {
         CrsfInput {
+            rx_us: last_frame_us,
             last_frame_us,
             last_link_stats_us: last_frame_us,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -2469,6 +2475,7 @@ mod tests {
 
         const fn cmd_rc(now_us: u64, lq: u8, arm: bool, ovr: bool, thr: f32) -> MuxCommand {
             MuxCommand::DirectCrsfOverride(CrsfInput {
+                rx_us: now_us,
                 last_frame_us: now_us,
                 last_link_stats_us: now_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -3019,6 +3026,7 @@ mod tests {
         let make_rc =
             |t_us: u64, arm: bool, ovr: bool, roll: f32, pitch: f32, yaw: f32, throttle: f32| {
                 CrsfInput {
+                    rx_us: t_us,
                     last_frame_us: t_us,
                     last_link_stats_us: t_us,
                     link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -3197,6 +3205,7 @@ mod tests {
         // 1. Canonical `-0.0 -> +0.0` normalization and out-of-bounds clamping on `SanitizedRcSticks`
         //    and `DomainManualControl::from_sticks` across all three domains.
         let neg_zero_rc = CrsfInput {
+            rx_us: 1_000,
             last_frame_us: 1_000,
             last_link_stats_us: 1_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -3250,6 +3259,7 @@ mod tests {
 
         // Out-of-bounds clamping on `SanitizedRcSticks::from_crsf` and `DomainManualControl`:
         let over_rc = CrsfInput {
+            rx_us: 1_000,
             last_frame_us: 1_000,
             last_link_stats_us: 1_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -3563,6 +3573,7 @@ mod tests {
                                    throttle_norm: f32| {
             let mut mux = CommandMux::for_domain(domain);
             mux.update_crsf(CrsfInput {
+                rx_us: 100_000,
                 last_frame_us: 100_000,
                 last_link_stats_us: 100_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -3576,6 +3587,7 @@ mod tests {
             });
             let _ = mux.step(100_000);
             mux.update_crsf(CrsfInput {
+                rx_us: 110_000,
                 last_frame_us: 110_000,
                 last_link_stats_us: 110_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5029,6 +5041,7 @@ mod tests {
         ] {
             let mut m = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
             let neutral_rc = |last_frame_us: u64, arm_switch_active: bool| CrsfInput {
+                rx_us: last_frame_us,
                 last_frame_us,
                 last_link_stats_us: last_frame_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5180,6 +5193,7 @@ mod tests {
         // Surface manual DirectCrsfOverride launch dwell (idle pitch == 0.05 stays unlaunched; 0.06 launches at +500_000 us):
         let mut rov_rc = CommandMux::for_domain(VehicleDomain::Rover);
         rov_rc.update_crsf(CrsfInput {
+            rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5192,6 +5206,7 @@ mod tests {
             throttle_norm: 0.0,
         });
         rov_rc.update_crsf(CrsfInput {
+            rx_us: 10_000,
             last_frame_us: 10_000,
             last_link_stats_us: 10_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5206,6 +5221,7 @@ mod tests {
         assert!(rov_rc.step(10_000).armed);
         for t_us in [150_000_u64, 300_000, 450_000, 550_000] {
             rov_rc.update_crsf(CrsfInput {
+                rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5221,6 +5237,7 @@ mod tests {
         }
         for t_us in [700_000_u64, 850_000, 1_000_000, 1_150_000, 1_199_999] {
             rov_rc.update_crsf(CrsfInput {
+                rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5235,6 +5252,7 @@ mod tests {
             assert!(!rov_rc.step(t_us).has_launched);
         }
         rov_rc.update_crsf(CrsfInput {
+            rx_us: 1_200_000,
             last_frame_us: 1_200_000,
             last_link_stats_us: 1_200_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5250,6 +5268,7 @@ mod tests {
         // Also verify negative reverse drive (`pitch_norm = -0.06`) launches Rover while `-0.05` stays idle:
         let mut rov_rev = CommandMux::for_domain(VehicleDomain::Rover);
         rov_rev.update_crsf(CrsfInput {
+            rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5262,6 +5281,7 @@ mod tests {
             throttle_norm: 0.0,
         });
         rov_rev.update_crsf(CrsfInput {
+            rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5276,6 +5296,7 @@ mod tests {
         assert!(rov_rev.step(0).armed);
         for t_us in [100_000_u64, 250_000, 400_000, 550_000] {
             rov_rev.update_crsf(CrsfInput {
+                rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5291,6 +5312,7 @@ mod tests {
         }
         for t_us in [600_000_u64, 750_000, 900_000, 1_050_000, 1_099_999] {
             rov_rev.update_crsf(CrsfInput {
+                rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5305,6 +5327,7 @@ mod tests {
             assert!(!rov_rev.step(t_us).has_launched);
         }
         rov_rev.update_crsf(CrsfInput {
+            rx_us: 1_100_000,
             last_frame_us: 1_100_000,
             last_link_stats_us: 1_100_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5322,6 +5345,7 @@ mod tests {
         // (i) Conservative raw pre-arm check STILL blocks arming on opposing `+0.5` roll + `-0.5` yaw!
         let mut boat_prearm_cancel = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
         boat_prearm_cancel.update_crsf(CrsfInput {
+            rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5335,6 +5359,7 @@ mod tests {
         });
         let _ = boat_prearm_cancel.step(0);
         boat_prearm_cancel.update_crsf(CrsfInput {
+            rx_us: 1_000,
             last_frame_us: 1_000,
             last_link_stats_us: 1_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5353,6 +5378,7 @@ mod tests {
         //      and centered sticks afterwards auto-disarm cleanly at `10_000_001 us` (`10.000001 s`, disarmed at `10.1 s`)!
         let mut boat_cancel = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
         boat_cancel.update_crsf(CrsfInput {
+            rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5366,6 +5392,7 @@ mod tests {
         });
         let _ = boat_cancel.step(0);
         boat_cancel.update_crsf(CrsfInput {
+            rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5381,6 +5408,7 @@ mod tests {
         for tick in 1..=502_u64 {
             let t = tick * 1_000;
             boat_cancel.update_crsf(CrsfInput {
+                rx_us: t,
                 last_frame_us: t,
                 last_link_stats_us: t,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5404,6 +5432,7 @@ mod tests {
         // Also check exact `0.05` IEEE-754 boundary on effective surge (`-0.05`) and effective yaw (`-0.05`):
         for t in [600_000_u64, 750_000, 900_000, 1_050_000, 1_200_000] {
             boat_cancel.update_crsf(CrsfInput {
+                rx_us: t,
                 last_frame_us: t,
                 last_link_stats_us: t,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5422,6 +5451,7 @@ mod tests {
         while t_b < 10_000_000 {
             t_b = (t_b + 100_000).min(10_000_000);
             boat_cancel.update_crsf(CrsfInput {
+                rx_us: t_b,
                 last_frame_us: t_b,
                 last_link_stats_us: t_b,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5436,6 +5466,7 @@ mod tests {
             assert!(boat_cancel.step(t_b).armed);
         }
         boat_cancel.update_crsf(CrsfInput {
+            rx_us: 10_000_001,
             last_frame_us: 10_000_001,
             last_link_stats_us: 10_000_001,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5449,6 +5480,7 @@ mod tests {
         });
         assert!(!boat_cancel.step(10_000_001).armed);
         boat_cancel.update_crsf(CrsfInput {
+            rx_us: 10_100_000,
             last_frame_us: 10_100_000,
             last_link_stats_us: 10_100_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5468,6 +5500,7 @@ mod tests {
         for (r_b, p_b, y_b) in [(0.0_f32, -0.06_f32, 0.0_f32), (0.04, 0.0, 0.02)] {
             let mut boat_go = CommandMux::for_domain(VehicleDomain::SurfaceBoat);
             boat_go.update_crsf(CrsfInput {
+                rx_us: 0,
                 last_frame_us: 0,
                 last_link_stats_us: 0,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5481,6 +5514,7 @@ mod tests {
             });
             let _ = boat_go.step(0);
             boat_go.update_crsf(CrsfInput {
+                rx_us: 0,
                 last_frame_us: 0,
                 last_link_stats_us: 0,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5495,6 +5529,7 @@ mod tests {
             assert!(boat_go.step(0).armed);
             for t_us in [1_000_u64, 150_000, 300_000, 450_000, 500_999] {
                 boat_go.update_crsf(CrsfInput {
+                    rx_us: t_us,
                     last_frame_us: t_us,
                     last_link_stats_us: t_us,
                     link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -5516,6 +5551,7 @@ mod tests {
                 assert!(mix.actuators[0].abs().max(mix.actuators[1].abs()) > 0.05);
             }
             boat_go.update_crsf(CrsfInput {
+                rx_us: 501_000,
                 last_frame_us: 501_000,
                 last_link_stats_us: 501_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -6974,6 +7010,7 @@ mod tests {
 
             // RC disarm-to-arm cycle at idle propulsion with override ON must be refused and must not latch.
             let rc_disarm = CrsfInput {
+                rx_us: 10_000,
                 last_frame_us: 10_000,
                 last_link_stats_us: 10_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -6986,6 +7023,7 @@ mod tests {
                 throttle_norm: 0.0,
             };
             let rc_arm = CrsfInput {
+                rx_us: 20_000,
                 last_frame_us: 20_000,
                 last_link_stats_us: 20_000,
                 arm_switch_active: true,
@@ -7049,6 +7087,7 @@ mod tests {
             // McuFailsafe(Disarm) with zero physical SafeEnvelope output.
             for t in [25_000_u64, 525_000, 1_025_000] {
                 mux.update_crsf(CrsfInput {
+                    rx_us: t,
                     last_frame_us: t,
                     last_link_stats_us: t,
                     link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -7114,6 +7153,7 @@ mod tests {
 
         // Arm held high on fresh boot must not arm.
         fresh_mux.update_crsf(CrsfInput {
+            rx_us: 10_000,
             last_frame_us: 10_000,
             last_link_stats_us: 10_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -7130,6 +7170,7 @@ mod tests {
 
         // Clean disarm -> arm cycle at neutral rover propulsion arms cleanly.
         fresh_mux.update_crsf(CrsfInput {
+            rx_us: 20_000,
             last_frame_us: 20_000,
             last_link_stats_us: 20_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -7143,6 +7184,7 @@ mod tests {
         });
         assert!(fresh_mux.seen_clean_disarm());
         fresh_mux.update_crsf(CrsfInput {
+            rx_us: 30_000,
             last_frame_us: 30_000,
             last_link_stats_us: 30_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
@@ -7211,6 +7253,7 @@ mod tests {
                        arm: bool,
                        ovr: bool,
                        throttle: f32| CrsfInput {
+            rx_us: (frame_us).max(stats_us),
             last_frame_us: frame_us,
             last_link_stats_us: stats_us,
             link_stats_timeout: timeout,
@@ -7356,7 +7399,16 @@ mod tests {
             0.0,
         ));
         assert!(gap_mux.is_armed());
-        // Inclusive boundary: frame 240_000 (gap 135_000 <= 150_000), stats 310_000 (gap 300_000 <= 300_000) stays armed:
+        // Inclusive boundary: channel continues at 240_000 (gap 135_000 <= 150_000), then stats
+        // refreshes at 310_000 (gap 300_000 <= 300_000) -> stays armed:
+        gap_mux.update_crsf(make_rc(
+            240_000,
+            10_000,
+            RcLinkStatsTimeout::Crsf300Ms,
+            true,
+            true,
+            0.0,
+        ));
         gap_mux.update_crsf(make_rc(
             240_000,
             310_000,
@@ -7570,6 +7622,7 @@ mod tests {
                        arm: bool,
                        ovr: bool,
                        throttle: f32| CrsfInput {
+            rx_us: (frame_us).max(stats_us),
             last_frame_us: frame_us,
             last_link_stats_us: stats_us,
             link_stats_timeout: timeout,
@@ -7781,5 +7834,107 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn crsf_input_rx_us_advances_eval_time_for_gap_and_command_expiry_without_renewing_samples() {
+        // 1. `rx_us` > `max(last_frame_us, last_link_stats_us)` catches a 150,001 us gap on
+        //    `prev.frame_us` even when `rc.last_frame_us` only advances by 100,000 us:
+        let make_skewed =
+            |rx_us: u64, frame_us: u64, stats_us: u64, arm: bool, ovr: bool| CrsfInput {
+                rx_us,
+                last_frame_us: frame_us,
+                last_link_stats_us: stats_us,
+                link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
+                link_quality: 99,
+                arm_switch_active: arm,
+                override_switch_active: ovr,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                yaw_norm: 0.0,
+                throttle_norm: 0.0,
+            };
+
+        let mut gap_mux = CommandMux::new();
+        gap_mux.update_crsf(make_skewed(10_000, 10_000, 1_000, false, true));
+        gap_mux.update_crsf(make_skewed(110_000, 10_000, 100_000, false, true));
+        let _ = gap_mux.step(160_000);
+        // Return at rx_us=160_001 with last_frame_us=110_000: prev.frame_us (10_000) is 150,001 us old!
+        gap_mux.update_crsf(make_skewed(160_001, 110_000, 100_000, true, true));
+        assert!(!gap_mux.step(161_000).armed);
+        assert!(!gap_mux.seen_clean_disarm());
+
+        // Same history at exact inclusive rx_us=160_000 arms cleanly:
+        let mut inc_mux = CommandMux::new();
+        inc_mux.update_crsf(make_skewed(10_000, 10_000, 1_000, false, true));
+        inc_mux.update_crsf(make_skewed(110_000, 10_000, 100_000, false, true));
+        let _ = inc_mux.step(160_000);
+        inc_mux.update_crsf(make_skewed(160_000, 110_000, 100_000, true, true));
+        assert!(inc_mux.step(161_000).armed);
+
+        // 2. Sibling `request_network_arm` uses `ValidCrsfStamps::latest_us()` (`rx_us`) so a
+        //    skewed RC packet at `rx_us = 201_001` (`last_frame_us = 110_000`) advances
+        //    `eval_now_us` to `201_001` and rejects a `HoldPosition` from `1_000` (200,001 us old):
+        let mut net_mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        net_mux.update_companion_command(
+            500,
+            CompanionCommand {
+                seq: 1,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 500,
+                source_age_us: 0,
+                mode: CompanionMode::Disarmed,
+            },
+        );
+        net_mux.update_companion_command(
+            1_000,
+            CompanionCommand {
+                seq: 2,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 1_000,
+                source_age_us: 0,
+                mode: CompanionMode::HoldPosition,
+            },
+        );
+        net_mux.update_crsf(make_skewed(201_001, 110_000, 100_000, true, false));
+        assert_eq!(
+            net_mux.request_network_arm(
+                200_500,
+                NetworkArmRequest {
+                    seq: 1,
+                    timestamp_us: 200_500,
+                    clock_locked: true,
+                    vehicle_stationary: true,
+                },
+            ),
+            Err(NetworkArmReject::CompanionUnhealthyOrUnlocked)
+        );
+
+        // 3. `latest_timestamp_us` picks max across `(rx_us, last_frame_us, last_link_stats_us)`
+        //    even when `rx_us == 0`, and backward `last_frame_us` or `last_link_stats_us` breaks
+        //    continuity (`!connected_without_gap`):
+        assert_eq!(
+            make_skewed(0, 100, 200, false, false).latest_timestamp_us(),
+            200
+        );
+        assert_eq!(
+            make_skewed(0, 200, 100, false, false).latest_timestamp_us(),
+            200
+        );
+        assert_eq!(
+            make_skewed(300, 200, 100, false, false).latest_timestamp_us(),
+            300
+        );
+
+        let mut rb_frame = CommandMux::new();
+        rb_frame.update_crsf(make_skewed(20_000, 20_000, 20_000, false, true));
+        rb_frame.update_crsf(make_skewed(25_000, 19_999, 25_000, true, true));
+        assert!(!rb_frame.is_armed() && !rb_frame.seen_clean_disarm());
+
+        let mut rb_stats = CommandMux::new();
+        rb_stats.update_crsf(make_skewed(20_000, 20_000, 20_000, false, true));
+        rb_stats.update_crsf(make_skewed(25_000, 25_000, 19_999, true, true));
+        assert!(!rb_stats.is_armed() && !rb_stats.seen_clean_disarm());
     }
 }

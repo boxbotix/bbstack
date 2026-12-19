@@ -57,6 +57,7 @@ mod tests {
     fn crsf_override_preempts_companion() {
         let mut mux = CommandMux::new();
         let crsf = CrsfInput {
+            rx_us: 950_000,
             last_frame_us: 950_000,
             last_link_stats_us: 950_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,

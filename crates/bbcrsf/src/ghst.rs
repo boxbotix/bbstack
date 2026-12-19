@@ -631,6 +631,8 @@ impl GhstParser {
 /// [`crate::RcMuxSnapshot::from_ghst`] and project with [`crate::RcMuxSnapshot::to_crsf_input`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GhstMuxSnapshot {
+    /// Actual MCU receive timestamp of the packet that emitted this snapshot.
+    pub last_rx_us: u64,
     /// Real MCU receive timestamp of the required `0x10` (`Ch 5–8`) channel frame (or disconnect time).
     pub last_frame_us: u64,
     /// Real MCU receive timestamp of the required `0x13` (`GhstLinkStatistics`) frame (or disconnect time).
@@ -718,6 +720,7 @@ impl GhstLinkTracker {
         channels: [u16; GHST_NUM_CHANNELS],
     ) -> GhstMuxSnapshot {
         GhstMuxSnapshot {
+            last_rx_us: now_us,
             last_frame_us: now_us,
             last_link_stats_us: now_us,
             last_ch9_to_12_us: None,
@@ -812,6 +815,7 @@ impl GhstLinkTracker {
                     self.last_link_stats = Some(*stats);
                     self.state.clear_on_disconnect_emitted();
                     return emit_disconnect.then_some(GhstMuxSnapshot {
+                        last_rx_us: now_us,
                         last_frame_us: now_us,
                         last_link_stats_us: now_us,
                         last_ch9_to_12_us: None,
@@ -837,6 +841,7 @@ impl GhstLinkTracker {
                 stats_us,
                 channels_us,
             } => Some(GhstMuxSnapshot {
+                last_rx_us: now_us,
                 last_frame_us: channels_us,
                 last_link_stats_us: stats_us,
                 last_ch9_to_12_us: self.last_ch9_to_12_us,
@@ -2182,5 +2187,55 @@ mod tests {
             }
             assert_eq!(recovered, Some(expected), "round {round} failed recovery");
         }
+    }
+
+    // spec: crsf-mux / Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
+    #[test]
+    fn ghst_link_tracker_overall_uplink_gap_handles_zero_origin_and_exact_150ms_boundary() {
+        let primary = [GHST_TICKS_MID; 4];
+        let pkt_ls = GhstPacket::LinkStatistics {
+            primary,
+            stats: GhstLinkStatistics {
+                link_quality: 99,
+                rssi_neg_dbm: 38,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+        };
+        let pkt_ch5_8 = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch5To8,
+            primary,
+            aux: [176, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+        };
+
+        // First timestamp `0` followed by first `0x10` at exact `150_000 us` with no intervening
+        // uplink must not panic (guards against `now_us / prev_us`) and must yield Ready:
+        let mut zero_tracker = GhstLinkTracker::new();
+        assert_eq!(zero_tracker.push_packet(0, &pkt_ls), None);
+        let zero_snap = zero_tracker
+            .push_packet(GHST_TIMEOUT_US, &pkt_ch5_8)
+            .expect("0 -> 150_000 us exact boundary must yield ready snapshot");
+        assert_eq!(zero_snap.last_rx_us, GHST_TIMEOUT_US);
+        assert_eq!(zero_snap.last_frame_us, GHST_TIMEOUT_US);
+        assert_eq!(zero_snap.last_link_stats_us, 0);
+
+        // Non-zero origin (`1_000`): exact `150_000 us` gap (`151_000`) succeeds while `150_001 us`
+        // (`151_001`) resets link stats and returns `None`:
+        let mut ok_tracker = GhstLinkTracker::new();
+        assert_eq!(ok_tracker.push_packet(1_000, &pkt_ls), None);
+        let ok_snap = ok_tracker
+            .push_packet(1_000 + GHST_TIMEOUT_US, &pkt_ch5_8)
+            .expect("1_000 -> 151_000 us exact boundary must yield ready snapshot");
+        assert_eq!(ok_snap.last_rx_us, 1_000 + GHST_TIMEOUT_US);
+        assert_eq!(ok_snap.last_frame_us, 1_000 + GHST_TIMEOUT_US);
+        assert_eq!(ok_snap.last_link_stats_us, 1_000);
+
+        let mut exp_tracker = GhstLinkTracker::new();
+        assert_eq!(exp_tracker.push_packet(1_000, &pkt_ls), None);
+        assert_eq!(
+            exp_tracker.push_packet(1_000 + GHST_TIMEOUT_US + 1, &pkt_ch5_8),
+            None
+        );
+        assert_eq!(exp_tracker.last_link_stats_us(), None);
     }
 }

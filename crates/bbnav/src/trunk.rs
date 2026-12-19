@@ -5247,6 +5247,7 @@ mod tests {
                 // Pilot flipping `arm_switch_active: false -> true` without RC override must also
                 // be rejected because no companion command producer is active!
                 mux.update_crsf(CrsfInput {
+                    rx_us: now_mcu_us,
                     last_frame_us: now_mcu_us,
                     last_link_stats_us: now_mcu_us,
                     link_stats_timeout: bbcore::RcLinkStatsTimeout::Crsf300Ms,
@@ -5259,6 +5260,7 @@ mod tests {
                     throttle_norm: 0.0,
                 });
                 mux.update_crsf(CrsfInput {
+                    rx_us: now_mcu_us + 1,
                     last_frame_us: now_mcu_us + 1,
                     last_link_stats_us: now_mcu_us + 1,
                     link_stats_timeout: bbcore::RcLinkStatsTimeout::Crsf300Ms,

@@ -1282,6 +1282,7 @@ mod tests {
                         },
                     );
                     m.update_crsf(crate::mux::CrsfInput {
+                        rx_us: 0,
                         last_frame_us: 0,
                         last_link_stats_us: 0,
                         link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
@@ -1295,6 +1296,7 @@ mod tests {
                     });
                     let _ = m.step(0);
                     m.update_crsf(crate::mux::CrsfInput {
+                        rx_us: 1_000,
                         last_frame_us: 1_000,
                         last_link_stats_us: 1_000,
                         link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
@@ -1328,6 +1330,7 @@ mod tests {
                     },
                 );
                 m_post.update_crsf(crate::mux::CrsfInput {
+                    rx_us: 0,
                     last_frame_us: 0,
                     last_link_stats_us: 0,
                     link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
@@ -1341,6 +1344,7 @@ mod tests {
                 });
                 let _ = m_post.step(0);
                 m_post.update_crsf(crate::mux::CrsfInput {
+                    rx_us: 0,
                     last_frame_us: 0,
                     last_link_stats_us: 0,
                     link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
@@ -1355,6 +1359,7 @@ mod tests {
                 assert!(m_post.step(0).armed);
                 for t in [1_000_u64, 150_000, 300_000, 450_000, 501_000] {
                     m_post.update_crsf(crate::mux::CrsfInput {
+                        rx_us: t,
                         last_frame_us: t,
                         last_link_stats_us: t,
                         link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
@@ -1400,6 +1405,7 @@ mod tests {
                     }
                 };
                 m_post.update_crsf(crate::mux::CrsfInput {
+                    rx_us: 510_000,
                     last_frame_us: 510_000,
                     last_link_stats_us: 510_000,
                     link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
