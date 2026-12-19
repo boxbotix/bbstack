@@ -68,22 +68,22 @@ const _: () = {
     assert!(full == tail);
 };
 
-/// Hardware RC receiver physical topology on `ARK FPV` `RC` (`USART6`, `420,000` baud uninverted).
+/// Hardware RC receiver wiring topology (`420,000` baud uninverted).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RcReceiverMode {
-    /// Passively alternates `250 ms` listen windows across 1-wire `GHST` (`PC6` Pin 3) and 2-wire
-    /// `CRSF` (`PC6`/`PC7` Pins 2–3) while disarmed, locking onto whichever physical bus delivers a
-    /// valid CRC-8 uplink frame and re-scanning only after `> 1_000 ms` of disarmed silence (`0x00`,
+    /// Passively alternates `250 ms` listen windows across 1-wire half-duplex `GHST` and 2-wire
+    /// full-duplex `CRSF` while disarmed, locking onto whichever physical bus delivers a valid
+    /// CRC-8 uplink frame and re-scanning only after `> 1_000 ms` of disarmed silence (`0x00`,
     /// preserved for binary compatibility with existing `BBPM` v1 Flash records and bench swaps).
     Auto,
-    /// Dedicated 1-wire half-duplex `GHST` on Pin 3 (`PC6` `USART6_TX`, Orqa / ImmersionRC Ghost Atto;
+    /// Dedicated 1-wire half-duplex `GHST` on the primary TX pin (Orqa / ImmersionRC Ghost Atto;
     /// `0x01` factory default).
     #[default]
-    GhstHalfDuplexPc6,
-    /// Dedicated 2-wire full-duplex `CRSF` on Pin 3 (`PC6` `USART6_TX`) + Pin 2 (`PC7` `USART6_RX`).
-    CrsfFullDuplexPc6Pc7,
-    /// Single-wire half-duplex `GHST` remapped onto Pin 2 (`PC7` `USART6_RX` via `USART_CR2.SWAP`).
-    GhstHalfDuplexPc7,
+    GhstHalfDuplex,
+    /// Dedicated 2-wire full-duplex `CRSF` on dedicated TX + RX pins (`0x02`).
+    CrsfFullDuplex,
+    /// Single-wire half-duplex `GHST` remapped onto the swapped RX pin (`0x03`).
+    GhstHalfDuplexSwapped,
 }
 
 impl RcReceiverMode {
@@ -93,9 +93,9 @@ impl RcReceiverMode {
     pub const fn to_raw(self) -> u8 {
         match self {
             Self::Auto => 0,
-            Self::GhstHalfDuplexPc6 => 1,
-            Self::CrsfFullDuplexPc6Pc7 => 2,
-            Self::GhstHalfDuplexPc7 => 3,
+            Self::GhstHalfDuplex => 1,
+            Self::CrsfFullDuplex => 2,
+            Self::GhstHalfDuplexSwapped => 3,
         }
     }
 
@@ -105,9 +105,9 @@ impl RcReceiverMode {
     pub const fn from_raw(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Auto),
-            1 => Some(Self::GhstHalfDuplexPc6),
-            2 => Some(Self::CrsfFullDuplexPc6Pc7),
-            3 => Some(Self::GhstHalfDuplexPc7),
+            1 => Some(Self::GhstHalfDuplex),
+            2 => Some(Self::CrsfFullDuplex),
+            3 => Some(Self::GhstHalfDuplexSwapped),
             _ => None,
         }
     }
@@ -167,7 +167,7 @@ pub struct ParamBlock {
     pub actuator_pwm_hz: u16,
     /// Configured vehicle airframe / domain ID (`0` = Quad, `1` = Rover, `2` = USV Boat).
     pub vehicle_domain: u8,
-    /// Configured `USART6` RC receiver topology (`GhstHalfDuplexPc6` = `1` factory default; `Auto` = `0` preserved for v1 compatibility).
+    /// Configured RC receiver wiring topology (`GhstHalfDuplex` = `1` factory default; `Auto` = `0` preserved for v1 compatibility).
     pub rc_receiver_mode: RcReceiverMode,
     /// Provisioning-only RC link policy (`Required` = `0` default, backwards-compatible with v1).
     pub rc_policy: RcPolicy,
@@ -182,7 +182,7 @@ impl Default for ParamBlock {
 }
 
 impl ParamBlock {
-    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplexPc6` RC, seed gains).
+    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplex` RC, seed gains).
     #[must_use]
     pub const fn ark_fpv_default() -> Self {
         Self {
@@ -192,7 +192,7 @@ impl ParamBlock {
             imu_rotation: BoardRotation::Roll180Yaw270,
             actuator_pwm_hz: 400,
             vehicle_domain: 0,
-            rc_receiver_mode: RcReceiverMode::GhstHalfDuplexPc6,
+            rc_receiver_mode: RcReceiverMode::GhstHalfDuplex,
             rc_policy: RcPolicy::Required,
             gains: DomainGains::SEED_DEFAULTS,
         }
@@ -3666,16 +3666,16 @@ mod tests {
     // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge
     #[test]
     fn rc_receiver_mode_roundtrip_and_bbpm_v1_zero_byte_compatibility() {
-        let factory_mode = RcReceiverMode::GhstHalfDuplexPc6;
+        let factory_mode = RcReceiverMode::GhstHalfDuplex;
         let factory = ParamBlock::default();
         assert_eq!(RcReceiverMode::default(), factory_mode);
         assert_eq!(factory.rc_receiver_mode, factory_mode);
         assert_eq!(ParamBlock::ark_fpv_default(), factory);
         for (raw, expected) in [
             (0_u8, RcReceiverMode::Auto),
-            (1_u8, RcReceiverMode::GhstHalfDuplexPc6),
-            (2_u8, RcReceiverMode::CrsfFullDuplexPc6Pc7),
-            (3_u8, RcReceiverMode::GhstHalfDuplexPc7),
+            (1_u8, RcReceiverMode::GhstHalfDuplex),
+            (2_u8, RcReceiverMode::CrsfFullDuplex),
+            (3_u8, RcReceiverMode::GhstHalfDuplexSwapped),
         ] {
             assert_eq!(expected.to_raw(), raw);
             assert_eq!(RcReceiverMode::from_raw(raw), Some(expected));
@@ -4480,7 +4480,7 @@ mod tests {
             imu_rotation: BoardRotation::Roll180Yaw270,
             actuator_pwm_hz: 50,
             vehicle_domain: 1,
-            rc_receiver_mode: RcReceiverMode::CrsfFullDuplexPc6Pc7,
+            rc_receiver_mode: RcReceiverMode::CrsfFullDuplex,
             rc_policy: RcPolicy::Optional,
             gains: DomainGains::SEED_DEFAULTS,
         };

@@ -1477,7 +1477,7 @@ async fn uart7_trunk_tx_task(mut tx: UartTx<'static, Async>) {
 /// §1–2) measured sustained `55.5 Hz` `GHST` reception (`>50,000` frames, `0` overruns) with no
 /// frame-to-override latency trace; physical end-to-end override latency remains unmeasured on
 /// hardware (`#156` for 2-wire ELRS/CRSF was closed as not planned).
-pub const USART6_DMA_RX_RING_BYTES: usize = bbcrsf::RC_USART6_DMA_RING_BYTES;
+pub const USART6_DMA_RX_RING_BYTES: usize = 32;
 
 /// Bounded idle poll interval (`50 ms`) inside `usart6_rc_rx_task` so passive `Auto` bus scanning
 /// (`250 ms` dwell) and lock-loss re-scan (`> 1_000 ms` silence) advance deterministically even
@@ -1544,7 +1544,7 @@ impl ArkUsart6RcBus {
         // zero live borrows of `USART6`, `PC6`, `PC7`, `DMA1_CH4`, `DMA1_CH5`, or `USART6_RX_DMA_RING`.
         let (uart, unused_pin) = unsafe {
             match bus {
-                RcPhysicalBus::GhstHalfDuplexPc6 => {
+                RcPhysicalBus::GhstHalfDuplex => {
                     cfg.tx_config = OutputConfig::OpenDrainPullUp;
                     let mut pc7_idle = Flex::new(self.pins.rx_pc7.clone_unchecked());
                     pc7_idle.set_as_input(Pull::Up);
@@ -1560,7 +1560,7 @@ impl ArkUsart6RcBus {
                     .expect("valid ARK FPV USART6 PC6 1-wire GHST configuration");
                     (u, Some(pc7_idle))
                 }
-                RcPhysicalBus::CrsfFullDuplexPc6Pc7 => {
+                RcPhysicalBus::CrsfFullDuplex => {
                     cfg.tx_config = OutputConfig::OpenDrainPullUp;
                     let u = Uart::new(
                         self.pins.usart6.clone_unchecked(),
@@ -1574,7 +1574,7 @@ impl ArkUsart6RcBus {
                     .expect("valid ARK FPV USART6 PC6/PC7 2-wire CRSF configuration");
                     (u, None)
                 }
-                RcPhysicalBus::GhstHalfDuplexPc7 => {
+                RcPhysicalBus::GhstHalfDuplexSwapped => {
                     cfg.tx_config = OutputConfig::OpenDrainPullUp;
                     let mut pc6_idle = Flex::new(self.pins.tx_pc6.clone_unchecked());
                     pc6_idle.set_as_input(Pull::Up);
@@ -1611,9 +1611,9 @@ impl ArkUsart6RcBus {
 
 fn rc_bus_label(bus: RcPhysicalBus) -> &'static str {
     match bus {
-        RcPhysicalBus::GhstHalfDuplexPc6 => "GHST_1W_PC6",
-        RcPhysicalBus::CrsfFullDuplexPc6Pc7 => "CRSF_2W_PC6_PC7",
-        RcPhysicalBus::GhstHalfDuplexPc7 => "GHST_1W_PC7_SWAP",
+        RcPhysicalBus::GhstHalfDuplex => "GHST_1W_PC6",
+        RcPhysicalBus::CrsfFullDuplex => "CRSF_2W_PC6_PC7",
+        RcPhysicalBus::GhstHalfDuplexSwapped => "GHST_1W_PC7_SWAP",
     }
 }
 

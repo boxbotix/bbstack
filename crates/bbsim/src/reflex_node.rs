@@ -6,8 +6,8 @@
 use crate::physics::{SitlConfig, SitlVehicle};
 use bbcore::{CommandMux, MuxOutput, RcPolicy, SafeEnvelope};
 use bbcrsf::{
-    CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcPhysicalBus,
-    encode_rc_channels,
+    CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcChannelMap,
+    RcPhysicalBus, encode_rc_channels,
 };
 use bbwire::{
     CompanionCommand, DEFAULT_PENDING_PONGS, MAX_WIRE_FRAME_LEN, McuTelemetry, McuTrunkEndpoint,
@@ -73,7 +73,7 @@ impl VirtualReflexNode {
             domain,
             wire_trunk: McuTrunkEndpoint::new(),
             // A provisioned fixed CRSF bus: the simulator models no receiver auto-scan.
-            rc: McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7),
+            rc: McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplex),
             latest_cmd: None,
             last_command: None,
             pending_telemetry: None,
@@ -178,7 +178,8 @@ impl VirtualReflexNode {
     /// order as the firmware's `ingest_rc_rx_chunk` does.
     pub fn feed_rc_bytes(&mut self, rx_us: u64, bytes: &[u8]) {
         let _ = self.rc.ingest_rx_bytes(rx_us, bytes, |snap| {
-            self.mux.update_crsf(snap.to_crsf_input());
+            self.mux
+                .update_crsf(snap.to_crsf_input(&RcChannelMap::AETR_DEFAULT));
         });
     }
 
