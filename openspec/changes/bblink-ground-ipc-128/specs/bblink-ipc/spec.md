@@ -1,54 +1,57 @@
 ## ADDED Requirements
 
 ### Requirement: Single-sourced permissive Reticulum ownership in bblink
-`crates/bblink` SHALL own all Reticulum (`RNS`) framing, `Ed25519`/`X25519` identities, link/ratchet state, and radio drivers (`UDPInterface` on `:4242` Wi-Fi/`925 MHz` HaLow; `RNodeInterface` on `/dev/ttyACM*` US915 LoRa) using only `PROVENANCE.md`-permitted Apache-2.0/MIT sources (`Reticulum-rs` MIT + clean-room `RNodeInterface`). `bbops`, `bbnav`, and `#![no_std]` crates SHALL NOT depend on RNS; `bblink` SHALL NOT host `semengine`, NATS, CoT XML, `ardupilotmega`, or RTP/H.265 video (`:5600`).
+`crates/bblink` SHALL own all Reticulum (`RNS`) framing, identities, links, `UDPInterface` (`:4242`), and clean-room `RNodeInterface` (`/dev/ttyACM*`), using only `PROVENANCE.md`-permitted Apache-2.0/MIT sources (`Reticulum-rs` MIT candidate; provenance notices applied on code import). `bbops`, `bbnav`, and `#![no_std]` crates SHALL NOT depend on RNS; `bblink` SHALL NOT host `semengine`, NATS, CoT XML, `ardupilotmega`, or RTP video.
 
 #### Scenario: Ground node shares one RNode serial handle while standalone bbops stays RNS-free
 - **WHEN** `bblink` owns `/dev/ttyACM*` RNode and `:4242` HaLow alongside `bbops`, and separately `bbops` runs on bench, `bbsim` SITL, or IP-only TOC without `bblink`
-- **THEN** only `bblink` opens `/dev/ttyACM*` and holds RNS keys, `bbops` consumes UXS and peer COP frames solely via optional local IPC, and standalone `bbops` runs with zero build or runtime dependency on `bblink`
+- **THEN** only `bblink` opens `/dev/ttyACM*` and holds RNS keys, `bbops` uses optional local IPC when configured, and standalone `bbops` runs with zero dependency on `bblink`
 
-### Requirement: Disabled-by-default loopback ground IPC transport
-The `bblink <-> bbops` local IPC server SHALL remain disabled by default unless explicitly configured via `--ground-ipc <unix_socket_path>` (`AF_UNIX` `SOCK_STREAM`, mode `0600`) or `--ground-ipc-tcp <ip:port>` restricted strictly to literal loopback addresses (`127.0.0.0/8` or `::1`). Non-loopback TCP binds and hostnames SHALL fail closed at startup without listening, and standalone `bbops` SHALL require zero dependency on `bblink`.
+### Requirement: Optional 0600 Unix stream socket and fixed LE wire table
+The `bblink <-> bbops` IPC server SHALL stay off by default unless `--ground-ipc <path>` is set, opening one `0600` `AF_UNIX` `SOCK_STREAM` socket with no TCP listener, magic, or CRC. Frames SHALL use a 6-byte LE header `[version:u8=1][channel:u8][msg_type:u8][flags:u8][payload_len:u16<=4112]` plus exact message payload. IPC headers and routing prefixes (`sysid`, `peer_dest_hash`) SHALL NOT count toward RF limits; invalid frames SHALL close the stream.
 
-#### Scenario: Unconfigured default opens no socket and non-loopback TCP fails closed
-- **WHEN** `bblink` starts without a ground-IPC flag, starts with `--ground-ipc-tcp 0.0.0.0:4243` or a hostname, or starts with `--ground-ipc /run/user/1000/bblink.sock`
-- **THEN** unconfigured startup opens no ground socket, non-loopback or hostname TCP binds exit with a typed bind error before listening, and the configured Unix socket is created with `0600` permissions
+#### Scenario: Wire table fields round-trip across Rust and Go and malformed frames close the stream
+- **WHEN** peers exchange `Control` (`ch=0xFF`, `flags=0`: `0x01 Hello 64B`, `0x02 Challenge 128B`, `0x03 Auth 64B`, `0x04 Ready 0B`, `0x05 LinkState 24B`), `uxs` (`ch=0x00`, `flags=0`: `0x01 UxsTelemetry`, `0x02 TeleopVelocity 25B`, `0x03 SupervisoryCmd 13B`), and `cop-sync` (`ch=0x01`, `flags=0x01 P1|0x02 P2`: `0x01 CopEnvelope 16+N B`) vs bad version, flag, length, or `>4112`
+- **THEN** valid frames decode identically in Rust and Go with `flags` byte `3` marking `P1`/`P2` PLI and routing prefixes excluded from RF limits, while invalid frames close the stream
 
-### Requirement: Bounded binary ground IPC envelope framing
-Every IPC frame SHALL use a fixed little-endian binary envelope: `[magic: 0xBB, 0x4C][version: u8 = 1][channel: u8][msg_type: u8][flags: u8][payload_len: u16 LE][payload][crc32c: u32 LE]` (Castagnoli `CRC-32C` over header + payload), bounded to `payload_len <= 4096` bytes (`4108 B` total ceiling). Frames failing magic, version, length ceiling, channel, or `CRC-32C` checks SHALL be rejected and tear down the session without panicking or unbounded allocation.
+### Requirement: Two-sided Ed25519 handshake and configured unique route binding
+Before Channel 0 or Channel 1 data flows, `bbops` SHALL verify `Challenge.server_pubkey` against its configured `bblink` key and `bblink` SHALL verify `Hello.client_pubkey` against its authorized `bbops` key before accepting nonce-bound `Ed25519` proofs (`2_000 ms` timeout). Vehicle routing SHALL use a startup-configured unique bijective `destination_hash[16] <-> (sysid:1..=254, VehicleDomain)` map with no dynamic peer discovery; duplicates, unknown routes, and premature data SHALL fail closed.
 
-#### Scenario: Valid binary frames round-trip and malformed or oversized frames tear down safely
-- **WHEN** valid Channel 0, Channel 1, and Control envelopes up to `4096 B` payload are exchanged, and then frames with bad magic, unsupported version, corrupted `CRC-32C`, unknown channel, or `payload_len > 4096` arrive
-- **THEN** valid frames decode bit-exact across Rust and Go codecs while every malformed or oversized frame returns a typed framing error and closes the socket without mutating queues
+#### Scenario: Mutual key checks gate Ready and duplicate or unknown routes fail closed
+- **WHEN** configured `bbops` and `bblink` keys complete `Hello -> Challenge -> Auth -> Ready` versus an unknown client or server key, bad signature, premature Channel 0 frame, `> 2_000 ms` stall, duplicate `sysid`/`destination_hash` config, or unmapped `sysid`
+- **THEN** only the mutually verified session enters `Ready`, duplicate route configs fail at startup, and every unknown key, bad proof, premature frame, timeout, or unmapped route is rejected without forwarding
 
-### Requirement: Mandatory mutual Ed25519 identity handshake and peer table
-Before any Channel 0 or Channel 1 frame flows, `bblink` and `bbops` SHALL complete a 4-step mutual `Ed25519` challenge-response (`Hello -> Challenge -> Auth -> Ready`) with 32-byte nonces within `2_000 ms`, pinning the client pubkey to a `0600` allowlist and emitting `PeerTableUpdate` (`destination_hash: [u8; 16] <-> (sysid: u8, VehicleDomain, LinkTier)`) plus `LinkStateUpdate`. Premature C2 frames, bad signatures, unknown keys, or timeout SHALL close the connection fail-closed.
+### Requirement: Bounded queues, velocity expiry, and no-replay cutover purge
+`bblink` SHALL bound per-vehicle `TeleopVelocity` to depth `1` (`ttl_ms<=300`), `SupervisoryCmd` to depth `2` (`ttl_ms<=2000`; `Disarm`/`Hold`/`CrouchSafe` preempt non-stop cmds), per-peer `P1` to `4` (global `16`, `10 s` TTL), and `P2` to `1` (global `16`, `1 s` TTL). Every send SHALL check live tier, destination, and freshness: discard expired velocity without replacement, purge it on LoRa/`Unavailable` cutover, and never replay on recovery.
 
-#### Scenario: Mutual Ed25519 authentication gates session activation and blocks unauthenticated C2
-- **WHEN** an allowlisted client signs `b"bblink-ipc-v1-cli" || server_nonce || client_nonce || server_pubkey` after verifying `b"bblink-ipc-v1-srv" || client_nonce || server_nonce || client_pubkey`, versus an unallowlisted key, forged signature, pre-`Ready` Channel 0 command, or `> 2_000 ms` stall
-- **THEN** only the authenticated session receives `Ready`, `PeerTableUpdate`, and `LinkStateUpdate`, while every unallowlisted, forged, premature, or timed-out peer closes immediately with zero commands forwarded
+#### Scenario: Expired velocity drops and LoRa cutover purges velocity without recovery replay
+- **WHEN** `TeleopVelocity` expires without replacement, a `SupervisoryCmd` exceeds `ttl_ms` or faces an urgent `Disarm`/`Hold`/`CrouchSafe`, or the link transitions `MeshHighRate` -> `MeshSupervisory` -> `MeshHighRate`
+- **THEN** expired velocity and expired commands never transmit, stop commands preempt queued non-stop commands, and velocity queued before LoRa cutover is purged immediately and never replayed after HaLow returns
 
-### Requirement: Channel 0 (uxs) vs Channel 1 (cop-sync) starvation firewall
-The IPC seam SHALL multiplex Channel 0 (`0x00`, `uxs`, P0 highest priority: vehicle telemetry, `10-30 Hz` HaLow `TeleopVelocity` with depth-1 latest-wins overwrite and `300 ms` deadman, and `1 Hz` discrete supervisory C2 with depth-8 FIFO per vehicle) ahead of Channel 1 (`0x01`, `cop-sync`, opaque `P1` chat/pins/watermarks and `P2` responder PLI). The TX scheduler SHALL drain all ready Channel 0 frames before any Channel 1 frame and never bypass `bbnav`/`CommandMux` arming or failsafe gates.
+### Requirement: Deadline-aware P0/P1/P2 TX admission and zero-unknown COP budget
+`bblink` SHALL serve ready P0 (`uxs`) frames before any Channel 1 (`cop-sync`) packet. A queued `P1`/`P2` RF packet SHALL be admitted ONLY when `now + t_air(packet) <= t_next_p0`, where `t_next_p0` is the next reserved P0 service instant; otherwise it SHALL defer within its TTL or drop on expiry/overflow. When spare time is unknown or the link is `Unavailable`, `bblink` SHALL grant `cop_budget_bps = 0` and admit zero Channel 1 packets.
 
-#### Scenario: Channel 0 C2 and teleop strictly preempt saturated Channel 1 queues
-- **WHEN** Channel 1 is continuously flooded with `P1` and `P2` envelopes while `20 Hz` HaLow `TeleopVelocity` and `1 Hz` discrete supervisory commands (`Arm`, `Disarm`, `Hold`, `RTL`, `NudgeHeading`, `SetCruiseSpeed`, `Stand`, `Walk`, `CrouchSafe` / `BellyFlopPerch`) arrive on Channel 0
-- **THEN** every TX opportunity drains Channel 0 first, stale `TeleopVelocity` frames overwrite in place (depth 1) preserving the `300 ms` deadman, discrete C2 drains in FIFO order (depth 8), and vehicle safety gates remain enforced in `bbnav`/`CommandMux`
+#### Scenario: P0 arrival during P1, bulk IPC backlog, and unknown spare time protect P0 deadlines
+- **WHEN** a P0 command arrives during an admitted `P1` send, `bbops` floods `> 16` bulk `P1`/`P2` frames on the Unix socket ahead of a P0 command, or a link is `Unavailable` / has unknown spare time
+- **THEN** the in-flight `P1` completes before `t_next_p0`, overflow/suppressed `P1`/`P2` frames drop at ingress without stalling P0 reads, P0 preempts remaining `P1`, and unknown/unavailable links grant `cop_budget_bps = 0`
 
-### Requirement: Link-tier backpressure state machine and LoRa PLI suppression
-`bblink` SHALL track per-interface link state (`Normal`, `Degraded`, `SupervisoryOnly`, `Disconnected`) and emit `LinkStateUpdate` (`link_tier`, `state`, `ch1_budget_bps`, `ch1_queue_pct`, `ch1_pli_suppressed`, `ch1_dropped_p1`, `ch1_dropped_p2`, `active_tx_mdu`) on every transition and at `1 Hz`. On `LinkTier::MeshSupervisory` (US915 LoRa) cutover, `bblink` SHALL set `ch1_pli_suppressed = true`, drop queued/inbound `P2` PLI, reject `TeleopVelocity`, and reserve `>= 75%` airtime for Channel 0.
+### Requirement: Event-driven LinkState and two-sided PLI suppression
+`bblink` SHALL emit `Control::LinkState` (`dest_hash[16]`, `link_tier: u8` in `{2=MeshHighRate, 3=MeshSupervisory, 0xFF=Unavailable}`, `pli_suppressed: u8`, `max_cop_payload: u16` in `{0, 382, 4096}`, `cop_budget_bps: u32`) once immediately after `Ready` and whenever any field changes, with no periodic refresh, duplicate state enum, or unused counters. On `pli_suppressed = 1`, `bbops` SHALL halt `P2` PLI immediately and `bblink` SHALL unilaterally drop queued and inbound `P2`.
 
-#### Scenario: LoRa cutover suppresses bulk PLI unilaterally and preserves 1 Hz supervisory C2
-- **WHEN** the active radio cuts over from `MeshHighRate` (Wi-Fi/HaLow) to `MeshSupervisory` (US915 LoRa) while `bbops` continues emitting `P2` responder PLI, `P1` `cop-sync`, `TeleopVelocity`, and `1 Hz` supervisory C2
-- **THEN** `bblink` immediately emits `LinkStateUpdate` with `SupervisoryOnly` and `ch1_pli_suppressed = true`, drops queued and inbound `P2` PLI with incremented `ch1_dropped_p2`, rejects `TeleopVelocity`, caps `P1` to `<= 25%` airtime, and delivers `1 Hz` Channel 0 C2/health without starvation
+#### Scenario: Both bbops and bblink enforce PLI suppression on cutover and update only on change
+- **WHEN** the active link stays steady on `MeshHighRate`, cuts over to `MeshSupervisory` (LoRa), and later returns to `MeshHighRate` while a lagging `bbops` client still emits `P2` PLI
+- **THEN** `LinkState` fires once after `Ready` and once per transition, `bbops` halts `P2` on `pli_suppressed = 1`, and `bblink` unilaterally drops any lagging `P2` frames while preserving `1 Hz` Channel 0 C2
 
-### Requirement: 500 B RNS MTU-aware fragmentation and bounded drop rules
-Outbound RNS packets SHALL obey the `500 B` MTU (`383 B` `ENCRYPTED_MDU`, `431 B` `LINK_MDU`). Channel 0 (`uxs`) SHALL NEVER fragment and SHALL reject payloads `> 383 B`. On `MeshHighRate`, Channel 1 payloads `<= 4096 B` MAY split into `<= 368 B` chunks with a `15 B` header (`<= 383 B` total), capped at `4` concurrent reassemblies (`<= 64 KiB` RAM, `10_000 ms` expiry). On `MeshSupervisory`, fragmentation SHALL stay off (`> 368 B` dropped), dropping `P2` before oldest `P1`.
+### Requirement: Exact 500 B RNS MTU single-packet and HaLow fragmentation rules
+RF payloads SHALL fit `383 B` (`RNS ENCRYPTED_MDU` within `500 B` MTU). P0 (`uxs`) and `MeshSupervisory` `P1` (`1 B` `ch1_kind` + `<= 382 B` payload) SHALL stay single-packet. On `MeshHighRate`, `CopEnvelope` `382 < N <= 4096` SHALL split into `2..=11` fragments: `9 B` header (`ch1_kind:u8 {0x11,0x12}`, `msg_id:u32`, `frag_idx:u8`, `frag_total:u8`, `total_len:u16`) + `<= 374 B` chunk (`<= 383 B`). Oversized P0 (`>383 B`) and LoRa `P1` (`>382 B`) SHALL be rejected.
 
-#### Scenario: Oversized Channel 0 rejected and HaLow Channel 1 fragments within 383 B
-- **WHEN** an IPC client sends a `384 B` Channel 0 frame, a `1500 B` Channel 1 `P1` envelope on `MeshHighRate`, and `5` simultaneous incomplete `cop-sync` fragment streams
-- **THEN** the `384 B` Channel 0 frame is rejected unfragmented, the `1500 B` `P1` envelope splits into `5` fragments each `<= 383 B` (`15 B` header: `frag_msg_id`, `frag_idx`, `frag_total`, `sub_prio`, `total_len`, `crc32c`, `reserved`) and reassembles bit-exact or expires at `10_000 ms`, and the `5th` incomplete stream is rejected by the `4`-slot cap
+#### Scenario: HaLow 4096 B catch-up fragments cleanly while P0 and LoRa enforce single-packet caps
+- **WHEN** a peer sends a `384 B` P0 frame, a `4096 B` HaLow `P1` object, and a `500 B` LoRa `P1` object
+- **THEN** the `384 B` P0 and `500 B` LoRa `P1` frames are rejected without fragmenting, and the `4096 B` HaLow object splits into `11` fragments (`10x374 + 356`, each `<= 383 B`)
 
-#### Scenario: LoRa blocks multi-packet bursts and drops P2 before P1
-- **WHEN** `bblink` runs on `LinkTier::MeshSupervisory` (US915 LoRa) and receives a `500 B` Channel 1 `P1` envelope alongside queued `P2` and `P1` frames under queue pressure
-- **THEN** the `500 B` `P1` envelope is dropped without fragmenting, `P2` frames always drop before oldest `P1`, and Channel 0 remains unaffected
+### Requirement: Bounded per-peer reassembly and cutover fragment discard
+`bblink` SHALL hold at most `1` in-progress fragmented object per sending `peer_dest_hash` (newer `msg_id` replaces older incomplete state) within a global cap of `8` peers (`32 KiB` ceiling), validating exact `frag_total == ceil(total_len / 374)`, `frag_idx < frag_total`, chunk lengths, and `10_000 ms` expiry. On cutover to `MeshSupervisory` or `Unavailable`, `bblink` SHALL immediately discard all unsent queued fragments of any in-progress outbound object.
+
+#### Scenario: Malformed counts, 9th peer overflow, expiry, and cutover discard stay bounded
+- **WHEN** fragments arrive with mismatched `frag_total`/chunk lengths, from a `9th` simultaneous peer, stall past `10_000 ms`, or hit a mid-object HaLow-to-LoRa cutover
+- **THEN** malformed fragments and the `9th` peer are dropped, stalled assemblies expire at `10_000 ms`, and LoRa/`Unavailable` cutover immediately discards all remaining unsent outbound fragments
