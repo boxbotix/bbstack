@@ -1,6 +1,2 @@
-crates/bbcore/src/actuator.rs:12
-crates/bbcore/src/imu.rs:72
-crates/bbcore/src/lib.rs:4
-crates/bbcore/src/mux.rs:5
-crates/bbcore/src/param.rs:138
+crates/bbcore/src/param.rs:9
 crates/bbwire/src/trunk.rs:2

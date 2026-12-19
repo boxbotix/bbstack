@@ -8,9 +8,10 @@ pub mod trunk;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bbcore::imu::ImuVariant;
 use bbcore::{CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
+use bbdrv::imu::ImuVariant;
+use bbdrv::stm32h7::FAULT_EMERGENCY_STACK_BYTES;
 use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
 use cortex_m::peripheral::SCB;
 use defmt_rtt as _;
@@ -26,16 +27,16 @@ static FLASH_OVERFLOW_PROBE: [u8; 1024 * 1024] = [0xA5; 1024 * 1024];
 
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-const _: () = assert!(bbcore::FAULT_EMERGENCY_STACK_BYTES == 512);
+const _: () = assert!(FAULT_EMERGENCY_STACK_BYTES == 512);
 
 /// Dedicated 8-byte-aligned emergency fault stack in `RAM` (`0x2401_8000..0x2408_0000`), isolated
 /// above `_stack_start` so `HardFault` never executes a single `push` onto an exhausted `MSP`.
 #[repr(C, align(8))]
-struct FaultEmergencyStack([u8; bbcore::FAULT_EMERGENCY_STACK_BYTES]);
+struct FaultEmergencyStack([u8; FAULT_EMERGENCY_STACK_BYTES]);
 
 #[unsafe(no_mangle)]
 static mut BBPILOT_FAULT_STACK: FaultEmergencyStack =
-    FaultEmergencyStack([0; bbcore::FAULT_EMERGENCY_STACK_BYTES]);
+    FaultEmergencyStack([0; FAULT_EMERGENCY_STACK_BYTES]);
 
 /// Terminal Rust panic handler (`OPEN-Q-1` Option A):
 /// 1. Unconditionally releases `PE6` (`nARMED`) high-Z and forces all 9 actuator pins to `0 V` LOW;

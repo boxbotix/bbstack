@@ -1,6 +1,6 @@
 # Third-Party Notices (`bbstack`)
 
-Portions of `bbcore`, `bbcrsf`, and `bbnav` incorporate mathematical derivations, protocol schemas, or clean-room Rust ports from permissively licensed upstream projects:
+Portions of `bbcore`, `bbdrv`, `bbcrsf`, and `bbnav` incorporate mathematical derivations, protocol schemas, or clean-room Rust ports from permissively licensed upstream projects:
 
 1. PX4-Autopilot / Estimation and Control Library (ECL) — BSD 3-Clause License
    Copyright (c) 2012-2026 PX4 Development Team. All rights reserved.
@@ -19,7 +19,7 @@ Portions of `bbcore`, `bbcrsf`, and `bbnav` incorporate mathematical derivations
      and ground course `0.1 deg` `0..=3600` unit correction, PR `#29151`)
      @ `94c66088acf485d02743244ba65a30f823516937`
      Copyright (c) 2021 PX4 Development Team. All rights reserved.
-   - ARK FPV `SPI1` `IIM-42653` / `LSM6DSV32X` register codecs, `10 ms` sensor-rail POR, & `ROTATION_ROLL_180_YAW_270` (`crates/bbcore/src/imu.rs`):
+   - ARK FPV `SPI1` `IIM-42653` / `LSM6DSV32X` register codecs & `10 ms` sensor-rail POR (`crates/bbdrv/src/imu.rs`), and `ROTATION_ROLL_180_YAW_270` (`crates/bbcore/src/imu.rs`):
      `PX4/PX4-Autopilot` `boards/ark/fpv/src/init.c`, `boards/ark/fpv/src/spi.cpp`,
      `boards/ark/fpv/init/rc.board_sensors`,
      `platforms/nuttx/src/px4/stm/stm32_common/spi/spi.cpp`,
