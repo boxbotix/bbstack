@@ -24,7 +24,8 @@ Legacy robotics and autopilot stacks carry 15+ years of architectural debt: POSI
 
 | Crate / Binary | Environment | Responsibility |
 | :--- | :--- | :--- |
-| **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines (`#![forbid(unsafe_code)]`, `alloc` banned): 4-state `CommandMux`, legged posture/crouch reflex & closed-form `1.55:1` 4-bar knee kinematics (`bbcore::legged`), DeWalt 20V regen/VBUS guardrails, EKF + modular contact/GNSS updaters, and quad/rover/boat mixers. |
+| **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines (`#![forbid(unsafe_code)]`, `alloc` banned): 4-state `CommandMux`, legged posture/crouch reflex & closed-form `1.55:1` 4-bar knee kinematics (`bbcore::legged`), DeWalt 20V regen/VBUS guardrails, EKF + modular contact/GNSS updaters, generic NOR-flash `ParamStore`, and quad/rover/boat mixers. |
+| **`bbdrv`** | `#![no_std]` | Host-testable sans-IO chip drivers & MCU hardware helpers (`#![forbid(unsafe_code)]`, `alloc` banned): `IIM-42653` / `LSM6DSV32X` SPI IMU codecs & `ImuSession`, shared `STM32H7` `PLL1` / `SPI1` clock derivation, Bank 2 erase & ECC flashword classifiers, and Cortex-M7 stack-guard / RTT panic models. |
 | **`bbwire`** | `#![no_std]` | Shared wire schemas serialized via `postcard` + COBS (`<= 256` B frames, `CRC-32C`, 4-timestamp `ClockSync`), including `MAX_JOINTS = 16` fixed-LE `i16` true-joint-space command and `200 Hz` telemetry frames. |
 | **`bbcrsf`** | `#![no_std]` | Zero-allocation `420,000`-baud `GHST` (1-wire) & `CRSF` (2-wire) safety-radio parser, pre-arm-safe link tracker, `aux_posture_stand` switch decode, and return telemetry packer. |
 | **`bbmoteus`** *(Gate 2+)* | `#![no_std]` | Zero-allocation `moteus` CAN-FD multiplex codec (`1 Mbps` arbitration / `5 Mbps` BRS): compact `16–24 B` `i16` cyclic register queries (`IDs 1..16`) and `f32` flux-brake / regen safety writes. |

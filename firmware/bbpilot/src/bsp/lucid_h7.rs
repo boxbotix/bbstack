@@ -6,12 +6,13 @@
 //! `960 MHz` VCO) while deferring the LQFP100 pin split to Phase 3 (`M3.1`).
 
 use bbcore::actuator::ActuatorConfig;
-pub use bbcore::imu::ImuHealth;
-use bbcore::imu::{ImuSample, ImuVariant};
+use bbcore::imu::ImuSample;
 use bbcore::param::{BootParamState, BootParamStatus, ParamBlock, ParamStoreError, RcReceiverMode};
+pub use bbdrv::imu::ImuHealth;
+use bbdrv::imu::ImuVariant;
+use bbdrv::stm32h7::stm32h7_pll1_vco_matches;
 use embassy_executor::Spawner;
 use embassy_stm32::flash::Error as FlashError;
-use embassy_stm32::rcc::{PllMul, PllPreDiv};
 use embassy_time::{Instant, Timer};
 
 pub type ParamFlashError = FlashError;
@@ -20,6 +21,9 @@ pub const BOARD_NAME: &str = "Triumph Lucid H7 (STM32H743VIH6)";
 
 /// `Lucid H7` external crystal frequency (`8 MHz` standard flight-controller HSE).
 pub const HSE_FREQ_HZ: u32 = 8_000_000;
+const PLL1_PREDIV: u32 = 1;
+const PLL1_MUL: u32 = 120;
+const _: () = assert!(stm32h7_pll1_vco_matches(HSE_FREQ_HZ, PLL1_PREDIV, PLL1_MUL));
 
 // shortcut: clock-only BSP stub on Lucid H7, add Lucid H7 LQFP100 pin map in Phase 3 M3.1
 pub struct Board {
@@ -179,7 +183,7 @@ pub unsafe fn emergency_safe_actuators() {
 
 pub fn init() -> Board {
     super::init_cortex_m7_core_and_stack_guard();
-    let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL120);
+    let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PLL1_PREDIV, PLL1_MUL);
     let p = embassy_stm32::init(rcc);
     let reset_cause = super::read_and_clear_reset_cause();
     let boot_entropy = super::sample_stm32h7_boot_entropy(p.RNG);

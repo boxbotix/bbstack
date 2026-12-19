@@ -1761,7 +1761,7 @@ impl CommandMux {
     }
 }
 
-/// Polls `primary` (`ImuSession::sample_1khz` or `1 ms` fallback timer) to completion while
+/// Polls `primary` (a sensor sample or fallback timer future) to completion while
 /// concurrently polling `next_wake()` (`RC_MUX_WAKE.wait()`) and invoking `on_wake()` immediately
 /// whenever an RC continuity/override event arrives, without dropping or restarting `primary`.
 pub async fn await_step_servicing_rc<P, W, WFut, F>(
@@ -2936,125 +2936,20 @@ mod tests {
 
     // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
     #[test]
-    fn await_step_servicing_rc_preempts_under_2ms_during_missing_imu_drdy_timeout_without_cancelling_imu()
-     {
+    fn await_step_servicing_rc_preempts_during_stalled_primary_without_cancelling_primary() {
         use core::cell::{Cell, RefCell};
         use core::future::{Future, poll_fn};
         use core::pin::pin;
         use core::task::{Context, Poll, Waker};
 
-        use crate::imu::{
-            BoardRotation, DrdyWaitOutcome, IMU_DMA_FRAME_LEN, ImuBus, ImuSession, ImuVariant,
-            STM32H7_SPI1_KERNEL_HZ, iim42653_regs, stm32h7_spi_effective_hz,
-        };
-        use crate::param::ParamBlock;
         use bbwire::{CompanionCommand, CompanionMode, ControlAuthority};
 
-        struct VirtualClockImuBus<'a> {
-            clock_us: &'a Cell<u64>,
-            regs: [u8; 256],
-            drdy_wait_deadline_us: Option<u64>,
-            reg_read_deadline_us: Option<u64>,
-            initializing: bool,
-        }
-
-        impl ImuBus for VirtualClockImuBus<'_> {
-            type Error = ();
-
-            async fn set_sensor_rail(&mut self, powered: bool) -> Result<(), ()> {
-                if powered {
-                    self.regs[iim42653_regs::WHO_AM_I as usize] = iim42653_regs::WHO_AM_I_VALUE;
-                }
-                Ok(())
-            }
-
-            fn set_spi_frequency_hz(&mut self, requested_hz: u32) -> Result<u32, ()> {
-                Ok(stm32h7_spi_effective_hz(
-                    STM32H7_SPI1_KERNEL_HZ,
-                    requested_hz,
-                ))
-            }
-
-            async fn read_reg(&mut self, reg: u8) -> Result<u8, ()> {
-                if !self.initializing {
-                    poll_fn(|_| {
-                        let now = self.clock_us.get();
-                        let deadline = *self.reg_read_deadline_us.get_or_insert(now + 25);
-                        if now >= deadline {
-                            self.reg_read_deadline_us = None;
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    })
-                    .await;
-                }
-                Ok(self.regs[reg as usize])
-            }
-
-            async fn write_reg(&mut self, reg: u8, value: u8) -> Result<(), ()> {
-                self.regs[reg as usize] = value;
-                if reg == iim42653_regs::DEVICE_CONFIG
-                    && (value & iim42653_regs::SOFT_RESET_CONFIG) != 0
-                {
-                    self.regs[iim42653_regs::INT_STATUS as usize] = iim42653_regs::RESET_DONE_INT;
-                }
-                Ok(())
-            }
-
-            async fn transfer_burst14(
-                &mut self,
-                _tx: &[u8; IMU_DMA_FRAME_LEN],
-            ) -> Result<[u8; IMU_DMA_FRAME_LEN], ()> {
-                Ok([0u8; IMU_DMA_FRAME_LEN])
-            }
-
-            async fn delay_ms(&mut self, _ms: u32) {}
-
-            async fn wait_drdy_or_timeout(&mut self, timeout_ms: u32) -> DrdyWaitOutcome {
-                let wait_us = u64::from(timeout_ms) * 1_000;
-                poll_fn(|_| {
-                    let now = self.clock_us.get();
-                    let deadline = *self.drdy_wait_deadline_us.get_or_insert(now + wait_us);
-                    if now >= deadline {
-                        self.drdy_wait_deadline_us = None;
-                        Poll::Ready(DrdyWaitOutcome::TimedOut)
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await
-            }
-        }
-
-        let clock_us = Cell::new(0_u64);
+        let clock_us = Cell::new(10_000_u64);
         let rc_wake_signalled = Cell::new(false);
         let pending_rc: Cell<Option<CrsfInput>> = Cell::new(None);
         let mut cx = Context::from_waker(Waker::noop());
 
-        let mut bus = VirtualClockImuBus {
-            clock_us: &clock_us,
-            regs: [0u8; 256],
-            drdy_wait_deadline_us: None,
-            reg_read_deadline_us: None,
-            initializing: true,
-        };
-        let mut session = ImuSession::new();
-        {
-            let mut init_fut = pin!(session.probe_and_init(&mut bus, BoardRotation::Identity));
-            assert_eq!(
-                init_fut.as_mut().poll(&mut cx),
-                Poll::Ready(Some(ImuVariant::Iim42653))
-            );
-        }
-        // Clear `INT_STATUS` so a missing `PF2` `DRDY` edge (`2_000 us` timeout) performs both
-        // `WHO_AM_I` (`+25 us`) and `INT_STATUS` (`+25 us`) SPI reads (`2_050 us` total) and returns `None`.
-        bus.initializing = false;
-        bus.regs[iim42653_regs::INT_STATUS as usize] = 0x00;
-
-        let cal = ParamBlock::ark_fpv_default();
         let mux = RefCell::new(CommandMux::new());
-        clock_us.set(10_000);
         mux.borrow_mut()
             .update_crsf(rc_frame(9_500, 99, false, false, 0.0));
         mux.borrow_mut().update_companion_command(
@@ -3078,10 +2973,17 @@ mod tests {
         );
 
         let override_applied_at_us: Cell<Option<u64>> = Cell::new(None);
-        let imu_completed_at_us: Cell<Option<u64>> = Cell::new(None);
+        let primary_polls = Cell::new(0_u32);
         {
             let mut tick_fut = pin!(await_step_servicing_rc(
-                session.sample_1khz(&mut bus, &cal),
+                poll_fn(|_| {
+                    primary_polls.set(primary_polls.get() + 1);
+                    if clock_us.get() >= 12_050 {
+                        Poll::Ready(42_u32)
+                    } else {
+                        Poll::Pending
+                    }
+                }),
                 || poll_fn(|_| {
                     if rc_wake_signalled.replace(false) {
                         Poll::Ready(())
@@ -3104,43 +3006,26 @@ mod tests {
                 },
             ));
 
-            // t = 10_000 us: start `sample_1khz` -> blocks on `wait_drdy_or_timeout(2)` (`deadline = 12_000 us`).
             assert_eq!(tick_fut.as_mut().poll(&mut cx), Poll::Pending);
 
-            // t = 10_762 us (`762 us` into the stalled IMU tick): RC override frame arrives and signals wake!
             clock_us.set(10_762);
             pending_rc.set(Some(rc_frame(10_762, 99, true, true, 0.0)));
             rc_wake_signalled.set(true);
 
-            // Polling `tick_fut` services `on_wake()` IMMEDIATELY at `10_762 us` while keeping
-            // `sample_1khz` pinned on its `12_000 us` `DRDY` deadline (`Poll::Pending` overall)!
             assert_eq!(tick_fut.as_mut().poll(&mut cx), Poll::Pending);
             assert_eq!(override_applied_at_us.get(), Some(10_762));
-            assert!(
-                override_applied_at_us.get().unwrap() - 10_000 < 2_000,
-                "RC override must preempt in < 2_000 us even while IMU DRDY is stalled"
-            );
+            assert!(override_applied_at_us.get().unwrap() - 10_000 < 2_000);
             assert_eq!(
                 mux.borrow().active_authority(),
                 ControlAuthority::DirectCrsfOverride
             );
             assert!(mux.borrow().is_armed());
 
-            // Advance virtual clock through `12_000 us` (`DRDY` timeout -> `WHO_AM_I` read @ `12_025 us`
-            // -> `INT_STATUS` read @ `12_050 us`) and confirm `sample_1khz` was NOT cancelled!
-            clock_us.set(12_000);
-            assert_eq!(tick_fut.as_mut().poll(&mut cx), Poll::Pending);
-            clock_us.set(12_025);
-            assert_eq!(tick_fut.as_mut().poll(&mut cx), Poll::Pending);
             clock_us.set(12_050);
-            let res = tick_fut.as_mut().poll(&mut cx);
-            assert_eq!(res, Poll::Ready(None));
-            imu_completed_at_us.set(Some(clock_us.get()));
+            assert_eq!(tick_fut.as_mut().poll(&mut cx), Poll::Ready(42));
         }
 
-        assert_eq!(imu_completed_at_us.get(), Some(12_050));
-        assert_eq!(session.health().drdy_timeouts, 1);
-        assert_eq!(session.health().spi_errors, 0);
+        assert!(primary_polls.get() >= 2);
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts

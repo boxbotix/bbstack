@@ -3,12 +3,12 @@
 //! Pure `#![no_std]` `32`-byte-aligned Castagnoli `CRC-32C` (`crc::CRC_32_ISCSI`) A/B dual-sector
 //! append-log parameter store over [`embedded_storage::nor_flash::NorFlash`].
 //!
-//! Designed for `STM32H743` internal Bank 2 NOR Flash (`WRITE_SIZE = 32` bytes ECC flashword,
+//! Designed for `32`-byte ECC-flashword dual-sector NOR Flash (`WRITE_SIZE = 32` bytes,
 //! `ERASE_SIZE = 128 KB` sector):
 //! - Each `v2` record occupies [`PARAM_RECORD_SIZE`] (`256` bytes = `8 × 32`-byte flashwords),
 //!   while legacy `v1` records (`64` bytes = `2 × 32`-byte flashwords) up-migrate losslessly in place.
-//! - Appends target only erased (`0xFF`) slots so no programmed STM32H7 ECC flashword is ever
-//!   written twice before an erase.
+//! - Appends target only erased (`0xFF`) slots so no programmed ECC flashword is ever written
+//!   twice before an erase.
 //! - [`ParamStore::load_or_init`] performs **zero** Flash writes or erases when a valid record is
 //!   already present, avoiding boot-time Flash wear across watchdog/reset cycles.
 //! - Corrupt or mid-write torn trailing slots fall back deterministically to the highest-generation
@@ -19,7 +19,7 @@ use crate::mixer::{DOMAIN_GAINS_BYTES, DomainGains};
 use crc::{CRC_32_ISCSI, Crc};
 use embedded_storage::nor_flash::{ErrorType as NorFlashErrorType, NorFlash, ReadNorFlash};
 
-/// STM32H7 ECC flashword alignment boundary (`32` bytes = `256` bits).
+/// NOR-flash ECC flashword alignment boundary (`32` bytes = `256` bits).
 pub const FLASHWORD_BYTES: usize = 32;
 
 /// Legacy `BBPM` `v1` record size (`64` bytes = `2 × 32`-byte flashwords).
@@ -68,22 +68,22 @@ const _: () = {
     assert!(full == tail);
 };
 
-/// Hardware RC receiver physical topology on `ARK FPV` `RC` (`USART6`, `420,000` baud uninverted).
+/// Hardware RC receiver wiring topology (`420,000` baud uninverted).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RcReceiverMode {
-    /// Passively alternates `250 ms` listen windows across 1-wire `GHST` (`PC6` Pin 3) and 2-wire
-    /// `CRSF` (`PC6`/`PC7` Pins 2–3) while disarmed, locking onto whichever physical bus delivers a
-    /// valid CRC-8 uplink frame and re-scanning only after `> 1_000 ms` of disarmed silence (`0x00`,
+    /// Passively alternates `250 ms` listen windows across 1-wire half-duplex `GHST` and 2-wire
+    /// full-duplex `CRSF` while disarmed, locking onto whichever physical bus delivers a valid
+    /// CRC-8 uplink frame and re-scanning only after `> 1_000 ms` of disarmed silence (`0x00`,
     /// preserved for binary compatibility with existing `BBPM` v1 Flash records and bench swaps).
     Auto,
-    /// Dedicated 1-wire half-duplex `GHST` on Pin 3 (`PC6` `USART6_TX`, Orqa / ImmersionRC Ghost Atto;
+    /// Dedicated 1-wire half-duplex `GHST` on the primary TX pin (Orqa / ImmersionRC Ghost Atto;
     /// `0x01` factory default).
     #[default]
-    GhstHalfDuplexPc6,
-    /// Dedicated 2-wire full-duplex `CRSF` on Pin 3 (`PC6` `USART6_TX`) + Pin 2 (`PC7` `USART6_RX`).
-    CrsfFullDuplexPc6Pc7,
-    /// Single-wire half-duplex `GHST` remapped onto Pin 2 (`PC7` `USART6_RX` via `USART_CR2.SWAP`).
-    GhstHalfDuplexPc7,
+    GhstHalfDuplex,
+    /// Dedicated 2-wire full-duplex `CRSF` on dedicated TX + RX pins (`0x02`).
+    CrsfFullDuplex,
+    /// Single-wire half-duplex `GHST` remapped onto the swapped RX pin (`0x03`).
+    GhstHalfDuplexSwapped,
 }
 
 impl RcReceiverMode {
@@ -93,9 +93,9 @@ impl RcReceiverMode {
     pub const fn to_raw(self) -> u8 {
         match self {
             Self::Auto => 0,
-            Self::GhstHalfDuplexPc6 => 1,
-            Self::CrsfFullDuplexPc6Pc7 => 2,
-            Self::GhstHalfDuplexPc7 => 3,
+            Self::GhstHalfDuplex => 1,
+            Self::CrsfFullDuplex => 2,
+            Self::GhstHalfDuplexSwapped => 3,
         }
     }
 
@@ -105,9 +105,9 @@ impl RcReceiverMode {
     pub const fn from_raw(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Auto),
-            1 => Some(Self::GhstHalfDuplexPc6),
-            2 => Some(Self::CrsfFullDuplexPc6Pc7),
-            3 => Some(Self::GhstHalfDuplexPc7),
+            1 => Some(Self::GhstHalfDuplex),
+            2 => Some(Self::CrsfFullDuplex),
+            3 => Some(Self::GhstHalfDuplexSwapped),
             _ => None,
         }
     }
@@ -167,7 +167,7 @@ pub struct ParamBlock {
     pub actuator_pwm_hz: u16,
     /// Configured vehicle airframe / domain ID (`0` = Quad, `1` = Rover, `2` = USV Boat).
     pub vehicle_domain: u8,
-    /// Configured `USART6` RC receiver topology (`GhstHalfDuplexPc6` = `1` factory default; `Auto` = `0` preserved for v1 compatibility).
+    /// Configured RC receiver wiring topology (`GhstHalfDuplex` = `1` factory default; `Auto` = `0` preserved for v1 compatibility).
     pub rc_receiver_mode: RcReceiverMode,
     /// Provisioning-only RC link policy (`Required` = `0` default, backwards-compatible with v1).
     pub rc_policy: RcPolicy,
@@ -182,7 +182,7 @@ impl Default for ParamBlock {
 }
 
 impl ParamBlock {
-    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplexPc6` RC, seed gains).
+    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplex` RC, seed gains).
     #[must_use]
     pub const fn ark_fpv_default() -> Self {
         Self {
@@ -192,7 +192,7 @@ impl ParamBlock {
             imu_rotation: BoardRotation::Roll180Yaw270,
             actuator_pwm_hz: 400,
             vehicle_domain: 0,
-            rc_receiver_mode: RcReceiverMode::GhstHalfDuplexPc6,
+            rc_receiver_mode: RcReceiverMode::GhstHalfDuplex,
             rc_policy: RcPolicy::Required,
             gains: DomainGains::SEED_DEFAULTS,
         }
@@ -476,224 +476,8 @@ pub struct DisarmedActuatorGuard {
     pub current_config: crate::actuator::ActuatorConfig,
 }
 
-/// Dual-bank Flash status register busy bit (`BSY`, `bit 0`).
-pub const BANK_ERASE_SR_BSY: u32 = 0x0000_0001;
-/// Dual-bank Flash status register write-buffer-not-empty bit (`WBNE`, `bit 1`).
-pub const BANK_ERASE_SR_WBNE: u32 = 0x0000_0002;
-/// Dual-bank Flash status register wait-queue flag (`QW`, `bit 2`).
-pub const BANK_ERASE_SR_QW: u32 = 0x0000_0004;
-/// Dual-bank Flash status register end-of-operation flag (`EOP`, `bit 16`).
-pub const BANK_ERASE_SR_EOP: u32 = 0x0001_0000;
-/// Dual-bank Flash status register program/erase error mask (`WRPERR | PGSERR | STRBERR | INCERR | OPERR | RDPERR | RDSERR`).
-pub const BANK_ERASE_SR_ERROR_MASK: u32 = 0x01EE_0000;
-/// Dual-bank Flash control register lock bit (`LOCK`, `bit 0`).
-pub const BANK_ERASE_CR_LOCK: u32 = 0x0000_0001;
-/// Dual-bank Flash control register sector-erase enable bit (`SER`, `bit 2`).
-pub const BANK_ERASE_CR_SER: u32 = 0x0000_0004;
-/// Dual-bank Flash control register `64`-bit parallelism (`PSIZE = 0b11`, `bits 5:4`).
-pub const BANK_ERASE_CR_PSIZE_64BIT: u32 = 0x0000_0030;
-/// Dual-bank Flash control register erase start bit (`STRT`, `bit 7`).
-pub const BANK_ERASE_CR_STRT: u32 = 0x0000_0080;
-
-const BANK_ERASE_SR_BUSY_MASK: u32 = 0x0000_0007;
-const BANK_ERASE_SR_CLEAR_ALL_MASK: u32 = 0x01EF_0000;
-const _: () = {
-    assert!(BANK_ERASE_SR_BSY == (1 << 0));
-    assert!(BANK_ERASE_SR_WBNE == (1 << 1));
-    assert!(BANK_ERASE_SR_QW == (1 << 2));
-    assert!(BANK_ERASE_SR_EOP == (1 << 16));
-    assert!(
-        BANK_ERASE_SR_ERROR_MASK
-            == ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24))
-    );
-    assert!(BANK_ERASE_CR_LOCK == (1 << 0));
-    assert!(BANK_ERASE_CR_SER == (1 << 2));
-    assert!(BANK_ERASE_CR_PSIZE_64BIT == (0b11 << 4));
-    assert!(BANK_ERASE_CR_STRT == (1 << 7));
-    assert!(BANK_ERASE_SR_BUSY_MASK == (BANK_ERASE_SR_BSY | BANK_ERASE_SR_WBNE | BANK_ERASE_SR_QW));
-    assert!(BANK_ERASE_SR_CLEAR_ALL_MASK == (BANK_ERASE_SR_ERROR_MASK | BANK_ERASE_SR_EOP));
-};
-
-/// Non-blocking poll result for a dual-bank sector erase operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BankErasePoll {
-    /// Erase queue/operation is still in progress (`BSY | WBNE | QW != 0`); `error_flags` carries
-    /// any hardware error bits currently asserted to be latched until busy bits clear.
-    Busy { error_flags: u32 },
-    /// Sector erase completed cleanly (`BSY == 0`, `WBNE == 0`, `QW == 0`, zero error flags);
-    /// `clear_mask` clears `EOP` if set.
-    Completed { clear_mask: u32 },
-    /// Hardware Flash controller is idle (`BSY | WBNE | QW == 0`) with one or more error flags set.
-    Fault { clear_mask: u32, error_flags: u32 },
-}
-
-/// Maps a Bank 2 byte offset and erase span strictly onto parameter Sector `6` (`0x000C_0000`) or
-/// Sector `7` (`0x000E_0000`) of size `128 KB`, rejecting Sectors `0..=5` or unaligned spans.
-#[must_use]
-pub const fn bank2_param_sector_number(bank2_offset: u32, erase_len: u32) -> Option<u8> {
-    if erase_len != 0x0002_0000 {
-        return None;
-    }
-    match bank2_offset {
-        0x000C_0000 => Some(6),
-        0x000E_0000 => Some(7),
-        _ => None,
-    }
-}
-
-/// Maps parameter Sector `6` or `7` back to its `(from, to)` byte span within Bank 2.
-#[must_use]
-pub const fn bank2_param_sector_range(sector_number: u8) -> Option<(u32, u32)> {
-    match sector_number {
-        6 => Some((0x000C_0000, 0x000E_0000)),
-        7 => Some((0x000E_0000, 0x0010_0000)),
-        _ => None,
-    }
-}
-
-/// Encodes the unlocked Bank 2 `CR2` value (`PSIZE = 64-bit | SER | SNB | STRT`) exclusively for
-/// parameter Sectors `6` and `7`.
-#[must_use]
-pub const fn build_bank_erase_cr(sector_number: u8) -> Option<u32> {
-    match sector_number {
-        6 => Some(0x0000_06B4),
-        7 => Some(0x0000_07B4),
-        _ => None,
-    }
-}
-
-/// Classifies a dual-bank Flash status register (`SR2`) snapshot during a non-masking sector erase,
-/// keeping the operation in [`BankErasePoll::Busy`] whenever `BSY | WBNE | QW != 0` even if an
-/// error bit has already asserted.
-#[must_use]
-pub const fn evaluate_bank_erase_sr(sr: u32) -> BankErasePoll {
-    let err = sr & BANK_ERASE_SR_ERROR_MASK;
-    if (sr & BANK_ERASE_SR_BUSY_MASK) != 0 {
-        BankErasePoll::Busy { error_flags: err }
-    } else if err != 0 {
-        BankErasePoll::Fault {
-            clear_mask: sr & BANK_ERASE_SR_CLEAR_ALL_MASK,
-            error_flags: err,
-        }
-    } else {
-        BankErasePoll::Completed {
-            clear_mask: sr & BANK_ERASE_SR_EOP,
-        }
-    }
-}
-
-/// Lifecycle state returned by [`BankEraseTracker::poll_sr`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BankEraseOutcome {
-    /// No erase is currently tracked.
-    Idle,
-    /// Hardware still asserts `BSY | WBNE | QW != 0`; bank reads, writes, and `CR` relock MUST wait.
-    Busy,
-    /// Hardware reached idle (`BSY | WBNE | QW == 0`) with zero latched or current error flags.
-    Completed { sector: u8 },
-    /// Hardware reached idle (`BSY | WBNE | QW == 0`) after latching one or more error flags.
-    Fault { sector: u8, error_flags: u32 },
-}
-
-/// Register action and poll outcome returned by [`BankEraseTracker::poll_sr`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BankEraseStep {
-    /// Write-1-to-clear status mask to apply on this poll (`0` while busy or when no flags need clearing).
-    pub clear_sr_mask: u32,
-    /// `true` ONLY when an active erase transitions to hardware idle (`BSY | WBNE | QW == 0`),
-    /// authorizing `CR` relock and release of the bank read/write access guard.
-    pub relock_cr: bool,
-    /// Poll outcome evaluated against accumulated error flags.
-    pub outcome: BankEraseOutcome,
-}
-
-/// Stateful dual-bank non-masking sector-erase tracker.
-///
-/// Latches error flags observed while `BSY | WBNE | QW != 0` and defers `CR` relock and guard
-/// release until all busy bits clear.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct BankEraseTracker {
-    active_sector: Option<u8>,
-    latched_errors: u32,
-}
-
-impl BankEraseTracker {
-    /// Creates an idle [`BankEraseTracker`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            active_sector: None,
-            latched_errors: 0,
-        }
-    }
-
-    /// Returns `true` while an erase is active in hardware (including `busy + error` states).
-    #[must_use]
-    pub const fn is_active(&self) -> bool {
-        self.active_sector.is_some()
-    }
-
-    /// Returns the sector number of the active erase, if any.
-    #[must_use]
-    pub const fn active_sector(&self) -> Option<u8> {
-        self.active_sector
-    }
-
-    /// Returns error flags latched across busy polls of the active erase.
-    #[must_use]
-    pub const fn latched_errors(&self) -> u32 {
-        self.latched_errors
-    }
-
-    /// Marks `sector` as having an active hardware erase in flight with zero latched errors.
-    pub const fn begin(&mut self, sector: u8) {
-        self.active_sector = Some(sector);
-        self.latched_errors = 0;
-    }
-
-    /// Evaluates a status-register sample, keeping the guard active while `BSY | WBNE | QW != 0`
-    /// and releasing + relocking only once hardware reaches idle.
-    pub const fn poll_sr(&mut self, sr: u32) -> BankEraseStep {
-        let Some(sector) = self.active_sector else {
-            return BankEraseStep {
-                clear_sr_mask: 0,
-                relock_cr: false,
-                outcome: BankEraseOutcome::Idle,
-            };
-        };
-
-        if let BankErasePoll::Busy { error_flags } = evaluate_bank_erase_sr(sr) {
-            self.latched_errors |= error_flags;
-            return BankEraseStep {
-                clear_sr_mask: 0,
-                relock_cr: false,
-                outcome: BankEraseOutcome::Busy,
-            };
-        }
-
-        let total_errors = self.latched_errors | (sr & BANK_ERASE_SR_ERROR_MASK);
-        let clear_sr_mask = (sr & BANK_ERASE_SR_CLEAR_ALL_MASK) | total_errors;
-        self.active_sector = None;
-        self.latched_errors = 0;
-        let outcome = if total_errors != 0 {
-            BankEraseOutcome::Fault {
-                sector,
-                error_flags: total_errors,
-            }
-        } else {
-            BankEraseOutcome::Completed { sector }
-        };
-        BankEraseStep {
-            clear_sr_mask,
-            relock_cr: true,
-            outcome,
-        }
-    }
-}
-
 /// Extension trait over [`NorFlash`] distinguishing localized uncorrectable slot ECC errors
-/// (`STM32H7` `FLASH_SR2.DBECCERR2` on a power-cut torn `32`-byte flashword) from unrelated bus or
-/// driver errors.
+/// (e.g. a power-cut torn `32`-byte flashword) from unrelated bus or driver errors.
 pub trait SlotReadFlash: NorFlash {
     /// Returns `true` ONLY when `err` indicates an uncorrectable ECC / media fault localized to the
     /// requested slot read so [`ParamStore`] can skip the damaged slot and recover valid records.
@@ -771,168 +555,6 @@ impl<F: NorFlash> NorFlash for PlainNorFlash<F> {
 }
 
 impl<F: NorFlash> SlotReadFlash for PlainNorFlash<F> {}
-
-/// `STM32H7` `FLASH_SR1` / `FLASH_SR2` single-bit ECC correction flag (`bit 25`).
-pub const STM32H7_FLASH_SR_SNECCERR: u32 = 1 << 25;
-
-/// `STM32H7` `FLASH_SR1` / `FLASH_SR2` double-bit uncorrectable ECC error flag (`bit 26`).
-pub const STM32H7_FLASH_SR_DBECCERR: u32 = 1 << 26;
-
-/// `STM32H7` `FLASH_ECC_FA1R` / `FLASH_ECC_FA2R` 15-bit flashword index mask (`bits 14:0`).
-pub const STM32H7_FLASH_ECC_FAR_MASK: u32 = 0x7FFF;
-
-/// Cortex-M7 `SCB->CFSR` BusFault Status Register byte mask (`BFSR`, `bits 15:8`).
-pub const STM32H7_SCB_CFSR_BUSFAULT_MASK: u32 = 0x0000_FF00;
-
-/// Cortex-M7 `SCB->CFSR` synchronous precise data BusFault flag (`PRECISERR`, `bit 9`).
-pub const STM32H7_SCB_CFSR_PRECISERR: u32 = 1 << 9;
-
-/// Cortex-M7 `SCB->CFSR` asynchronous imprecise data BusFault flag (`IMPRECISERR`, `bit 10`).
-pub const STM32H7_SCB_CFSR_IMPRECISERR: u32 = 1 << 10;
-
-/// Cortex-M7 `SCB->CFSR` BusFault Address Register valid flag (`BFARVALID`, `bit 15`).
-pub const STM32H7_SCB_CFSR_BFARVALID: u32 = 1 << 15;
-
-/// Cortex-M7 `SCB->CFSR` `BFSR` bits that can NEVER be raised by a synchronous `32`-byte Flash
-/// data load (`IBUSERR | IMPRECISERR | UNSTKERR | STKERR | LSPERR | bit14 = 0x0000_7D00`).
-pub const STM32H7_SCB_CFSR_NON_PRECISE_BUSFAULT_MASK: u32 =
-    STM32H7_SCB_CFSR_BUSFAULT_MASK & !(STM32H7_SCB_CFSR_PRECISERR | STM32H7_SCB_CFSR_BFARVALID);
-
-/// Cortex-M7 `SCB->SHCSR` pended BusFault flag (`BUSFAULTPENDED`, `bit 14`).
-pub const STM32H7_SCB_SHCSR_BUSFAULTPENDED: u32 = 1 << 14;
-
-/// Classification of a guarded `STM32H7` `32`-byte (`256`-bit) flashword read probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stm32h7FlashwordReadOutcome {
-    /// Flashword read completed cleanly with no ECC or BusFault flags.
-    Clean,
-    /// Single-bit ECC error (`SNECCERR`) was hardware-corrected in-place.
-    SingleBitCorrected,
-    /// Double-bit ECC error (`DBECCERR`) matched `expected_flashword_index` in `FLASH_ECC_FAxR`
-    /// with no unrelated processor `BusFault` bits present.
-    UncorrectableSlotEcc,
-    /// Synchronous/asynchronous `BusFault` or unattributed `DBECCERR` occurred; caller MUST NOT
-    /// clear unrelated processor fault state.
-    UnrelatedBusFault,
-}
-
-/// Hardware register snapshot captured immediately after a guarded `STM32H7` `32`-byte flashword probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stm32h7FlashwordProbeSnapshot {
-    pub flashword_addr: u32,
-    pub expected_flashword_index: u32,
-    pub flash_sr: u32,
-    pub flash_ecc_far: u32,
-    pub scb_cfsr: u32,
-    pub scb_bfar: u32,
-    pub scb_shcsr: u32,
-}
-
-/// Outcome and selective register-clear decision for a guarded `STM32H7` `32`-byte flashword probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stm32h7FlashwordProbeDecision {
-    pub outcome: Stm32h7FlashwordReadOutcome,
-    /// Exact `FLASH_CCR1`/`FLASH_CCR2` write-1-to-clear mask authorized to clear (`0` on unrelated faults).
-    pub flash_ccr_clear_mask: u32,
-    /// Exact `SCB->CFSR` write-1-to-clear mask authorized to clear (`0` on unrelated faults).
-    pub scb_cfsr_clear_mask: u32,
-    /// `true` ONLY when `SCB->SHCSR.BUSFAULTPENDED` is attributable to this isolated `DBECCERR` probe.
-    pub clear_busfault_pended: bool,
-}
-
-/// Returns `true` ONLY when no prior uncorrectable `DBECCERR`, `SCB->CFSR` `BusFault` (`BFSR`), or
-/// `SCB->SHCSR.BUSFAULTPENDED` is already pending before entering a guarded flashword probe.
-///
-/// If `false`, the BSP MUST abort without clearing any `FLASH_CCRx` / `CFSR` / `SHCSR` bits so
-/// pre-existing processor faults (such as an asynchronous `IMPRECISERR` buffered write fault) are
-/// never swallowed.
-#[must_use]
-pub const fn stm32h7_can_start_flashword_probe(
-    pre_flash_sr: u32,
-    pre_scb_cfsr: u32,
-    pre_scb_shcsr: u32,
-) -> bool {
-    (pre_flash_sr & STM32H7_FLASH_SR_DBECCERR) == 0
-        && (pre_scb_cfsr & STM32H7_SCB_CFSR_BUSFAULT_MASK) == 0
-        && (pre_scb_shcsr & STM32H7_SCB_SHCSR_BUSFAULTPENDED) == 0
-}
-
-/// Evaluates post-probe `STM32H7` `FLASH_SRx`/`FLASH_ECC_FAxR` and Cortex-M7 `SCB->CFSR`/`BFAR`/`SHCSR`
-/// registers and computes the exact non-destructive clear masks.
-#[must_use]
-pub const fn evaluate_stm32h7_flashword_probe(
-    snap: Stm32h7FlashwordProbeSnapshot,
-) -> Stm32h7FlashwordProbeDecision {
-    let flashword_base_mask: u32 = !((FLASHWORD_BYTES as u32) - 1);
-    let dbecc = (snap.flash_sr & STM32H7_FLASH_SR_DBECCERR) != 0;
-    let snecc = (snap.flash_sr & STM32H7_FLASH_SR_SNECCERR) != 0;
-    let far_matches = (snap.flash_ecc_far & STM32H7_FLASH_ECC_FAR_MASK)
-        == (snap.expected_flashword_index & STM32H7_FLASH_ECC_FAR_MASK);
-    let bfsr = snap.scb_cfsr & STM32H7_SCB_CFSR_BUSFAULT_MASK;
-    let pended = (snap.scb_shcsr & STM32H7_SCB_SHCSR_BUSFAULTPENDED) != 0;
-
-    let bfsr_matches_probe = if bfsr == 0 {
-        !pended
-    } else {
-        let only_precise_bits = (bfsr & STM32H7_SCB_CFSR_NON_PRECISE_BUSFAULT_MASK) == 0
-            && (bfsr & STM32H7_SCB_CFSR_PRECISERR) != 0;
-        let bfar_matches = (bfsr & STM32H7_SCB_CFSR_BFARVALID) == 0
-            || (snap.scb_bfar & flashword_base_mask) == (snap.flashword_addr & flashword_base_mask);
-        only_precise_bits && bfar_matches
-    };
-
-    if dbecc && far_matches && bfsr_matches_probe {
-        Stm32h7FlashwordProbeDecision {
-            outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
-            flash_ccr_clear_mask: snap.flash_sr
-                & (STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR),
-            scb_cfsr_clear_mask: bfsr,
-            clear_busfault_pended: pended,
-        }
-    } else if dbecc || bfsr != 0 || pended {
-        Stm32h7FlashwordProbeDecision {
-            outcome: Stm32h7FlashwordReadOutcome::UnrelatedBusFault,
-            flash_ccr_clear_mask: 0,
-            scb_cfsr_clear_mask: 0,
-            clear_busfault_pended: false,
-        }
-    } else if snecc {
-        Stm32h7FlashwordProbeDecision {
-            outcome: Stm32h7FlashwordReadOutcome::SingleBitCorrected,
-            flash_ccr_clear_mask: STM32H7_FLASH_SR_SNECCERR,
-            scb_cfsr_clear_mask: 0,
-            clear_busfault_pended: false,
-        }
-    } else {
-        Stm32h7FlashwordProbeDecision {
-            outcome: Stm32h7FlashwordReadOutcome::Clean,
-            flash_ccr_clear_mask: 0,
-            scb_cfsr_clear_mask: 0,
-            clear_busfault_pended: false,
-        }
-    }
-}
-
-/// Classifies the `STM32H7` `FLASH_SRx`, `FLASH_ECC_FAxR`, and Cortex-M7 `SCB->CFSR` registers
-/// captured immediately after a fault-masked `32`-byte flashword probe.
-#[must_use]
-pub const fn classify_stm32h7_flashword_probe(
-    expected_flashword_index: u32,
-    flash_sr: u32,
-    flash_ecc_far: u32,
-    scb_cfsr: u32,
-) -> Stm32h7FlashwordReadOutcome {
-    evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
-        flashword_addr: 0,
-        expected_flashword_index,
-        flash_sr,
-        flash_ecc_far,
-        scb_cfsr,
-        scb_bfar: 0,
-        scb_shcsr: 0,
-    })
-    .outcome
-}
 
 /// Outcome of [`ParamStore::load_or_init`] for boot telemetry and health reporting.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2761,11 +2383,11 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// Strict STM32H7-accurate simulated NOR flash:
+    /// Strict `32`-byte ECC-flashword simulated NOR flash:
     /// - `WRITE_SIZE = 32` bytes (256-bit ECC flashword)
-    /// - `ERASE_SIZE = 256` bytes (4 slots/sector in tests; real H7 uses 128 KB = 2048 slots/sector)
+    /// - `ERASE_SIZE = 256` bytes (4 slots/sector in tests; hardware sectors use 128 KB = 2048 slots/sector)
     /// - Forbids writing to any 32-byte flashword that is not completely `0xFF` (detects illegal
-    ///   STM32H7 ECC double-writes immediately!).
+    ///   ECC double-writes immediately!).
     #[derive(Debug, Clone)]
     struct StrictH7SimFlash {
         bytes: Vec<u8>,
@@ -2792,7 +2414,6 @@ mod tests {
         UncorrectableEcc,
         DeviceBusFault,
         EraseInProgress,
-        EraseFault(u32),
     }
 
     impl NorFlashError for SimFlashErr {
@@ -2804,8 +2425,7 @@ mod tests {
                 | Self::SimulatedPowerCut
                 | Self::UncorrectableEcc
                 | Self::DeviceBusFault
-                | Self::EraseInProgress
-                | Self::EraseFault(_) => NorFlashErrorKind::Other,
+                | Self::EraseInProgress => NorFlashErrorKind::Other,
             }
         }
     }
@@ -2995,7 +2615,7 @@ mod tests {
         assert_eq!(reboot_store.flash().write_calls, 1);
 
         // Append 9 distinct updates across Sector A -> Sector B -> Sector A compactions without any
-        // illegal STM32H7 32-byte double-writes.
+        // illegal 32-byte ECC flashword double-writes.
         let mut latest = defaults;
         for step in 1..=9u16 {
             latest.gyro_bias_rad_s = [
@@ -3212,217 +2832,7 @@ mod tests {
     // spec: openspec/specs/param-store/spec.md#Requirement: Pure `#![no_std]` `32`-byte-aligned `CRC-32C` A/B NOR-flash parameter store
     #[test]
     fn uncorrectable_ecc_flashwords_skip_to_predecessor_and_preserve_unrelated_processor_faults() {
-        // 1. Pre-probe entry guard: ONLY clean registers (or benign `SNECCERR`) may enter a probe;
-        // any pre-existing `DBECCERR`, `IMPRECISERR`, `PRECISERR`, or `BUSFAULTPENDED` aborts before
-        // touching `FLASH_CCR2` / `SCB->CFSR` / `SCB->SHCSR`!
-        assert!(stm32h7_can_start_flashword_probe(0, 0, 0));
-        assert!(stm32h7_can_start_flashword_probe(
-            STM32H7_FLASH_SR_SNECCERR,
-            0x0001_0001, // unrelated MMFSR / UFSR bits outside BFSR do not falsely block or get cleared
-            0,
-        ));
-        assert!(!stm32h7_can_start_flashword_probe(
-            STM32H7_FLASH_SR_DBECCERR,
-            0,
-            0
-        ));
-        assert!(!stm32h7_can_start_flashword_probe(
-            0,
-            STM32H7_SCB_CFSR_IMPRECISERR,
-            0
-        ));
-        assert!(!stm32h7_can_start_flashword_probe(
-            0,
-            STM32H7_SCB_CFSR_PRECISERR,
-            0
-        ));
-        assert!(!stm32h7_can_start_flashword_probe(
-            0,
-            0,
-            STM32H7_SCB_SHCSR_BUSFAULTPENDED
-        ));
-
-        // 2. Post-probe classifier & selective clear masks:
-        let probed_addr = 0x081C_0060_u32; // Bank 2 offset 0x000C_0060 -> fw_index = 0x6003
-        let probed_fw = 0x6003_u32;
-
-        // Clean read:
-        assert_eq!(
-            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: 0,
-                flash_ecc_far: 0,
-                scb_cfsr: 0,
-                scb_bfar: 0,
-                scb_shcsr: 0,
-            }),
-            Stm32h7FlashwordProbeDecision {
-                outcome: Stm32h7FlashwordReadOutcome::Clean,
-                flash_ccr_clear_mask: 0,
-                scb_cfsr_clear_mask: 0,
-                clear_busfault_pended: false,
-            }
-        );
-
-        // Single-bit ECC corrected: clears ONLY `SNECCERR`:
-        assert_eq!(
-            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_SNECCERR,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: 0,
-                scb_bfar: 0,
-                scb_shcsr: 0,
-            }),
-            Stm32h7FlashwordProbeDecision {
-                outcome: Stm32h7FlashwordReadOutcome::SingleBitCorrected,
-                flash_ccr_clear_mask: STM32H7_FLASH_SR_SNECCERR,
-                scb_cfsr_clear_mask: 0,
-                clear_busfault_pended: false,
-            }
-        );
-
-        // Isolated flashword `DBECCERR` (both `BFSR == 0` under `BFHFNMIGN` and `BFARVALID | PRECISERR`
-        // pointing at word `+28` inside the same 32B flashword): clears ONLY `DBECCERR` and `0x8200`!
-        assert_eq!(
-            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: 0x8000 | probed_fw,
-                scb_cfsr: 0,
-                scb_bfar: 0,
-                scb_shcsr: 0,
-            }),
-            Stm32h7FlashwordProbeDecision {
-                outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
-                flash_ccr_clear_mask: STM32H7_FLASH_SR_DBECCERR,
-                scb_cfsr_clear_mask: 0,
-                clear_busfault_pended: false,
-            }
-        );
-        assert_eq!(
-            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR,
-                flash_ecc_far: 0x8000 | probed_fw,
-                scb_cfsr: 0x0001_0000 | STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
-                scb_bfar: probed_addr + 28,
-                scb_shcsr: STM32H7_SCB_SHCSR_BUSFAULTPENDED,
-            }),
-            Stm32h7FlashwordProbeDecision {
-                outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
-                flash_ccr_clear_mask: STM32H7_FLASH_SR_DBECCERR | STM32H7_FLASH_SR_SNECCERR,
-                // Preserves UFSR bit 16 (`0x0001_0000`) while clearing only `BFARVALID | PRECISERR`:
-                scb_cfsr_clear_mask: STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
-                clear_busfault_pended: true,
-            }
-        );
-        // `PRECISERR` without `BFARVALID` (`0x0200`) ignores stale `SCB->BFAR` when `DBECCERR` + `ECC_FAR` match:
-        assert_eq!(
-            evaluate_stm32h7_flashword_probe(Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: STM32H7_SCB_CFSR_PRECISERR,
-                scb_bfar: 0xDEAD_BEE0,
-                scb_shcsr: 0,
-            }),
-            Stm32h7FlashwordProbeDecision {
-                outcome: Stm32h7FlashwordReadOutcome::UncorrectableSlotEcc,
-                flash_ccr_clear_mask: STM32H7_FLASH_SR_DBECCERR,
-                scb_cfsr_clear_mask: STM32H7_SCB_CFSR_PRECISERR,
-                clear_busfault_pended: false,
-            }
-        );
-
-        // Regression proof for Finding 2: mixed `CFSR = 0x8600` (`BFARVALID | PRECISERR | IMPRECISERR`),
-        // `BFAR` in another flashword (`probed_addr + 32`), `BFARVALID` without `PRECISERR`, pended
-        // fault with `BFSR == 0`, mismatched `ECC_FA2R`, or `PRECISERR` without `DBECCERR` MUST ALL
-        // classify as `UnrelatedBusFault` with ZERO register clear masks!
-        assert_eq!(
-            classify_stm32h7_flashword_probe(
-                probed_fw,
-                STM32H7_FLASH_SR_DBECCERR,
-                probed_fw,
-                0x0000_8600, // BFARVALID | PRECISERR | IMPRECISERR
-            ),
-            Stm32h7FlashwordReadOutcome::UnrelatedBusFault
-        );
-        for unrelated_snap in [
-            // Matching DBECCERR + matching BFAR, but asynchronous IMPRECISERR also latched (`0x8600`):
-            Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: 0x0000_8600,
-                scb_bfar: probed_addr,
-                scb_shcsr: STM32H7_SCB_SHCSR_BUSFAULTPENDED,
-            },
-            // Matching DBECCERR, but SCB->BFAR points to a DIFFERENT flashword (`probed_addr + 32`):
-            Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
-                scb_bfar: probed_addr + 32,
-                scb_shcsr: 0,
-            },
-            // Matching DBECCERR, but BFARVALID set without PRECISERR (`0x8000`):
-            Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: STM32H7_SCB_CFSR_BFARVALID,
-                scb_bfar: probed_addr,
-                scb_shcsr: 0,
-            },
-            // Matching DBECCERR, BFSR == 0, but BUSFAULTPENDED was pended externally:
-            Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: 0,
-                scb_bfar: 0,
-                scb_shcsr: STM32H7_SCB_SHCSR_BUSFAULTPENDED,
-            },
-            // DBECCERR on a DIFFERENT flashword index (`0x6004`):
-            Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: STM32H7_FLASH_SR_DBECCERR,
-                flash_ecc_far: probed_fw + 1,
-                scb_cfsr: STM32H7_SCB_CFSR_BFARVALID | STM32H7_SCB_CFSR_PRECISERR,
-                scb_bfar: probed_addr,
-                scb_shcsr: 0,
-            },
-            // BusFault (`PRECISERR`) without `DBECCERR`:
-            Stm32h7FlashwordProbeSnapshot {
-                flashword_addr: probed_addr,
-                expected_flashword_index: probed_fw,
-                flash_sr: 0,
-                flash_ecc_far: probed_fw,
-                scb_cfsr: STM32H7_SCB_CFSR_PRECISERR,
-                scb_bfar: probed_addr,
-                scb_shcsr: 0,
-            },
-        ] {
-            let dec = evaluate_stm32h7_flashword_probe(unrelated_snap);
-            assert_eq!(dec.outcome, Stm32h7FlashwordReadOutcome::UnrelatedBusFault);
-            assert_eq!(dec.flash_ccr_clear_mask, 0);
-            assert_eq!(dec.scb_cfsr_clear_mask, 0);
-            assert!(!dec.clear_busfault_pended);
-        }
-
-        // 3. Unreadable newest slot in the SAME sector (`Sector A` slot 1 has DBECCERR on 2nd 32B flashword):
+        // Unreadable newest slot in the SAME sector (`Sector A` slot 1 has uncorrectable ECC on 2nd 32B flashword):
         let mut flash = StrictH7SimFlash::new(2048);
         let p1 = ParamBlock::ark_fpv_default();
         let mut p2 = p1;
@@ -3666,16 +3076,16 @@ mod tests {
     // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge
     #[test]
     fn rc_receiver_mode_roundtrip_and_bbpm_v1_zero_byte_compatibility() {
-        let factory_mode = RcReceiverMode::GhstHalfDuplexPc6;
+        let factory_mode = RcReceiverMode::GhstHalfDuplex;
         let factory = ParamBlock::default();
         assert_eq!(RcReceiverMode::default(), factory_mode);
         assert_eq!(factory.rc_receiver_mode, factory_mode);
         assert_eq!(ParamBlock::ark_fpv_default(), factory);
         for (raw, expected) in [
             (0_u8, RcReceiverMode::Auto),
-            (1_u8, RcReceiverMode::GhstHalfDuplexPc6),
-            (2_u8, RcReceiverMode::CrsfFullDuplexPc6Pc7),
-            (3_u8, RcReceiverMode::GhstHalfDuplexPc7),
+            (1_u8, RcReceiverMode::GhstHalfDuplex),
+            (2_u8, RcReceiverMode::CrsfFullDuplex),
+            (3_u8, RcReceiverMode::GhstHalfDuplexSwapped),
         ] {
             assert_eq!(expected.to_raw(), raw);
             assert_eq!(RcReceiverMode::from_raw(raw), Some(expected));
@@ -4480,7 +3890,7 @@ mod tests {
             imu_rotation: BoardRotation::Roll180Yaw270,
             actuator_pwm_hz: 50,
             vehicle_domain: 1,
-            rc_receiver_mode: RcReceiverMode::CrsfFullDuplexPc6Pc7,
+            rc_receiver_mode: RcReceiverMode::CrsfFullDuplex,
             rc_policy: RcPolicy::Optional,
             gains: DomainGains::SEED_DEFAULTS,
         };
@@ -5047,7 +4457,7 @@ mod tests {
 
     // spec: firmware-bsp / Strict `1024 KB` Bank 1 firmware `FLASH` isolation and disarmed-only Bank 2 parameter saves
     #[test]
-    fn disarmed_save_gate_bank2_erase_state_machine_and_pre_compaction() {
+    fn disarmed_save_gate_and_pre_compaction() {
         // 1. `ensure_disarmed_for_param_save` permits disarmed saves and rejects armed saves:
         assert_eq!(ensure_disarmed_for_param_save::<SimFlashErr>(false), Ok(()));
         assert_eq!(
@@ -5055,103 +4465,7 @@ mod tests {
             Err(ParamStoreError::BusyArmed)
         );
 
-        // 2. `bank2_param_sector_number` & `bank2_param_sector_range` permit ONLY Bank 2 Sectors 6 & 7:
-        assert_eq!(bank2_param_sector_number(0x000C_0000, 128 * 1024), Some(6));
-        assert_eq!(bank2_param_sector_number(0x000E_0000, 128 * 1024), Some(7));
-        assert_eq!(
-            bank2_param_sector_range(6),
-            Some((0x000C_0000, 0x000E_0000))
-        );
-        assert_eq!(
-            bank2_param_sector_range(7),
-            Some((0x000E_0000, 0x0010_0000))
-        );
-        for bad_sector in [0u8, 5, 8, u8::MAX] {
-            assert_eq!(bank2_param_sector_range(bad_sector), None);
-        }
-        for (bad_off, bad_len) in [
-            (0x0000_0000, 128 * 1024), // Sector 0
-            (0x000A_0000, 128 * 1024), // Sector 5
-            (0x000C_0020, 128 * 1024), // unaligned
-            (0x000C_0000, 64 * 1024),  // wrong size
-            (0x000C_0000, 256 * 1024), // multi-sector span
-            (0x0010_0000, 128 * 1024), // past 1 MB Bank 2
-        ] {
-            assert_eq!(bank2_param_sector_number(bad_off, bad_len), None);
-        }
-
-        // 3. `build_bank_erase_cr` & `evaluate_bank_erase_sr` state machine:
-        let cr6 = build_bank_erase_cr(6).unwrap();
-        let cr7 = build_bank_erase_cr(7).unwrap();
-        assert_eq!(
-            cr6,
-            BANK_ERASE_CR_PSIZE_64BIT | BANK_ERASE_CR_SER | (6 << 8) | BANK_ERASE_CR_STRT
-        );
-        assert_eq!(
-            cr7,
-            BANK_ERASE_CR_PSIZE_64BIT | BANK_ERASE_CR_SER | (7 << 8) | BANK_ERASE_CR_STRT
-        );
-        assert_eq!(cr6 & BANK_ERASE_CR_LOCK, 0);
-        for bad_sector in [0u8, 1, 2, 3, 4, 5, 8, 15, u8::MAX] {
-            assert_eq!(build_bank_erase_cr(bad_sector), None);
-        }
-
-        assert_eq!(
-            evaluate_bank_erase_sr(0),
-            BankErasePoll::Completed { clear_mask: 0 }
-        );
-        assert_eq!(
-            evaluate_bank_erase_sr(BANK_ERASE_SR_EOP),
-            BankErasePoll::Completed {
-                clear_mask: BANK_ERASE_SR_EOP,
-            }
-        );
-        for busy_bit in [BANK_ERASE_SR_BSY, BANK_ERASE_SR_WBNE, BANK_ERASE_SR_QW] {
-            assert_eq!(
-                evaluate_bank_erase_sr(busy_bit),
-                BankErasePoll::Busy { error_flags: 0 }
-            );
-            assert_eq!(
-                evaluate_bank_erase_sr(busy_bit | BANK_ERASE_SR_EOP),
-                BankErasePoll::Busy { error_flags: 0 }
-            );
-        }
-        for err_bit in [
-            1u32 << 17,
-            1u32 << 18,
-            1u32 << 19,
-            1u32 << 21,
-            1u32 << 22,
-            1u32 << 23,
-            1u32 << 24,
-        ] {
-            // Regression proof for Finding 4: ANY `BSY | WBNE | QW` bit keeps the bank in `Busy`
-            // while carrying `error_flags` so `CR` stays unlocked and `in_flight` stays latched!
-            for busy_bit in [BANK_ERASE_SR_BSY, BANK_ERASE_SR_WBNE, BANK_ERASE_SR_QW] {
-                assert_eq!(
-                    evaluate_bank_erase_sr(err_bit | busy_bit),
-                    BankErasePoll::Busy {
-                        error_flags: err_bit,
-                    }
-                );
-            }
-            assert_eq!(
-                evaluate_bank_erase_sr(err_bit),
-                BankErasePoll::Fault {
-                    clear_mask: err_bit,
-                    error_flags: err_bit,
-                }
-            );
-            assert_eq!(
-                evaluate_bank_erase_sr(err_bit | BANK_ERASE_SR_EOP),
-                BankErasePoll::Fault {
-                    clear_mask: err_bit | BANK_ERASE_SR_EOP,
-                    error_flags: err_bit,
-                }
-            );
-        }
-
-        // 4. Split-phase pre-compaction lifecycle across full sectors, cold-boot `load_or_init_ecc`
+        // 2. Split-phase pre-compaction lifecycle across full sectors, cold-boot `load_or_init_ecc`
         //    over full Sector A + blank Sector B, `rescan_mounted`, and corrupt-slot clearing on BOTH sectors:
         let mut flash = StrictH7SimFlash::new(2048);
         let mut store = ParamStore::new(&mut flash, 0, 1024, 1024).unwrap();
@@ -5257,11 +4571,8 @@ mod tests {
     #[derive(Clone)]
     struct SimSplitBankFlash {
         inner: StrictH7SimFlash,
-        tracker: BankEraseTracker,
         in_flight_bounds: Option<(u32, u32)>,
-        sr_script: std::collections::VecDeque<u32>,
-        cr_locked: bool,
-        ccr_clears: Vec<u32>,
+        busy_polls_remaining: usize,
         watchdog_armed: bool,
         busy_polls_per_erase: usize,
         erase_starts: usize,
@@ -5275,11 +4586,8 @@ mod tests {
         fn new(inner: StrictH7SimFlash, busy_polls_per_erase: usize) -> Self {
             Self {
                 inner,
-                tracker: BankEraseTracker::new(),
                 in_flight_bounds: None,
-                sr_script: std::collections::VecDeque::new(),
-                cr_locked: true,
-                ccr_clears: Vec::new(),
+                busy_polls_remaining: 0,
                 watchdog_armed: false,
                 busy_polls_per_erase,
                 erase_starts: 0,
@@ -5305,7 +4613,7 @@ mod tests {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-            if self.tracker.is_active() {
+            if self.in_flight_bounds.is_some() {
                 return Err(SimFlashErr::EraseInProgress);
             }
             self.inner.read(offset, bytes)
@@ -5321,7 +4629,7 @@ mod tests {
         const ERASE_SIZE: usize = 1024;
 
         fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-            if self.tracker.is_active() {
+            if self.in_flight_bounds.is_some() {
                 return Err(SimFlashErr::EraseInProgress);
             }
             if self.watchdog_armed {
@@ -5335,7 +4643,7 @@ mod tests {
         }
 
         fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-            if self.tracker.is_active() {
+            if self.in_flight_bounds.is_some() {
                 return Err(SimFlashErr::EraseInProgress);
             }
             self.inner.write(offset, bytes)
@@ -5348,32 +4656,25 @@ mod tests {
         }
 
         fn is_erase_in_flight(&self) -> bool {
-            self.tracker.is_active()
+            self.in_flight_bounds.is_some()
         }
 
         fn erase_in_flight_range(&self) -> Option<(u32, u32)> {
-            if self.tracker.is_active() {
-                self.in_flight_bounds
-            } else {
-                None
-            }
+            self.in_flight_bounds
         }
 
         fn start_sector_erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-            if self.tracker.is_active() {
+            if self.in_flight_bounds.is_some() {
                 return Err(SimFlashErr::EraseInProgress);
             }
-            let sector = match (from, to) {
-                (0, 1024) => 6u8,
-                (1024, 2048) => 7u8,
-                _ => bank2_param_sector_number(from, to.saturating_sub(from))
-                    .ok_or(SimFlashErr::NotAligned)?,
-            };
-            let cr_word = build_bank_erase_cr(sector).ok_or(SimFlashErr::NotAligned)?;
-            assert_eq!(cr_word & BANK_ERASE_CR_LOCK, 0);
-            self.tracker.begin(sector);
-            self.cr_locked = false;
+            if !matches!(
+                (from, to),
+                (0, 1024) | (1024, 2048) | (0x000C_0000, 0x000E_0000) | (0x000E_0000, 0x0010_0000)
+            ) {
+                return Err(SimFlashErr::NotAligned);
+            }
             self.in_flight_bounds = Some((from, to));
+            self.busy_polls_remaining = self.busy_polls_per_erase;
             self.erase_starts += 1;
 
             if self.cut_on_erase_start == Some(self.erase_starts) {
@@ -5384,65 +4685,35 @@ mod tests {
                 }
                 return Err(SimFlashErr::SimulatedPowerCut);
             }
-
-            if self.sr_script.is_empty() {
-                for _ in 0..self.busy_polls_per_erase {
-                    self.sr_script.push_back(BANK_ERASE_SR_BSY);
-                }
-                self.sr_script.push_back(BANK_ERASE_SR_EOP);
-            }
             Ok(())
         }
 
         fn poll_sector_erase(&mut self) -> Result<bool, Self::Error> {
-            if !self.tracker.is_active() {
+            let Some((from, to)) = self.in_flight_bounds else {
                 return Ok(true);
+            };
+            if self.busy_polls_remaining > 0 {
+                self.busy_polls_remaining -= 1;
+                return Ok(false);
             }
-            let sr = self.sr_script.pop_front().unwrap_or(0);
-            let step = self.tracker.poll_sr(sr);
-            if step.clear_sr_mask != 0 {
-                self.ccr_clears.push(step.clear_sr_mask);
-            }
-            if step.relock_cr {
-                assert!(
-                    !self.cr_locked,
-                    "CR must remain unlocked until BSY/WBNE/QW == 0"
-                );
-                self.cr_locked = true;
-            }
-            match step.outcome {
-                BankEraseOutcome::Idle => Ok(true),
-                BankEraseOutcome::Busy => {
-                    assert!(!step.relock_cr);
-                    assert!(!self.cr_locked);
-                    assert!(self.tracker.is_active());
-                    Ok(false)
+            self.in_flight_bounds = None;
+            self.erase_completions += 1;
+            if self.cut_on_erase_complete == Some(self.erase_completions) {
+                self.cut_on_erase_complete = None;
+                if self.partial_erase_on_cut {
+                    let mid = (from + (to - from) / 2) as usize;
+                    self.inner.bytes[from as usize..mid].fill(0xFF);
                 }
-                BankEraseOutcome::Completed { .. } => {
-                    let (from, to) = self.in_flight_bounds.take().unwrap();
-                    self.erase_completions += 1;
-                    if self.cut_on_erase_complete == Some(self.erase_completions) {
-                        self.cut_on_erase_complete = None;
-                        if self.partial_erase_on_cut {
-                            let mid = (from + (to - from) / 2) as usize;
-                            self.inner.bytes[from as usize..mid].fill(0xFF);
-                        }
-                        return Err(SimFlashErr::SimulatedPowerCut);
-                    }
-                    self.inner.bytes[from as usize..to as usize].fill(0xFF);
-                    let first_fw = (from as usize) / FLASHWORD_BYTES;
-                    let end_fw = (to as usize) / FLASHWORD_BYTES;
-                    self.inner
-                        .uncorrectable_ecc_flashwords
-                        .retain(|&fw| !(first_fw..end_fw).contains(&fw));
-                    self.inner.erase_calls += 1;
-                    Ok(true)
-                }
-                BankEraseOutcome::Fault { error_flags, .. } => {
-                    self.in_flight_bounds = None;
-                    Err(SimFlashErr::EraseFault(error_flags))
-                }
+                return Err(SimFlashErr::SimulatedPowerCut);
             }
+            self.inner.bytes[from as usize..to as usize].fill(0xFF);
+            let first_fw = (from as usize) / FLASHWORD_BYTES;
+            let end_fw = (to as usize) / FLASHWORD_BYTES;
+            self.inner
+                .uncorrectable_ecc_flashwords
+                .retain(|&fw| !(first_fw..end_fw).contains(&fw));
+            self.inner.erase_calls += 1;
+            Ok(true)
         }
 
         fn erase_in_progress_error() -> Self::Error {
@@ -5458,47 +4729,13 @@ mod tests {
         use crate::mixer::domain_actuator_config;
         use bbwire::VehicleDomain;
 
-        // 1. Finding 4: `BankEraseTracker` + `SimSplitBankFlash` keeps `is_active() == true` and
-        //    `cr_locked == false` throughout `busy + error` (`QW | WRPERR` -> `BSY` -> `0`),
-        //    blocking `read`, `write`, and `start_sector_erase` until `BSY | WBNE | QW == 0`,
-        //    then clears latched error flags, relocks `CR`, surfaces `EraseFault`, and re-opens access!
-        let mut tracker_idle = BankEraseTracker::new();
-        assert_eq!(
-            tracker_idle.poll_sr(BANK_ERASE_SR_BSY),
-            BankEraseStep {
-                outcome: BankEraseOutcome::Idle,
-                clear_sr_mask: 0,
-                relock_cr: false,
-            }
-        );
-        assert_eq!(bank2_param_sector_range(5), None);
-        assert_eq!(
-            bank2_param_sector_range(6),
-            Some((0x000C_0000, 0x000E_0000))
-        );
-        assert_eq!(
-            bank2_param_sector_range(7),
-            Some((0x000E_0000, 0x0010_0000))
-        );
-
-        let wrperr = 1u32 << 17;
-        let pgsperr = 1u32 << 18;
-        let mut guard_flash = SimSplitBankFlash::new(StrictH7SimFlash::new(2048), 0);
-        guard_flash
-            .sr_script
-            .extend([BANK_ERASE_SR_QW | wrperr, BANK_ERASE_SR_BSY, 0]);
+        // 1. In-flight split erase blocks `read`, `write`, and concurrent `start_sector_erase`
+        //    until completion re-opens access:
+        let mut guard_flash = SimSplitBankFlash::new(StrictH7SimFlash::new(2048), 2);
         guard_flash.start_sector_erase(0, 1024).unwrap();
         assert!(guard_flash.is_erase_in_flight());
-        assert_eq!(guard_flash.tracker.active_sector(), Some(6));
-        assert_eq!(guard_flash.tracker.latched_errors(), 0);
         assert_eq!(guard_flash.erase_in_flight_range(), Some((0, 1024)));
-        assert!(!guard_flash.cr_locked);
-
-        // Poll 1 (`QW | WRPERR`): STILL busy; `CR` stays unlocked, `CCR` untouched, all Bank 2 ops blocked:
         assert_eq!(guard_flash.poll_sector_erase(), Ok(false));
-        assert!(guard_flash.is_erase_in_flight());
-        assert!(!guard_flash.cr_locked);
-        assert!(guard_flash.ccr_clears.is_empty());
         let mut probe_buf = [0u8; 32];
         assert_eq!(
             guard_flash.read(0, &mut probe_buf),
@@ -5512,40 +4749,10 @@ mod tests {
             guard_flash.start_sector_erase(1024, 2048),
             Err(SimFlashErr::EraseInProgress)
         );
-
-        // Poll 2 (`BSY`, even with error bit cleared in SR): latched error preserved while still busy!
         assert_eq!(guard_flash.poll_sector_erase(), Ok(false));
-        assert!(guard_flash.is_erase_in_flight());
-        assert!(!guard_flash.cr_locked);
-        assert_eq!(
-            guard_flash.read(0, &mut probe_buf),
-            Err(SimFlashErr::EraseInProgress)
-        );
-
-        // Poll 3 (`0`, all `BSY | WBNE | QW == 0`): NOW clears `WRPERR`, relocks `CR`, and surfaces `EraseFault`!
-        assert_eq!(
-            guard_flash.poll_sector_erase(),
-            Err(SimFlashErr::EraseFault(wrperr))
-        );
+        assert_eq!(guard_flash.poll_sector_erase(), Ok(true));
         assert!(!guard_flash.is_erase_in_flight());
-        assert!(guard_flash.cr_locked);
-        assert_eq!(guard_flash.ccr_clears, vec![wrperr]);
         assert!(guard_flash.read(0, &mut probe_buf).is_ok());
-
-        // Also verify `[WBNE | PGSPERR, PGSPERR | EOP]` clears `PGSPERR | EOP` once idle:
-        guard_flash
-            .sr_script
-            .extend([BANK_ERASE_SR_WBNE | pgsperr, pgsperr | BANK_ERASE_SR_EOP]);
-        guard_flash.start_sector_erase(1024, 2048).unwrap();
-        assert_eq!(guard_flash.poll_sector_erase(), Ok(false));
-        assert_eq!(
-            guard_flash.poll_sector_erase(),
-            Err(SimFlashErr::EraseFault(pgsperr))
-        );
-        assert_eq!(
-            guard_flash.ccr_clears.last().copied(),
-            Some(pgsperr | BANK_ERASE_SR_EOP)
-        );
 
         // 2. Finding 2: Rollover `save_if_changed_split` whose physical write into `Sector B` slot 0
         //    succeeds (`gen 5`) while post-write readback fails (`ReadbackVerifyFailed` or
@@ -5993,32 +5200,8 @@ mod tests {
         assert_eq!(blank_tr_store.slots_per_sector(), 4);
         assert_eq!(blank_tr_store.flashwords_per_sector(), 32);
 
-        // 4. Boundary & guard invariants across `BankEraseTracker`, `scan_sector`, and split-erase:
-        // (a) `BankEraseTracker` overlapping + disjoint error bitmasks & `latched_errors()`:
-        let mut bit_tracker = BankEraseTracker::new();
-        bit_tracker.begin(6);
-        assert_eq!(
-            bit_tracker.poll_sr(BANK_ERASE_SR_QW | wrperr),
-            BankEraseStep {
-                clear_sr_mask: 0,
-                relock_cr: false,
-                outcome: BankEraseOutcome::Busy,
-            }
-        );
-        assert_eq!(bit_tracker.latched_errors(), wrperr);
-        assert_eq!(
-            bit_tracker.poll_sr(wrperr | pgsperr | BANK_ERASE_SR_EOP),
-            BankEraseStep {
-                clear_sr_mask: wrperr | pgsperr | BANK_ERASE_SR_EOP,
-                relock_cr: true,
-                outcome: BankEraseOutcome::Fault {
-                    sector: 6,
-                    error_flags: wrperr | pgsperr,
-                },
-            }
-        );
-
-        // (b) `mark_inactive_sector_pre_erased` refuses unmounted or `needs_rescan` cursors:
+        // 4. Boundary & guard invariants across `scan_sector` and split-erase:
+        // (a) `mark_inactive_sector_pre_erased` refuses unmounted or `needs_rescan` cursors:
         let mut unmounted_check =
             ParamStore::new(StrictH7SimFlash::new(2048), 0, 1024, 1024).unwrap();
         unmounted_check.mark_inactive_sector_pre_erased();

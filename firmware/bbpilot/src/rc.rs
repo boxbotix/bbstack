@@ -21,7 +21,7 @@
 use core::cell::RefCell;
 
 use bbcore::{CommandMux, MuxOutput, RcReceiverMode};
-use bbcrsf::{McuRcEndpoint, RcMuxSnapshot, RcPhysicalBus, RcRxStep};
+use bbcrsf::{McuRcEndpoint, RcChannelMap, RcMuxSnapshot, RcPhysicalBus, RcRxStep};
 use bbwire::{CompanionCommand, VehicleDomain};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex};
@@ -49,7 +49,7 @@ struct RcSharedState {
 impl RcSharedState {
     const fn new() -> Self {
         Self {
-            endpoint: McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc6),
+            endpoint: McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex),
             mux: CommandMux::new(),
             board_arm_inhibit: false,
             ever_published_healthy: false,
@@ -111,14 +111,10 @@ pub fn step_mux(
 pub fn configure_rc_endpoint(mode: RcReceiverMode) -> RcPhysicalBus {
     let endpoint = match mode {
         RcReceiverMode::Auto => McuRcEndpoint::new_auto(),
-        RcReceiverMode::GhstHalfDuplexPc6 => {
-            McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc6)
-        }
-        RcReceiverMode::CrsfFullDuplexPc6Pc7 => {
-            McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplexPc6Pc7)
-        }
-        RcReceiverMode::GhstHalfDuplexPc7 => {
-            McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexPc7)
+        RcReceiverMode::GhstHalfDuplex => McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex),
+        RcReceiverMode::CrsfFullDuplex => McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplex),
+        RcReceiverMode::GhstHalfDuplexSwapped => {
+            McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplexSwapped)
         }
     };
     let initial_bus = endpoint.active_bus();
@@ -174,9 +170,10 @@ pub fn poll_rc_bus_switch(now_mcu_us: u64) -> Option<RcPhysicalBus> {
         let switched = guard.endpoint.poll_bus_switch(now_mcu_us, inhibited);
         let mut wake = false;
         if switched.is_some() && guard.ever_published_healthy {
-            guard
-                .mux
-                .update_crsf(RcMuxSnapshot::disconnect(prev_proto, now_mcu_us).to_crsf_input());
+            guard.mux.update_crsf(
+                RcMuxSnapshot::disconnect(prev_proto, now_mcu_us)
+                    .to_crsf_input(&RcChannelMap::AETR_DEFAULT),
+            );
             guard.ever_published_healthy = false;
             wake = true;
         }
@@ -201,7 +198,8 @@ pub fn ingest_rc_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> RcRxStep {
             ever_published_healthy,
         } = &mut *guard;
         let step = endpoint.ingest_rx_bytes(rx_mcu_us, bytes, |snap| {
-            mux.update_crsf(snap.to_crsf_input());
+            // shortcut: firmware projects RC channels with RcChannelMap::AETR_DEFAULT, load custom channel map and switch thresholds from ParamBlock once a companion/GCS parameter provisioning path exists
+            mux.update_crsf(snap.to_crsf_input(&RcChannelMap::AETR_DEFAULT));
         });
         let total_inhibit = mux.is_armed() || *board_arm_inhibit;
         endpoint.note_scan_inhibit(total_inhibit, rx_mcu_us);
