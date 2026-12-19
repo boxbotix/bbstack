@@ -17,6 +17,7 @@
 | **OpenCyphal / DroneCAN** | `OpenCyphal/libcanard`, `DroneCAN/DSDL` | MIT | CAN bus transport framing and DSDL message schemas (non-legged / classical CAN rigs) |
 | **MAVLink** | `mavlink/mavlink` | MIT | XML dialect definitions for GCS boundary adapters (`bbnav`) |
 | **MAVLink Developer Guide** | `mavlink/mavlink-devguide` | CC BY 4.0 (documentation) | MAVLink v2 message signing wire rules (`en/guide/message_signing.md` @ `398db5d74ca5b8750bacbe1e8b5adb343866f99e`) for the `bbnav` edge; prose specification only, no code (#95) |
+| **Reticulum-rs** | `BeechatNetworkSystemsLtd/Reticulum-rs` | MIT | Pinned candidate (`bd885f42f34d9c8f4fc132fed91e9dca4e211fe4`) for `bblink` RNS core and `UDPInterface` reuse (license check only, not a security audit or import commitment; clean-room `RNodeInterface` serial stays in `bblink`; apply `THIRD_PARTY_NOTICES` and file SPDX headers on code import, `#128`) |
 
 ### Tier 2: Contamination Watchlist (Audit Before Porting)
 * **`mit-biomimetics/Cheetah-Software/third-party/`:** Audit every `third-party/` subdirectory before reading or porting; **never read or port `qpOASES` (LGPL-2.1)** or third-party URDF/mesh assets with non-permissive terms—use MIT-licensed `Cheetah-Software` core math / `JCQP` or first-principles derivations.
@@ -28,6 +29,7 @@ Reading, translating, refactoring, or pasting code from **GPLv3** (or closed/rev
 * `betaflight/betaflight` (GPLv3)
 * `iNavFlight/inav` (GPLv3)
 * `cleanflight/cleanflight` (GPLv3)
+* `markqvist/Reticulum` (non-OSI bespoke Reticulum License with use & AI/ML restrictions — incompatible with Apache-2.0 OR MIT; also reject copyleft/weak-copyleft forks such as `Offline-Protocol/offline-protocol-sdk` AGPL-3.0 and `FreeTAKTeam/Reticulum-Community-Hub` EPL-2.0, `#128`)
 
 ## 2. Mandatory Rules for Human & AI Contributors
 1. **Workspace & Agent Context Isolation:** NEVER open Tier 3 repositories in the same IDE workspace or pass snippets from them into an LLM/agent session working on `bbstack`.
