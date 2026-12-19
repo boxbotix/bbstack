@@ -1,0 +1,67 @@
+## REMOVED Requirements
+
+### Requirement: Single-board STM32H7 feature selection and dual-BSP verification gate
+**Reason**: Deletes the placeholder `bsp-lucid-h7` target (`firmware/bbpilot/src/bsp/lucid_h7.rs`) and its `Taskfile.yml` / `tools/check_firmware_elf.sh` verification steps per `#54` and the 2026-11-24 owner ruling so every BSP target in `task verify` corresponds to a board with a real pin map.
+**Migration**: Replaced by `Single-board ARK FPV H7 feature selection and verification gate` below; a second board feature will be added only when real second-board hardware exists.
+
+### Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+**Reason**: Removes obsolete `bsp-lucid-h7` compile-parity requirement and scenario title per `#54` and the 2026-11-24 owner ruling.
+**Migration**: Replaced by `ARK FPV SPI1 DMA 1 kHz IMU auto-probe and Bank2Region Flash parameter boot initialization (bsp-ark-h7)` below; update the four `// spec:` citations in `crates/bbcore/src/imu.rs` (or `crates/bbdrv/src/imu.rs` after `#44`).
+
+### Requirement: `ARK FPV` `UART7` `RTS`/`CTS` ring-buffered DMA companion trunk and non-blocking reflex bridge
+**Reason**: Removes obsolete `bsp-lucid-h7` compile-parity requirement and `Dual-BSP` scenario title per `#54` and the 2026-11-24 owner ruling.
+**Migration**: Replaced by `ARK FPV UART7 RTS/CTS ring-buffered DMA companion trunk and non-blocking reflex bridge (bsp-ark-h7)` below (zero `// spec:` citations reference this heading).
+
+### Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge
+**Reason**: Removes obsolete `bsp-lucid-h7` parity requirement and `Dual-BSP` scenario title per `#54` and the 2026-11-24 owner ruling.
+**Migration**: Replaced by `ARK FPV USART6 420,000-baud GHST/CRSF DMA RC link and modelled < 2 ms 1 kHz CommandMux bridge (bsp-ark-h7)` below; update the single `// spec:` citation in `crates/bbcore/src/param.rs:3666`.
+
+## ADDED Requirements
+
+### Requirement: Single-board ARK FPV H7 feature selection and verification gate
+The `firmware/bbpilot` crate SHALL default to `bsp-ark-h7` (`embassy-stm32/stm32h743ii`) as its sole supported board feature (without legacy `STM32F427` or placeholder `bsp-lucid-h7` features), reject builds with zero board features enabled (`--no-default-features`), and pass `task check:firmware` (including both `dev` and `release` ELF linking and disassembly verification) for `bsp-ark-h7` on `thumbv7em-none-eabihf`.
+
+#### Scenario: Default ARK FPV H7 target passes firmware verification
+- **WHEN** `task check:firmware` (or `task verify`) runs on the repository
+- **THEN** `cargo check`, `cargo build`, and `cargo build --release` for `--features bsp-ark-h7` on `thumbv7em-none-eabihf` exit `0` with zero compiler or linker warnings and link `Reset`, stackless `HardFault` (`msr msp` onto `BBPILOT_FAULT_STACK` prior to any stack push), `_stack_start` (`0x24018000`), and `_stack_end` (`0x24008000`)
+
+#### Scenario: Missing or removed board features fail compilation
+- **WHEN** `firmware/bbpilot` is checked with `--no-default-features` alone or with `--no-default-features --features bsp-lucid-h7`
+- **THEN** compilation fails deterministically rather than silently selecting an ambiguous or stubbed MCU pinout
+
+### Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `PLL1_Q = 160 MHz` (`SPI1` kernel clock), power `PI11` (`VDD_3V3_SENSORS1_EN`), probe `SPI1` Mode 3 `WHO_AM_I` at `<= 1 MHz` before stepping to `20 MHz` (`IIM-42653`) or `10 MHz` (`LSM6DSV32X`), run a `1 kHz` async DMA burst-read loop paced by `PF2` `DRDY` with timeout fallback, and load `ParamStore` from `Bank2Region` (`0x000C_0000`/`0x000E_0000`) while keeping `PE6` (`nARMED`) disarmed.
+
+#### Scenario: `bsp-ark-h7` links complete ELFs with DMA-reachable `SPI1` buffers and `Bank2Region` Flash store
+- **WHEN** `task verify` and `cargo build --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` run
+- **THEN** the target compiles and links cleanly with zero warnings, `SPI1` (`PA5` `SCK`, `PG9` `MISO`, `PB5` `MOSI`, `PI9` `CS`, `PF2` `DRDY` `EXTI`) DMA buffers reside in DMA-accessible AXI SRAM (`0x2401_8000..0x2408_0000`), and `PE6` (`nARMED`) + all 9 PWM outputs remain locked in their disarmed safe state throughout sensor/Flash bring-up
+
+### Requirement: `ARK FPV` `UART7` `RTS`/`CTS` ring-buffered DMA companion trunk and non-blocking reflex bridge (`bsp-ark-h7`)
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `UART7` (`PE8`/`PF6`/`PF8`/`PE10`, `921_600..=3_000_000` bps, default `921_600`) with `DMA1_CH2` async TX and `DMA1_CH3` `RingBufferedUartRx` in `D1 AXISRAM`, run decoupled async RX/TX `bbwire` COBS tasks (immediate `Ping`->`Pong`, `250 Hz` `McuTelemetry`, watch-buffered `CompanionCommand` into the `1 kHz` `CommandMux` without blocking on `CTS`), and keep `PE6` (`nARMED`) disarmed until valid RC pre-arm.
+
+#### Scenario: `bsp-ark-h7` firmware builds link cleanly with `UART7` DMA buffers in `AXI SRAM` and disarmed boot safety preserved
+- **WHEN** `task verify` and `cargo build --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` run
+- **THEN** the target compiles and links cleanly with zero warnings and places `UART7` (`PE8` `TX`, `PF6` `RX`, `PF8` `RTS`, `PE10` `CTS`) RX/TX DMA buffers in `D1 AXISRAM` (`0x2401_8000..0x2408_0000`)
+- **AND** decoupled RX/TX tasks decode `bbwire` COBS frames without stalling the `1 kHz` loop on `CTS` backpressure, while `PE6` (`nARMED`) and all 9 PWM outputs stay locked in their disarmed safe state across boot and companion link stalls
+
+### Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge (`bsp-ark-h7`)
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `USART6` (`420,000` baud: 1-wire `GHST` or 2-wire `CRSF` on `PC6`/`PC7`) with `32`-byte `DMA1_CH4`/`DMA1_CH5` `RingBufferedUartRx` in `D1 AXISRAM`, hold `CommandMux` and `McuRcEndpoint` in `ThreadModeRawMutex`-locked `RcSharedState` installed before spawn, apply decoded RC snapshots to `CommandMux::update_crsf` with `RC_MUX_WAKE` (modelled `< 2 ms` budget; unmeasured on hardware), and inhibit `Auto` while armed.
+
+#### Scenario: `bsp-ark-h7` firmware builds link cleanly with `USART6` DMA buffers in `AXI SRAM` and modelled `< 2 ms` RC override bridge
+- **WHEN** `task verify` and `cargo build --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` run
+- **THEN** the target compiles and links cleanly with zero warnings and places `USART6` DMA RX ring buffers in `D1 AXISRAM` (`0x2401_8000..0x2408_0000`)
+- **AND** `main` installs provisioned `CommandMux` into `ThreadModeRawMutex`-locked `RcSharedState` before spawning `usart6_rc_rx_task`, which applies decoded RC snapshots directly to `CommandMux::update_crsf` with `RC_MUX_WAKE` (targeting the modelled `< 2 ms` preemption budget; unmeasured on hardware)
+- **AND** `main` steps `CommandMux` on `RC_MUX_WAKE` and on `1 kHz` ticks, publishes board arm state before every yield, and inhibits `Auto` reconfiguration whenever armed
+
+## MODIFIED Requirements
+
+### Requirement: Bootable Cortex-M7 480 MHz runtime and explicit `TIM15` time driver
+`firmware/bbpilot` SHALL target `cortex-m7` (`thumbv7em-none-eabihf`, root + crate `.cargo/config.toml`, `-Tlink.x`/`-Tdefmt.x`, `DEFMT_LOG=info`, explicit dev/release profiles), enable `I-Cache` (`D-Cache` off), enforce `96 KB` stack / `32 KB` `MPU` guard + stackless `HardFault` (`defmt-rtt/disable-blocking-mode`, no `panic-probe`), reserve `TIM15`, set `480/240/120 MHz` (`240 MHz` timers, `VOS0`) from nominal `HSE`, and log live typed `pac::RCC` fields, nominal `HSE`, and `board.is_armed()`.
+
+#### Scenario: Full ELF build links vector table cleanly with `-C target-cpu=cortex-m7` from both root and crate directories
+- **WHEN** `cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` runs from repository root or inside `firmware/bbpilot` without `DEFMT_LOG` pre-set in the caller shell
+- **THEN** `rustc` receives `-C target-cpu=cortex-m7`, `-Tlink.x`, `-Tdefmt.x`, `DEFMT_LOG = "info"` (`force = false`), and explicit `[profile.dev]` / `[profile.release]` (`overflow-checks = false`, `codegen-units = 1`, `lto = "fat"` in release, `debug = 2`), `panic-probe` is absent, and `defmt-rtt` resolves `disable-blocking-mode`
+- **AND** Cargo links `embassy-executor`, `defmt` and `defmt-rtt` into the complete ELF containing `Reset` / `_start` and custom safe-pins-first `#[panic_handler]` / `HardFault` symbols with zero warnings
+- **AND** startup enables `SCB::enable_icache()` (keeping `D-Cache` disabled for `0x2401_8000..0x2408_0000` `AXISRAM` DMA coherence), enforces the `96 KB` `STACK` (`32 KB` `MPU` Region 0 `No Access` guard `0x2400_0000..0x2400_8000` + `64 KB` usable stack `0x2400_8000..0x2401_8000` + `HardFault` `MSP` pivot onto `BBPILOT_FAULT_STACK`), and `TIM15` is reserved for `embassy-time` (`time-driver-tim15`), leaving `TIM2`, `TIM4`, `TIM5`, and `TIM8` uncontested
+- **AND** clock init configures nominal `16 MHz` `HSE` on `bsp-ark-h7` into `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`240 MHz` timer kernel clock) under `VoltageScale::Scale0`
+- **AND** the boot banner logs live typed `pac::RCC` fields (readiness, `SWS` source, `PLLSRC`, dividers, output enables, fractional settings, prescalers), nominal `HSE_FREQ_HZ` (`16 MHz`), and `board.is_armed()`, without hardcoded `480MHz`/`160MHz`/`SAFE_DISARMED` literals or measured-frequency claims
