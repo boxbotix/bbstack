@@ -4,6 +4,7 @@ Track: `design` (changes `bbcore` public surface, adds a workspace `#![no_std]` 
 Addresses: #44
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:a576714c5049
 
 ## Decisions you are making by approving
 

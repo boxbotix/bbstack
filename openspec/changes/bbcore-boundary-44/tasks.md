@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal approved. Hold: OPEN-Q proposal awaits owner approval
+- [ ] 1. Proposal approved.
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/bbcore-boundary-44/design.md:73-75`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) records the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification
