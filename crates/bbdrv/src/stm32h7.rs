@@ -1002,6 +1002,7 @@ mod tests {
             }
         );
 
+        // 1. Overlapping busy/idle error flags (`QW | WRPERR` -> `BSY` -> `WRPERR | PGSPERR | EOP`):
         let wrperr = 1u32 << 17;
         let pgsperr = 1u32 << 18;
         tracker.begin(6);
@@ -1036,8 +1037,81 @@ mod tests {
             }
         );
         assert!(!tracker.is_active());
+        assert_eq!(tracker.active_sector(), None);
         assert_eq!(tracker.latched_errors(), 0);
 
+        // 2. Transient erase fault disappearing before idle (`QW | WRPERR` -> `BSY` -> `0`):
+        //    latched `WRPERR` must survive even when `sr == 0` on the final idle poll.
+        tracker.begin(6);
+        assert!(tracker.is_active());
+        assert_eq!(tracker.active_sector(), Some(6));
+        assert_eq!(
+            tracker.poll_sr(BANK_ERASE_SR_QW | wrperr),
+            BankEraseStep {
+                clear_sr_mask: 0,
+                relock_cr: false,
+                outcome: BankEraseOutcome::Busy,
+            }
+        );
+        assert!(tracker.is_active());
+        assert_eq!(tracker.active_sector(), Some(6));
+        assert_eq!(tracker.latched_errors(), wrperr);
+        assert_eq!(
+            tracker.poll_sr(BANK_ERASE_SR_BSY),
+            BankEraseStep {
+                clear_sr_mask: 0,
+                relock_cr: false,
+                outcome: BankEraseOutcome::Busy,
+            }
+        );
+        assert!(tracker.is_active());
+        assert_eq!(tracker.active_sector(), Some(6));
+        assert_eq!(tracker.latched_errors(), wrperr);
+        assert_eq!(
+            tracker.poll_sr(0),
+            BankEraseStep {
+                clear_sr_mask: wrperr,
+                relock_cr: true,
+                outcome: BankEraseOutcome::Fault {
+                    sector: 6,
+                    error_flags: wrperr,
+                },
+            }
+        );
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.active_sector(), None);
+        assert_eq!(tracker.latched_errors(), 0);
+
+        // 3. Disjoint busy fault followed by a different final error with `EOP`
+        //    (`WBNE | WRPERR` -> `PGSPERR | EOP`): both `WRPERR` and `PGSPERR` must survive.
+        tracker.begin(7);
+        assert_eq!(
+            tracker.poll_sr(BANK_ERASE_SR_WBNE | wrperr),
+            BankEraseStep {
+                clear_sr_mask: 0,
+                relock_cr: false,
+                outcome: BankEraseOutcome::Busy,
+            }
+        );
+        assert!(tracker.is_active());
+        assert_eq!(tracker.active_sector(), Some(7));
+        assert_eq!(tracker.latched_errors(), wrperr);
+        assert_eq!(
+            tracker.poll_sr(pgsperr | BANK_ERASE_SR_EOP),
+            BankEraseStep {
+                clear_sr_mask: wrperr | pgsperr | BANK_ERASE_SR_EOP,
+                relock_cr: true,
+                outcome: BankEraseOutcome::Fault {
+                    sector: 7,
+                    error_flags: wrperr | pgsperr,
+                },
+            }
+        );
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.active_sector(), None);
+        assert_eq!(tracker.latched_errors(), 0);
+
+        // 4. Clean completion (`EOP` with zero latched or current errors):
         tracker.begin(7);
         assert_eq!(
             tracker.poll_sr(BANK_ERASE_SR_EOP),
@@ -1047,6 +1121,9 @@ mod tests {
                 outcome: BankEraseOutcome::Completed { sector: 7 },
             }
         );
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.active_sector(), None);
+        assert_eq!(tracker.latched_errors(), 0);
     }
 
     /// Cycle-accurate STM32 RM0433 edge-aligned upcounting (`PWM Mode 1`: pin HIGH iff `ccxe && moe && cnt < active_ccr`)

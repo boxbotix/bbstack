@@ -19,3 +19,11 @@
 
 - [ ] 6. Archive `openspec/changes/bbcore-boundary-44/` to `openspec/changes/archive/<date>-bbcore-boundary-44/` in one docs-only commit with all tasks checked, verify `ateam state spec-check`, and hand off `holding` pending coordinator auto-merge instruction.
   - Premise: `.agents/protocol.md:24`, `.agents/contracts/developer.md:19`. Acceptance: archive commit touches only docs under `openspec/changes/`, passes `ateam state spec-check`, and auto-merge is armed only after coordinator authorization.
+
+## Round-1 review fixes (`#issuecomment-7871473151`)
+
+- [x] 7. Restore `BankEraseTracker` transient-erase-fault (`QW | WRPERR -> BSY -> 0`) and disjoint-final-error + `EOP` (`WBNE | WRPERR -> PGSPERR | EOP`) coverage in `crates/bbdrv/src/stm32h7.rs` and verify mutation detection on `BankEraseTracker::poll_sr` (including dropping `self.latched_errors` at `stm32h7.rs:302`).
+  - Premise: `crates/bbdrv/src/stm32h7.rs:285-318,995-1105`, `firmware/bbpilot/src/bsp/ark_h7.rs:914-954`, `crates/bbcore/src/param.rs:1946-1995`. Acceptance: `bank2_sector_mapping_erase_cr_and_busy_error_latching_state_machine` keeps existing overlap + clean-completion checks and catches dropping `self.latched_errors` via both `cargo mutants` and a `cp` + SHA-256 mutation check. Note on non-blocking observation: `ark_h7.rs:68-71,1968` retains base hardware PLL inputs `16 MHz / 1 * 60 = 960 MHz` (both `/ 1 * 60` and `/ 2 * 120` match the shared `960 MHz` VCO).
+
+- [x] 8. Restore the exact `Copyright (C) 2013-2021 PX4 Development Team. All rights reserved.` notice in `crates/bbcore/src/imu.rs:9` matching upstream `src/lib/conversion/rotation.h` @ `3d743529c52fed29cb0ab46644d10338647d2c0f` and `THIRD_PARTY_NOTICES:30`, and post the required Round-1 invariant-audit PR comment before handing off `ready`.
+  - Premise: `crates/bbcore/src/imu.rs:1-35`, `crates/bbdrv/src/imu.rs:1-45`, `THIRD_PARTY_NOTICES:24-36`, `PROVENANCE.md:35`, `.agents/contracts/developer.md:5`. Acceptance: `crates/bbcore/src/imu.rs:9` carries `Copyright (C) 2013-2021 PX4 Development Team. All rights reserved.`, both IMU headers align with `THIRD_PARTY_NOTICES`, full `task verify` and `CI/Required` pass, and the invariant-audit comment is posted on PR `#186`.
