@@ -1287,7 +1287,7 @@ mod tests {
                             mcu_session_nonce: 1,
                             producer_mcu_us: 0,
                             source_age_us: 0,
-                            mode,
+                            mode: bbwire::CompanionMode::HoldPosition,
                         },
                     );
                     m.update_crsf(crate::mux::CrsfInput {
@@ -1303,6 +1303,29 @@ mod tests {
                         throttle_norm: 0.0,
                     });
                     let _ = m.step(0);
+                    m.update_crsf(crate::mux::CrsfInput {
+                        last_frame_us: 500,
+                        last_link_stats_us: 500,
+                        link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
+                        link_quality: 99,
+                        arm_switch_active: true,
+                        override_switch_active: false,
+                        roll_norm: 0.0,
+                        pitch_norm: 0.0,
+                        yaw_norm: 0.0,
+                        throttle_norm: 0.0,
+                    });
+                    assert!(m.step(500).armed);
+                    m.update_companion_command(
+                        1_000,
+                        bbwire::CompanionCommand {
+                            seq: 2,
+                            mcu_session_nonce: 1,
+                            producer_mcu_us: 1_000,
+                            source_age_us: 0,
+                            mode,
+                        },
+                    );
                     m.update_crsf(crate::mux::CrsfInput {
                         last_frame_us: 1_000,
                         last_link_stats_us: 1_000,

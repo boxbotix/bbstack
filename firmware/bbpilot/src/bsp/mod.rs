@@ -23,6 +23,7 @@ pub use lucid_h7::{
 };
 
 pub use bbcore::decode_vehicle_domain;
+use bbdrv::stm32h7::{STACK_GUARD_SIZE_BYTES, STM32H7_PLL1_Q_DIV, stm32h7_pll1_vco_matches};
 use bbwire::{
     BOOT_ENTROPY_DEADLINE_US, BOOT_ENTROPY_MAX_POLLS, BootEntropyError, BootEntropyPoll,
     BootEntropySource, collect_bounded_boot_entropy,
@@ -39,9 +40,9 @@ pub const CONTROL_LOOP_WATCHDOG_TIMEOUT_US: u32 = 25_000;
 /// inside the `96 KB` downward-growing `STACK` region (`firmware/bbpilot/build.rs`).
 pub const STACK_GUARD_BASE_ADDR: u32 = 0x2400_0000;
 
-/// `MPU_RASR` `SIZE` field (`14 -> 2^(14+1) = 32_768 B = 32 KB`) matching [`bbcore::STACK_GUARD_SIZE_BYTES`].
+/// `MPU_RASR` `SIZE` field (`14 -> 2^(14+1) = 32_768 B = 32 KB`) matching [`STACK_GUARD_SIZE_BYTES`].
 const STACK_GUARD_MPU_SIZE_EXP: u32 = 14;
-const _: () = assert!(bbcore::STACK_GUARD_SIZE_BYTES == (1_u32 << (STACK_GUARD_MPU_SIZE_EXP + 1)));
+const _: () = assert!(STACK_GUARD_SIZE_BYTES == (1_u32 << (STACK_GUARD_MPU_SIZE_EXP + 1)));
 
 /// `MPU_RASR` for a `32 KB` (`SIZE = 14`) `No Access` (`AP = 0b000`) + `XN = 1` guard region
 /// enabled in Thread and ISR modes.
@@ -279,6 +280,30 @@ pub const fn param_load_status_label(status: bbwire::ParamLoadStatus) -> &'stati
     }
 }
 
+const fn stm32h7_pll_prediv(div: u32) -> embassy_stm32::rcc::PllPreDiv {
+    match div {
+        1 => embassy_stm32::rcc::PllPreDiv::DIV1,
+        2 => embassy_stm32::rcc::PllPreDiv::DIV2,
+        _ => panic!("unsupported STM32H7 PLL1 predivider"),
+    }
+}
+
+const fn stm32h7_pll_mul(mul: u32) -> embassy_stm32::rcc::PllMul {
+    match mul {
+        60 => embassy_stm32::rcc::PllMul::MUL60,
+        120 => embassy_stm32::rcc::PllMul::MUL120,
+        _ => panic!("unsupported STM32H7 PLL1 multiplier"),
+    }
+}
+
+const fn stm32h7_pll_div(div: u32) -> embassy_stm32::rcc::PllDiv {
+    match div {
+        2 => embassy_stm32::rcc::PllDiv::DIV2,
+        6 => embassy_stm32::rcc::PllDiv::DIV6,
+        _ => panic!("unsupported STM32H7 PLL1 output divider"),
+    }
+}
+
 /// Shared `STM32H743` `480 MHz` `SYSCLK` / `240 MHz` `HCLK` / `120 MHz` `APB1..APB4` (`VOS0`)
 /// clock configuration driven by an external `HSE` crystal oscillator.
 ///
@@ -290,14 +315,16 @@ pub const fn param_load_status_label(status: bbwire::ParamLoadStatus) -> &'stati
 /// (`TIM2`, `TIM4`, `TIM5`, `TIM8`, `TIM15`) receive an exact `240 MHz` kernel clock.
 pub fn stm32h743_480mhz_clock_config(
     hse_freq_hz: u32,
-    prediv: embassy_stm32::rcc::PllPreDiv,
-    mul: embassy_stm32::rcc::PllMul,
+    prediv: u32,
+    mul: u32,
 ) -> embassy_stm32::Config {
     use embassy_stm32::rcc::{
         AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllDiv, PllSource, Sysclk, TimerPrescaler,
         VoltageScale,
     };
     use embassy_stm32::time::Hertz;
+
+    assert!(stm32h7_pll1_vco_matches(hse_freq_hz, prediv, mul));
 
     let mut config = embassy_stm32::Config::default();
     config.rcc.hsi48 = None;
@@ -307,11 +334,11 @@ pub fn stm32h743_480mhz_clock_config(
     });
     config.rcc.pll1 = Some(Pll {
         source: PllSource::HSE,
-        prediv,
-        mul,
+        prediv: stm32h7_pll_prediv(prediv),
+        mul: stm32h7_pll_mul(mul),
         fracn: None,
         divp: Some(PllDiv::DIV2), // 960 MHz / 2 = 480 MHz SYSCLK
-        divq: Some(PllDiv::DIV6), // 960 MHz / 6 = 160 MHz PLL1_Q (SPI1: /8 = 20 MHz, /16 = 10 MHz)
+        divq: Some(stm32h7_pll_div(STM32H7_PLL1_Q_DIV)), // derived from shared STM32H7_PLL1_Q_DIV
         divr: Some(PllDiv::DIV2), // 960 MHz / 2 = 480 MHz PLL1_R
     });
     config.rcc.sys = Sysclk::PLL1_P;
