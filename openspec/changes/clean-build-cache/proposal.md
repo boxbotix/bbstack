@@ -2,7 +2,7 @@
 
 Track: `quick` (adds one developer script and its test; adds no spec Requirement, modifies no `openspec/specs/` capability, and touches no boot path, gate file, or safety-path file)
 Author: `claude` (`claude-opus-5-5`, `medium`)
-Approved-by:
+Approved-by: coby (2026-12-19) sha256:fc215a2730fe
 
 ## Decisions you are making by approving
 
