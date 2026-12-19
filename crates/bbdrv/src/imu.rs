@@ -2899,6 +2899,7 @@ mod tests {
             rx_us: ts_us,
             last_frame_us: ts_us,
             last_link_stats_us: ts_us,
+            pre_arm_sample_us: ts_us,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: lq,
             arm_switch_active: arm,

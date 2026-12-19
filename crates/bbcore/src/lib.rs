@@ -60,6 +60,7 @@ mod tests {
             rx_us: 950_000,
             last_frame_us: 950_000,
             last_link_stats_us: 950_000,
+            pre_arm_sample_us: 950_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: false,

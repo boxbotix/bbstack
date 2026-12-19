@@ -77,6 +77,12 @@ pub struct CrsfInput {
     pub rx_us: u64,
     pub last_frame_us: u64,
     pub last_link_stats_us: u64,
+    /// Real MCU monotonic receive timestamp (`us`) of the oldest sample feeding the pre-arm
+    /// clean-disarm check (mapped arm switch and mapped stick/propulsion channels). Equals
+    /// `last_frame_us` for single-frame protocols (`CRSF`), and the oldest of the mapped arm and
+    /// stick channel banks for multiplexed `GHST`, so a cached pre-loss arm or stick sample cannot
+    /// re-establish `seen_clean_disarm` across a required-bank dropout or stats update.
+    pub pre_arm_sample_us: u64,
     pub link_stats_timeout: RcLinkStatsTimeout,
     pub link_quality: u8,
     pub arm_switch_active: bool,
@@ -963,6 +969,7 @@ pub struct CommandMux {
     last_companion_heartbeat_us: Option<u64>,
     last_companion_cmd: Option<StampedCompanionCmd>,
     last_step_us: Option<u64>,
+    clean_disarm_min_sample_us: Option<u64>,
     seen_clean_disarm: bool,
     seen_companion_disarm: bool,
     last_arm_request_seq: Option<u32>,
@@ -1026,6 +1033,7 @@ impl CommandMux {
             last_companion_heartbeat_us: None,
             last_companion_cmd: None,
             last_step_us: None,
+            clean_disarm_min_sample_us: None,
             seen_clean_disarm: false,
             seen_companion_disarm: false,
             last_arm_request_seq: None,
@@ -1075,6 +1083,7 @@ impl CommandMux {
             self.config = Some((domain, rc_policy));
             self.disarm_now();
             self.seen_clean_disarm = false;
+            self.last_valid_crsf = None;
         }
     }
 
@@ -1087,6 +1096,7 @@ impl CommandMux {
             self.config = Some((domain, rc_policy));
             self.disarm_now();
             self.seen_clean_disarm = false;
+            self.last_valid_crsf = None;
         }
     }
 
@@ -1123,6 +1133,7 @@ impl CommandMux {
         if self.failsafe_started_us.is_some() {
             self.disarm_now();
             self.seen_clean_disarm = false;
+            self.last_valid_crsf = None;
         } else {
             self.has_launched = false;
             self.rc_launch_since_us = None;
@@ -1391,6 +1402,11 @@ impl CommandMux {
             self.rc_launch_since_us = None;
             self.seen_clean_disarm = false;
             self.last_valid_crsf = None;
+            self.clean_disarm_min_sample_us = Some(if rc.link_quality == 0 {
+                rc_latest_us
+            } else {
+                eval_now_us
+            });
             self.crsf = Some(rc);
             self.reconcile_launch_after_input(eval_now_us);
             return;
@@ -1418,6 +1434,12 @@ impl CommandMux {
                 self.pending_ground_rc_loss_p4 = latch_p4;
             }
             self.seen_clean_disarm = false;
+            self.clean_disarm_min_sample_us = Some(if self.last_valid_crsf.is_some() {
+                rc_latest_us
+            } else {
+                self.clean_disarm_min_sample_us
+                    .map_or(rc_latest_us, |prev| prev.max(rc_latest_us))
+            });
         }
 
         let idle_propulsion = DomainManualControl::is_raw_propulsion_idle(domain, &rc);
@@ -1425,7 +1447,11 @@ impl CommandMux {
             let latch_p4 = self.pending_ground_rc_loss_p4;
             self.disarm_now();
             self.pending_ground_rc_loss_p4 = latch_p4;
-            self.seen_clean_disarm = idle_propulsion;
+            let fresh_pre_arm_sample = is_fresh(eval_now_us, rc.pre_arm_sample_us, CRSF_TIMEOUT_US)
+                && self
+                    .clean_disarm_min_sample_us
+                    .is_none_or(|min_us| rc.pre_arm_sample_us >= min_us);
+            self.seen_clean_disarm = idle_propulsion && fresh_pre_arm_sample;
         } else if !self.armed {
             let can_command_at_arm =
                 rc.override_switch_active || self.has_fresh_active_companion_command(eval_now_us);
@@ -1570,6 +1596,9 @@ impl CommandMux {
             _ => None,
         };
         if fresh_crsf.is_none() {
+            if self.last_valid_crsf.is_some() {
+                self.clean_disarm_min_sample_us = Some(now_us);
+            }
             self.rc_launch_since_us = None;
             self.seen_clean_disarm = false;
             self.last_valid_crsf = None;
@@ -1827,6 +1856,7 @@ mod tests {
             rx_us: last_frame_us,
             last_frame_us,
             last_link_stats_us: last_frame_us,
+            pre_arm_sample_us: last_frame_us,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality,
             arm_switch_active,
@@ -2478,6 +2508,7 @@ mod tests {
                 rx_us: now_us,
                 last_frame_us: now_us,
                 last_link_stats_us: now_us,
+                pre_arm_sample_us: now_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: lq,
                 arm_switch_active: arm,
@@ -3029,6 +3060,7 @@ mod tests {
                     rx_us: t_us,
                     last_frame_us: t_us,
                     last_link_stats_us: t_us,
+                    pre_arm_sample_us: t_us,
                     link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                     link_quality: 99,
                     arm_switch_active: arm,
@@ -3208,6 +3240,7 @@ mod tests {
             rx_us: 1_000,
             last_frame_us: 1_000,
             last_link_stats_us: 1_000,
+            pre_arm_sample_us: 1_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -3262,6 +3295,7 @@ mod tests {
             rx_us: 1_000,
             last_frame_us: 1_000,
             last_link_stats_us: 1_000,
+            pre_arm_sample_us: 1_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -3576,6 +3610,7 @@ mod tests {
                 rx_us: 100_000,
                 last_frame_us: 100_000,
                 last_link_stats_us: 100_000,
+                pre_arm_sample_us: 100_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 100,
                 arm_switch_active: false,
@@ -3590,6 +3625,7 @@ mod tests {
                 rx_us: 110_000,
                 last_frame_us: 110_000,
                 last_link_stats_us: 110_000,
+                pre_arm_sample_us: 110_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 100,
                 arm_switch_active: true,
@@ -5044,6 +5080,7 @@ mod tests {
                 rx_us: last_frame_us,
                 last_frame_us,
                 last_link_stats_us: last_frame_us,
+                pre_arm_sample_us: last_frame_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active,
@@ -5196,6 +5233,7 @@ mod tests {
             rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
+            pre_arm_sample_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: false,
@@ -5209,6 +5247,7 @@ mod tests {
             rx_us: 10_000,
             last_frame_us: 10_000,
             last_link_stats_us: 10_000,
+            pre_arm_sample_us: 10_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5224,6 +5263,7 @@ mod tests {
                 rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
+                pre_arm_sample_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5240,6 +5280,7 @@ mod tests {
                 rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
+                pre_arm_sample_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5255,6 +5296,7 @@ mod tests {
             rx_us: 1_200_000,
             last_frame_us: 1_200_000,
             last_link_stats_us: 1_200_000,
+            pre_arm_sample_us: 1_200_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5271,6 +5313,7 @@ mod tests {
             rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
+            pre_arm_sample_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: false,
@@ -5284,6 +5327,7 @@ mod tests {
             rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
+            pre_arm_sample_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5299,6 +5343,7 @@ mod tests {
                 rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
+                pre_arm_sample_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5315,6 +5360,7 @@ mod tests {
                 rx_us: t_us,
                 last_frame_us: t_us,
                 last_link_stats_us: t_us,
+                pre_arm_sample_us: t_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5330,6 +5376,7 @@ mod tests {
             rx_us: 1_100_000,
             last_frame_us: 1_100_000,
             last_link_stats_us: 1_100_000,
+            pre_arm_sample_us: 1_100_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5348,6 +5395,7 @@ mod tests {
             rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
+            pre_arm_sample_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: false,
@@ -5362,6 +5410,7 @@ mod tests {
             rx_us: 1_000,
             last_frame_us: 1_000,
             last_link_stats_us: 1_000,
+            pre_arm_sample_us: 1_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5381,6 +5430,7 @@ mod tests {
             rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
+            pre_arm_sample_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: false,
@@ -5395,6 +5445,7 @@ mod tests {
             rx_us: 0,
             last_frame_us: 0,
             last_link_stats_us: 0,
+            pre_arm_sample_us: 0,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5411,6 +5462,7 @@ mod tests {
                 rx_us: t,
                 last_frame_us: t,
                 last_link_stats_us: t,
+                pre_arm_sample_us: t,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5435,6 +5487,7 @@ mod tests {
                 rx_us: t,
                 last_frame_us: t,
                 last_link_stats_us: t,
+                pre_arm_sample_us: t,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5454,6 +5507,7 @@ mod tests {
                 rx_us: t_b,
                 last_frame_us: t_b,
                 last_link_stats_us: t_b,
+                pre_arm_sample_us: t_b,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5469,6 +5523,7 @@ mod tests {
             rx_us: 10_000_001,
             last_frame_us: 10_000_001,
             last_link_stats_us: 10_000_001,
+            pre_arm_sample_us: 10_000_001,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5483,6 +5538,7 @@ mod tests {
             rx_us: 10_100_000,
             last_frame_us: 10_100_000,
             last_link_stats_us: 10_100_000,
+            pre_arm_sample_us: 10_100_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 99,
             arm_switch_active: true,
@@ -5503,6 +5559,7 @@ mod tests {
                 rx_us: 0,
                 last_frame_us: 0,
                 last_link_stats_us: 0,
+                pre_arm_sample_us: 0,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: false,
@@ -5517,6 +5574,7 @@ mod tests {
                 rx_us: 0,
                 last_frame_us: 0,
                 last_link_stats_us: 0,
+                pre_arm_sample_us: 0,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -5532,6 +5590,7 @@ mod tests {
                     rx_us: t_us,
                     last_frame_us: t_us,
                     last_link_stats_us: t_us,
+                    pre_arm_sample_us: t_us,
                     link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                     link_quality: 99,
                     arm_switch_active: true,
@@ -5554,6 +5613,7 @@ mod tests {
                 rx_us: 501_000,
                 last_frame_us: 501_000,
                 last_link_stats_us: 501_000,
+                pre_arm_sample_us: 501_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: true,
@@ -7013,6 +7073,7 @@ mod tests {
                 rx_us: 10_000,
                 last_frame_us: 10_000,
                 last_link_stats_us: 10_000,
+                pre_arm_sample_us: 10_000,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 100,
                 arm_switch_active: false,
@@ -7090,6 +7151,7 @@ mod tests {
                     rx_us: t,
                     last_frame_us: t,
                     last_link_stats_us: t,
+                    pre_arm_sample_us: t,
                     link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                     link_quality: 100,
                     arm_switch_active: true,
@@ -7156,6 +7218,7 @@ mod tests {
             rx_us: 10_000,
             last_frame_us: 10_000,
             last_link_stats_us: 10_000,
+            pre_arm_sample_us: 10_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 100,
             arm_switch_active: true,
@@ -7173,6 +7236,7 @@ mod tests {
             rx_us: 20_000,
             last_frame_us: 20_000,
             last_link_stats_us: 20_000,
+            pre_arm_sample_us: 20_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 100,
             arm_switch_active: false,
@@ -7187,6 +7251,7 @@ mod tests {
             rx_us: 30_000,
             last_frame_us: 30_000,
             last_link_stats_us: 30_000,
+            pre_arm_sample_us: 30_000,
             link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
             link_quality: 100,
             arm_switch_active: true,
@@ -7256,6 +7321,7 @@ mod tests {
             rx_us: (frame_us).max(stats_us),
             last_frame_us: frame_us,
             last_link_stats_us: stats_us,
+            pre_arm_sample_us: frame_us,
             link_stats_timeout: timeout,
             link_quality: 100,
             arm_switch_active: arm,
@@ -7625,6 +7691,7 @@ mod tests {
             rx_us: (frame_us).max(stats_us),
             last_frame_us: frame_us,
             last_link_stats_us: stats_us,
+            pre_arm_sample_us: frame_us,
             link_stats_timeout: timeout,
             link_quality: 99,
             arm_switch_active: arm,
@@ -7846,6 +7913,7 @@ mod tests {
                 rx_us,
                 last_frame_us: frame_us,
                 last_link_stats_us: stats_us,
+                pre_arm_sample_us: frame_us,
                 link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
                 link_quality: 99,
                 arm_switch_active: arm,
@@ -7936,5 +8004,111 @@ mod tests {
         rb_stats.update_crsf(make_skewed(20_000, 20_000, 20_000, false, true));
         rb_stats.update_crsf(make_skewed(25_000, 25_000, 19_999, true, true));
         assert!(!rb_stats.is_armed() && !rb_stats.seen_clean_disarm());
+    }
+
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn pre_arm_sample_us_gates_clean_disarm_across_losses_steps_rollbacks_and_config_changes() {
+        let make_rc = |rx_us: u64,
+                       frame_us: u64,
+                       stats_us: u64,
+                       pre_arm_sample_us: u64,
+                       lq: u8,
+                       arm: bool| CrsfInput {
+            rx_us,
+            last_frame_us: frame_us,
+            last_link_stats_us: stats_us,
+            pre_arm_sample_us,
+            link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
+            link_quality: lq,
+            arm_switch_active: arm,
+            override_switch_active: true,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        };
+
+        // 1. Exact `>=` boundary on `pre_arm_sample_us` after LQ=0 recovery and subsequent stats:
+        let mut mux = CommandMux::new();
+        mux.update_crsf(make_rc(20_000, 20_000, 20_000, 20_000, 99, false));
+        assert!(mux.seen_clean_disarm());
+        mux.update_crsf(make_rc(161_000, 161_000, 161_000, 161_000, 0, false));
+        assert!(!mux.seen_clean_disarm());
+        // Recovery at 162_000 with pre_arm_sample_us = 161_999 (< 162_000) stays unlatched:
+        mux.update_crsf(make_rc(162_000, 20_000, 161_000, 161_999, 99, false));
+        assert!(!mux.seen_clean_disarm());
+        // Stats at 164_000 with cached pre_arm_sample_us = 161_999 STILL stays unlatched:
+        mux.update_crsf(make_rc(164_000, 20_000, 164_000, 161_999, 99, false));
+        assert!(!mux.seen_clean_disarm());
+        // Exact pre_arm_sample_us == 162_000 qualifies clean disarm:
+        mux.update_crsf(make_rc(165_000, 162_000, 164_000, 162_000, 99, false));
+        assert!(mux.seen_clean_disarm());
+        mux.update_crsf(make_rc(166_000, 166_000, 164_000, 166_000, 99, true));
+        assert!(mux.is_armed());
+
+        // 2. Stale (150_001 us old) or future (eval_now_us + 1) `pre_arm_sample_us` rejected even
+        //    when `last_frame_us` and `last_link_stats_us` are fresh:
+        let mut stale_pre = CommandMux::new();
+        stale_pre.update_crsf(make_rc(200_000, 200_000, 200_000, 49_999, 99, false));
+        assert!(!stale_pre.seen_clean_disarm());
+        stale_pre.update_crsf(make_rc(200_000, 200_000, 200_000, 200_001, 99, false));
+        assert!(!stale_pre.seen_clean_disarm());
+
+        // 3. `step()` expiry sets the clean-disarm floor to `now_us` (160_001), rejecting a
+        //    delayed packet stamped at 160_000 while allowing >= 160_001:
+        let mut step_exp = CommandMux::new();
+        step_exp.update_crsf(make_rc(10_000, 10_000, 10_000, 10_000, 99, false));
+        assert!(step_exp.seen_clean_disarm());
+        let _ = step_exp.step(160_001);
+        assert!(!step_exp.seen_clean_disarm());
+        step_exp.update_crsf(make_rc(160_000, 160_000, 160_000, 160_000, 99, false));
+        assert!(!step_exp.seen_clean_disarm());
+        step_exp.update_crsf(make_rc(160_001, 160_001, 160_001, 160_001, 99, false));
+        assert!(step_exp.seen_clean_disarm());
+
+        // 4. `already_stale` / non-finite packet floors at `eval_now_us` (not stale `rx_us`),
+        //    while backward-clock `LQ == 0` rollback resets the floor to `rc_latest_us`:
+        let mut stale_floor = CommandMux::new();
+        let _ = stale_floor.step(200_000);
+        stale_floor.update_crsf(make_rc(10_000, 10_000, 10_000, 10_000, 99, false));
+        stale_floor.update_crsf(make_rc(199_999, 199_999, 199_999, 199_999, 99, false));
+        assert!(!stale_floor.seen_clean_disarm());
+        stale_floor.update_crsf(make_rc(200_000, 200_000, 200_000, 200_000, 99, false));
+        assert!(stale_floor.seen_clean_disarm());
+
+        let mut rb_floor = CommandMux::new();
+        rb_floor.update_crsf(make_rc(382_000, 382_000, 382_000, 382_000, 99, false));
+        let _ = rb_floor.step(382_000);
+        rb_floor.update_crsf(make_rc(380_000, 380_000, 380_000, 380_000, 0, false));
+        let _ = rb_floor.step(380_000);
+        rb_floor.update_crsf(make_rc(381_000, 381_000, 381_000, 381_000, 99, false));
+        assert!(rb_floor.seen_clean_disarm());
+
+        // 5. `set_domain`, `set_rc_policy`, and P4 `note_touchdown` clear `last_valid_crsf` so a
+        //    subsequent stats-only packet carrying cached pre-change `pre_arm_sample_us` cannot
+        //    re-establish `seen_clean_disarm`:
+        let mut dom_mux = CommandMux::new();
+        dom_mux.update_crsf(make_rc(20_000, 20_000, 20_000, 20_000, 99, false));
+        assert!(dom_mux.seen_clean_disarm());
+        dom_mux.set_domain(VehicleDomain::Rover);
+        dom_mux.update_crsf(make_rc(30_000, 20_000, 30_000, 20_000, 99, false));
+        assert!(!dom_mux.seen_clean_disarm());
+
+        let mut pol_mux = CommandMux::new();
+        pol_mux.update_crsf(make_rc(20_000, 20_000, 20_000, 20_000, 99, false));
+        assert!(pol_mux.seen_clean_disarm());
+        pol_mux.set_rc_policy(RcPolicy::Optional);
+        pol_mux.update_crsf(make_rc(30_000, 20_000, 30_000, 20_000, 99, false));
+        assert!(!pol_mux.seen_clean_disarm());
+
+        // Rollback without LQ=0 (e.g. frame rollback from 500_000 to 100_000 with no prior step)
+        // resets floor to 100_000 so live 100_000 sample works while 99_999 is rejected:
+        let mut rb_direct = CommandMux::new();
+        rb_direct.update_crsf(make_rc(500_000, 500_000, 500_000, 500_000, 99, false));
+        rb_direct.update_crsf(make_rc(100_000, 100_000, 100_000, 99_999, 99, false));
+        assert!(!rb_direct.seen_clean_disarm());
+        rb_direct.update_crsf(make_rc(100_000, 100_000, 100_000, 100_000, 99, false));
+        assert!(rb_direct.seen_clean_disarm());
     }
 }

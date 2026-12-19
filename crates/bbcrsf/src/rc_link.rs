@@ -283,6 +283,7 @@ impl RcMuxSnapshot {
             rx_us: self.last_rx_us,
             last_frame_us: self.last_frame_us,
             last_link_stats_us: self.last_link_stats_us,
+            pre_arm_sample_us: self.last_frame_us,
             link_stats_timeout,
             link_quality: 0,
             arm_switch_active: false,
@@ -298,8 +299,9 @@ impl RcMuxSnapshot {
     /// parameterized by `map`. Derives `link_stats_timeout` from `self.protocol`, preserves the
     /// actual packet receive time in `rx_us`, fails closed (`link_quality = 0`, switches `false`,
     /// zeroed sticks) whenever `self.link_quality == 0` or any mapped `Ch 9–16` bank is
-    /// unseen/expired, and sets `last_frame_us` to the oldest required bank timestamp so
-    /// inter-packet expiry covers every mapped channel.
+    /// unseen/expired, sets `last_frame_us` to the oldest required bank timestamp so inter-packet
+    /// expiry covers every mapped channel, and sets `pre_arm_sample_us` to the oldest mapped arm
+    /// or stick sample timestamp so cached pre-loss samples cannot re-establish `seen_clean_disarm`.
     #[inline]
     #[must_use]
     pub fn to_crsf_input(&self, map: &RcChannelMap) -> bbcore::CrsfInput {
@@ -312,23 +314,47 @@ impl RcMuxSnapshot {
         }
 
         let mut effective_frame_us = self.last_frame_us;
-        if map.uses_bank_ch9_to_12() {
+        let ch9_12_us = if map.uses_bank_ch9_to_12() {
             let Some(bank_us) = self.last_ch9_to_12_us else {
                 return self.disconnected_crsf_input(link_stats_timeout);
             };
             effective_frame_us = effective_frame_us.min(bank_us);
-        }
-        if map.uses_bank_ch13_to_16() {
+            bank_us
+        } else {
+            self.last_frame_us
+        };
+        let ch13_16_us = if map.uses_bank_ch13_to_16() {
             let Some(bank_us) = self.last_ch13_to_16_us else {
                 return self.disconnected_crsf_input(link_stats_timeout);
             };
             effective_frame_us = effective_frame_us.min(bank_us);
-        }
+            bank_us
+        } else {
+            self.last_frame_us
+        };
+
+        let channel_sample_us = |ch: usize| -> u64 {
+            match self.protocol {
+                RcWireProtocol::Crsf => self.last_frame_us,
+                RcWireProtocol::Ghst => match ch >> 2 {
+                    0 => self.last_rx_us,
+                    1 => self.last_frame_us,
+                    2 => ch9_12_us,
+                    _ => ch13_16_us,
+                },
+            }
+        };
+        let pre_arm_sample_us = channel_sample_us(map.arm())
+            .min(channel_sample_us(map.roll()))
+            .min(channel_sample_us(map.pitch()))
+            .min(channel_sample_us(map.throttle()))
+            .min(channel_sample_us(map.yaw()));
 
         bbcore::CrsfInput {
             rx_us: self.last_rx_us,
             last_frame_us: effective_frame_us,
             last_link_stats_us: self.last_link_stats_us,
+            pre_arm_sample_us,
             link_stats_timeout,
             link_quality: self.link_quality,
             arm_switch_active: ticks_to_switch_active(
@@ -3416,7 +3442,13 @@ mod tests {
                 let _ = mux.step(t);
             }
             feed(&mut ep, &mut mux, 115_000, &ch13_16_low);
-            for t in (116_000..=201_000).step_by(1_000) {
+            for t in (116_000..=120_000).step_by(1_000) {
+                let _ = mux.step(t);
+            }
+            // Live post-connect Ch5 arm-low establishes clean disarm while keeping Ch9 (110_000)
+            // and Ch13 (115_000) older than Ch5 (120_000) for the skewed arm-edge check below:
+            feed(&mut ep, &mut mux, 120_000, &ch5_8_low);
+            for t in (121_000..=201_000).step_by(1_000) {
                 let _ = mux.step(t);
             }
 
@@ -3456,5 +3488,508 @@ mod tests {
                 map.override_sw()
             );
         }
+    }
+
+    // spec: crsf-mux / Configurable board-neutral RC channel mapping and wiring topology API
+    // spec: crsf-mux / Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
+    #[test]
+    fn custom_ghst_cross_bank_dropout_blocks_cached_arm_and_stick_latch_across_all_pairs_and_preserves_recovery()
+     {
+        use bbcore::RcPolicy;
+        use bbwire::VehicleDomain;
+
+        let primary_idle = [
+            GHST_TICKS_MID,
+            GHST_TICKS_MID,
+            CRSF_TICKS_MIN,
+            GHST_TICKS_MID,
+        ];
+        let stats = GhstLinkStatistics {
+            link_quality: 99,
+            rssi_neg_dbm: 40,
+            rf_mode: 5,
+            tx_power_dbm: 20,
+        };
+        let encode_ls = |primary: &[u16; 4]| {
+            let mut b = [0u8; 14];
+            encode_ghst_link_statistics(primary, &stats, &mut b).unwrap();
+            b
+        };
+        let encode_bank = |bank: GhstAuxBank, primary: &[u16; 4], aux: [u16; 4]| {
+            let mut b = [0u8; 14];
+            encode_ghst_rc_channels(bank, primary, &aux, &mut b).unwrap();
+            b
+        };
+        let bank_for_ch = |ch: u8| -> (GhstAuxBank, usize) {
+            match ch {
+                4..=7 => (GhstAuxBank::Ch5To8, (ch - 4) as usize),
+                8..=11 => (GhstAuxBank::Ch9To12, (ch - 8) as usize),
+                12..=15 => (GhstAuxBank::Ch13To16, (ch - 12) as usize),
+                _ => unreachable!("aux channel expected"),
+            }
+        };
+        let bank_pkt = |ch: u8, val: u16| {
+            let (bank, slot) = bank_for_ch(ch);
+            let mut aux = [GHST_TICKS_MID; 4];
+            aux[slot] = val;
+            encode_bank(bank, &primary_idle, aux)
+        };
+
+        let ls_idle = encode_ls(&primary_idle);
+        let ch5_8_neutral = encode_bank(GhstAuxBank::Ch5To8, &primary_idle, [176, 176, 992, 992]);
+
+        // 1. All four cross-bank (arm, override) pairs across BOTH RcPolicy::Required and RcPolicy::Optional:
+        //    (Ch5, Ch9), (Ch5, Ch13), (Ch9, Ch13), (Ch13, Ch9)
+        for (arm_ch, ovr_ch) in [(4_u8, 8_u8), (4_u8, 12_u8), (8_u8, 12_u8), (12_u8, 8_u8)] {
+            let map = RcChannelMap::new(0, 1, 2, 3, arm_ch, ovr_ch, 1500, 1500).unwrap();
+            let arm_low = bank_pkt(arm_ch, 176);
+            let arm_high = bank_pkt(arm_ch, 1808);
+            let ovr_high = bank_pkt(ovr_ch, 1808);
+            let refresh_ch5_8_at_110 = arm_ch >= 8 && ovr_ch >= 8;
+
+            for policy in [RcPolicy::Required, RcPolicy::Optional] {
+                let setup = |step_1khz: bool| -> (McuRcEndpoint, CommandMux) {
+                    let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+                    let mut mux = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, policy);
+                    let feed =
+                        |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                            let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                                mux.update_crsf(snap.to_crsf_input(&map));
+                            });
+                        };
+                    let step_to = |mux: &mut CommandMux, from_us: u64, to_us: u64| {
+                        if step_1khz {
+                            for t in (from_us..=to_us).step_by(1_000) {
+                                let _ = mux.step(t);
+                            }
+                        }
+                    };
+
+                    feed(&mut ep, &mut mux, 1_000, &ls_idle);
+                    step_to(&mut mux, 1_000, 4_000);
+                    feed(
+                        &mut ep,
+                        &mut mux,
+                        5_000,
+                        if arm_ch == 4 {
+                            &arm_low
+                        } else {
+                            &ch5_8_neutral
+                        },
+                    );
+                    step_to(&mut mux, 5_000, 9_000);
+                    feed(&mut ep, &mut mux, 10_000, &ovr_high);
+                    step_to(&mut mux, 10_000, 19_000);
+                    feed(&mut ep, &mut mux, 20_000, &arm_low);
+                    assert!(
+                        mux.seen_clean_disarm(),
+                        "pair ({arm_ch},{ovr_ch}) {policy:?} must establish clean disarm at 20_000"
+                    );
+                    step_to(&mut mux, 20_000, 99_000);
+                    feed(&mut ep, &mut mux, 100_000, &ls_idle);
+                    if refresh_ch5_8_at_110 {
+                        step_to(&mut mux, 100_000, 109_000);
+                        feed(&mut ep, &mut mux, 110_000, &ch5_8_neutral);
+                    }
+                    (ep, mux)
+                };
+
+                let feed_map =
+                    |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                        let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                            mux.update_crsf(snap.to_crsf_input(&map));
+                        });
+                    };
+
+                // (a) Stepped loss path (161_000 Stats expires override -> LQ 0; 162_000 override
+                //     returns high; 164_000 Stats; 166_000 arm high MUST stay disarmed):
+                let (mut ep, mut mux) = setup(true);
+                let start_step = if refresh_ch5_8_at_110 {
+                    110_000
+                } else {
+                    100_000
+                };
+                for t in (start_step..=160_000).step_by(1_000) {
+                    let _ = mux.step(t);
+                }
+                feed_map(&mut ep, &mut mux, 161_000, &ls_idle);
+                assert!(!mux.seen_clean_disarm());
+                let _ = mux.step(161_000);
+                feed_map(&mut ep, &mut mux, 162_000, &ovr_high);
+                assert!(
+                    !mux.seen_clean_disarm(),
+                    "returning override at 162_000 must not reinstate cached 20_000 arm-low for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+                let _ = mux.step(162_000);
+                let _ = mux.step(163_000);
+                feed_map(&mut ep, &mut mux, 164_000, &ls_idle);
+                assert!(
+                    !mux.seen_clean_disarm(),
+                    "stats at 164_000 must not requalify cached 20_000 arm-low for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+                let _ = mux.step(164_000);
+                let _ = mux.step(165_000);
+                feed_map(&mut ep, &mut mux, 166_000, &arm_high);
+                assert!(
+                    !mux.step(166_000).armed && !mux.seen_clean_disarm(),
+                    "first post-recovery arm high at 166_000 must NOT arm after stepped loss for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+
+                // (b) Arm-low received DURING loss (161_000 while override expired -> LQ 0)
+                //     followed by override return at 162_000 MUST NOT qualify seen_clean_disarm:
+                let (mut ep_during, mut mux_during) = setup(true);
+                for t in (start_step..=160_000).step_by(1_000) {
+                    let _ = mux_during.step(t);
+                }
+                feed_map(&mut ep_during, &mut mux_during, 161_000, &arm_low);
+                assert!(!mux_during.seen_clean_disarm());
+                let _ = mux_during.step(161_000);
+                feed_map(&mut ep_during, &mut mux_during, 162_000, &ovr_high);
+                assert!(!mux_during.seen_clean_disarm());
+                feed_map(&mut ep_during, &mut mux_during, 166_000, &arm_high);
+                assert!(!mux_during.step(166_000).armed);
+
+                // (c) Unstepped gap path (override returns at 160_001 before any step observes
+                //     expiry, then 164_000 Stats, then 166_000 arm high MUST stay disarmed):
+                let (mut ep_un, mut mux_un) = setup(false);
+                feed_map(&mut ep_un, &mut mux_un, 160_001, &ovr_high);
+                assert!(
+                    !mux_un.seen_clean_disarm(),
+                    "unstepped 160_001 override return must clear clean latch for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+                feed_map(&mut ep_un, &mut mux_un, 164_000, &ls_idle);
+                assert!(!mux_un.seen_clean_disarm());
+                feed_map(&mut ep_un, &mut mux_un, 166_000, &arm_high);
+                assert!(
+                    !mux_un.step(166_000).armed && !mux_un.seen_clean_disarm(),
+                    "unstepped 160_001 gap + arm high must NOT arm for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+
+                // (d) Step-only expiry without Stats (step(160_001) expires link, 162_000 override
+                //     returns, 164_000 Stats, 166_000 arm high MUST stay disarmed):
+                let (mut ep_st, mut mux_st) = setup(true);
+                for t in (start_step..=160_000).step_by(1_000) {
+                    let _ = mux_st.step(t);
+                }
+                let _ = mux_st.step(160_001);
+                assert!(!mux_st.seen_clean_disarm());
+                feed_map(&mut ep_st, &mut mux_st, 162_000, &ovr_high);
+                assert!(!mux_st.seen_clean_disarm());
+                feed_map(&mut ep_st, &mut mux_st, 164_000, &ls_idle);
+                assert!(!mux_st.seen_clean_disarm());
+                feed_map(&mut ep_st, &mut mux_st, 166_000, &arm_high);
+                assert!(!mux_st.step(166_000).armed);
+
+                // (e) Exact inclusive 160_000 boundary preserves continuity and arms cleanly,
+                //     and real arm-low at 168_000 disarms immediately:
+                let (mut ep_inc, mut mux_inc) = setup(true);
+                for t in (start_step..=160_000).step_by(1_000) {
+                    let _ = mux_inc.step(t);
+                }
+                feed_map(&mut ep_inc, &mut mux_inc, 160_000, &ovr_high);
+                assert!(mux_inc.seen_clean_disarm());
+                feed_map(&mut ep_inc, &mut mux_inc, 164_000, &ls_idle);
+                assert!(mux_inc.seen_clean_disarm());
+                feed_map(&mut ep_inc, &mut mux_inc, 166_000, &arm_high);
+                assert!(
+                    mux_inc.step(166_000).armed,
+                    "inclusive 160_000 continuity must arm for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+                feed_map(&mut ep_inc, &mut mux_inc, 168_000, &arm_low);
+                assert!(
+                    !mux_inc.step(168_000).armed,
+                    "real arm-low must hard-disarm immediately for ({arm_ch},{ovr_ch}) {policy:?}"
+                );
+
+                // (f) Genuine post-recovery neutral arm-low then arm-high arms cleanly after BOTH
+                //     stepped loss (161_000) and unstepped gap (160_001) — without needing unmapped
+                //     Ch5-8 to refresh on (9,13)/(13,9):
+                for stepped in [true, false] {
+                    let (mut ep_rec, mut mux_rec) = setup(stepped);
+                    if stepped {
+                        for t in (start_step..=160_000).step_by(1_000) {
+                            let _ = mux_rec.step(t);
+                        }
+                        feed_map(&mut ep_rec, &mut mux_rec, 161_000, &ls_idle);
+                        let _ = mux_rec.step(161_000);
+                        feed_map(&mut ep_rec, &mut mux_rec, 162_000, &ovr_high);
+                    } else {
+                        feed_map(&mut ep_rec, &mut mux_rec, 160_001, &ovr_high);
+                    }
+                    assert!(!mux_rec.seen_clean_disarm());
+                    feed_map(&mut ep_rec, &mut mux_rec, 164_000, &ls_idle);
+                    assert!(!mux_rec.seen_clean_disarm());
+                    feed_map(&mut ep_rec, &mut mux_rec, 166_000, &arm_low);
+                    assert!(
+                        mux_rec.seen_clean_disarm(),
+                        "live post-recovery arm-low at 166_000 must establish latch for ({arm_ch},{ovr_ch}) {policy:?}"
+                    );
+                    feed_map(&mut ep_rec, &mut mux_rec, 168_000, &arm_high);
+                    assert!(
+                        mux_rec.step(168_000).armed,
+                        "genuine post-recovery low->high must arm for ({arm_ch},{ovr_ch}) {policy:?}"
+                    );
+                }
+            }
+        }
+
+        // 2A. Mapped-stick bank dropout (throttle on Ch9 or Ch13; arm on Ch5, override on Ch6):
+        //     returning throttle bank MUST NOT reinstate cached pre-loss Ch5 arm-low; inclusive
+        //     160_000 arms; genuine post-recovery Ch5 low->high arms.
+        let ch5_low_ch6_high =
+            encode_bank(GhstAuxBank::Ch5To8, &primary_idle, [176, 1808, 992, 992]);
+        let ch5_high_ch6_high =
+            encode_bank(GhstAuxBank::Ch5To8, &primary_idle, [1808, 1808, 992, 992]);
+        for thr_ch in [8_u8, 12_u8] {
+            let map = RcChannelMap::new(0, 1, thr_ch, 3, 4, 5, 1500, 1500).unwrap();
+            let thr_idle = bank_pkt(thr_ch, 176);
+            let setup_stick = |stepped: bool| -> (McuRcEndpoint, CommandMux) {
+                let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+                let mut mux = CommandMux::new();
+                let feed = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                    let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                        mux.update_crsf(snap.to_crsf_input(&map));
+                    });
+                };
+                feed(&mut ep, &mut mux, 1_000, &ls_idle);
+                feed(&mut ep, &mut mux, 5_000, &ch5_low_ch6_high);
+                feed(&mut ep, &mut mux, 10_000, &thr_idle);
+                feed(&mut ep, &mut mux, 20_000, &ch5_low_ch6_high);
+                assert!(mux.seen_clean_disarm());
+                if stepped {
+                    for t in (21_000..=100_000).step_by(1_000) {
+                        let _ = mux.step(t);
+                    }
+                }
+                feed(&mut ep, &mut mux, 100_000, &ls_idle);
+                if stepped {
+                    for t in (101_000..=160_000).step_by(1_000) {
+                        let _ = mux.step(t);
+                    }
+                }
+                (ep, mux)
+            };
+            let feed_s = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                    mux.update_crsf(snap.to_crsf_input(&map));
+                });
+            };
+
+            // Stepped loss on mapped throttle bank:
+            let (mut ep, mut mux) = setup_stick(true);
+            feed_s(&mut ep, &mut mux, 161_000, &ls_idle);
+            assert!(!mux.seen_clean_disarm());
+            feed_s(&mut ep, &mut mux, 162_000, &thr_idle);
+            assert!(!mux.seen_clean_disarm());
+            feed_s(&mut ep, &mut mux, 164_000, &ls_idle);
+            assert!(!mux.seen_clean_disarm());
+            feed_s(&mut ep, &mut mux, 166_000, &ch5_high_ch6_high);
+            assert!(!mux.step(166_000).armed);
+
+            // Unstepped 160_001 gap on mapped throttle bank:
+            let (mut ep_u, mut mux_u) = setup_stick(false);
+            feed_s(&mut ep_u, &mut mux_u, 160_001, &thr_idle);
+            assert!(!mux_u.seen_clean_disarm());
+            feed_s(&mut ep_u, &mut mux_u, 164_000, &ls_idle);
+            assert!(!mux_u.seen_clean_disarm());
+            feed_s(&mut ep_u, &mut mux_u, 166_000, &ch5_high_ch6_high);
+            assert!(!mux_u.step(166_000).armed);
+
+            // Inclusive 160_000 return on mapped throttle bank arms cleanly:
+            let (mut ep_i, mut mux_i) = setup_stick(true);
+            feed_s(&mut ep_i, &mut mux_i, 160_000, &thr_idle);
+            assert!(mux_i.seen_clean_disarm());
+            feed_s(&mut ep_i, &mut mux_i, 166_000, &ch5_high_ch6_high);
+            assert!(mux_i.step(166_000).armed);
+
+            // Genuine post-recovery Ch5 low -> high after mapped throttle bank recovery arms:
+            let (mut ep_r, mut mux_r) = setup_stick(true);
+            feed_s(&mut ep_r, &mut mux_r, 161_000, &ls_idle);
+            feed_s(&mut ep_r, &mut mux_r, 162_000, &thr_idle);
+            feed_s(&mut ep_r, &mut mux_r, 166_000, &ch5_low_ch6_high);
+            assert!(mux_r.seen_clean_disarm());
+            feed_s(&mut ep_r, &mut mux_r, 168_000, &ch5_high_ch6_high);
+            assert!(mux_r.step(168_000).armed);
+        }
+
+        // 2B. Pre-loss cached mapped stick sample (arm=Ch5, override=Ch9, throttle=Ch13):
+        //     after Ch9 drops and returns, a live Ch5 arm-low at 163_000 STILL MUST NOT qualify
+        //     while Ch13 (mapped throttle) is cached from 20_000 pre-loss; once Ch13 also arrives
+        //     idle post-recovery, seen_clean_disarm qualifies and Ch5 high arms!
+        {
+            let map = RcChannelMap::new(0, 1, 12, 3, 4, 8, 1500, 1500).unwrap();
+            let ch5_low = bank_pkt(4, 176);
+            let ch5_high = bank_pkt(4, 1808);
+            let ch9_ovr_high = bank_pkt(8, 1808);
+            let ch13_thr_idle = bank_pkt(12, 176);
+            let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+            let mut mux = CommandMux::new();
+            let feed = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                    mux.update_crsf(snap.to_crsf_input(&map));
+                });
+            };
+            feed(&mut ep, &mut mux, 1_000, &ls_idle);
+            feed(&mut ep, &mut mux, 5_000, &ch5_low);
+            feed(&mut ep, &mut mux, 10_000, &ch9_ovr_high);
+            feed(&mut ep, &mut mux, 20_000, &ch13_thr_idle);
+            feed(&mut ep, &mut mux, 30_000, &ch5_low);
+            assert!(mux.seen_clean_disarm());
+            feed(&mut ep, &mut mux, 100_000, &ls_idle);
+            // Ch9 expires at 161_000 -> LQ 0:
+            feed(&mut ep, &mut mux, 161_000, &ls_idle);
+            assert!(!mux.seen_clean_disarm());
+            // Ch9 returns at 162_000, then Ch5 arm-low arrives at 163_000 while Ch13 throttle
+            // is STILL cached from 20_000 (pre-loss):
+            feed(&mut ep, &mut mux, 162_000, &ch9_ovr_high);
+            feed(&mut ep, &mut mux, 163_000, &ch5_low);
+            assert!(
+                !mux.seen_clean_disarm(),
+                "cached pre-loss mapped throttle stick must block clean disarm even after live arm-low"
+            );
+            feed(&mut ep, &mut mux, 164_000, &ch5_high);
+            assert!(!mux.step(164_000).armed);
+            // Now both live Ch5 arm-low (165_000) and live Ch13 idle throttle (166_000) arrive:
+            feed(&mut ep, &mut mux, 165_000, &ch5_low);
+            assert!(!mux.seen_clean_disarm());
+            feed(&mut ep, &mut mux, 166_000, &ch13_thr_idle);
+            assert!(mux.seen_clean_disarm());
+            feed(&mut ep, &mut mux, 168_000, &ch5_high);
+            assert!(mux.step(168_000).armed);
+        }
+
+        // 3. #31 post-launch recovery and real arm-low disarm on cross-bank (arm=Ch5, override=Ch9):
+        {
+            let map = RcChannelMap::new(0, 1, 2, 3, 4, 8, 1500, 1500).unwrap();
+            let primary_climb = [GHST_TICKS_MID, GHST_TICKS_MID, 1400, GHST_TICKS_MID];
+            let ls_climb = encode_ls(&primary_climb);
+            let ch5_low = bank_pkt(4, 176);
+            let ch5_high = bank_pkt(4, 1808);
+            let ch5_high_climb = encode_bank(
+                GhstAuxBank::Ch5To8,
+                &primary_climb,
+                [1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+            );
+            let ch9_ovr_high = bank_pkt(8, 1808);
+            let ch9_ovr_high_climb = encode_bank(
+                GhstAuxBank::Ch9To12,
+                &primary_climb,
+                [1808, GHST_TICKS_MID, GHST_TICKS_MID, GHST_TICKS_MID],
+            );
+            let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+            let mut mux = CommandMux::new();
+            let feed = |ep: &mut McuRcEndpoint, mux: &mut CommandMux, t: u64, pkt: &[u8]| {
+                let _ = ep.ingest_rx_bytes(t, pkt, |snap| {
+                    mux.update_crsf(snap.to_crsf_input(&map));
+                });
+            };
+            feed(&mut ep, &mut mux, 1_000, &ls_idle);
+            feed(&mut ep, &mut mux, 5_000, &ch5_low);
+            feed(&mut ep, &mut mux, 10_000, &ch9_ovr_high);
+            feed(&mut ep, &mut mux, 15_000, &ch5_low);
+            feed(&mut ep, &mut mux, 20_000, &ch5_high);
+            assert!(mux.step(20_000).armed);
+            for t in (100_000..=600_000).step_by(100_000) {
+                feed(&mut ep, &mut mux, t, &ls_climb);
+                feed(&mut ep, &mut mux, t, &ch5_high_climb);
+                feed(&mut ep, &mut mux, t, &ch9_ovr_high_climb);
+                let _ = mux.step(t);
+            }
+            assert!(mux.has_launched());
+            // Keep Stats + Ch5 fresh through 751_000 while Ch9 expires -> P4 LevelDescent, stays armed:
+            feed(&mut ep, &mut mux, 700_000, &ls_idle);
+            feed(&mut ep, &mut mux, 710_000, &ch5_high);
+            feed(&mut ep, &mut mux, 751_000, &ls_idle);
+            let drop_out = mux.step(751_000);
+            assert!(drop_out.armed);
+            assert_eq!(
+                drop_out.command,
+                MuxCommand::McuFailsafe(FailsafeAction::LevelDescent)
+            );
+            // Ch9 returns at 752_000 with cached Ch5=high -> immediate #31 P1 recovery:
+            feed(&mut ep, &mut mux, 752_000, &ch9_ovr_high);
+            let rec_out = mux.step(752_000);
+            assert!(rec_out.armed);
+            assert_eq!(rec_out.authority(), ControlAuthority::DirectCrsfOverride);
+            // Real Ch5 arm-low at 754_000 immediately hard-disarms:
+            feed(&mut ep, &mut mux, 754_000, &ch5_low);
+            assert!(!mux.step(754_000).armed);
+        }
+
+        // 4. Direct `to_crsf_input` `pre_arm_sample_us` oracle across every role (arm, roll,
+        //    pitch, throttle, yaw) and every GHST bank (Ch1-4, Ch5-8, Ch9-12, Ch13-16) plus CRSF:
+        let ghst_snap = RcMuxSnapshot {
+            protocol: RcWireProtocol::Ghst,
+            last_rx_us: 400_000,
+            last_frame_us: 300_000,
+            last_link_stats_us: 350_000,
+            last_ch9_to_12_us: Some(200_000),
+            last_ch13_to_16_us: Some(100_000),
+            link_quality: 99,
+            channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
+        };
+        // All five roles in Ch1-4/Ch5-8: arm=Ch1 (400k), sticks=Ch2..4+Ch5 -> wait: roll=0, pitch=1,
+        // thr=2, yaw=3 (all 400k), arm=4 (300k), ovr=8 (200k) => pre_arm = 300k (override ignored):
+        let m_arm_ch5_ovr_ch9 = RcChannelMap::new(0, 1, 2, 3, 4, 8, 1500, 1500).unwrap();
+        let in_arm_ch5 = ghst_snap.to_crsf_input(&m_arm_ch5_ovr_ch9);
+        assert_eq!(in_arm_ch5.last_frame_us, 200_000);
+        assert_eq!(in_arm_ch5.pre_arm_sample_us, 300_000);
+        // All five pre-arm roles on Ch1-4 (0,1,2,3 + arm impossible without Ch5? Move roll=4? No,
+        // put arm=0, roll=1, pitch=2, thr=3, yaw=4 (300k) vs put yaw on Ch9 (200k), Ch13 (100k)):
+        assert_eq!(
+            ghst_snap
+                .to_crsf_input(&RcChannelMap::new(0, 1, 2, 3, 8, 12, 1500, 1500).unwrap())
+                .pre_arm_sample_us,
+            200_000
+        );
+        assert_eq!(
+            ghst_snap
+                .to_crsf_input(&RcChannelMap::new(0, 1, 2, 3, 12, 8, 1500, 1500).unwrap())
+                .pre_arm_sample_us,
+            100_000
+        );
+        // Each individual stick role on Ch13 (100k) pulls `pre_arm_sample_us` down to 100k:
+        for map in [
+            RcChannelMap::new(12, 1, 2, 3, 4, 5, 1500, 1500).unwrap(),
+            RcChannelMap::new(0, 12, 2, 3, 4, 5, 1500, 1500).unwrap(),
+            RcChannelMap::new(0, 1, 12, 3, 4, 5, 1500, 1500).unwrap(),
+            RcChannelMap::new(0, 1, 2, 12, 4, 5, 1500, 1500).unwrap(),
+        ] {
+            assert_eq!(ghst_snap.to_crsf_input(&map).pre_arm_sample_us, 100_000);
+        }
+        // When all sticks are on Ch1-4 and arm is on Ch1 (e.g. roll=1, pitch=2, thr=3, yaw=8 [200k]
+        // vs yaw=4 [300k] and arm=0 [400k]): verify bank 0 returns last_rx_us (400_000) when no
+        // older bank is used by pre-arm roles! Note 5 distinct pre-arm roles cannot all fit in
+        // 4 primary channels, so test bank 0 vs bank 1 directly:
+        let snap_rx_older_frame = RcMuxSnapshot {
+            protocol: RcWireProtocol::Ghst,
+            last_rx_us: 250_000,
+            last_frame_us: 300_000,
+            last_link_stats_us: 300_000,
+            last_ch9_to_12_us: Some(300_000),
+            last_ch13_to_16_us: Some(300_000),
+            link_quality: 99,
+            channels: [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
+        };
+        assert_eq!(
+            snap_rx_older_frame
+                .to_crsf_input(&RcChannelMap::AETR_DEFAULT)
+                .pre_arm_sample_us,
+            250_000
+        );
+        // CRSF always uses `last_frame_us` (never `last_rx_us` on a newer stats packet):
+        let crsf_snap = RcMuxSnapshot::from_crsf_channels(
+            400_000,
+            300_000,
+            400_000,
+            99,
+            [CRSF_TICKS_MID; CRSF_NUM_CHANNELS],
+        );
+        assert_eq!(
+            crsf_snap
+                .to_crsf_input(&RcChannelMap::AETR_DEFAULT)
+                .pre_arm_sample_us,
+            300_000
+        );
     }
 }
