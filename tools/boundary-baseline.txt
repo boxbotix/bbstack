@@ -1,5 +1,2 @@
-crates/bbcore/src/param.rs:32
-crates/bbcrsf/src/ghst.rs:1
-crates/bbcrsf/src/lib.rs:1
-crates/bbcrsf/src/rc_link.rs:58
+crates/bbcore/src/param.rs:9
 crates/bbwire/src/trunk.rs:2
