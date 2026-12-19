@@ -1,11 +1,12 @@
 ## ADDED Requirements
 
 ### Requirement: Configurable board-neutral RC channel mapping and wiring topology API
-`bbcrsf` SHALL provide a `#![no_std]` validated `RcChannelMap` (`AETR_DEFAULT` default), project raw `RcMuxSnapshot`/`GhstMuxSnapshot` channels via `to_crsf_input(&RcChannelMap)` with fail-closed `link_quality == 0` on missing/expired mapped GHST `Ch 9–16` banks, name `RcPhysicalBus` variants strictly by wiring (`GhstHalfDuplex`, `CrsfFullDuplex`, `GhstHalfDuplexSwapped`), and export zero board pin, peripheral, or MCU DMA ring-size names.
+`bbcrsf` SHALL provide a `#![no_std]` validated `RcChannelMap` (`AETR_DEFAULT`), project once via `RcMuxSnapshot::to_crsf_input(&RcChannelMap)` (`RcMuxSnapshot::from_ghst` for GHST; no fixed `GhstMuxSnapshot` accessors) failing closed on missing/expired mapped GHST `Ch 9–16` banks, name `RcPhysicalBus` strictly by wiring (`GhstHalfDuplex`, `CrsfFullDuplex`, `GhstHalfDuplexSwapped`), and export zero pin, peripheral, or DMA ring names.
 
 #### Scenario: Non-AETR channel map, custom thresholds, and GHST upper-bank safety work without modifying `bbcrsf`
-- **WHEN** a caller constructs a non-AETR `RcChannelMap` (such as TAER with moved arm/override channels and custom switch thresholds in `993..=1811`) and projects CRSF and GHST snapshots through `to_crsf_input(&map)`, and separately attempts to construct invalid maps (index `>= 16`, duplicate channel assignment, or threshold `<= 992` or `> 1811`)
-- **THEN** valid custom maps decode roll, pitch, throttle, yaw, arm, and override from the configured channels and thresholds without any code change in `bbcrsf`, while invalid maps are rejected at construction
+- **WHEN** a caller constructs a non-AETR `RcChannelMap` (e.g. TAER with moved arm/override channels and thresholds in `993..=1811`) and projects CRSF and GHST (`RcMuxSnapshot::from_ghst`) snapshots through `RcMuxSnapshot::to_crsf_input(&map)`
+- **AND** tests GHST auxiliary highs of `1808` against `1808` and `1811`, CRSF `1811` against `1811`, and invalid maps (index `>= 16`, duplicate channel, or threshold `<= 992` or `> 1811`)
+- **THEN** valid custom maps decode sticks and switches inclusively without changing `bbcrsf` (`1808 >= 1808` active, `1808 < 1811` inactive, `1811 >= 1811` active), while invalid maps fail construction
 - **AND** on GHST when a mapped role uses `Ch 9–12` or `Ch 13–16`, snapshots emitted before that bank arrives or after it expires (`> 150_000 us`) fail closed to `link_quality == 0` with inactive switches (preventing boot hot-arming and mid-air hard-disarm) and healthy snapshots carry the oldest required bank timestamp in `last_frame_us`
 
 ## MODIFIED Requirements
