@@ -6,22 +6,26 @@
 //! BSD-3-Clause `PX4/PX4-Autopilot` (`boards/ark/fpv/`), documented in `docs/BOOTSTRAP.md`.
 
 use bbcore::actuator::{ACTUATOR_CHANNELS, ActuatorConfig};
-pub use bbcore::imu::ImuHealth;
-use bbcore::imu::{
-    BoardRotation, DrdyWaitOutcome, IMU_DMA_FRAME_LEN, IMU_PROBE_SPI_HZ, ImuBus, ImuSample,
-    ImuSession, ImuVariant, STM32H7_SPI1_KERNEL_HZ, encode_reg_read, encode_reg_write,
-};
+use bbcore::imu::{BoardRotation, ImuSample};
 use bbcore::param::{
-    BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP,
-    BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW, BANK_ERASE_SR_WBNE, BankEraseOutcome,
-    BankEraseTracker, BootParamState, BootParamStatus, DisarmedActuatorGuard, FLASHWORD_BYTES,
-    ParamBlock, ParamStore, ParamStoreError, RcReceiverMode, STM32H7_FLASH_SR_SNECCERR,
-    STM32H7_SCB_SHCSR_BUSFAULTPENDED, SlotReadFlash, SplitEraseFlash,
-    Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome, bank2_param_sector_number,
-    bank2_param_sector_range, build_bank_erase_cr, evaluate_stm32h7_flashword_probe,
-    stm32h7_can_start_flashword_probe,
+    BootParamState, BootParamStatus, DisarmedActuatorGuard, FLASHWORD_BYTES, ParamBlock,
+    ParamStore, ParamStoreError, RcReceiverMode, SlotReadFlash, SplitEraseFlash,
 };
 use bbcrsf::{CRSF_BAUDRATE, RcPhysicalBus};
+pub use bbdrv::imu::ImuHealth;
+use bbdrv::imu::{
+    DrdyWaitOutcome, IMU_DMA_FRAME_LEN, ImuBus, ImuSession, ImuVariant, encode_reg_read,
+    encode_reg_write,
+};
+use bbdrv::stm32h7::{
+    BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP,
+    BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW, BANK_ERASE_SR_WBNE, BankEraseOutcome,
+    BankEraseTracker, STM32H7_FLASH_SR_SNECCERR, STM32H7_PLL1_Q_HZ,
+    STM32H7_SCB_SHCSR_BUSFAULTPENDED, STM32H7_SPI1_PROBE_HZ, Stm32h7FlashwordProbeSnapshot,
+    Stm32h7FlashwordReadOutcome, bank2_param_sector_number, bank2_param_sector_range,
+    build_bank_erase_cr, evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
+    stm32h7_pll1_vco_matches, stm32h7_spi1_target_hz_for_ceiling,
+};
 use bbwire::{DEFAULT_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, is_valid_trunk_baud};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_executor::Spawner;
@@ -30,7 +34,6 @@ use embassy_stm32::exti::{self, ExtiInput};
 use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as FlashError, Flash};
 use embassy_stm32::gpio::{Flex, Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::mode::Async;
-use embassy_stm32::rcc::{PllMul, PllPreDiv};
 use embassy_stm32::spi::{self, MODE_3, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, RoundTo, Timer};
@@ -63,6 +66,9 @@ pub const BOARD_NAME: &str = "ARK Electronics FPV H7 (STM32H743IIK6)";
 
 /// `ARK FPV` external crystal frequency (`PH0`/`PH1` = `16 MHz`).
 pub const HSE_FREQ_HZ: u32 = 16_000_000;
+const PLL1_PREDIV: u32 = 1;
+const PLL1_MUL: u32 = 60;
+const _: () = assert!(stm32h7_pll1_vco_matches(HSE_FREQ_HZ, PLL1_PREDIV, PLL1_MUL));
 
 /// Bank 2 memory-mapped base address (`0x0810_0000`, `1 MB` total capacity).
 const BANK2_BASE_ADDR: u32 = 0x0810_0000;
@@ -544,7 +550,7 @@ impl ArkSpi1Bus {
     /// and then drives `PI11` (`VDD_3V3_SENSORS1_EN`) LOW (`0.0 V`), matching PX4
     /// `board_spi_reset(10, 0xffff)` (`platforms/nuttx/src/px4/stm/stm32_common/spi/spi.cpp:318-404`).
     fn park_pins_and_cut_rail(&mut self) {
-        self.configured_hz = IMU_PROBE_SPI_HZ;
+        self.configured_hz = STM32H7_SPI1_PROBE_HZ;
         self.cs.set_as_input(Pull::Down);
         // Drop any active `Spi` driver FIRST so `SPI1` clock is disabled in `RCC` and `Spi`'s
         // internal `Flex` / DMA handles are released before parking `PA5`/`PG9`/`PB5`.
@@ -579,7 +585,7 @@ impl ArkSpi1Bus {
     /// idle-HIGH push-pull output, drops parked GPIO `Flex` guards, and restores `SPI1` `AF5`
     /// peripheral functions (`SPI Mode 3`) on `PA5` (`SCK`), `PG9` (`MISO`), and `PB5` (`MOSI`).
     async fn power_rail_and_restore_spi(&mut self) -> Result<(), spi::Error> {
-        if self.configured_hz == 0 || self.configured_hz > STM32H7_SPI1_KERNEL_HZ {
+        if self.configured_hz == 0 || self.configured_hz > STM32H7_PLL1_Q_HZ {
             return Err(spi::Error::Framing);
         }
 
@@ -630,8 +636,10 @@ impl ImuBus for ArkSpi1Bus {
         }
     }
 
-    fn set_spi_frequency_hz(&mut self, requested_hz: u32) -> Result<u32, Self::Error> {
-        if requested_hz == 0 || requested_hz > STM32H7_SPI1_KERNEL_HZ {
+    fn set_spi_frequency_hz(&mut self, max_spi_hz: u32) -> Result<u32, Self::Error> {
+        let target_hz =
+            stm32h7_spi1_target_hz_for_ceiling(max_spi_hz).ok_or(spi::Error::Framing)?;
+        if target_hz == 0 || target_hz > STM32H7_PLL1_Q_HZ {
             return Err(spi::Error::Framing);
         }
         let Some(ArkSpi1DriverState::Active(spi)) = &mut self.driver else {
@@ -639,9 +647,9 @@ impl ImuBus for ArkSpi1Bus {
         };
         let mut cfg = spi::Config::default();
         cfg.mode = MODE_3;
-        cfg.frequency = Hertz(requested_hz);
+        cfg.frequency = Hertz(target_hz);
         spi.set_config(&cfg).map_err(|()| spi::Error::Framing)?;
-        self.configured_hz = requested_hz;
+        self.configured_hz = target_hz;
         Ok(spi.get_current_config().frequency.0)
     }
 
@@ -744,7 +752,7 @@ impl ArkSpiImu {
             driver: None,
             cs,
             drdy,
-            configured_hz: IMU_PROBE_SPI_HZ,
+            configured_hz: STM32H7_SPI1_PROBE_HZ,
         };
         bus.park_pins_and_cut_rail();
 
@@ -1957,7 +1965,7 @@ pub unsafe fn emergency_safe_actuators() {
 /// `SPI1`, and captures `TELEM` (`UART7`), `RC` (`USART6`), and `IWDG1`.
 pub fn init() -> Board {
     super::init_cortex_m7_core_and_stack_guard();
-    let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PllPreDiv::DIV1, PllMul::MUL60);
+    let rcc = super::stm32h743_480mhz_clock_config(HSE_FREQ_HZ, PLL1_PREDIV, PLL1_MUL);
     let p = embassy_stm32::init(rcc);
     let reset_cause = super::read_and_clear_reset_cause();
 
