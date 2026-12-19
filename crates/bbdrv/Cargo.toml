@@ -1,0 +1,13 @@
+[package]
+name = "bbdrv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+bbcore = { path = "../bbcore" }
+
+[dev-dependencies]
+bbwire = { path = "../bbwire" }
