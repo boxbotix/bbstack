@@ -82,12 +82,12 @@ Evidence labels follow `.agents/rules/safety-path.md`: `measured` (on hardware, 
 
 ---
 
-## 3. Continuous 24-Hour Burn-In Status (`M1.4b`, On Owner Hold Pending Milestone Reordering)
+## 3. Continuous 24-Hour Burn-In Status (Deferred to `M6` Issue [#185](https://github.com/boxbotix/bbstack/issues/185))
 
-Per `OPEN-Q-3` Option A (`PR #159#issuecomment-7814418791`), `#9` remains **open** after PR #159 merges. Per the 2026-12-17 owner ruling, do **not** trigger the continuous 24-hour (`86,400 s`) burn-in on merge while milestones are being reordered. Once the owner lifts that hold, build and deploy the reviewed `main` commit to the bench CM5 (matching `main` `bbpilot` on `ARK FPV`) and execute the 24-hour burn-in:
+Per the 2026-12-18 owner ruling closing `#9` and `M1b` on the merged `bbnav hitl-soak` runner and 5-minute qualification run above, the continuous 24-hour (`86,400 s`) hardware burn-in is tracked separately in **`M6` issue [#185](https://github.com/boxbotix/bbstack/issues/185)**. When `#185` is scheduled, build and deploy the reviewed `main` commit to the bench CM5 (matching `main` `bbpilot` on `ARK FPV`) and execute:
 
 ```sh
 /home/bbnav/bin/bbnav hitl-soak --serial-port /dev/ttyAMA3 --baud 921600 --duration-s 86400 --blackout-interval-s 600 --blackout-ms 500 --report-interval-s 60 2>&1 | tee /home/bbnav/hitl-soak-24h-m1b.log
 ```
 
-Record the passing 24-hour summary, exact `main` commit SHA, binary SHA-256 digests, and all measured bounds here in a docs-only closeout PR saying `Closes #9`. Gate 4 (`bbops` M4.5 live UDP check) remains tracked separately.
+Record the passing 24-hour summary, exact `main` commit SHA, binary SHA-256 digests, and all measured bounds here in a PR closing `#185`. Gate 4 (`bbops` M4.5 live UDP check) remains tracked separately.

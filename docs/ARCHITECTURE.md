@@ -2,20 +2,21 @@
 
 **Domain:** `boxbotix.com`
 **Repository:** `boxbotix/bbstack`
-**License Target:** Apache-2.0 OR MIT (Clean-room Rust implementation; permissive BSD-3 / MIT math lineage only)
-**Target Vehicles:** Multirotor (Quadcopter), Ground Rover (Ackermann / Skid-Steer), Surface Vessel (USV / Differential / Vectored)
+**License Target:** Apache-2.0 OR MIT (Clean-room Rust implementation; permissive MIT / Apache-2.0 / BSD-3 lineage only)
+**Primary Target Vehicles:** Legged QDD Quadruped (`12-DoF GIM8108-9 + moteus-r5` + up to 4 top-deck axes) & Gate-1 Legged Biped (`13-DoF PhoneBot XL430-W250-T`)
+**Modular Multi-Domain Targets:** Ground Rover (Ackermann / Skid-Steer), Surface Vessel (USV + `moteus-c1` Smart Winch), Multirotor (Quadcopter)
 
 ---
 
 ## 1. Executive Summary & Core Philosophy
 
-Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS abstractions on microcontrollers, secondary IO co-processors, dynamic string-matched pub/sub buses, hundreds of obsolete sensor drivers, and tangled fixed-wing/VTOL state machines.
+Legacy robotics and autopilot stacks carry 15+ years of architectural debt: POSIX RTOS bloat on microcontrollers, DDS/ROS 2 multicast middleware, tangled single-domain state machines, and closed or GPL-encumbered motor-control wrappers.
 
-**`bbstack`** eliminates this baggage through four strict architectural boundaries:
-1. **Lobotomize the Microcontroller:** Split hard real-time physics from high-level mission logic. The MCU is a deterministic **Reflex & Stabilization Engine** (`#![no_std]` Rust via `embassy-executor`: single `executor-thread` today, with Embassy `InterruptExecutor` planned for the 4 kHz rate loop per #50; RTIC is not adopted). The Linux Companion is the **Mission & Network Brain** (`std` Rust via Tokio).
-2. **Zero ROS 2:** Replace DDS multicast bloat, `colcon`, and CMake wrappers with native Rust workspaces, `postcard` + COBS board-to-board framing, `.mcap` blackbox logging, and Foxglove Studio WebSocket telemetry.
-3. **Permissive IP Only:** Zero GPLv3 code (no ArduPilot, Betaflight, or INAV code). Inner-loop DSP draws from open control theory and MIT-licensed bare-metal designs (BossHobby `QUICKSILVER`); state estimation and outer-loop control draw from BSD-3-Clause math (`PX4` / `SymForce`) implemented natively in `nalgebra`.
-4. **Unified Multi-Domain GNC:** Quadcopters, rovers, and surface boats share 100% of sensor fusion, comms, and safety muxing, diverging only at the vehicle controller trait and static actuator mixing matrix.
+**`bbstack`** eliminates this baggage across legged, surface, and aerial domains through four strict architectural boundaries:
+1. **Lobotomize the Microcontroller (Unified BrainBox):** Standardize every vehicle around the **`ARK Just A Pi` (Raspberry Pi CM5) + `ARK FPV` (`STM32H743II`)** BrainBox. The STM32H7 MCU is a deterministic **Reflex, Safety & Joint/Actuator Bus Engine** (`#![no_std]` Rust via `embassy-executor`: single `executor-thread` today, with Embassy `InterruptExecutor` planned for the 4 kHz rate loop per `#50`; RTIC is not adopted). The Linux Companion is the **Policy, Mission & Network Brain** (`std` Rust via Tokio + `50 Hz` `tract-onnx`).
+2. **Zero ROS 2:** Replace DDS multicast, `colcon`, and CMake wrappers with native Rust workspaces, `3,000,000`-bps `postcard` + COBS board-to-board framing (`bbwire`), `.mcap` blackbox logging, and Foxglove Studio WebSocket telemetry.
+3. **Permissive IP Only:** Zero GPLv3 code (no ArduPilot, Betaflight, INAV, or LGPL `qpOASES`). Legged kinematics and proprioceptive estimation draw from MIT `Cheetah-Software` and Apache-2.0 `mjbots/moteus` / `mjbots/quad`; policy inference runs on Apache-2.0/MIT `tract-onnx`; surface/aerial GNC draws from BSD-3 `PX4` / `SymForce` and MIT `QUICKSILVER`.
+4. **Modular Multi-Domain Actuation:** Legged robots, rovers, surface boats, and quadcopters share 100% of IMU ingestion, `bbwire` clock sync, `bbcrsf` 2.4 GHz safety radio override, `CommandMux` arbitration, and `bblink` Reticulum C2—diverging below `SafeEnvelope` into two clean output families: **`JointBus`** (`MoteusCanBus` / `DxlUartBus` up to `16` smart axes) and **`RigidBodyWrench`** (`TIM5`/`TIM8`/`TIM4` PWM/BDShot).
 
 ---
 
@@ -23,84 +24,88 @@ Legacy open-source autopilots carry 15+ years of architectural debt: POSIX RTOS 
 
 | Crate / Binary | Environment | Responsibility |
 | :--- | :--- | :--- |
-| **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines: 24-state EKF, cascaded PIDs, dynamic biquad notch filters, quad/rover/boat mixers, 4-state Command Mux. Compiles on host (SITL) and Cortex-M. |
-| **`bbwire`** | `#![no_std]` | Shared wire schemas serialized via `postcard` + COBS framing with CRC32 integrity and ping-pong microsecond clock sync. |
-| **`bbcrsf`** | `#![no_std]` | Zero-allocation 420,000-baud CRSF (2-wire) & Orqa/ImmersionRC Ghost `GHST` (1-wire half-duplex) parser, pre-arm-safe link tracker, and telemetry injector (RC channels, Link Quality, RSSI, battery/GPS return packets). |
-| **`bbpilot`** | `#![no_std]` | MCU flight/helm binary (`firmware/bbpilot`, `embassy-stm32` + `embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for 4 kHz per #50). Houses board support modules (`bsp_ark_h7`, `bsp_lucid_h7`), SPI DMA gyro loops, DShot/PWM timers, and DroneCAN (`FDCAN`). |
-| **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Runs trajectory planners, Pure Pursuit / L1 surface guidance, `.mcap` flight recorder, Foxglove live server, and optional MAVLink GCS bridge. |
-| **`bblink`** | Linux `std` | Reticulum mesh transport daemon. Manages adaptive manual teleop rate-limiting and telemetry compression across Wi-Fi, 900 MHz HaLow, and LoRa. |
-| **`bbsim`** | Host `std` | Lightweight rigid-body multi-domain SITL physics harness (Quad aerodynamics, kinematic-bicycle Rover with tire slip damping, USV hydrodynamic drag + current drift) feeding `bbcore`. Limits: no inertia tensor or gyroscopic coupling, no motor lag, linear drag, flat ground/water, and perfect noise-free state fed to controllers. |
+| **`bbcore`** | `#![no_std]` | Pure math & deterministic state machines (`#![forbid(unsafe_code)]`, `alloc` banned): 4-state `CommandMux`, legged posture/crouch reflex & closed-form `1.55:1` 4-bar knee kinematics (`bbcore::legged`), DeWalt 20V regen/VBUS guardrails, EKF + modular contact/GNSS updaters, and quad/rover/boat mixers. |
+| **`bbwire`** | `#![no_std]` | Shared wire schemas serialized via `postcard` + COBS (`<= 256` B frames, `CRC-32C`, 4-timestamp `ClockSync`), including `MAX_JOINTS = 16` fixed-LE `i16` true-joint-space command and `200 Hz` telemetry frames. |
+| **`bbcrsf`** | `#![no_std]` | Zero-allocation `420,000`-baud `GHST` (1-wire) & `CRSF` (2-wire) safety-radio parser, pre-arm-safe link tracker, `aux_posture_stand` switch decode, and return telemetry packer. |
+| **`bbmoteus`** *(Gate 2+)* | `#![no_std]` | Zero-allocation `moteus` CAN-FD multiplex codec (`1 Mbps` arbitration / `5 Mbps` BRS): compact `16–24 B` `i16` cyclic register queries (`IDs 1..16`) and `f32` flux-brake / regen safety writes. |
+| **`bbdxl`** *(Gate 1)* | `#![no_std]` | Zero-allocation DYNAMIXEL Protocol 2.0 codec (`CRC-16` `0x8005`, `Sync Write 0x83`, `Sync Read 0x82`) for `2,000,000`-baud `XL430-W250-T` joint buses. |
+| **`bbpilot`** | `#![no_std]` | MCU reflex binary (`firmware/bbpilot`, `embassy-stm32` + `embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for 4 kHz per `#50`, on `ARK FPV` `STM32H743II`). Drives `SPI1` DMA IMU, `UART7` `3 Mbps` companion trunk, `USART6` RC, `FDCAN1` `5 Mbps` `MoteusCanBus`, `USART1` `2 Mbps` `DxlUartBus`, `TIM5`/`TIM8`/`TIM4` PWM, and Bank 2 Flash `ParamStore`. |
+| **`bbpolicy`** *(Gate 1+)* | Linux `std` | Deterministic `50 Hz` (`20 ms`) `tract-onnx` RL locomotion policy runner consuming true-joint-space proprioceptive observations exported from `MuJoCo MJX`. |
+| **`bbnav`** | Linux `std` | Companion orchestrator (`tokio`). Supervises `bbpolicy` / surface guidance, `.mcap` recorder, Foxglove WebSocket server, and `0xB1` MAVLink v2 edge for `bbops`. |
+| **`bblink`** | Linux `std` | Reticulum mesh transport daemon managing adaptive velocity-twist teleop (`300 ms` deadman) and supervisory posture/mission C2 over Wi-Fi, `925 MHz` HaLow (`GW16170`), and US915 LoRa. |
+| **`bbsim`** | Host `std` | Host rigid-body Quad/Rover/Boat physics (no inertia-tensor coupling, motor lag, or sensor noise) + `VirtualReflexNode` simulated MCU, extended with an external lockstep `MuJoCo` multibody `JointBus` stepper bridge for 12/13-DoF sim-to-real testing. |
 
 ---
 
-## 3. System Topology
+## 3. Unified BrainBox System Topology
 
 ```text
-                     [ Operator Orqa / EdgeTX Radio / GCS ]
-                           /                       \
-     Dedicated 2.4GHz GHST/CRSF RF            JR-Bay / USB RC Ingest
-      (Zero-Latency Safety Pilot)                      |
-             |                                         v
-             |                            +-------------------------+
-             |                            | Reticulum Ground Node   |
-             |                            | (Wi-Fi / HaLow / LoRa)  |
-             |                            +-------------------------+
-             |                                         | Encrypted Mesh
-             v                                         v
-+-----------------------+                +-------------------------+
-| 2.4GHz GHST / CRSF RX |                | LINUX COMPANION         |
-+-----------------------+                | (CM5 Just A Pi->Jetson) |
-             |                            |                         |
-             | 420k 1-Wire/2-Wire UART    |  [bblink: Reticulum]    |
-             | (Hardware Isolated)        |          |              |
-             |                            |  [bbnav: Tokio Brain]   |
-             |                            |  - Waypoint / Splines   |
-             |                            |  - MCAP + Foxglove WS   |
-             +-----------------------+    +-------------------------+
-                                    |                 |
-                                    |      UART Trunk (RTS/CTS)
-                                    |      [bbwire: postcard+COBS]
-                                    v                 v
-+------------------------------------------------------------------+
-| STM32H7 MCU [bbpilot: Embassy (thread -> InterruptExecutor #50)]   |
-| (Primary: ARK FPV STM32H743II  /  Alt: Lucid STM32H743VI)        |
-|                                                                  |
-|  +------------------------------------------------------------+  |
-|  | [bbcore] 4-State Deterministic Command Multiplexer (1 kHz) |  |
-|  |  P1: Direct CRSF Override   (Acro / Angle / Loiter)        |  |
-|  |  P2: Companion Mesh Teleop  (Velocity Target + 300ms Dead) |  |
-|  |  P3: Companion Autonomous   (Trajectory Velocity + Yaw)    |  |
-|  |  P4: MCU Standalone Failsafe(Brake / Hold / Land / Disarm) |  |
-|  +------------------------------------------------------------+  |
-|               |                                  ^               |
-|               v                                  |               |
-|  [Domain Controller & Mixer]          [State Estimator (EKF)]    |
-|  - Quad: Cascaded Att/Rate + 4x4      - 2-4 kHz SPI Gyro + Notch |
-|  - Rover/Boat: Speed/Yaw + 2D Mix     - Baro / Mag / RTK GNSS    |
-+---------------|----------------------------------|---------------+
-                |                                  |
-      DShot / Bi-Dir DShot / PWM             CAN Bus (FDCAN)
-                v                                  v
-       [ ESCs / Servos / Thrusters ]     [ Smart BMS / Dual-F9P GPS ]
+                     [ Operator Orqa / EdgeTX Radio / bbops COP ]
+                           /                          \
+     Dedicated 2.4GHz GHST/CRSF RF               Wi-Fi / 925 MHz HaLow / LoRa
+      (Hardware-Isolated Safety Pilot)               [bblink: Reticulum]
+             |                                                |
+             v                                                v
++-----------------------+                      +-------------------------------+
+| 2.4GHz GHST / CRSF RX |                      | ARK JUST A PI (RPi CM5 8GB)   |
+| (Arm + Override +     |                      |  - [bbpolicy] 50 Hz tract-onnx|
+|  Aux Posture Switch)  |                      |  - [bbnav] Gait/Helm, MCAP,   |
++-----------------------+                      |    Foxglove WS, 0xB1 MAVLink  |
+             | 420k USART6                     +-------------------------------+
+             |                                                |
+             +-----------------------+      3.0 Mbps UART7 <-> UART3/UART2 (CTS/RTS)
+                                     |      [bbwire: <=256B COBS, 16-Axis Fixed-LE i16]
+                                     v                        v
++------------------------------------------------------------------------------+
+| ARK FPV STM32H743II [bbpilot: Embassy (thread -> InterruptExecutor #50)]     |
+|                                                                              |
+|  +------------------------------------------------------------------------+  |
+|  | [bbcore] 4-State Deterministic Command Multiplexer (1 kHz)             |  |
+|  |  P1: Direct RC Override  -> Legged: P1_CROUCH_SAFE | P1_KINEMATIC_STAND|  |
+|  |                             Rigid:  Acro / Angle / Steer / Surge       |  |
+|  |  P2: Companion Teleop    -> Twist / Posture + 300ms Zero-Vel Deadman   |  |
+|  |  P3: Companion Auto      -> 50 Hz JointTargets / BellyFlopPerch / Vel  |  |
+|  |  P4: MCU Failsafe        -> Legged: P1_CROUCH_SAFE (~0.7s) -> 0W Rest  |  |
+|  |                             Rigid:  Descent / Brake / Zero-Thrust      |  |
+|  +------------------------------------------------------------------------+  |
+|          |                             |                             |       |
+|          v                             v                             v       |
+|  [MoteusCanBus: FDCAN1]       [DxlUartBus: USART1]       [RigidBodyWrench]   |
+|  1M/5M BRS @ 200-250 Hz       2.0 Mbps 8N1 @ 200 Hz      TIM5 / TIM8 / TIM4  |
+|  - IDs 1..12 QDD Legs         - PB6/PB7 DMA + PB8/PB9    - Quad / Rover /    |
+|    (1.55:1 4-Bar J / J^2)       SN74LV125AN Tri-State      SurfaceBoat PWM   |
+|  - IDs 13..16 Turret/Arm      - 13x XL430-W250-T           (& M6b BDShot)    |
+|  - 20.7V/12W/<5C Regen &        (Gate-1 PhoneBot)                            |
+|    15.3V Split-Rail Squat                                                    |
++------------------------------------------------------------------------------+
 ```
 
 ---
 
-## 4. Multi-Domain GNC Seam (`bbcore`)
+## 4. Modular Multi-Domain Control & Actuation Seams
 
-1. **Unified Estimation:** All domains estimate a 24-element 3D state vector (quaternion attitude, NED velocity, NED position, IMU biases, mag, horizontal drift/wind). Boats decouple course-over-ground from heading via dual-antenna RTK yaw (`u-blox F9P`) or external CAN compass.
-2. **Outer-to-Inner Seam (`BodyRateSetpoint`):**
-   * **Above Body Rates (PX4 BSD-3 lineage):** Position/Velocity control, SO(3) tilt-prioritized attitude control (`QuadMode`), and Pure Pursuit + closed-loop speed control (`SurfaceMode`).
-   * **Below Body Rates (QUICKSILVER MIT lineage):** 1-4 kHz PT1/PT2/Biquad gyro filtering, Sliding DFT dynamic notch, RPM harmonic filter bank, Rate PID with Throttle D-term Attenuation (TDA), and Bidirectional DShot GCR telemetry.
-3. **Control Allocation:** Static mixing matrix mapping desired wrench to actuators with desaturation priority (roll/pitch/steering prioritized over collective throttle).
+### A. `JointBus` (`MAX_JOINTS = 16`, True-Joint-Space Contract — Priority Track)
+1. **True Joint Space Over `bbwire` (`3,000,000` bps):**
+   * `bbpolicy` (`50 Hz` downward) and `McuFrame::JointTelemetry` (`200 Hz` upward, `< 10%` link load) represent up to `16` axes (`active_mask: u16`) strictly in **true joint coordinates** (`theta_knee` on quadruped knees).
+   * Quantized ranges (`pos`: `±2π rad` @ `0.192 mrad/LSB`; `vel`: `±60 rad/s`; `trq`: `±60 N·m`; `kp_scale`/`kd_scale`: `u8` `0.0..=2.0×`) serialize as **fixed 2-byte little-endian slabs** (`96 B` fixed for `pos + vel + trq`), avoiding `postcard` 3-byte `i16` ZigZag varint expansion past `±90°` and keeping every frame strictly `<= 244 B` unstuffed (`<= 256 B` COBS).
+2. **`MoteusCanBus` (`FDCAN1` Pure 5 Mbps BRS @ `200–250 Hz`, Gates 2–4):**
+   * `ARK FPV`'s single `FDCAN1` (`PD0`/`PD1`) polls leg `IDs 1..12` with compact `16–24 B` `i16` frames in `~2.0–2.65 ms` (`51–66%` bus load at `250 Hz`), feeding `moteus-r5`'s internal `30 kHz` FOC PD loop while leaving headroom in the `4.0 ms` tick for top-deck pass-through **`IDs 13..16`** (EO/IR turret or micro-arm) and supervisory safety writes. Optional GNSS/compass connects strictly to `GPS` (`USART1`/`I2C1`) so classic CAN 2.0B devices never fault the 5 Mbps FD bus.
+   * **Closed-Form 4-Bar Knee Linkage (`r1 = 32.0 mm`, `r2 = 49.6 mm`, `~1.55:1` non-parallelogram):** `bbcore::legged` enforces `30° <= gamma <= 150°` and applies linkage Jacobian $J(q_m) = \partial \theta_{\text{knee}} / \partial q_m$ inside the MCU driver (`dq_knee = J * dq_m`, `tau_m = J * tau_knee`, and motor-space PD stiffness/damping scaled by **$J(q_m)^2$** so physical knee impedance matches true-joint `MuJoCo MJX` training).
+   * **DeWalt 20V Dual-Rail & Regen Guardrails:** Enforces `servo.max_regen_power_W = 12.0`, `servo.flux_brake_min_voltage = 20.7`, and `servo.flux_brake_resistance_ohm = 0.05` on startup/periodically; dynamically clamps `max_regen_power_W = 0.0` whenever `IIM-42653` or `moteus` temperature `< 5.0 °C`; and monitors split Front (`1..6`) and Rear (`7..12`) `mjpower-ss` DeWalt rails to trigger a coordinated 4-leg `P1_CROUCH_SAFE` squat whenever either rail sags `<= 15.3 V`.
+3. **`DxlUartBus` (`USART1` `2,000,000` Baud `8N1`, Gate-1 `PhoneBot`):**
+   * Drives `13x DYNAMIXEL XL430-W250-T` (`IDs 1..13`, `Return Delay Time = 5` / `10 µs`) via `ARK FPV`'s 6-pin `GPS` header into an external `TI SN74LV125AN` tri-state buffer (`PB6` TX DMA, `PB7` RX DMA w/ `Pull::Up`, `PB8` `nTX_EN` & `PB9` `nRX_EN` active-low break-before-make turnaround) executing `Sync Write (0x83)` + `Sync Read (0x82)` in `~1.90 ms` at `200 Hz` (`tau_ff` ignored, `trq = 0`).
+
+### B. `RigidBodyWrench` & Modular State Estimation (Rover, Boat, Quadcopter)
+* **Actuation:** `Quadcopter`, `Rover`, and `SurfaceBoat` preserve `bbcore::mixer` (`BodyRateSetpoint` / speed-heading control -> priority-desaturated `[f32; 9]` outputs on `TIM5`/`TIM8`/`TIM4`), while `SurfaceBoat` can compose with a 1-axis `MoteusCanBus` `JointBus` for **Gate-2 `BlueBoat` `moteus-c1` Smart CTD Winch** torque control.
+* **Estimation (`bbcore::ekf`):** Shares the core IMU orientation/strapdown filter across all domains, pairing legged builds with a proprioceptive leg-kinematic + torque-residual foot-contact velocity estimator (zero fragile foot switches) and outdoor surface/aerial builds with SymForce GNSS/Baro/Mag updaters.
 
 ---
 
-## 5. RF Spectrum & Adaptive Mesh Teleop
+## 5. RF Spectrum, Legged `P1` Safety Override & Failsafe Laws
 
-* **902-928 MHz ISM (`bblink` Reticulum Vertical):** Wi-Fi HaLow (802.11ah) for medium-range high-rate telemetry + 25-50 Hz velocity teleop, paired with US915 LoRa (`RNode`) for NLOS survivability fallback.
-* **2.4 GHz ISM (Safety Pilot & Local Ops):** Hardware-isolated 2.4 GHz `GHST` (Orqa Ghost Atto, 1-wire half-duplex `PC6`) or `CRSF` (TBS Tracer / ELRS 2.4, 2-wire `PC6`/`PC7`) receiver wired directly to STM32 `USART6` to avoid 900 MHz LNA desense. The safety-pilot receiver is required by default; a vehicle can be provisioned to operate without one (see RC-Optional Operation).
-* **Mesh Safety Law:** Never transmit Acro/Rate commands over Reticulum. Mesh sticks map strictly to `TeleopVelocity` with a hard 300 ms zero-velocity deadman timer; on LoRa failover, continuous stick streaming drops to discrete 1 Hz supervisory commands (`NudgeHeading`, `SetCruiseSpeed`, `Hold`, `RTL`, `Arm`, `Disarm`). `Arm` and `Disarm` are supervisory commands on every link tier; link-specific policy such as an operator confirmation step lives in the ground node and companion, not the MCU.
-* **RC Loss While Armed (owner ruling, #31):** Losing the 2.4 GHz link never disarms directly. By default authority drops to P4 and the MCU runs its domain failsafe action (#32: quad level descent, rover brake, boat zero thrust, each ending in disarm). When RC returns, a healthy frame with the override switch on takes P1 immediately; the clean arm-switch cycle gates only the disarmed-to-armed transition.
-* **RC-Optional Operation (owner ruling, #31):** A flash parameter set at provisioning only, never writable over the companion trunk, marks a vehicle as not requiring RC. On such a vehicle a healthy companion keeps authority through RC loss, and the companion may arm it with an explicit one-shot arm request frame; no mode command arms implicitly. The MCU accepts the request only with a healthy companion heartbeat and locked clock, a `Disarmed` command seen since boot or the last disarm, a neutral setpoint, and a stationary vehicle that is not airborne. If an RC receiver is present, its arm switch held low is a veto and disarms.
-* **Remote Disarm:** A `Disarm` received while airborne runs the P4 failsafe action, not a motor cut; a hard disarm is honoured only on the ground. A vehicle left armed on the ground without taking off disarms after about 10 seconds.
+* **902–928 MHz ISM (`bblink` Reticulum Vertical):** Wi-Fi + `925 MHz` Wi-Fi HaLow (`Gateworks GW16170`) for NLOS stairwell video/COP telemetry and `25–50 Hz` velocity/posture teleop (`300 ms` zero-velocity deadman), falling back to discrete `1 Hz` US915 LoRa supervisory commands (`Stand`, `BellyFlopPerch`, `Hold`, `RTL`, `Arm`, `Disarm`).
+* **2.4 GHz ISM (`USART6` Hardware-Isolated Safety Pilot):** 1-wire `GHST` (`PC6`, Orqa / ImmersionRC Ghost Átto) at `420,000` baud is the sole hardware-`measured` vehicle safety radio (modelled `< 2 ms` DMA-to-mux latency); 2-wire `CRSF` (`PC6`/`PC7`, ELRS) remains `modelled` and `compile-checked` on host only (`#156` closed as not planned unless reopened with physical ELRS hardware).
+* **Legged `P1 DirectCrsfOverride` Two-Substate Law (Zero MCU Walking) & `BellyFlopPerch`:**
+  1. **`P1_CROUCH_SAFE` (Default & Unconditional Fault Entry — `Biped` & `Quadruped`):** Triggered immediately on `P4 McuFailsafe` (`CM5` command producer `> 200 ms`), split-rail `VBUS <= 15.3 V`, `Disarm`, or `P1` override when `Aux Posture != STAND`. Smoothly cosine-ramps from measured `q_meas` to `Q_BELLY_REST` over `~0.7 s` with high `kd`, then disables motor FETs (`moteus Mode::kStopped` / DXL `Torque Enable = 0` -> **`0 W` motor draw**). `CompanionMode::BellyFlopPerch` uses the same controlled lay-down to achieve `9.5–15 hr` parked EO/IR overwatch (`12–17 W` avionics draw).
+  2. **`P1_KINEMATIC_STAND` (`Quadruped` Only; Disabled on `Biped`):** When `Armed + P1 Override + Aux Posture == STAND` (gated on sticks centered before rising from rest), `bbpilot` runs a standalone `~1.0 s` cosine stand-up ramp to `Q_STAND_NEUTRAL` with optional stick roll/pitch/height trim and zero walking—enabling Linux-free Gate-3/Gate-4 mechanical zeroing and drop testing.
+* **RC Loss While Armed & RC-Optional Operation (#31 / #32):** Losing 2.4 GHz RC while armed never cuts active propulsion mid-air or mid-stride; RC-required vehicles enter domain `P4` (`P1_CROUCH_SAFE` on legged, level descent on quad, brake on rover, zero thrust on boat), while provisioned RC-optional vehicles retain healthy companion `P2`/`P3` authority (explicit companion `ArmRequest` wire frame scheduled for `M2` / `#90`; any present RC arm-low switch always vetoes and disarms/crouches).
