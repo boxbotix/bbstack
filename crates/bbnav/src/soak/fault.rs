@@ -551,16 +551,23 @@ where
                     last_valid_companion_rx_us = Some(cmd.producer_mcu_us.min(now_mcu_us));
                 }
             } else if !in_dead_producer && tick.is_multiple_of(20) {
-                // Nominal 50 Hz CompanionAutonomous (with occasional +8 ms clock-skewed timestamp,
-                // a companion clock fault the core cannot produce, injected on its own frame)
+                // Nominal 50 Hz CompanionAutonomous (holding neutral until the initial RC arm
+                // transition at tick 60 completes per #85, with occasional +8 ms clock-skewed
+                // timestamp injected on its own frame during compound fault phase)
                 stale_teleop_cmd_stamp_us = None;
                 stale_teleop_src_comp_us = None;
+                let nominal_mode = if tick < 80 {
+                    CompanionMode::HoldPosition
+                } else {
+                    AUTO_MODE
+                };
                 let skew_us = if phase_tick >= 6_000 && rng.next_range(8) == 0 {
                     8_000
                 } else {
                     0
                 };
-                if let Ok(Some(bytes)) = core.encode_command(now_comp_us, AUTO_MODE, &mut wire_buf)
+                if let Ok(Some(bytes)) =
+                    core.encode_command(now_comp_us, nominal_mode, &mut wire_buf)
                 {
                     let mut cmd = decode_own_command(bytes);
                     cmd.producer_mcu_us = cmd.producer_mcu_us.saturating_add(skew_us);
@@ -1603,8 +1610,13 @@ mod tests {
                     rx_mcu_us, now_mcu_us,
                     "tick 40 nominal command must be stamped with receive time now_mcu_us"
                 );
-                assert_eq!(cmd.mode, AUTO_MODE);
+                assert_eq!(cmd.mode, CompanionMode::HoldPosition);
                 saw_locked_command = true;
+            } else if tick == 80 {
+                let (_, cmd) = node
+                    .last_command()
+                    .expect("simulated MCU must receive nominal auto command at tick 80");
+                assert_eq!(cmd.mode, AUTO_MODE);
             }
             node.step_1khz(now_mcu_us)
         });

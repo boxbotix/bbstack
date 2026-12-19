@@ -84,7 +84,7 @@ pub struct SoakSummary {
 }
 
 impl SoakSummary {
-    /// Returns `true` iff clock sync locked without RTT rejections, companion authority held
+    /// Returns `true` iff clock sync locked without RTT rejections, armed companion authority held
     /// cleanly in recent telemetry immediately prior to blackout (`<= MCU_TELEMETRY_TICKS *
     /// pre_blackout_max_loop_dt_us` before blackout start), blackout triggered a fresh
     /// `McuFailsafe` transition whose first report is bracketed within `<= MCU_TELEMETRY_TICKS *
@@ -290,8 +290,8 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     // must stay in failsafe, and without it there is no recovery to judge.
     let mut first_resumed_cmd_mcu_us: Option<u64> = None;
     // Latest telemetry at or before `blackout_start_mcu_us`:
-    // `(uptime_us, active_authority, failsafe_count, pre_blackout_max_loop_dt_us)`.
-    let mut last_pre_blackout_obs: Option<(u64, ControlAuthority, u32, u16)> = None;
+    // `(uptime_us, active_authority, armed, failsafe_count, pre_blackout_max_loop_dt_us)`.
+    let mut last_pre_blackout_obs: Option<(u64, ControlAuthority, bool, u32, u16)> = None;
     let mut pre_blackout_max_loop_dt_us: u16 = 0;
     // Immediately preceding decoded telemetry before the first blackout `McuFailsafe` report:
     // `(uptime_us, active_authority, failsafe_count)`. Invalidated (`None`) on any MCU timestamp
@@ -304,6 +304,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut observed_blackout_to_failsafe_us: Option<u64> = None;
     let mut failsafe_transition_mcu_us: Option<u64> = None;
     let mut recovered_after_blackout = false;
+    let mut saw_armed_telemetry = false;
 
     let mut telemetry_frames: u32 = 0;
     let mut failsafe_count: u32 = 0;
@@ -312,8 +313,8 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut envelope_violations: u64 = 0;
 
     let is_pre_blackout_confirmed =
-        |start_mcu: Option<u64>, pre_obs: Option<(u64, ControlAuthority, u32, u16)>| {
-            let (Some(start_mcu), Some((pre_us, auth, fs_cnt, pre_max_dt_us))) =
+        |start_mcu: Option<u64>, pre_obs: Option<(u64, ControlAuthority, bool, u32, u16)>| {
+            let (Some(start_mcu), Some((pre_us, auth, armed, fs_cnt, pre_max_dt_us))) =
                 (start_mcu, pre_obs)
             else {
                 return false;
@@ -321,6 +322,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
             let pre_window_us = MCU_TELEMETRY_TICKS * u64::from(pre_max_dt_us);
             pre_us <= start_mcu
                 && start_mcu - pre_us <= pre_window_us
+                && armed
                 && matches!(
                     auth,
                     ControlAuthority::CompanionAutonomous | ControlAuthority::CompanionTeleop
@@ -375,7 +377,11 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 || tick + 1 == blackout_start_tick
                 || tick == blackout_end_tick
             {
-                let mode = if tick % 400 < 200 {
+                // Hold neutral until the vehicle confirms armed telemetry under companion authority
+                // (#85), then drive alternating autonomous and teleop velocity setpoints.
+                let mode = if !saw_armed_telemetry {
+                    CompanionMode::HoldPosition
+                } else if tick % 400 < 200 {
                     CompanionMode::AutonomousVelocity {
                         vx_m_s: 1.75,
                         vy_m_s: 0.0,
@@ -437,6 +443,9 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 continue;
             };
             telemetry_frames = telemetry_frames.saturating_add(1);
+            if t.armed {
+                saw_armed_telemetry = true;
+            }
             failsafe_count = t.failsafe_count;
             crc_error_count = t.crc_error_count;
             max_loop_dt_us = max_loop_dt_us.max(t.max_loop_dt_us);
@@ -456,6 +465,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                     last_pre_blackout_obs = Some((
                         t.uptime_us,
                         t.active_authority,
+                        t.armed,
                         t.failsafe_count,
                         pre_blackout_max_loop_dt_us,
                     ));
@@ -471,7 +481,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
             {
                 let pre_confirmed =
                     is_pre_blackout_confirmed(blackout_start_mcu_us, last_pre_blackout_obs);
-                let pre_fs_cnt = last_pre_blackout_obs.map_or(0, |(_, _, c, _)| c);
+                let pre_fs_cnt = last_pre_blackout_obs.map_or(0, |(_, _, _, c, _)| c);
                 if !first_blackout_failsafe_seen {
                     if t.active_authority == ControlAuthority::McuFailsafe {
                         // Consume the first blackout McuFailsafe report regardless of count so no
@@ -547,7 +557,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
 
     let pre_blackout_authority_confirmed =
         is_pre_blackout_confirmed(blackout_start_mcu_us, last_pre_blackout_obs);
-    let pre_blackout_failsafe_count = last_pre_blackout_obs.map_or(0, |(_, _, c, _)| c);
+    let pre_blackout_failsafe_count = last_pre_blackout_obs.map_or(0, |(_, _, _, c, _)| c);
     let health = core.snapshot(companion_now_us);
 
     SoakSummary {
@@ -1827,5 +1837,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    // spec: openspec/specs/fault-soak/spec.md#Requirement: Companion soak runner and failsafe deadline verification
+    #[test]
+    fn soak_runner_arms_after_late_clock_lock_and_rejects_never_armed_run() {
+        let cfg = SoakConfig {
+            ticks: 3_000,
+            seed: 0x1234_5678_9ABC_DEF0,
+            blackout_ms: 350,
+        };
+        let blackout_start_tick = (cfg.ticks / 3).max(250);
+
+        struct ArmedTrackingTransport {
+            inner: PreBlackoutTxDropTransport<SimulatedLink>,
+            call_tick: u64,
+            blackout_start_tick: u64,
+            tx_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+            pre_blackout_armed_ticks: u64,
+            post_arm_velocity_cmds_before_blackout: u32,
+            total_armed_ticks: u64,
+        }
+
+        impl SoakTransport for ArmedTrackingTransport {
+            fn exchange(
+                &mut self,
+                companion_now_us: u64,
+                tx_bytes: &[u8],
+                rx_out: &mut Vec<SoakRxChunk>,
+            ) {
+                let tick = self.call_tick;
+                self.call_tick += 1;
+                if tick >= self.inner.drop_range.end && tick < self.blackout_start_tick {
+                    for &b in tx_bytes {
+                        if let Some(Ok(CompanionFrame::Command(cmd))) = self.tx_decoder.push_byte(b)
+                            && self.pre_blackout_armed_ticks > 0
+                            && matches!(
+                                cmd.mode,
+                                CompanionMode::AutonomousVelocity { .. }
+                                    | CompanionMode::TeleopVelocity { .. }
+                            )
+                        {
+                            self.post_arm_velocity_cmds_before_blackout += 1;
+                        }
+                    }
+                }
+                self.inner.exchange(companion_now_us, tx_bytes, rx_out);
+                if self.inner.inner.node().mux().is_armed() {
+                    self.total_armed_ticks += 1;
+                    if tick < self.blackout_start_tick {
+                        self.pre_blackout_armed_ticks += 1;
+                    }
+                }
+            }
+        }
+
+        // 1. Late lock / pre-blackout TX drop across 1..160: runner holds HoldPosition until armed
+        //    telemetry arrives, arms cleanly, drives subsequent velocity before blackout, and passes.
+        let mut late_lock = ArmedTrackingTransport {
+            inner: PreBlackoutTxDropTransport {
+                inner: SimulatedLink::new(420_000, 180),
+                call_tick: 0,
+                drop_range: 1..160,
+            },
+            call_tick: 0,
+            blackout_start_tick,
+            tx_decoder: CompanionFrameDecoder::new(),
+            pre_blackout_armed_ticks: 0,
+            post_arm_velocity_cmds_before_blackout: 0,
+            total_armed_ticks: 0,
+        };
+        let late_sum = run_soak(&cfg, &mut late_lock);
+        assert!(
+            late_sum.passed(),
+            "late-lock 1..160 TX drop soak must arm and pass: {late_sum:?}"
+        );
+        assert!(late_sum.pre_blackout_authority_confirmed);
+        assert!(
+            late_lock.pre_blackout_armed_ticks > 700,
+            "vehicle must arm well before blackout after 1..160 drop (got {} armed ticks)",
+            late_lock.pre_blackout_armed_ticks
+        );
+        assert!(
+            late_lock.total_armed_ticks > 2_500,
+            "vehicle must stay armed across blackout and recovery (got {} armed ticks)",
+            late_lock.total_armed_ticks
+        );
+        assert!(
+            late_lock.post_arm_velocity_cmds_before_blackout >= 30,
+            "runner must transition to velocity commands after arming before blackout (got {})",
+            late_lock.post_arm_velocity_cmds_before_blackout
+        );
+        assert!(late_lock.inner.inner.node().mux().is_armed());
+        let pos = late_lock
+            .inner
+            .inner
+            .node()
+            .physics()
+            .expect("rover physics")
+            .state()
+            .pos_ned_m;
+        let travel_m = f64::from(pos[0]).hypot(f64::from(pos[1]));
+        assert!(
+            travel_m > 1.0,
+            "armed rover must move under post-arm velocity commands (got {travel_m} m)"
+        );
+
+        // 2. Negative control: a run whose telemetry never reports armed cannot pass armed coverage
+        //    and never leaves neutral HoldPosition.
+        struct NeverArmedTelemetryTransport {
+            inner: SimulatedLink,
+            tx_decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+            non_neutral_cmds_sent: u32,
+        }
+
+        impl SoakTransport for NeverArmedTelemetryTransport {
+            fn exchange(
+                &mut self,
+                companion_now_us: u64,
+                tx_bytes: &[u8],
+                rx_out: &mut Vec<SoakRxChunk>,
+            ) {
+                for &b in tx_bytes {
+                    if let Some(Ok(CompanionFrame::Command(cmd))) = self.tx_decoder.push_byte(b)
+                        && !matches!(cmd.mode, CompanionMode::HoldPosition)
+                    {
+                        self.non_neutral_cmds_sent += 1;
+                    }
+                }
+                let mut raw = Vec::new();
+                self.inner.exchange(companion_now_us, tx_bytes, &mut raw);
+                let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+                for mut chunk in raw {
+                    let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                    let mut rewritten = Vec::new();
+                    for &b in &chunk.bytes {
+                        if let Some(Ok(mut frame)) = dec.push_byte(b) {
+                            if let McuFrame::Telemetry(ref mut t) = frame {
+                                t.armed = false;
+                            }
+                            let enc = encode_mcu_frame(&frame, &mut buf).expect("re-encode frame");
+                            rewritten.extend_from_slice(enc);
+                        }
+                    }
+                    if !rewritten.is_empty() {
+                        chunk.bytes = rewritten;
+                    }
+                    rx_out.push(chunk);
+                }
+            }
+        }
+
+        let mut never_armed = NeverArmedTelemetryTransport {
+            inner: SimulatedLink::new(420_000, 180),
+            tx_decoder: CompanionFrameDecoder::new(),
+            non_neutral_cmds_sent: 0,
+        };
+        let never_armed_sum = run_soak(&cfg, &mut never_armed);
+        assert!(
+            !never_armed_sum.pre_blackout_authority_confirmed,
+            "never-armed soak must not confirm pre-blackout armed authority: {never_armed_sum:?}"
+        );
+        assert!(
+            !never_armed_sum.passed(),
+            "never-armed soak must fail passed(): {never_armed_sum:?}"
+        );
+        assert_eq!(
+            never_armed.non_neutral_cmds_sent, 0,
+            "runner must keep holding HoldPosition when armed telemetry never arrives"
+        );
     }
 }

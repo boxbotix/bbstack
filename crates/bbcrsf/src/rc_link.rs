@@ -2020,11 +2020,22 @@ mod tests {
             (&mut comp_ctrl_ep, &mut comp_ctrl_mux),
             (&mut comp_intr_ep, &mut comp_intr_mux),
         ] {
-            mux_i.update_companion_command(10_000, make_climb_cmd(1, 10_000));
+            mux_i.update_companion_command(
+                10_000,
+                bbwire::CompanionCommand {
+                    seq: 1,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 10_000,
+                    source_age_us: 0,
+                    mode: bbwire::CompanionMode::HoldPosition,
+                },
+            );
             let _ = ingest_to_mux(ep_i, mux_i, 10_000, ls_ok_slice);
             let _ = ingest_to_mux(ep_i, mux_i, 14_000, rc_disarm_ovr_low_slice);
             let _ = mux_i.step(14_500);
-            let _ = ingest_to_mux(ep_i, mux_i, 18_000, rc_ovr_low_slice);
+            let _ = ingest_to_mux(ep_i, mux_i, 17_000, rc_ovr_low_slice);
+            let out_arm = mux_i.step(17_000);
+            assert!(out_arm.armed);
             mux_i.update_companion_command(18_000, make_climb_cmd(2, 18_000));
             let out0 = mux_i.step(18_000);
             assert!(out0.armed);
@@ -2305,9 +2316,24 @@ mod tests {
             let _ = ingest_to_mux(&mut ep, &mut mux, 48_000 + (idx as u64) * 1_000, pkt);
         }
         mux.update_companion_command(
-            50_000,
+            49_500,
             bbwire::CompanionCommand {
                 seq: 1,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 49_500,
+                source_age_us: 0,
+                mode: bbwire::CompanionMode::HoldPosition,
+            },
+        );
+        let _ = ingest_to_mux(&mut ep, &mut mux, 49_500, arm_idle_packet);
+        assert!(
+            mux.step(49_500).armed,
+            "primed endpoint must arm cleanly on a neutral step before motion"
+        );
+        mux.update_companion_command(
+            50_000,
+            bbwire::CompanionCommand {
+                seq: 2,
                 mcu_session_nonce: 1,
                 producer_mcu_us: 50_000,
                 source_age_us: 0,
@@ -2319,7 +2345,6 @@ mod tests {
                 },
             },
         );
-        let _ = ingest_to_mux(&mut ep, &mut mux, 50_000, arm_idle_packet);
         let out = mux.step(50_000);
         assert!(out.armed, "primed endpoint must be armed before override");
         assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
