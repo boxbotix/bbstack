@@ -304,6 +304,7 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
     let mut observed_blackout_to_failsafe_us: Option<u64> = None;
     let mut failsafe_transition_mcu_us: Option<u64> = None;
     let mut recovered_after_blackout = false;
+    let mut saw_armed_telemetry = false;
 
     let mut telemetry_frames: u32 = 0;
     let mut failsafe_count: u32 = 0;
@@ -375,7 +376,11 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 || tick + 1 == blackout_start_tick
                 || tick == blackout_end_tick
             {
-                let mode = if tick % 400 < 200 {
+                // Hold neutral until the vehicle arms under companion authority (#85), then drive
+                // alternating autonomous and teleop velocity setpoints.
+                let mode = if !saw_armed_telemetry && tick < 160 {
+                    CompanionMode::HoldPosition
+                } else if tick % 400 < 200 {
                     CompanionMode::AutonomousVelocity {
                         vx_m_s: 1.75,
                         vy_m_s: 0.0,
@@ -437,6 +442,9 @@ pub fn run_soak(config: &SoakConfig, transport: &mut dyn SoakTransport) -> SoakS
                 continue;
             };
             telemetry_frames = telemetry_frames.saturating_add(1);
+            if t.armed {
+                saw_armed_telemetry = true;
+            }
             failsafe_count = t.failsafe_count;
             crc_error_count = t.crc_error_count;
             max_loop_dt_us = max_loop_dt_us.max(t.max_loop_dt_us);

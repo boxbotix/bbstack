@@ -1862,7 +1862,16 @@ mod tests {
             (&mut comp_ctrl_ep, &mut comp_ctrl_mux),
             (&mut comp_intr_ep, &mut comp_intr_mux),
         ] {
-            mux_i.update_companion_command(10_000, make_climb_cmd(1, 10_000));
+            mux_i.update_companion_command(
+                10_000,
+                bbwire::CompanionCommand {
+                    seq: 1,
+                    mcu_session_nonce: 1,
+                    producer_mcu_us: 10_000,
+                    source_age_us: 0,
+                    mode: bbwire::CompanionMode::HoldPosition,
+                },
+            );
             let _ = ingest_to_mux(ep_i, mux_i, 10_000, ls_ok_slice);
             let _ = ingest_to_mux(ep_i, mux_i, 14_000, rc_disarm_ovr_low_slice);
             let _ = mux_i.step(14_500);
@@ -2151,6 +2160,17 @@ mod tests {
                 mcu_session_nonce: 1,
                 producer_mcu_us: 50_000,
                 source_age_us: 0,
+                mode: bbwire::CompanionMode::HoldPosition,
+            },
+        );
+        let _ = ingest_to_mux(&mut ep, &mut mux, 50_000, arm_idle_packet);
+        mux.update_companion_command(
+            50_000,
+            bbwire::CompanionCommand {
+                seq: 2,
+                mcu_session_nonce: 1,
+                producer_mcu_us: 50_000,
+                source_age_us: 0,
                 mode: bbwire::CompanionMode::AutonomousVelocity {
                     vx_m_s: 2.0,
                     vy_m_s: 0.0,
@@ -2159,7 +2179,6 @@ mod tests {
                 },
             },
         );
-        let _ = ingest_to_mux(&mut ep, &mut mux, 50_000, arm_idle_packet);
         let out = mux.step(50_000);
         assert!(out.armed, "primed endpoint must be armed before override");
         assert_eq!(out.authority(), ControlAuthority::CompanionAutonomous);
