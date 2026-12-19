@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal approved. Hold: OPEN-Q proposal awaits owner approval
+- [x] 1. Proposal approved — Owner approved `proposal.md`, `design.md`, and `specs/firmware-bsp/spec.md` at `sha256:7f36fedb58fa` (`Approve #54 proposal at sha256:7f36fedb58fa`, relayed unchanged by coordinator `t1hj`, 2026-12-19).
   - Premise: `.agents/protocol.md:19,53-60`, `.agents/rules/safety-path.md:10-13`, `openspec/specs/review-workflow/spec.md:31-35`, `openspec/changes/delete-lucid-bsp-54/design.md:57-59`. Acceptance: Because Task 3 modifies gate file `Taskfile.yml`, the owner's own words record `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` at the current `ateam state spec-queue` digest (no judge delegation under `hold_my_beer`), this hold is removed in the same commit, and `ateam state spec-check` passes.
 
 ## Implementation and verification
