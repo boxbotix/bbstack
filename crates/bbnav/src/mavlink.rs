@@ -6204,10 +6204,8 @@ mod tests {
 
         let feed_crsf = |mux: &mut CommandMux, now_us: u64, arm: bool, ovr: bool, thr: f32| {
             mux.update_crsf(CrsfInput {
-                rx_us: now_us,
                 last_frame_us: now_us,
                 last_link_stats_us: now_us,
-                pre_arm_sample_us: now_us,
                 link_stats_timeout: bbcore::RcLinkStatsTimeout::Crsf300Ms,
                 link_quality: 100,
                 arm_switch_active: arm,

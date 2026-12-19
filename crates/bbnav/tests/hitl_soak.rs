@@ -188,10 +188,8 @@ fn spawn_mock_mcu(
 
                     if faults.inject_override_after_cmds.is_some_and(|n| cmds_seen >= n) {
                         mux.update_crsf(CrsfInput {
-                            rx_us: mcu_us,
                             last_frame_us: mcu_us,
                             last_link_stats_us: mcu_us,
-                            pre_arm_sample_us: mcu_us,
                             link_stats_timeout: bbcore::RcLinkStatsTimeout::Standard150Ms,
                             link_quality: 100,
                             roll_norm: 0.0,
@@ -205,10 +203,8 @@ fn spawn_mock_mcu(
                     if let Some((lo, hi)) = faults.transient_override_ticks {
                         if tick >= lo && tick <= hi {
                             mux.update_crsf(CrsfInput {
-                                rx_us: mcu_us,
                                 last_frame_us: mcu_us,
                                 last_link_stats_us: mcu_us,
-                                pre_arm_sample_us: mcu_us,
                                 link_stats_timeout: bbcore::RcLinkStatsTimeout::Standard150Ms,
                                 link_quality: 100,
                                 roll_norm: 0.0,
@@ -220,10 +216,8 @@ fn spawn_mock_mcu(
                             });
                         } else if tick > hi && tick <= hi.saturating_add(5) {
                             mux.update_crsf(CrsfInput {
-                                rx_us: mcu_us,
                                 last_frame_us: mcu_us,
                                 last_link_stats_us: mcu_us,
-                                pre_arm_sample_us: mcu_us,
                                 link_stats_timeout: bbcore::RcLinkStatsTimeout::Standard150Ms,
                                 link_quality: 100,
                                 roll_norm: 0.0,
