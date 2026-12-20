@@ -15,7 +15,11 @@ pub use actuator::{
     SURFACE_PERIOD_US, SURFACE_PWM_HZ, channel_duty, pulse_us_to_duty, pulse_width_us,
 };
 
-pub use imu::{BoardRotation, ImuSample, ImuTelemetryTracker, STANDARD_GRAVITY_M_S2};
+pub use imu::{
+    BoardRotation, ImuSample, ImuTelemetryTracker, STANDARD_GRAVITY_M_S2, STATIONARY_DWELL_US,
+    STATIONARY_IMU_MAX_AGE_US, STATIONARY_MAX_ACCEL_GRAVITY_ERR_M_S2,
+    STATIONARY_MAX_ACCEL_SPREAD_M_S2, STATIONARY_MAX_GYRO_RAD_S, StationaryDetector,
+};
 
 pub use mixer::{
     BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback,

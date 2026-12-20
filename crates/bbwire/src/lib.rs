@@ -61,7 +61,7 @@ const fn parse_u64_dec(s: &str) -> u64 {
 }
 
 /// Wire framing protocol version carried at byte `0` of the pre-deserialize header.
-pub const WIRE_PROTOCOL_VERSION: u8 = 6;
+pub const WIRE_PROTOCOL_VERSION: u8 = 7;
 
 /// Maximum joint count supported by fixed-LE `JointBus` wire frames (`16` axes).
 pub const MAX_JOINTS: usize = 16;
@@ -246,11 +246,21 @@ pub struct PongFrame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmRequestFrame {
+    pub seq: u32,
+    pub mcu_session_nonce: u32,
+    pub timestamp_us: u64,
+    pub sync_ping_seq: u32,
+    pub sync_t3_mcu_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloFrame {
     pub wire_version: u8,
     pub schema_hash: u32,
     pub build_id: u64,
     pub session_nonce: u32,
+    pub last_arm_seq: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -258,6 +268,7 @@ pub enum CompanionFrame {
     Command(CompanionCommand),
     Ping(PingFrame),
     Hello(HelloFrame),
+    ArmRequest(ArmRequestFrame),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -590,11 +601,18 @@ impl HelloFrame {
     #[inline]
     #[must_use]
     pub const fn current(session_nonce: u32) -> Self {
+        Self::current_with_arm_seq(session_nonce, None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn current_with_arm_seq(session_nonce: u32, last_arm_seq: Option<u32>) -> Self {
         Self {
             wire_version: WIRE_PROTOCOL_VERSION,
             schema_hash: WIRE_SCHEMA_HASH,
             build_id: WIRE_BUILD_ID,
             session_nonce,
+            last_arm_seq,
         }
     }
 }
@@ -673,7 +691,7 @@ mod tests {
         assert_eq!(actual_wire, &expected_wire[..expected_wire_len]);
     }
 
-    fn sample_companion_frames() -> [CompanionFrame; 3] {
+    fn sample_companion_frames() -> [CompanionFrame; 4] {
         [
             CompanionFrame::Command(CompanionCommand {
                 seq: 1,
@@ -696,6 +714,14 @@ mod tests {
                 schema_hash: WIRE_SCHEMA_HASH,
                 build_id: WIRE_BUILD_ID,
                 session_nonce: 42,
+                last_arm_seq: None,
+            }),
+            CompanionFrame::ArmRequest(ArmRequestFrame {
+                seq: 1,
+                mcu_session_nonce: 99,
+                timestamp_us: 120_000,
+                sync_ping_seq: 7,
+                sync_t3_mcu_us: 115_000,
             }),
         ]
     }
@@ -759,8 +785,9 @@ mod tests {
             "pubstructJointTelemetry{pubuptime_us:u64,pubactive_mask:u16,pubpos_le:[u8;32],pubvel_le:[u8;32],pubtrq_le:[u8;32],pubkp_scale:[u8;16],pubkd_scale:[u8;16],pubvbus_mv:[u16;2],pubtemp_c:[i8;16],pubfault:[u8;16],}",
             "pubstructPingFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,}",
             "pubstructPongFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,pubt2_mcu_rx_us:u64,pubt3_mcu_tx_us:u64,}",
-            "pubstructHelloFrame{pubwire_version:u8,pubschema_hash:u32,pubbuild_id:u64,pubsession_nonce:u32,}",
-            "pubenumCompanionFrame{Command(CompanionCommand),Ping(PingFrame),Hello(HelloFrame),}",
+            "pubstructArmRequestFrame{pubseq:u32,pubmcu_session_nonce:u32,pubtimestamp_us:u64,pubsync_ping_seq:u32,pubsync_t3_mcu_us:u64,}",
+            "pubstructHelloFrame{pubwire_version:u8,pubschema_hash:u32,pubbuild_id:u64,pubsession_nonce:u32,publast_arm_seq:Option<u32>,}",
+            "pubenumCompanionFrame{Command(CompanionCommand),Ping(PingFrame),Hello(HelloFrame),ArmRequest(ArmRequestFrame),}",
             "pubenumMcuFrame{Telemetry(McuTelemetry),Pong(PongFrame),Hello(HelloFrame),JointTelemetry(JointTelemetry),}"
         )
         .as_bytes();
@@ -884,14 +911,31 @@ mod tests {
             schema_hash: 3,
             build_id: 4,
             session_nonce: 5,
+            last_arm_seq: None,
         });
         let whello = encode_companion_frame(&c_hello, &mut buf).unwrap();
         assert_matches_oracle_wire(
             whello,
             WireDirection::CompanionToMcu,
-            &[0x02, 0x02, 0x03, 0x04, 0x05],
+            &[0x02, 0x02, 0x03, 0x04, 0x05, 0x00],
         );
         assert_eq!(decode_companion_frame(whello), Ok(c_hello));
+
+        // CompanionFrame::ArmRequest(3)
+        let c_arm = CompanionFrame::ArmRequest(ArmRequestFrame {
+            seq: 1,
+            mcu_session_nonce: 2,
+            timestamp_us: 3,
+            sync_ping_seq: 4,
+            sync_t3_mcu_us: 5,
+        });
+        let warm = encode_companion_frame(&c_arm, &mut buf).unwrap();
+        assert_matches_oracle_wire(
+            warm,
+            WireDirection::CompanionToMcu,
+            &[0x03, 0x01, 0x02, 0x03, 0x04, 0x05],
+        );
+        assert_eq!(decode_companion_frame(warm), Ok(c_arm));
 
         // 2. McuFrame variants + ALL 5 VehicleDomain variants (`0..=4`) + ALL 4 ControlAuthority variants (`0..=3`):
         let domain_cases = [
@@ -1015,20 +1059,36 @@ mod tests {
         );
         assert_eq!(decode_mcu_frame(wpong), Ok(m_pong));
 
-        // McuFrame::Hello(2)
+        // McuFrame::Hello(2) with last_arm_seq = None and Some(16)
         let m_hello = McuFrame::Hello(HelloFrame {
             wire_version: 2,
             schema_hash: 3,
             build_id: 4,
             session_nonce: 6,
+            last_arm_seq: None,
         });
         let wmhello = encode_mcu_frame(&m_hello, &mut buf).unwrap();
         assert_matches_oracle_wire(
             wmhello,
             WireDirection::McuToCompanion,
-            &[0x02, 0x02, 0x03, 0x04, 0x06],
+            &[0x02, 0x02, 0x03, 0x04, 0x06, 0x00],
         );
         assert_eq!(decode_mcu_frame(wmhello), Ok(m_hello));
+
+        let m_hello_arm = McuFrame::Hello(HelloFrame {
+            wire_version: 2,
+            schema_hash: 3,
+            build_id: 4,
+            session_nonce: 6,
+            last_arm_seq: Some(16),
+        });
+        let wmhello_arm = encode_mcu_frame(&m_hello_arm, &mut buf).unwrap();
+        assert_matches_oracle_wire(
+            wmhello_arm,
+            WireDirection::McuToCompanion,
+            &[0x02, 0x02, 0x03, 0x04, 0x06, 0x01, 0x10],
+        );
+        assert_eq!(decode_mcu_frame(wmhello_arm), Ok(m_hello_arm));
     }
 
     // spec: openspec/specs/wire-link/spec.md#Requirement: COBS-delimited CRC32 wire framing
@@ -1205,10 +1265,10 @@ mod tests {
         );
         assert!(dir_err_comp.is_protocol_mismatch());
 
-        // 4. Legacy Wire v2..=v5 frames fail closed at byte 0 with `UnsupportedVersion(2|3|4|5)`
-        //    (`is_protocol_mismatch() == true`) in both directions, while upgraded Wire v6
-        //    (`WIRE_PROTOCOL_VERSION == 6`) peers interoperate cleanly.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+        // 4. Legacy Wire v2..=v6 frames fail closed at byte 0 with `UnsupportedVersion(2..=6)`
+        //    (`is_protocol_mismatch() == true`) in both directions, while upgraded Wire v7
+        //    (`WIRE_PROTOCOL_VERSION == 7`) peers interoperate cleanly.
+        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
         assert_ne!(WIRE_SCHEMA_HASH, 0xa64a_ee57);
         assert_ne!(WIRE_SCHEMA_HASH, 0x0181_faa8);
         assert_ne!(WIRE_SCHEMA_HASH, 0x1895_2364);
@@ -1218,6 +1278,7 @@ mod tests {
             (3u8, 0x0181_faa8u32),
             (4u8, 0x1895_2364u32),
             (5u8, 0xc61c_8db9u32),
+            (6u8, 0x1122_3344u32),
         ] {
             let legacy_comp_ping = encode_raw_payload_with_header(
                 legacy_ver,
@@ -1712,7 +1773,7 @@ mod tests {
     // spec: wire-link / Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
     #[test]
     fn param_load_status_and_unknown_domain_round_trip_and_v3_rejected() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
         assert_ne!(WIRE_SCHEMA_HASH, 0x1895_2364);
         assert_ne!(WIRE_SCHEMA_HASH, 0xc61c_8db9);
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
@@ -1929,7 +1990,7 @@ mod tests {
     // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
     #[test]
     fn wire_v6_jointbus_worst_case_163b_180b_oracle_and_distinct_gains() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
         assert_eq!(MAX_JOINTS, 16);
         assert_eq!(JOINT_SLAB_BYTES, 32);
 
@@ -2276,6 +2337,103 @@ mod tests {
                 [0; 16],
             ),
             None
+        );
+    }
+
+    // spec: wire-link / Wire v7 one-shot ArmRequest frame, MCU Pong echo check, and wrapping Hello arm-seq floor
+    #[test]
+    fn wire_v7_arm_request_and_hello_last_arm_seq_worst_case_oracle_and_v6_rejected() {
+        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let u32_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        let u64_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+
+        // Worst-case ArmRequestFrame: 1 B tag + 5 B + 5 B + 10 B + 5 B + 10 B = 36 B raw (<= 48 B COBS).
+        let max_arm = CompanionFrame::ArmRequest(ArmRequestFrame {
+            seq: u32::MAX,
+            mcu_session_nonce: u32::MAX,
+            timestamp_us: u64::MAX,
+            sync_ping_seq: u32::MAX,
+            sync_t3_mcu_us: u64::MAX,
+        });
+        let mut expected_arm = [0u8; 36];
+        let mut p = 0;
+        expected_arm[p] = 0x03; // CompanionFrame::ArmRequest
+        p += 1;
+        expected_arm[p..p + 5].copy_from_slice(&u32_max_v);
+        p += 5;
+        expected_arm[p..p + 5].copy_from_slice(&u32_max_v);
+        p += 5;
+        expected_arm[p..p + 10].copy_from_slice(&u64_max_v);
+        p += 10;
+        expected_arm[p..p + 5].copy_from_slice(&u32_max_v);
+        p += 5;
+        expected_arm[p..p + 10].copy_from_slice(&u64_max_v);
+        p += 10;
+        assert_eq!(p, 36);
+
+        let w_arm = encode_companion_frame(&max_arm, &mut buf).unwrap();
+        assert!(w_arm.len() <= 48);
+        assert_eq!(w_arm.last(), Some(&0x00));
+        assert!(!w_arm[..w_arm.len() - 1].contains(&0x00));
+        assert_matches_oracle_wire(w_arm, WireDirection::CompanionToMcu, &expected_arm);
+        assert_eq!(decode_companion_frame(w_arm), Ok(max_arm));
+
+        // Worst-case HelloFrame::current_with_arm_seq(u32::MAX, Some(u32::MAX)).
+        let max_hello = McuFrame::Hello(HelloFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            schema_hash: u32::MAX,
+            build_id: u64::MAX,
+            session_nonce: u32::MAX,
+            last_arm_seq: Some(u32::MAX),
+        });
+        let mut expected_hello = [0u8; 28];
+        let mut h = 0;
+        expected_hello[h] = 0x02; // McuFrame::Hello
+        h += 1;
+        expected_hello[h] = WIRE_PROTOCOL_VERSION;
+        h += 1;
+        expected_hello[h..h + 5].copy_from_slice(&u32_max_v);
+        h += 5;
+        expected_hello[h..h + 10].copy_from_slice(&u64_max_v);
+        h += 10;
+        expected_hello[h..h + 5].copy_from_slice(&u32_max_v);
+        h += 5;
+        expected_hello[h] = 0x01; // Option::Some
+        h += 1;
+        expected_hello[h..h + 5].copy_from_slice(&u32_max_v);
+        h += 5;
+        assert_eq!(h, 28);
+
+        let w_hello = encode_mcu_frame(&max_hello, &mut buf).unwrap();
+        assert!(w_hello.len() <= 48);
+        assert_matches_oracle_wire(w_hello, WireDirection::McuToCompanion, &expected_hello);
+        assert_eq!(decode_mcu_frame(w_hello), Ok(max_hello));
+
+        // Wire v6 frame rejected pre-deserialize with UnsupportedVersion(6) in both directions.
+        let v6_comp = encode_raw_payload_with_header(
+            6,
+            WireDirection::CompanionToMcu.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &[0x03, 0x01],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_companion_frame(v6_comp),
+            Err(DecodeError::UnsupportedVersion(6))
+        );
+        let v6_mcu = encode_raw_payload_with_header(
+            6,
+            WireDirection::McuToCompanion.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &[0x02, 0x06],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_mcu_frame(v6_mcu),
+            Err(DecodeError::UnsupportedVersion(6))
         );
     }
 }

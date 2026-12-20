@@ -19,12 +19,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
 use bbwire::{
-    ClockSync, CompanionCommand, CompanionFrame, CompanionMode, DEFAULT_HELLO_INTERVAL_US,
-    DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US, DEFAULT_TRUNK_BAUD,
-    DecodeError, EncodeError, HelloFrame, ImuTelemetry, JointTelemetry, MAX_COBS_BODY_LEN,
-    MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry,
-    ParamLoadStatus, PingFrame, VehicleDomain, encode_companion_frame, is_valid_trunk_baud,
-    scale_interval_upper_bound_us,
+    ArmRequestFrame, ClockSync, CompanionCommand, CompanionFrame, CompanionMode,
+    DEFAULT_HELLO_INTERVAL_US, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US,
+    DEFAULT_TRUNK_BAUD, DecodeError, EncodeError, HelloFrame, ImuTelemetry, JointTelemetry,
+    MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame,
+    McuFrameDecoder, McuTelemetry, ParamLoadStatus, PingFrame, VehicleDomain,
+    encode_companion_frame, is_valid_trunk_baud, scale_interval_upper_bound_us, seq_is_newer,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, broadcast, watch};
@@ -438,11 +438,19 @@ pub enum TrunkTapEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingArmRequest {
+    requested_at_companion_us: u64,
+    clock_lock_epoch: u64,
+    boot_session_epoch: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct CompanionTrunkCore {
     decoder: McuFrameDecoder<MAX_COBS_BODY_LEN>,
     clock_sync: ClockSync,
     clock_lock_epoch: u64,
+    last_accepted_pong: Option<(u32, u64)>,
     stale_timeout_us: u64,
     max_rtt_us: u64,
     max_slew_us: u64,
@@ -456,6 +464,7 @@ pub struct CompanionTrunkCore {
     inflight_next_idx: usize,
     next_ping_seq: u32,
     next_cmd_seq: u32,
+    next_arm_seq: Option<u32>,
     last_rx_companion_us: Option<u64>,
     stale_invalidated: bool,
     pending_stale_tx_purge: bool,
@@ -479,6 +488,7 @@ pub struct CompanionTrunkCore {
     tx_pings_sent: u64,
     tx_hellos_sent: u64,
     tx_commands_sent: u64,
+    tx_arm_requests_sent: u64,
     tx_write_timeouts: u64,
     tap: Option<broadcast::Sender<TrunkTapEvent>>,
     pending_tap_command: Option<(CompanionCommand, Option<i64>)>,
@@ -502,6 +512,7 @@ impl CompanionTrunkCore {
             decoder: McuFrameDecoder::new(),
             clock_sync: ClockSync::new(max_rtt_us, max_slew_us),
             clock_lock_epoch: 0,
+            last_accepted_pong: None,
             stale_timeout_us,
             max_rtt_us,
             max_slew_us,
@@ -515,6 +526,7 @@ impl CompanionTrunkCore {
             inflight_next_idx: 0,
             next_ping_seq: 1,
             next_cmd_seq: 0,
+            next_arm_seq: None,
             last_rx_companion_us: None,
             stale_invalidated: false,
             pending_stale_tx_purge: false,
@@ -538,6 +550,7 @@ impl CompanionTrunkCore {
             tx_pings_sent: 0,
             tx_hellos_sent: 0,
             tx_commands_sent: 0,
+            tx_arm_requests_sent: 0,
             tx_write_timeouts: 0,
             tap: None,
             pending_tap_command: None,
@@ -630,6 +643,7 @@ impl CompanionTrunkCore {
             .prior_rejected_clock_samples
             .saturating_add(self.clock_sync.rejected_samples());
         self.clock_sync = ClockSync::new(self.max_rtt_us, self.max_slew_us);
+        self.last_accepted_pong = None;
         self.peer_hello = None;
         self.inflight_pings = [None; MAX_INFLIGHT_PINGS];
     }
@@ -640,6 +654,7 @@ impl CompanionTrunkCore {
     /// clock lock or parameter diagnosis.
     fn invalidate_boot_session(&mut self) {
         self.invalidate_clock_session();
+        self.next_arm_seq = None;
         self.last_mcu_telem_uptime_us = None;
         self.last_pong_mcu_t3_us = None;
         self.latest_telemetry = None;
@@ -704,7 +719,23 @@ impl CompanionTrunkCore {
             && now_companion_us.saturating_sub(last_t4_us) > DEFAULT_MAX_SYNC_AGE_US
         {
             self.clock_sync.clear_lock();
+            self.last_accepted_pong = None;
         }
+    }
+
+    /// Returns `true` iff the companion holds a live MCU `Hello` and fresh `ClockSync`-accepted
+    /// `Pong` evidence at `now_companion_us`.
+    #[must_use]
+    pub fn has_fresh_accepted_sync(&mut self, now_companion_us: u64) -> bool {
+        self.expire_if_stale(now_companion_us);
+        !self.stream_closed && self.peer_hello.is_some() && self.last_accepted_pong.is_some()
+    }
+
+    /// Cumulative one-shot [`ArmRequestFrame`] packets written to the wire.
+    #[inline]
+    #[must_use]
+    pub const fn tx_arm_requests_sent(&self) -> u64 {
+        self.tx_arm_requests_sent
     }
 
     /// Encodes a COBS-framed [`CompanionFrame::Hello`] advertising this companion's protocol
@@ -919,6 +950,61 @@ impl CompanionTrunkCore {
         }
     }
 
+    /// Encodes one Wire v7 [`CompanionFrame::ArmRequest`] preserving the original request
+    /// submission time `requested_at_companion_us`, returning `Ok(None)` if the session is closed
+    /// or stale, `requested_at_companion_us > now_companion_us`, the skew-bounded intent age
+    /// exceeds `COMPANION_TIMEOUT_US` (`200_000 us`), `peer_hello` is absent, or no fresh
+    /// `ClockSync`-accepted `Pong` exists.
+    pub fn encode_arm_request<'a>(
+        &mut self,
+        now_companion_us: u64,
+        requested_at_companion_us: u64,
+        out: &'a mut [u8],
+    ) -> Result<Option<&'a [u8]>, EncodeError> {
+        self.expire_if_stale(now_companion_us);
+        if self.stream_closed || requested_at_companion_us > now_companion_us {
+            return Ok(None);
+        }
+        let intent_age_us = scale_interval_upper_bound_us(
+            now_companion_us.saturating_sub(requested_at_companion_us),
+        );
+        if intent_age_us > COMPANION_TIMEOUT_US {
+            return Ok(None);
+        }
+        let Some(peer_hello) = self.peer_hello else {
+            return Ok(None);
+        };
+        let Some((sync_ping_seq, sync_t3_mcu_us)) = self.last_accepted_pong else {
+            return Ok(None);
+        };
+        if !self.clock_sync.is_locked() {
+            return Ok(None);
+        }
+        let Some(timestamp_us) = self
+            .clock_sync
+            .companion_to_mcu_lower_bound_us(requested_at_companion_us)
+        else {
+            return Ok(None);
+        };
+
+        let arm_seq = self.next_arm_seq.map_or(1, |s| s.wrapping_add(1));
+        let req = ArmRequestFrame {
+            seq: arm_seq,
+            mcu_session_nonce: peer_hello.session_nonce,
+            timestamp_us,
+            sync_ping_seq,
+            sync_t3_mcu_us,
+        };
+        let wire = encode_companion_frame(&CompanionFrame::ArmRequest(req), out)?;
+        self.next_arm_seq = Some(arm_seq);
+        Ok(Some(wire))
+    }
+
+    /// Records completion of an outbound `ArmRequestFrame` wire write.
+    pub fn note_arm_request_sent(&mut self) {
+        self.tx_arm_requests_sent = self.tx_arm_requests_sent.saturating_add(1);
+    }
+
     /// Ingests an arbitrary COBS byte slice stamped with companion monotonic receive timestamp
     /// `rx_companion_us` (`t4`), returning the freshest `McuTelemetry` decoded in this slice.
     ///
@@ -973,6 +1059,8 @@ impl CompanionTrunkCore {
                                     .is_ok()
                                 {
                                     self.last_pong_mcu_t3_us = Some(pong.t3_mcu_tx_us);
+                                    self.last_accepted_pong =
+                                        Some((pong.ping_seq, pong.t3_mcu_tx_us));
                                     if !was_locked && self.clock_sync.is_locked() {
                                         self.clock_lock_epoch =
                                             self.clock_lock_epoch.wrapping_add(1);
@@ -1035,6 +1123,13 @@ impl CompanionTrunkCore {
                             }
                             self.peer_hello = Some(hello);
                             self.last_boot_hello = Some((hello.session_nonce, hello.build_id));
+                            if let Some(mcu_floor) = hello.last_arm_seq
+                                && self
+                                    .next_arm_seq
+                                    .is_none_or(|cur| seq_is_newer(mcu_floor, cur))
+                            {
+                                self.next_arm_seq = Some(mcu_floor);
+                            }
                         }
                         McuFrame::JointTelemetry(jt) => {
                             let regressed = self
@@ -1316,6 +1411,8 @@ pub struct TrunkCommandHandle {
     core: Arc<Mutex<CompanionTrunkCore>>,
     next_cmd_revision: Arc<AtomicU64>,
     mode_tx: watch::Sender<Option<StagedCommand>>,
+    pending_arm: Arc<Mutex<Option<PendingArmRequest>>>,
+    arm_wake: Arc<Notify>,
 }
 
 impl TrunkCommandHandle {
@@ -1391,6 +1488,50 @@ impl TrunkCommandHandle {
     /// keeping `40 Hz` `Ping` `ClockSync` traffic active.
     pub fn clear_command_mode(&self) {
         let _ = self.mode_tx.send(None);
+    }
+
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent captured at the current monotonic
+    /// timestamp and `clock_lock_epoch`.
+    ///
+    /// Returns `false` and discards the intent immediately when no fresh `ClockSync`-accepted
+    /// `Pong` evidence or live MCU `Hello` exists at submission; a queued intent is also discarded
+    /// without retry if the submitting `clock_lock_epoch` is lost or it ages past `200 ms`.
+    pub fn request_network_arm(&self) -> bool {
+        self.submit_arm_request(None)
+    }
+
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch`.
+    ///
+    /// Returns `false` and discards immediately when `boot_session_epoch` does not match or no
+    /// fresh accepted sync exists at submission; guarded TX also abandons the write on MCU reboot.
+    pub fn request_network_arm_for_boot(&self, boot_session_epoch: u64) -> bool {
+        self.submit_arm_request(Some(boot_session_epoch))
+    }
+
+    fn submit_arm_request(&self, boot_session_epoch: Option<u64>) -> bool {
+        let now_us = self.now_companion_us();
+        let clock_lock_epoch = {
+            let mut guard = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.has_fresh_accepted_sync(now_us)
+                || boot_session_epoch.is_some_and(|expected| expected != guard.boot_session_epoch())
+            {
+                return false;
+            }
+            guard.clock_lock_epoch()
+        };
+        *self
+            .pending_arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingArmRequest {
+            requested_at_companion_us: now_us,
+            clock_lock_epoch,
+            boot_session_epoch,
+        });
+        self.arm_wake.notify_one();
+        true
     }
 }
 
@@ -1487,6 +1628,18 @@ impl CompanionTrunkHandle {
     /// keeping `40 Hz` `Ping` `ClockSync` traffic active.
     pub fn clear_command_mode(&self) {
         self.cmd.clear_command_mode();
+    }
+
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent; see
+    /// [`TrunkCommandHandle::request_network_arm`].
+    pub fn request_network_arm(&self) -> bool {
+        self.cmd.request_network_arm()
+    }
+
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch`; see
+    /// [`TrunkCommandHandle::request_network_arm_for_boot`].
+    pub fn request_network_arm_for_boot(&self, boot_session_epoch: u64) -> bool {
+        self.cmd.request_network_arm_for_boot(boot_session_epoch)
     }
 
     /// Subscribes to decoded `250 Hz` [`McuTelemetry`] frames.
@@ -1631,6 +1784,8 @@ where
     });
 
     let (mode_tx, mode_rx) = watch::channel::<Option<StagedCommand>>(None);
+    let pending_arm: Arc<Mutex<Option<PendingArmRequest>>> = Arc::new(Mutex::new(None));
+    let arm_wake = Arc::new(Notify::new());
     let (telemetry_tx, telemetry_rx) = watch::channel(None);
     let (health_tx, health_rx) = watch::channel(initial_health);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1731,6 +1886,8 @@ where
     let mut writer_purge_rx = purge_rx;
     let mut writer_mode_rx = mode_rx;
     let writer_cmd_wake = cmd_wake;
+    let writer_pending_arm = Arc::clone(&pending_arm);
+    let writer_arm_wake = Arc::clone(&arm_wake);
     let write_timeout = Duration::from_micros(cfg.write_timeout_us);
     let ping_period = Duration::from_micros(cfg.ping_interval_us);
     let cmd_period = Duration::from_micros(cfg.command_interval_us);
@@ -1755,6 +1912,7 @@ where
             let mut send_ping = false;
             let mut send_hello = false;
             let mut send_cmd = false;
+            let mut send_arm = false;
 
             tokio::select! {
                 biased;
@@ -1774,6 +1932,9 @@ where
                     if res.is_ok() {
                         send_cmd = true;
                     }
+                }
+                _ = writer_arm_wake.notified() => {
+                    send_arm = true;
                 }
                 _ = writer_cmd_wake.notified() => {
                     send_cmd = true;
@@ -2053,6 +2214,99 @@ where
                 }
             }
 
+            if send_arm {
+                let pending = writer_pending_arm
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(pending_req) = pending {
+                    let now_us = elapsed_us(boot);
+                    let encoded_len = {
+                        let mut guard = writer_core
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !guard.has_fresh_accepted_sync(now_us)
+                            || pending_req.clock_lock_epoch != guard.clock_lock_epoch()
+                            || pending_req
+                                .boot_session_epoch
+                                .is_some_and(|expected| expected != guard.boot_session_epoch())
+                        {
+                            None
+                        } else {
+                            guard
+                                .encode_arm_request(
+                                    now_us,
+                                    pending_req.requested_at_companion_us,
+                                    &mut wire_buf,
+                                )
+                                .ok()
+                                .flatten()
+                                .map(<[u8]>::len)
+                        }
+                    };
+                    if let Some(len) = encoded_len {
+                        let outcome = write_frame_bounded(
+                            &mut writer,
+                            &wire_buf[..len],
+                            write_timeout,
+                            boot,
+                            &writer_core,
+                            &mut writer_purge_rx,
+                            &mut writer_shutdown,
+                            &mut need_resync_delimiter,
+                            pending_req.boot_session_epoch,
+                        )
+                        .await;
+                        match outcome {
+                            WriteOutcome::Delivered => {
+                                writer_core
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .note_arm_request_sent();
+                            }
+                            WriteOutcome::BootEpochMismatch => {}
+                            WriteOutcome::StalePurge => {
+                                if !drain_pending_stale_purge(
+                                    boot,
+                                    &writer_core,
+                                    &health_tx,
+                                    &writer_stop_tx,
+                                    &mut need_resync_delimiter,
+                                    &mut on_tx_discard,
+                                ) {
+                                    break;
+                                }
+                            }
+                            WriteOutcome::TimedOut => {
+                                writer_core
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .note_tx_write_timeout();
+                                if on_tx_discard().is_err() {
+                                    fail_writer_transport(
+                                        boot,
+                                        &writer_core,
+                                        &health_tx,
+                                        &writer_stop_tx,
+                                    );
+                                    break;
+                                }
+                            }
+                            WriteOutcome::FatalIo => {
+                                fail_writer_transport(
+                                    boot,
+                                    &writer_core,
+                                    &health_tx,
+                                    &writer_stop_tx,
+                                );
+                                break;
+                            }
+                            WriteOutcome::Shutdown => break,
+                        }
+                    }
+                }
+            }
+
             {
                 let mut guard = writer_core
                     .lock()
@@ -2073,6 +2327,8 @@ where
             core: handle_core,
             next_cmd_revision: Arc::new(AtomicU64::new(1)),
             mode_tx,
+            pending_arm,
+            arm_wake,
         },
         bench_hold,
         command_interval_us,
@@ -7955,6 +8211,7 @@ mod tests {
                 schema_hash: WIRE_SCHEMA_HASH,
                 build_id,
                 session_nonce: nonce,
+                last_arm_seq: None,
             };
             let w = encode_mcu_frame(&McuFrame::Hello(h), buf).unwrap();
             core.ingest_rx_bytes(comp_us, w)
@@ -8165,6 +8422,7 @@ mod tests {
                     schema_hash: WIRE_SCHEMA_HASH,
                     build_id: 9,
                     session_nonce: 9,
+                    last_arm_seq: None,
                 }),
                 &mut wire_buf,
             )
@@ -8219,6 +8477,7 @@ mod tests {
                     schema_hash: WIRE_SCHEMA_HASH,
                     build_id: 101,
                     session_nonce: 101,
+                    last_arm_seq: None,
                 }),
                 &mut wire_buf,
             )
@@ -8254,6 +8513,7 @@ mod tests {
                     schema_hash: WIRE_SCHEMA_HASH,
                     build_id: 102,
                     session_nonce: 102,
+                    last_arm_seq: None,
                 }),
                 &mut wire_buf,
             )
@@ -8288,6 +8548,7 @@ mod tests {
                 schema_hash: WIRE_SCHEMA_HASH,
                 build_id: 103,
                 session_nonce: 103,
+                last_arm_seq: None,
             }),
             &mut wire_buf,
         )
@@ -8477,6 +8738,7 @@ mod tests {
                             schema_hash: WIRE_SCHEMA_HASH,
                             build_id: 201,
                             session_nonce: 201,
+                            last_arm_seq: None,
                         }),
                         &mut wire_buf,
                     )
@@ -11911,5 +12173,633 @@ mod tests {
         // Out-of-range baud still fails closed.
         let bad = parse_trunk_args(&["--baud".to_string(), "3000001".to_string()]);
         assert!(bad.is_err());
+    }
+
+    // spec: wire-link / Intent-preserving companion one-shot ArmRequest encoding and restart recovery
+    #[test]
+    fn companion_arm_request_preserves_intent_timestamp_handles_pong_loss_and_recovers_wrapping_floor()
+     {
+        let mut core =
+            CompanionTrunkCore::with_session_nonce(200_000, DEFAULT_MAX_RTT_US, 500, 0xCAFE_1001);
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0xBEEF_2001);
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Before Hello or accepted Pong: no fresh accepted sync, encode_arm_request returns None.
+        assert!(!core.has_fresh_accepted_sync(10_000));
+        assert_eq!(core.encode_arm_request(10_000, 10_000, &mut buf), Ok(None));
+
+        // Deliver MCU Hello (last_arm_seq = None).
+        let hello_w = ep.encode_hello(10_000, &mut mcu_buf).unwrap();
+        let _ = core.ingest_rx_bytes(10_000, hello_w);
+        assert!(!core.has_fresh_accepted_sync(10_000));
+
+        // 2. Dropped Pong without prior valid Pong A -> still unlocked -> Ok(None).
+        let p_drop = core.encode_ping(20_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(20_100, &p_drop);
+        let _ = ep.encode_next_pong(20_120, &mut mcu_buf).unwrap().unwrap();
+        // (Pong intentionally NOT delivered to companion.)
+        assert!(!core.has_fresh_accepted_sync(25_000));
+        assert_eq!(core.encode_arm_request(25_000, 25_000, &mut buf), Ok(None));
+
+        // 3. Excessive-RTT Pong (> 5_000 us) without prior valid Pong A -> rejected -> Ok(None).
+        let p_rtt = core.encode_ping(30_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(30_100, &p_rtt);
+        let pong_rtt = ep
+            .encode_next_pong(30_120, &mut mcu_buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let _ = core.ingest_rx_bytes(36_000, &pong_rtt); // rtt = 5_980 > 5_000
+        assert!(!core.has_fresh_accepted_sync(36_000));
+        assert_eq!(core.encode_arm_request(36_000, 36_000, &mut buf), Ok(None));
+
+        // 4. Valid matched Pong A (ping_seq = 3, t3 = 100_120) locks ClockSync.
+        let p_a = core.encode_ping(100_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(100_100, &p_a);
+        let pong_a = ep
+            .encode_next_pong(100_120, &mut mcu_buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let _ = core.ingest_rx_bytes(100_200, &pong_a);
+        assert!(core.has_fresh_accepted_sync(100_200));
+
+        // 5. Lose Pong B 25 ms later AND reject Pong C for excessive RTT: Pong A stays valid and
+        //    is NOT refreshed; original submission intent timestamp is preserved across queueing.
+        let p_b = core.encode_ping(125_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(125_100, &p_b);
+        let _ = ep.encode_next_pong(125_120, &mut mcu_buf).unwrap().unwrap(); // dropped
+
+        let p_c = core.encode_ping(150_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(150_100, &p_c);
+        let pong_c = ep
+            .encode_next_pong(150_120, &mut mcu_buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let _ = core.ingest_rx_bytes(157_000, &pong_c); // rtt = 6_980 > 5_000
+
+        // Queue intent at requested_at = 160_000, encode 40 ms later at now = 200_000.
+        let expected_intent_mcu = core
+            .clock_sync
+            .companion_to_mcu_lower_bound_us(160_000)
+            .unwrap();
+        let encode_now_mcu = core
+            .clock_sync
+            .companion_to_mcu_lower_bound_us(200_000)
+            .unwrap();
+        assert!(expected_intent_mcu < encode_now_mcu);
+        let arm_w = core
+            .encode_arm_request(200_000, 160_000, &mut buf)
+            .unwrap()
+            .expect("valid Pong A still within 1 s")
+            .to_vec();
+        let CompanionFrame::ArmRequest(decoded_arm) = decode_companion_frame(&arm_w).unwrap()
+        else {
+            panic!("expected ArmRequest");
+        };
+        assert_eq!(decoded_arm.seq, 1);
+        assert_eq!(decoded_arm.mcu_session_nonce, 0xBEEF_2001);
+        assert_eq!(decoded_arm.timestamp_us, expected_intent_mcu);
+        assert_eq!(decoded_arm.sync_ping_seq, 3);
+        assert_eq!(decoded_arm.sync_t3_mcu_us, 100_120);
+        assert!(ep.matches_recent_sent_pong(
+            200_120,
+            decoded_arm.sync_ping_seq,
+            decoded_arm.sync_t3_mcu_us
+        ));
+
+        // Keep transport RX alive at 300_000 so the 200 ms intent-age boundary is tested while
+        // the session and Pong A lock are still active.
+        let tw_keepalive = ep
+            .encode_telemetry(
+                sample_mcu_telemetry(300_000, ControlAuthority::McuFailsafe, 0, 0),
+                &mut mcu_buf,
+            )
+            .unwrap()
+            .to_vec();
+        let _ = core.ingest_rx_bytes(300_000, &tw_keepalive);
+        assert!(core.has_fresh_accepted_sync(360_000));
+
+        // Aged queued intent (> 200_000 us skew-bounded: raw 199_981 -> scaled 200_001) is discarded.
+        assert_eq!(
+            core.encode_arm_request(360_000, 160_019, &mut buf),
+            Ok(None)
+        );
+        // Exact inclusive boundary (raw 199_980 -> scaled 200_000) is still accepted.
+        let exact_boundary_w = core
+            .encode_arm_request(360_000, 160_020, &mut buf)
+            .unwrap()
+            .expect("exact 200_000 us skew-bounded intent age must be accepted")
+            .to_vec();
+        let CompanionFrame::ArmRequest(exact_arm) =
+            decode_companion_frame(&exact_boundary_w).unwrap()
+        else {
+            panic!("expected ArmRequest");
+        };
+        assert_eq!(exact_arm.seq, 2);
+        // Future submission timestamp (> now) is discarded.
+        assert_eq!(
+            core.encode_arm_request(360_000, 360_001, &mut buf),
+            Ok(None)
+        );
+
+        // 6. Keep transport RX alive via telemetry past Pong A + 1_000_000 us (t4 = 100_200 -> 1_100_201):
+        //    Pong A expires, dropped/over-RTT Pongs did NOT refresh it -> Ok(None)!
+        for k in 1..=6u64 {
+            let t = 200_000 + k * 150_000;
+            let tw = ep
+                .encode_telemetry(
+                    sample_mcu_telemetry(t, ControlAuthority::McuFailsafe, 0, 0),
+                    &mut mcu_buf,
+                )
+                .unwrap()
+                .to_vec();
+            let _ = core.ingest_rx_bytes(t, &tw);
+        }
+        assert!(!core.has_fresh_accepted_sync(1_100_201));
+        assert_eq!(
+            core.encode_arm_request(1_100_201, 1_100_201, &mut buf),
+            Ok(None)
+        );
+
+        // 7. Companion restart recovery at MCU floor 16 and wrap at u32::MAX using seq_is_newer:
+        //    Advance MCU endpoint to seq 16.
+        let arm_16 = ArmRequestFrame {
+            seq: 16,
+            mcu_session_nonce: 0xBEEF_2001,
+            timestamp_us: 1_200_000,
+            sync_ping_seq: 3,
+            sync_t3_mcu_us: 100_120,
+        };
+        let _ = ep.ingest_rx_bytes(
+            1_200_000,
+            encode_companion_frame(&CompanionFrame::ArmRequest(arm_16), &mut buf).unwrap(),
+        );
+        assert_eq!(ep.last_arm_seq(), Some(16));
+
+        // Restarted companion starts fresh (next_arm_seq = None), exchanges Hello & Ping/Pong.
+        let mut restarted =
+            CompanionTrunkCore::with_session_nonce(200_000, DEFAULT_MAX_RTT_US, 500, 0xCAFE_2002);
+        let ch = restarted
+            .encode_hello(1_210_000, &mut buf)
+            .unwrap()
+            .to_vec();
+        let _ = ep.ingest_rx_bytes(1_210_000, &ch);
+        let mh_16 = ep.encode_hello(1_210_100, &mut mcu_buf).unwrap().to_vec();
+        let _ = restarted.ingest_rx_bytes(1_210_200, &mh_16);
+        let rp = restarted.encode_ping(1_211_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(1_211_050, &rp);
+        let rpong = ep
+            .encode_next_pong(1_211_080, &mut mcu_buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let _ = restarted.ingest_rx_bytes(1_211_150, &rpong);
+
+        let arm_17_w = restarted
+            .encode_arm_request(1_212_000, 1_212_000, &mut buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let CompanionFrame::ArmRequest(a17) = decode_companion_frame(&arm_17_w).unwrap() else {
+            panic!("expected ArmRequest");
+        };
+        assert_eq!(a17.seq, 17);
+        // Delayed periodic Hello still advertising Some(16) must NOT roll back next_arm_seq from 17!
+        let _ = restarted.ingest_rx_bytes(1_212_100, &mh_16);
+        let arm_18_w = restarted
+            .encode_arm_request(1_212_200, 1_212_200, &mut buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let CompanionFrame::ArmRequest(a18) = decode_companion_frame(&arm_18_w).unwrap() else {
+            panic!("expected ArmRequest");
+        };
+        assert_eq!(a18.seq, 18);
+
+        // Floor u32::MAX -> restarted companion sends 0 on first attempt, then fresh 1 on next.
+        for target_seq in [0x8000_0000u32, u32::MAX] {
+            let _ = ep.ingest_rx_bytes(
+                1_220_000,
+                encode_companion_frame(
+                    &CompanionFrame::ArmRequest(ArmRequestFrame {
+                        seq: target_seq,
+                        ..arm_16
+                    }),
+                    &mut buf,
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(ep.last_arm_seq(), Some(u32::MAX));
+
+        let mut wrap_comp =
+            CompanionTrunkCore::with_session_nonce(200_000, DEFAULT_MAX_RTT_US, 500, 0xCAFE_3003);
+        let ch2 = wrap_comp
+            .encode_hello(1_230_000, &mut buf)
+            .unwrap()
+            .to_vec();
+        let _ = ep.ingest_rx_bytes(1_230_000, &ch2);
+        let mh_max = ep.encode_hello(1_230_100, &mut mcu_buf).unwrap().to_vec();
+        let _ = wrap_comp.ingest_rx_bytes(1_230_200, &mh_max);
+        let wp = wrap_comp.encode_ping(1_231_000, &mut buf).unwrap().to_vec();
+        let _ = ep.ingest_rx_bytes(1_231_050, &wp);
+        let wpong = ep
+            .encode_next_pong(1_231_080, &mut mcu_buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let _ = wrap_comp.ingest_rx_bytes(1_231_150, &wpong);
+
+        let a0_w = wrap_comp
+            .encode_arm_request(1_232_000, 1_232_000, &mut buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let s0 = ep.ingest_rx_bytes(1_232_100, &a0_w);
+        assert_eq!(s0.latest_arm_request.map(|(_, r)| r.seq), Some(0));
+        // Duplicate 0 and prior MAX rejected.
+        assert_eq!(
+            ep.ingest_rx_bytes(1_232_200, &a0_w).latest_arm_request,
+            None
+        );
+        assert_eq!(
+            ep.ingest_rx_bytes(
+                1_232_250,
+                encode_companion_frame(
+                    &CompanionFrame::ArmRequest(ArmRequestFrame {
+                        seq: u32::MAX,
+                        ..arm_16
+                    }),
+                    &mut buf,
+                )
+                .unwrap(),
+            )
+            .latest_arm_request,
+            None
+        );
+        // Fresh 1 accepted subject to all gates.
+        let a1_w = wrap_comp
+            .encode_arm_request(1_233_000, 1_233_000, &mut buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let s1 = ep.ingest_rx_bytes(1_233_100, &a1_w);
+        assert_eq!(s1.latest_arm_request.map(|(_, r)| r.seq), Some(1));
+
+        // Closing the transport stream immediately fails closed on both sync check and arm encode,
+        // even while ClockSync and last_accepted_pong were otherwise fresh.
+        assert!(wrap_comp.has_fresh_accepted_sync(1_233_100));
+        wrap_comp.note_stream_closed();
+        assert!(!wrap_comp.has_fresh_accepted_sync(1_233_100));
+        assert_eq!(
+            wrap_comp.encode_arm_request(1_233_100, 1_233_100, &mut buf),
+            Ok(None)
+        );
+    }
+
+    // spec: wire-link / Intent-preserving companion one-shot ArmRequest encoding and restart recovery
+    #[tokio::test]
+    async fn async_trunk_handle_request_network_arm_discards_unlocked_and_wrong_epoch_and_sends_once()
+     {
+        let (comp_side, mcu_side) = tokio::io::duplex(4096);
+        let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+        let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, TrunkConfig::default()).unwrap();
+
+        // 1. Before lock: request_network_arm returns false and does NOT queue a deferred arm.
+        assert!(!handle.request_network_arm());
+
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0x7777_0001);
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rx_buf = [0u8; 256];
+        let hello = ep.encode_hello(100_000, &mut mcu_buf).unwrap().to_vec();
+        mcu_tx.write_all(&hello).await.unwrap();
+
+        let mut locked = false;
+        let mut saw_arm_while_locking = false;
+        for iter in 0..30u64 {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
+                && n > 0
+            {
+                let mcu_t = 100_000 + iter * 5_000;
+                let step = ep.ingest_rx_bytes(mcu_t, &rx_buf[..n]);
+                if step.latest_arm_request.is_some() {
+                    saw_arm_while_locking = true;
+                }
+                while let Ok(Some(pong)) = ep.encode_next_pong(mcu_t + 50, &mut mcu_buf) {
+                    mcu_tx.write_all(pong).await.unwrap();
+                }
+            }
+            if handle.latest_health().clock_locked {
+                locked = true;
+                break;
+            }
+        }
+        assert!(locked);
+        assert!(
+            !saw_arm_while_locking,
+            "unlocked request_network_arm must never fire after later clock lock"
+        );
+
+        // 2. Wrong boot_session_epoch returns false immediately.
+        let obs = handle.observe_state();
+        assert!(!handle.request_network_arm_for_boot(obs.boot_session_epoch.wrapping_add(1)));
+
+        // 3. Matching boot_session_epoch emits exactly ONE ArmRequestFrame.
+        assert!(handle.request_network_arm_for_boot(obs.boot_session_epoch));
+        let mut arm_frames = Vec::new();
+        for iter in 0..10u64 {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(40), mcu_rx.read(&mut rx_buf)).await
+                && n > 0
+            {
+                let mcu_t = 250_000 + iter * 5_000;
+                let step = ep.ingest_rx_bytes(mcu_t, &rx_buf[..n]);
+                if let Some((_, req)) = step.latest_arm_request {
+                    arm_frames.push(req);
+                }
+                while let Ok(Some(pong)) = ep.encode_next_pong(mcu_t + 50, &mut mcu_buf) {
+                    mcu_tx.write_all(pong).await.unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            arm_frames.len(),
+            1,
+            "one-shot ArmRequest must emit exactly once"
+        );
+        assert_eq!(arm_frames[0].seq, 1);
+        assert_eq!(arm_frames[0].mcu_session_nonce, 0x7777_0001);
+        assert!(ep.matches_recent_sent_pong(
+            300_000,
+            arm_frames[0].sync_ping_seq,
+            arm_frames[0].sync_t3_mcu_us
+        ));
+
+        // 4. Loss of submitting clock_lock_epoch discards a queued arm request before encode,
+        //    and a reboot (new MCU session_nonce) rejects stale boot_session_epoch.
+        let epoch_before_reboot = handle.observe_state().boot_session_epoch;
+        ep.reseed_session_nonce(0x7777_0002);
+        let new_hello = ep.encode_hello(400_000, &mut mcu_buf).unwrap().to_vec();
+        mcu_tx.write_all(&new_hello).await.unwrap();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if handle.observe_state().boot_session_epoch != epoch_before_reboot {
+                break;
+            }
+        }
+        assert_ne!(
+            handle.observe_state().boot_session_epoch,
+            epoch_before_reboot
+        );
+        // Pre-reboot boot_session_epoch is rejected immediately and never fires after re-lock.
+        assert!(!handle.request_network_arm_for_boot(epoch_before_reboot));
+
+        let _ = handle.shutdown().await;
+    }
+
+    // spec: wire-link / Intent-preserving companion one-shot ArmRequest encoding and restart recovery
+    #[tokio::test(start_paused = true)]
+    async fn pending_arm_request_discarded_on_lock_epoch_loss_and_abandoned_on_mid_write_reboot() {
+        use std::collections::VecDeque;
+        use std::task::Waker;
+
+        struct GateState {
+            blocked: bool,
+            written: VecDeque<u8>,
+            waker: Option<Waker>,
+        }
+        struct GatedTx(Arc<Mutex<GateState>>);
+        impl AsyncWrite for GatedTx {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut st = self.0.lock().unwrap();
+                if st.blocked {
+                    st.waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                st.written.extend(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+        let gate = Arc::new(Mutex::new(GateState {
+            blocked: false,
+            written: VecDeque::new(),
+            waker: None,
+        }));
+        let handle = spawn_companion_trunk_io(
+            comp_rx,
+            GatedTx(Arc::clone(&gate)),
+            TrunkConfig {
+                write_timeout_us: 2_000_000,
+                ..TrunkConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0x8888_0001);
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut t_mcu = 100_000u64;
+
+        // 1. Establish initial Hello + ClockSync lock (lock epoch 1).
+        mcu_tx
+            .write_all(ep.encode_hello(t_mcu, &mut mcu_buf).unwrap())
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let drain_and_reply = |gate: &Arc<Mutex<GateState>>,
+                               ep: &mut McuTrunkEndpoint<4>,
+                               t_mcu: &mut u64,
+                               mcu_buf: &mut [u8; MAX_WIRE_FRAME_LEN]|
+         -> (Vec<ArmRequestFrame>, Vec<u8>) {
+            let bytes: Vec<u8> = gate.lock().unwrap().written.drain(..).collect();
+            let mut arms = Vec::new();
+            let mut replies = Vec::new();
+            if !bytes.is_empty() {
+                *t_mcu += 1_000;
+                let step = ep.ingest_rx_bytes(*t_mcu, &bytes);
+                if let Some((_, req)) = step.latest_arm_request {
+                    arms.push(req);
+                }
+                while let Ok(Some(pong)) = ep.encode_next_pong(*t_mcu + 50, mcu_buf) {
+                    replies.extend_from_slice(pong);
+                }
+            }
+            (arms, replies)
+        };
+
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            let (_, replies) = drain_and_reply(&gate, &mut ep, &mut t_mcu, &mut mcu_buf);
+            if !replies.is_empty() {
+                tokio::time::advance(Duration::from_micros(200)).await;
+                mcu_tx.write_all(&replies).await.unwrap();
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if handle.latest_health().clock_locked {
+                break;
+            }
+        }
+        assert!(handle.latest_health().clock_locked);
+        let boot_epoch_1 = handle.observe_state().boot_session_epoch;
+
+        // 2. Block TX, submit request_network_arm_for_boot(boot_epoch_1), then trigger MCU reboot
+        //    (changed Hello.session_nonce) BEFORE unblocking TX: guarded write must abandon the
+        //    pre-reboot ArmRequest and deliver zero ArmRequests to the new boot!
+        gate.lock().unwrap().blocked = true;
+        assert!(handle.request_network_arm_for_boot(boot_epoch_1));
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(2)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        ep.reseed_session_nonce(0x8888_0002);
+        mcu_tx
+            .write_all(ep.encode_hello(50_000, &mut mcu_buf).unwrap())
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            if handle.observe_state().boot_session_epoch != boot_epoch_1 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_ne!(handle.observe_state().boot_session_epoch, boot_epoch_1);
+
+        {
+            let mut st = gate.lock().unwrap();
+            st.blocked = false;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+        // Re-lock on boot 2 and confirm zero pre-reboot ArmRequest ever reached ep.
+        t_mcu = 60_000;
+        let mut saw_pre_reboot_arm = false;
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            let (arms, replies) = drain_and_reply(&gate, &mut ep, &mut t_mcu, &mut mcu_buf);
+            if !arms.is_empty() {
+                saw_pre_reboot_arm = true;
+            }
+            if !replies.is_empty() {
+                tokio::time::advance(Duration::from_micros(200)).await;
+                mcu_tx.write_all(&replies).await.unwrap();
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if handle.latest_health().clock_locked {
+                break;
+            }
+        }
+        assert!(!saw_pre_reboot_arm);
+        assert!(
+            handle.latest_health().clock_locked,
+            "boot 2 failed to lock: {:?}",
+            handle.latest_health()
+        );
+
+        // 3. Stall writer on an outbound Ping first, then submit request_network_arm while locked
+        //    at epoch L; advance > 1 s with telemetry-only RX (no Pongs -> lock lapses), unblock
+        //    TX, and re-lock at epoch L+1: pre-loss queued intent must be discarded!
+        gate.lock().unwrap().blocked = true;
+        tokio::time::advance(Duration::from_millis(26)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(handle.request_network_arm());
+        for _ in 1..=12u64 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            t_mcu += 100_000;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            let tw = ep
+                .encode_telemetry(
+                    sample_mcu_telemetry(t_mcu, ControlAuthority::McuFailsafe, 0, 0),
+                    &mut mcu_buf,
+                )
+                .unwrap()
+                .to_vec();
+            mcu_tx.write_all(&tw).await.unwrap();
+        }
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!handle.latest_health().clock_locked);
+        {
+            let mut st = gate.lock().unwrap();
+            st.blocked = false;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+        let mut saw_post_lock_loss_arm = false;
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_millis(2)).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            let (arms, replies) = drain_and_reply(&gate, &mut ep, &mut t_mcu, &mut mcu_buf);
+            if !arms.is_empty() {
+                saw_post_lock_loss_arm = true;
+            }
+            if !replies.is_empty() {
+                tokio::time::advance(Duration::from_micros(200)).await;
+                mcu_tx.write_all(&replies).await.unwrap();
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if handle.latest_health().clock_locked {
+                break;
+            }
+        }
+        assert!(handle.latest_health().clock_locked);
+        assert!(
+            !saw_post_lock_loss_arm,
+            "intent queued before lock-epoch loss must be discarded and never fire after re-lock"
+        );
+
+        let _ = handle.shutdown().await;
     }
 }

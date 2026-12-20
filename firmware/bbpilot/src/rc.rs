@@ -20,7 +20,7 @@
 
 use core::cell::RefCell;
 
-use bbcore::{CommandMux, MuxOutput, RcReceiverMode};
+use bbcore::{CommandMux, MuxOutput, NetworkArmReject, NetworkArmRequest, RcReceiverMode};
 use bbcrsf::{McuRcEndpoint, RcChannelMap, RcMuxSnapshot, RcPhysicalBus, RcRxStep};
 use bbwire::{CompanionCommand, VehicleDomain};
 use embassy_sync::blocking_mutex::Mutex;
@@ -79,20 +79,28 @@ pub fn set_board_arm_inhibit(inhibited: bool, now_mcu_us: u64) {
     });
 }
 
-/// Steps [`CommandMux`] via [`bbcore::reflex::step_inputs`] with the newest companion command
-/// (all decoded RC snapshots were already applied in wire arrival order by [`ingest_rc_rx_chunk`]),
-/// returning `(mux_output, configured_domain, to_mcu_failsafe_count)`.
+/// Steps [`CommandMux`] via [`bbcore::reflex::step_inputs`] with the newest companion command and
+/// at most one pending one-shot [`NetworkArmRequest`] (all decoded RC snapshots were already
+/// applied in wire arrival order by [`ingest_rc_rx_chunk`]), returning
+/// `(mux_output, configured_domain, to_mcu_failsafe_count, arm_outcome)`.
 #[must_use]
 pub fn step_mux(
     latest_cmd: Option<(u64, CompanionCommand)>,
+    latest_arm: Option<(u64, NetworkArmRequest)>,
     now_mcu_us: u64,
-) -> (MuxOutput, Option<VehicleDomain>, u32) {
+) -> (
+    MuxOutput,
+    Option<VehicleDomain>,
+    u32,
+    Option<Result<(), NetworkArmReject>>,
+) {
     RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();
-        let out = bbcore::reflex::step_inputs(
+        let (out, arm_outcome) = bbcore::reflex::step_inputs(
             &mut guard.mux,
             core::iter::empty(),
             latest_cmd,
+            latest_arm,
             now_mcu_us,
         );
         let total_inhibit = guard.mux.is_armed() || guard.board_arm_inhibit;
@@ -101,6 +109,7 @@ pub fn step_mux(
             out,
             guard.mux.domain(),
             guard.mux.transitions().to_mcu_failsafe,
+            arm_outcome,
         )
     })
 }

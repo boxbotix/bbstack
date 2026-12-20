@@ -15,8 +15,8 @@
 use core::cell::RefCell;
 
 use bbwire::{
-    CompanionCommand, DEFAULT_PENDING_PONGS, EncodeError, McuTelemetry, McuTrunkEndpoint,
-    TrunkRxStep,
+    ArmRequestFrame, CompanionCommand, DEFAULT_PENDING_PONGS, EncodeError, McuTelemetry,
+    McuTrunkEndpoint, TrunkRxStep,
 };
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -34,6 +34,14 @@ pub const TELEMETRY_WATCH_RECEIVERS: usize = 2;
 pub struct StampedCompanionCommand {
     pub rx_mcu_us: u64,
     pub command: CompanionCommand,
+}
+
+/// Pending one-shot `(rx_mcu_us, ArmRequestFrame)` published by the `UART7` RX task and consumed
+/// once by the `1 kHz` reflex loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StampedArmRequest {
+    pub rx_mcu_us: u64,
+    pub request: ArmRequestFrame,
 }
 
 struct TrunkSharedState {
@@ -66,6 +74,10 @@ pub static TELEMETRY_WATCH: Watch<
 /// Wakes the `UART7` TX task immediately when a `Ping` queues a priority `Pong` or new telemetry
 /// is published.
 pub static TRUNK_TX_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Consume-once slot carrying at most one pending session-validated one-shot [`ArmRequestFrame`]
+/// from the `UART7` RX task into the `1 kHz` reflex loop.
+static ARM_REQUEST_SIGNAL: Signal<CriticalSectionRawMutex, StampedArmRequest> = Signal::new();
 
 static TRUNK_ENDPOINT: Mutex<CriticalSectionRawMutex, RefCell<TrunkSharedState>> =
     Mutex::new(RefCell::new(TrunkSharedState::new()));
@@ -143,8 +155,26 @@ pub fn record_uart_rx_error() {
     TRUNK_ENDPOINT.lock(|cell| cell.borrow_mut().endpoint.note_hardware_rx_error());
 }
 
+/// Atomically consumes any pending one-shot [`StampedArmRequest`] queued since the last tick.
+#[must_use]
+pub fn take_pending_arm_request() -> Option<StampedArmRequest> {
+    ARM_REQUEST_SIGNAL.try_take()
+}
+
+/// Checks whether `(sync_ping_seq, sync_t3_mcu_us)` matches a current-session sent `Pong` within
+/// `DEFAULT_MAX_SYNC_AGE_US` at `now_mcu_us` in [`TRUNK_ENDPOINT`].
+#[must_use]
+pub fn matches_recent_sent_pong(now_mcu_us: u64, sync_ping_seq: u32, sync_t3_mcu_us: u64) -> bool {
+    TRUNK_ENDPOINT.lock(|cell| {
+        cell.borrow()
+            .endpoint
+            .matches_recent_sent_pong(now_mcu_us, sync_ping_seq, sync_t3_mcu_us)
+    })
+}
+
 /// Ingests received UART bytes stamped at `rx_mcu_us`, publishing any decoded [`CompanionCommand`]
-/// to [`COMPANION_CMD_WATCH`] and waking [`TRUNK_TX_WAKE`] immediately if a `Ping` or new `Hello` arrived.
+/// to [`COMPANION_CMD_WATCH`], signalling any accepted [`ArmRequestFrame`] into
+/// [`ARM_REQUEST_SIGNAL`], and waking [`TRUNK_TX_WAKE`] immediately if a `Ping` or new `Hello` arrived.
 pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
     let (step, wake_tx) = TRUNK_ENDPOINT.lock(|cell| {
         let mut guard = cell.borrow_mut();
@@ -157,6 +187,12 @@ pub fn ingest_uart_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> TrunkRxStep {
         COMPANION_CMD_WATCH.sender().send(StampedCompanionCommand {
             rx_mcu_us: cmd_rx_us,
             command,
+        });
+    }
+    if let Some((arm_rx_us, request)) = step.latest_arm_request {
+        ARM_REQUEST_SIGNAL.signal(StampedArmRequest {
+            rx_mcu_us: arm_rx_us,
+            request,
         });
     }
     if wake_tx {
