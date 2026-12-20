@@ -3,16 +3,21 @@
 ### Requirement: `aux_posture_stand` RC switch projection in `RcChannelMap` and `CrsfInput`
 `bbcrsf::RcChannelMap` SHALL map a third validated base-bank switch (`aux_posture_stand`, default `Ch 7` / index `6` in `4..8`, threshold `1500` in `993..=1811`, distinct from `arm` and `override_sw`), expose `RcMuxSnapshot::aux_posture_stand(&self, map)`, and project `aux_posture_stand: bool` in `RcMuxSnapshot::to_crsf_input` onto `bbcore::CrsfInput::aux_posture_stand`, failing closed to `false` when `link_quality == 0`.
 
-#### Scenario: `aux_posture_stand` projects from `CRSF` and `GHST` base bank and fails closed on disconnect
-- **WHEN** `CRSF` (`0x16`) and `GHST` (`0x10` `Ch5To8`) snapshots with default (`Ch 7`) and custom (`Ch 8` in `4..8`) `RcChannelMap` configurations cross the inclusive switch threshold or drop to `link_quality == 0`, and invalid maps with duplicate or out-of-bank `aux_posture_stand` are constructed
-- **THEN** `to_crsf_input` sets `aux_posture_stand` inclusively at the configured threshold, forces `false` whenever `link_quality == 0`, and invalid maps fail construction with `RcChannelMapError`
+#### Scenario: `aux_posture_stand` projects from `CRSF` and `GHST` base bank and fails closed on link loss with last sample high
+- **WHEN** `CRSF` (`0x16`) and `GHST` (`0x10` `Ch5To8`) snapshots with default (`Ch 7`) and custom (`Ch 8` in `4..8`) `RcChannelMap` configurations cross the inclusive threshold, drop to `link_quality == 0` with the last switch channel sample still high, and invalid maps with duplicate or out-of-bank `aux_posture_stand` are constructed
+- **THEN** `aux_posture_stand(&map)` and `to_crsf_input(&map)` set `aux_posture_stand` inclusively at threshold, force `false` whenever `link_quality == 0` even with the last switch sample high, and invalid maps fail construction with `RcChannelMapError`
 
-### Requirement: `#![no_std]` legged `CommandMux`, `JointBus` traits, and `LeggedPostureSupervisor` `P1_CROUCH_SAFE` reflex
-`bbcore` SHALL extend `CommandMux` for `VehicleDomain::{Biped, Quadruped}` (centered bipolar pre-arm idle, `#85` neutral arming rejecting `LeggedJointTargets`, immediate RC arm-low hard veto, armed `FailsafeAction::CrouchSafe`) and provide `#![no_std]` `JointBus` traits plus `LeggedPostureSupervisor` enforcing the `700 ms` cosine `P1_CROUCH_SAFE` -> `0 W` reflex, latched split-rail VBUS cutoff, and `Biped` `P1_KINEMATIC_STAND` lockout.
+### Requirement: `#![no_std]` legged `CommandMux`, `JointBus` traits, and single-owner-timed `LeggedPostureSupervisor`
+`bbcore` SHALL extend `CommandMux` for `VehicleDomain::{Biped, Quadruped}` (centered bipolar pre-arm idle, `#85` neutral arming rejecting `LeggedJointTargets`, physical RC arm-low veto, companion `Disarm`, and `FailsafeAction::CrouchSafe` request with no competing mux timer) and provide `#![no_std]` `JointBus` traits plus `LeggedPostureSupervisor` owning the single `700 ms` cosine `P1_CROUCH_SAFE` -> `0 W` ramp, `Biped` stand lockout, `Quadruped` stand gate, and direct active-rail VBUS latch.
 
-#### Scenario: `LeggedPostureSupervisor` enforces `700 ms` cosine `P1_CROUCH_SAFE` to `0 W`, latched split-rail VBUS cutoff, `Biped` lockout, and immediate RC arm-low hard veto
-- **WHEN** an armed `Quadruped` or `Biped` `CommandMux` + `LeggedPostureSupervisor` receives physical RC `arm_switch_active == false`
-- **AND** separately receives `McuFailsafe`, companion `Disarm`, `BellyFlopPerch`, `P1` with `!aux_posture_stand`, or Front/Rear `vbus_mv <= 15_300` (followed by rebound to `16_500 mV`), or `P1` with `aux_posture_stand == true` on `Biped` vs `Quadruped` (sticks deflected vs centered)
-- **THEN** physical RC `arm_switch_active == false` cuts immediately to `0 W` `TorqueOff` on the same tick with zero ramp
-- **AND** fault, disarm, belly-perch, low-VBUS, and `!aux_posture_stand` triggers execute the `700 ms` cosine ramp from `q_meas` to `Q_BELLY_REST` with high `kd` (`tau_ff = 0`) into `0 W` `TorqueOff`, latching VBUS under-voltage across rebound until disarmed with healthy VBUS
-- **AND** `P1_KINEMATIC_STAND` stays hard-disabled on `Biped` (always crouching to `0 W`) and gates `Quadruped` stand-up on centered sticks
+#### Scenario: Single-owner `700 ms` non-preemptible crouch, immediate physical RC arm-low veto, companion Disarm, and `P1` stand behavior
+- **WHEN** an armed `Quadruped` or `Biped` `CommandMux` + `LeggedPostureSupervisor` enters `P1_CROUCH_SAFE` via `McuFailsafe` or companion `Disarm` and receives repeated crouch triggers, a recovered companion sending `LeggedJointTargets` at `350 ms`, or a `P1` stand request at `350 ms`
+- **AND** separately receives physical RC `arm_switch_active == false` mid-ramp, or `P1` with `aux_posture_stand == true` on `Biped`, or on `Quadruped` with sticks deflected on entry vs sticks moved after centered entry
+- **THEN** the supervisor captures `q_meas` and start time once, ignores repeated triggers, `350 ms` recovered targets, and stand requests, reaches `0 W` `TorqueOff` at `700 ms`, and companion `Disarm` leaves `CommandMux` disarmed requiring fresh arming before torque can resume
+- **AND** physical RC `arm_switch_active == false` preempts every phase immediately to `0 W`; `Biped` keeps `P1_KINEMATIC_STAND` locked out (always crouching); `Quadruped` denied stand on deflected sticks crouches rather than holding prior targets, while sticks moved after valid stand entry keep `q_stand_neutral` steady
+
+#### Scenario: Direct active-rail VBUS cutoff boundary and rebound latch across split-rail and single-rail 3S configurations
+- **WHEN** `LeggedPostureSupervisor` runs with `active_vbus_rails = 2, vbus_cutoff_mv = 15_300` testing each rail independently at `15_300` vs `15_301 mV` followed by rebound to `16_500 mV`
+- **AND** separately runs with a single-rail `3S` configuration (`active_vbus_rails = 1`, explicit `vbus_cutoff_mv` such as `10_200 mV`) tested at its boundary with the absent second rail at `0 mV`
+- **THEN** the split-rail configuration trips `700 ms` crouch -> `0 W` at `15_300 mV` on either active rail, stays healthy at `15_301 mV`, and remains latched across rebound until disarmed with both rails healthy
+- **AND** the single-rail `3S` configuration trips at `<= vbus_cutoff_mv`, stays healthy at `vbus_cutoff_mv + 1` (including healthy `11_100 mV`), and ignores the absent second rail
