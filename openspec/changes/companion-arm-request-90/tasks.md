@@ -1,8 +1,3 @@
-## 1. Approval Gate
-
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval.
-  - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/companion-arm-request-90/{proposal.md,design.md,specs/{wire-link,crsf-mux,firmware-bsp}/spec.md}` (planned gate files: `none`). Acceptance: owner or Hold-my-beer judge records `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest, removes this hold in the approval commit, and `ateam state spec-check` passes.
-
 ## 2. Wire v7 `ArmRequestFrame`, `HelloFrame::last_arm_seq` & `McuTrunkEndpoint` (`crates/bbwire`)
 
 - [ ] 2.1 Bump `WIRE_PROTOCOL_VERSION` from `6` to `7`, define `ArmRequestFrame { seq, mcu_session_nonce, timestamp_us, sync_ping_seq, sync_t3_mcu_us }`, append `CompanionFrame::ArmRequest(ArmRequestFrame)`, add `HelloFrame::last_arm_seq: Option<u32>`, and update `McuTrunkEndpoint` (`TrunkRxStep::latest_arm_request`, `mcu_session_nonce` drop before liveness/counters, wrapping half-range `seq_is_newer` on `last_arm_seq` advertised in `McuFrame::Hello` without resetting on silence or companion `Hello`, no `latest_command` refresh, and a bounded current-session sent-`Pong` history covering the `1 s` match window at `40 Hz` failing closed on eviction, checked by `matches_recent_sent_pong(now_mcu_us, sync_ping_seq, sync_t3_mcu_us)` and cleared in-place on `reset`, `reseed_session_nonce`, and changed companion `Hello`).
