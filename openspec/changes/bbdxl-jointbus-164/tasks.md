@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (`Taskfile.yml` is a gate file, so direct owner approval is required; neither coordinator nor judge may approve under `hold_my_beer`).
+- [x] 1.1 Owner approved the design-track proposal at `sha256:a95e47244aaf` (`Taskfile.yml` gate file noted).
   - Premise: `.agents/protocol.md:19,35-43`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/bbdxl-jointbus-164/{proposal.md,design.md,specs/{dxl-bus,crsf-mux,firmware-bsp,mavlink-edge}/spec.md}` (planned gate file in `tasks.md`: `Taskfile.yml`). Acceptance: owner records `Approved-by:` matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Clean-Room DYNAMIXEL Protocol 2.0 Crate (`crates/bbdxl`) & Boundary Gates

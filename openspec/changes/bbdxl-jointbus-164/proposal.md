@@ -3,7 +3,7 @@
 Track: `design` (safety-path actuator, arming, failsafe, and authority changes across `bbcore`, `bbnav`, `bbdxl`, and `firmware/bbpilot` per `.agents/rules/safety-path.md`, plus `Taskfile.yml` gate-file update and four capability specs)
 Addresses: #164
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-20) sha256:a95e47244aaf
 
 ## Decisions you are making by approving
 
