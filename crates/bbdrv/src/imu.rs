@@ -1595,7 +1595,7 @@ mod tests {
         );
     }
 
-    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    // spec: firmware-bsp / `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
     #[test]
     fn stm32h7_spi_prescaler_rounding_keeps_probe_at_or_below_1mhz_and_validates_ceilings() {
         // Exhaustively verify every STM32H7 MBR prescaler boundary at 160 MHz PLL1_Q:
@@ -2005,7 +2005,7 @@ mod tests {
     }
 
     // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
-    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    // spec: firmware-bsp / `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
     #[test]
     fn imu_session_verifies_readback_handles_30ms_boot_and_rejects_frozen_drdy_timeouts() {
         // 1. Late 30 ms post-rail-enable LSM6DSV32X startup (`ST AN6016 §5.7`):
@@ -2212,7 +2212,7 @@ mod tests {
     }
 
     // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
-    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    // spec: firmware-bsp / `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
     #[test]
     fn post_init_disconnection_covers_rising_edge_and_timeout_matrix_for_both_variants() {
         let cal = ParamBlock::ark_fpv_default();
@@ -2415,7 +2415,7 @@ mod tests {
     }
 
     // spec: openspec/specs/imu-spi/spec.md#Requirement: Pure `#![no_std]` `IIM-42653` and `LSM6DSV32X` register codecs, 14-byte burst parsers, and FRD board rotation
-    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    // spec: firmware-bsp / `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
     #[test]
     fn sensor_rail_por_resolves_warm_bank1_iim42653_0x0f_0x70_and_warm_lsm6dsv32x_0x75_0x56_collisions()
      {
@@ -2886,7 +2886,7 @@ mod tests {
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Stateful 4-state CommandMux priority, pre-arm latch, and microsecond timeouts
-    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge
+    // spec: firmware-bsp / `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge (`bsp-ark-h7`)
     #[test]
     fn await_step_servicing_rc_preempts_under_2ms_during_missing_imu_drdy_timeout_without_cancelling_imu()
      {

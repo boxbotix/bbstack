@@ -12,8 +12,7 @@ use crate::imu::{IIM42653_MAX_SPI_HZ, IMU_PROBE_MAX_SPI_HZ, LSM6DSV32X_MAX_SPI_H
 // STM32H743 PLL1 / SPI1 kernel clock & fixed ARK target rates
 // ============================================================================
 
-/// Shared `STM32H743` `PLL1` VCO frequency (`960 MHz`: `16 MHz / 1 * 60` on `ARK FPV`,
-/// `8 MHz / 1 * 120` on `Lucid H7`).
+/// Shared `STM32H743` `PLL1` VCO frequency (`960 MHz`: `16 MHz / 1 * 60` on `ARK FPV`).
 pub const STM32H7_PLL1_VCO_HZ: u32 = 960_000_000;
 
 /// Shared `STM32H743` `PLL1_Q` divider (`DIV6` -> `960 MHz / 6 = 160 MHz` `SPI1` kernel clock).
@@ -611,12 +610,12 @@ mod tests {
     use super::*;
     use crate::imu::{ImuError, validate_spi_clock_hz};
 
-    // spec: openspec/specs/firmware-bsp/spec.md#Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
+    // spec: firmware-bsp / `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
     #[test]
     fn shared_pll1_clock_derivation_fixed_ark_targets_and_1mhz_rounding_trap() {
         // Independent arithmetic oracle:
         // - ARK FPV: 16 MHz HSE / 1 * 60 = 960 MHz VCO; 960 MHz / 6 = 160 MHz PLL1_Q
-        // - Lucid H7: 8 MHz HSE / 1 * 120 = 960 MHz VCO; 960 MHz / 6 = 160 MHz PLL1_Q
+        // - Generic 8 MHz HSE crystal: 8 MHz / 1 * 120 = 960 MHz VCO; 960 MHz / 6 = 160 MHz PLL1_Q
         assert!(stm32h7_pll1_vco_matches(16_000_000, 1, 60));
         assert!(stm32h7_pll1_vco_matches(8_000_000, 1, 120));
         assert!(stm32h7_pll1_vco_matches(16_000_000, 2, 120)); // non-unit prediv must divide, not multiply

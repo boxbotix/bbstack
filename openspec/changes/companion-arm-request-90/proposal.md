@@ -4,7 +4,6 @@ Track: `design` (safety-path changes across `bbwire`, `bbcore`, `bbnav/src/trunk
 Addresses: #90
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
-Judged-by: codex (gpt-6.3-astra, medium) sha256:4f7356245106
 
 ## Decisions you are making by approving
 
@@ -23,7 +22,7 @@ Audit finding F16 (`#81`, `#90`) showed that the `#31` owner ruling's companion 
 
 - `crates/bbwire`: bump `WIRE_PROTOCOL_VERSION` to `7`; add `ArmRequestFrame { seq, mcu_session_nonce, timestamp_us, sync_ping_seq, sync_t3_mcu_us }`, `CompanionFrame::ArmRequest`, and `HelloFrame::last_arm_seq: Option<u32>`; check `mcu_session_nonce`, wrapping half-range sequence ordering, and current-session sent-`Pong` echo membership and age (`<= 1_000_000 us`) in `McuTrunkEndpoint` without refreshing `latest_command`.
 - `crates/bbcore`: add pure `#![no_std]` `StationaryDetector` (IMU stillness proxy) in `crates/bbcore/src/imu.rs` (`500 ms` dwell, `<= 20 ms` age, `<= 0.08 rad/s` gyro, `||a||` within `±0.5 m/s²` of `g`, per-axis accel spread `<= 0.5 m/s²`, fail-closed on missing/non-finite IMU; zero-joint-velocity tolerance deferred to `#164`); extend `bbcore::reflex::step_inputs` to `RC -> Command -> ArmRequest -> step(now_us)`.
-- `firmware/bbpilot`, `crates/bbnav`, `crates/bbsim`, docs: wire one-shot `ArmRequest`, `ImuSession`-fed `StationaryDetector`, and MCU sent-`Pong` echo checks in `bbpilot` (keeping `PE6` disarmed and `bsp-lucid-h7` parity) and `bbsim::VirtualReflexNode`; add intent-timestamp- and `clock_lock_epoch`-checked `encode_arm_request` and `TrunkCommandHandle::request_network_arm[_for_boot]` with `Hello.last_arm_seq` restart recovery in `bbnav::trunk`; keep `MAV_CMD_COMPONENT_ARM_DISARM` denied with an updated `// shortcut:`; align `docs/ARCHITECTURE.md` §5, `docs/architecture/control-mux-and-protocols.md`, and canonical specs.
+- `firmware/bbpilot`, `crates/bbnav`, `crates/bbsim`, docs: wire one-shot `ArmRequest`, `ImuSession`-fed `StationaryDetector`, and MCU sent-`Pong` echo checks in `bbpilot` (keeping `PE6` disarmed on `bsp-ark-h7`) and `bbsim::VirtualReflexNode`; add intent-timestamp- and `clock_lock_epoch`-checked `encode_arm_request` and `TrunkCommandHandle::request_network_arm[_for_boot]` with `Hello.last_arm_seq` restart recovery in `bbnav::trunk`; keep `MAV_CMD_COMPONENT_ARM_DISARM` denied with an updated `// shortcut:`; align `docs/ARCHITECTURE.md` §5, `docs/architecture/control-mux-and-protocols.md`, and canonical specs.
 
 Out of scope: lifting `board.enforce_disarmed()`, `JointBus` / legged arming (`#164`), MAVLink `ARM_DISARM` translation (`OPEN-Q-4` / `#168`), and hardware-measured flight arming.
 
