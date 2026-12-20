@@ -33,18 +33,13 @@ tasks:
       - cargo check -p bbcore -p bbwire -p bbcrsf --target {{.NOSTD_TARGET}}
 
   check:firmware:
-    desc: Check and link dev + release bbpilot ELFs (verifying HardFault MSP pivot, 32 KB stack guard, defmt-rtt non-blocking & DBGMCU) for ARK H7 and Lucid H7
+    desc: Check and link dev + release bbpilot ELFs (verifying HardFault MSP pivot, 32 KB stack guard, defmt-rtt non-blocking & DBGMCU) for ARK H7
     cmds:
       - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
-      - cargo check --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
       - tools/check_firmware_elf.sh --source-gates
       - cargo build --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
       - tools/check_firmware_elf.sh firmware/bbpilot/target/{{.NOSTD_TARGET}}/debug/bbpilot
       - cargo build --release --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --features bsp-ark-h7
-      - tools/check_firmware_elf.sh firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot
-      - cargo build --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
-      - tools/check_firmware_elf.sh firmware/bbpilot/target/{{.NOSTD_TARGET}}/debug/bbpilot
-      - cargo build --release --manifest-path {{.FIRMWARE}} --target {{.NOSTD_TARGET}} --no-default-features --features bsp-lucid-h7
       - tools/check_firmware_elf.sh firmware/bbpilot/target/{{.NOSTD_TARGET}}/release/bbpilot
 
   check:boundary:

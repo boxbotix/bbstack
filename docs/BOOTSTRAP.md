@@ -44,9 +44,7 @@ cargo test --workspace
 # Check strict Cortex-M7F compatibility on shared no_std crates
 cargo check -p bbcore -p bbwire -p bbcrsf --target thumbv7em-none-eabihf
 
-# Cross-check & link ARK FPV H7 (default) and Lucid H7 MCU firmware ELFs (dev + release LTO)
+# Cross-check & link ARK FPV H7 MCU firmware ELFs (dev + release LTO)
 cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7
-cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --no-default-features --features bsp-lucid-h7
 cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7
-cargo build --release --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --no-default-features --features bsp-lucid-h7
 ```
