@@ -1090,7 +1090,9 @@ impl CommandMux {
             self.config = Some((domain, rc_policy));
             self.disarm_now();
             self.seen_clean_disarm = false;
-            self.last_companion_cmd = None;
+            if is_legged_domain(current_domain) || is_legged_domain(domain) {
+                self.last_companion_cmd = None;
+            }
         }
     }
 
@@ -8624,6 +8626,134 @@ mod tests {
             let out = net_mux.step(30_000);
             assert!(!out.armed && !out.has_launched);
             assert_eq!(out.command, MuxCommand::McuFailsafe(FailsafeAction::Disarm));
+        }
+    }
+
+    // spec: crsf-mux / Neutral companion setpoint gate on RC-switch arming without override
+    #[test]
+    fn set_domain_preserves_rigid_neutral_command_across_switch_and_clears_across_legged_round_trip()
+     {
+        use crate::mixer::{BodyFeedback, DomainMixOutput, mix_safe_envelope};
+
+        let make_rc = |t_us: u64, arm: bool| CrsfInput {
+            last_frame_us: t_us,
+            last_link_stats_us: t_us,
+            link_stats_timeout: RcLinkStatsTimeout::Crsf300Ms,
+            link_quality: 100,
+            arm_switch_active: arm,
+            override_switch_active: false,
+            aux_posture_stand: false,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        };
+        let make_cmd = |seq: u32, t_us: u64, mode: CompanionMode| CompanionCommand {
+            seq,
+            mcu_session_nonce: 1,
+            producer_mcu_us: t_us,
+            source_age_us: 0,
+            mode,
+        };
+
+        let rigid_domains = [
+            VehicleDomain::Quadcopter,
+            VehicleDomain::Rover,
+            VehicleDomain::SurfaceBoat,
+        ];
+        let neutral_modes = [
+            CompanionMode::HoldPosition,
+            CompanionMode::TeleopVelocity {
+                vx_m_s: 0.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+            CompanionMode::AutonomousVelocity {
+                vx_m_s: 0.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        ];
+
+        // 1. All 6 ordered rigid-to-rigid domain switches x 3 neutral modes:
+        //    pre-switch neutral command arms at <= 200_000 us after a clean low/high RC cycle
+        //    and fails closed at 200_001 us.
+        for from_domain in rigid_domains {
+            for to_domain in rigid_domains {
+                if from_domain == to_domain {
+                    continue;
+                }
+                for mode in neutral_modes {
+                    for (arm_us, should_arm) in [(210_000u64, true), (210_001u64, false)] {
+                        let mut mux = CommandMux::for_domain(from_domain);
+                        mux.update_companion_command(10_000, make_cmd(1, 10_000, mode));
+                        let _ = mux.step(10_000);
+
+                        mux.set_domain(to_domain);
+                        assert!(!mux.is_armed() && !mux.seen_clean_disarm());
+
+                        let low_us = arm_us - 10_000;
+                        mux.update_crsf(make_rc(low_us, false));
+                        let _ = mux.step(low_us);
+                        assert!(mux.seen_clean_disarm());
+
+                        mux.update_crsf(make_rc(arm_us, true));
+                        let out = mux.step(arm_us);
+                        assert_eq!(
+                            out.armed, should_arm,
+                            "{from_domain:?}->{to_domain:?} mode={mode:?} arm_us={arm_us}"
+                        );
+                        if should_arm {
+                            assert_eq!(
+                                mix_safe_envelope(
+                                    to_domain,
+                                    &out.safe_envelope(),
+                                    BodyFeedback::default()
+                                ),
+                                DomainMixOutput::armed_idle()
+                            );
+                        } else {
+                            assert!(!mux.seen_clean_disarm());
+                            assert_eq!(
+                                mix_safe_envelope(
+                                    to_domain,
+                                    &out.safe_envelope(),
+                                    BodyFeedback::default()
+                                ),
+                                DomainMixOutput::disarmed()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Legged round-trip controls: transitioning through Biped or Quadruped clears the
+        //    pre-switch neutral command so returning to Quadcopter requires a fresh command.
+        for legged in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            let mut mux = CommandMux::for_domain(VehicleDomain::Quadcopter);
+            mux.update_companion_command(10_000, make_cmd(1, 10_000, CompanionMode::HoldPosition));
+            let _ = mux.step(10_000);
+
+            mux.set_domain(legged);
+            mux.set_domain(VehicleDomain::Quadcopter);
+
+            mux.update_crsf(make_rc(20_000, false));
+            let _ = mux.step(20_000);
+            assert!(mux.seen_clean_disarm());
+            mux.update_crsf(make_rc(30_000, true));
+            let blocked = mux.step(30_000);
+            assert!(!blocked.armed && !mux.seen_clean_disarm());
+
+            // Fresh neutral command + clean low/high cycle arms normally after returning to rigid.
+            mux.update_companion_command(40_000, make_cmd(2, 40_000, CompanionMode::HoldPosition));
+            mux.update_crsf(make_rc(40_000, false));
+            let _ = mux.step(40_000);
+            mux.update_crsf(make_rc(50_000, true));
+            let armed = mux.step(50_000);
+            assert!(armed.armed);
         }
     }
 }
