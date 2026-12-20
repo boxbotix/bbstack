@@ -25,4 +25,4 @@
 ## Verification & OpenSpec archive
 
 - [ ] 7. Run full `task verify`, scoped `cargo mutants`, and rename-inclusive gate-files check, obtain cross-provider review `Verdict: APPROVE`, then archive `openspec/changes/bbpolicy-runner-165/` into `openspec/changes/archive/<date>-bbpolicy-runner-165/` (promoting `specs/policy-runner/spec.md` and updating `wire-link` and `telemetry-mcap`) in one docs-only commit before holding for coordinator merge release.
-  - Premise: `.agents/protocol.md:23-24,49`, `Taskfile.yml:1-92`. Acceptance: `task verify` exits `0`, rename-inclusive gate-files check prints `gate-files at <sha>: none`, archived change passes `ateam state spec-check` and `ateam test-spec`.
+  - Premise: `.agents/protocol.md:23-24,49`, `AGENTS.md:19-24`. Acceptance: `task verify` exits `0`, rename-inclusive gate-files check prints `gate-files at <sha>: none`, archived change passes `ateam state spec-check` and `ateam test-spec`.
