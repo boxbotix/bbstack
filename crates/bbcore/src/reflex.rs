@@ -42,6 +42,7 @@ mod tests {
             link_quality: lq,
             arm_switch_active: arm,
             override_switch_active: override_on,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,

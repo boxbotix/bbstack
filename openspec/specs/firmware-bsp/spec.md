@@ -85,3 +85,10 @@ On `bsp-ark-h7`, `firmware/bbpilot/src/bsp/ark_h7.rs` SHALL initialize active-lo
 - **WHEN** `bsp::init()` runs on `bsp-ark-h7` for a `Quadcopter`, `Rover`, or `SurfaceBoat` `ParamBlock` (including under `Bank2` read failure or unchanged parameter saves), or `enforce_disarmed()` stages disarmed duties
 - **THEN** all 9 PWM pins (`TIM5` `PI0`/`PH12`/`PH11`/`PH10`, `TIM8` `PI5`/`PI6`/`PI7`/`PI2`, `TIM4` `PD12`) stay at `0 V` LOW (`0 us`) through Flash load and on `FlashReadFailed` or `CorruptUnrecovered`, never pulsing surface servos at `400 Hz` or `900 us`
 - **AND** valid post-param reconfiguration (`400 Hz` `2_500 us` Quad, `50 Hz` `20_000 us` Rover/Boat) latches `UG = 1` and parks `CNT == ARR >= CCR` before enabling `CCxE`/`MOE`/`CEN`, skips timer restart on unchanged saves, and holds `PE6` (`nARMED`) floating high-Z (`Pull::None`) before staging disarmed duties with no uncalled arming path
+
+### Requirement: Provisioned `UART7` trunk baud selection from `ParamBlock` on `ARK FPV`
+`firmware/bbpilot` SHALL pass `boot_params.active_params.trunk_baud.as_bps()` (`921_600` bps default or `3_000_000` bps legged profile, validated within `921_600..=3_000_000`) to `board.spawn_companion_trunk` and report the effective baud rate in its boot banner, keeping `PE6` (`nARMED`) disarmed and preserving `bsp-lucid-h7` compile parity.
+
+#### Scenario: Both `bsp-ark-h7` and `bsp-lucid-h7` link cleanly with `ParamBlock`-driven `UART7` trunk baud selection
+- **WHEN** `task check:firmware` builds dev and release ELFs for `bsp-ark-h7` and `bsp-lucid-h7` on `thumbv7em-none-eabihf`
+- **THEN** `firmware/bbpilot/src/main.rs` passes `boot_params.active_params.trunk_baud.as_bps()` into `spawn_companion_trunk` and the boot banner, both targets compile and link cleanly within Bank 1 (`< 0x0810_0000`) with zero warnings, and `PE6` (`nARMED`) + all 9 PWM pins remain locked disarmed

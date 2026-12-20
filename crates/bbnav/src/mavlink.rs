@@ -65,6 +65,8 @@ pub const MAV_AUTOPILOT_GENERIC: u8 = 0;
 /// `minimal.xml` `MAV_COMP_ID_AUTOPILOT1 = 1`.
 pub const MAV_COMP_ID_AUTOPILOT1: u8 = 1;
 
+/// `minimal.xml` `MAV_TYPE_GENERIC = 0`.
+pub const MAV_TYPE_GENERIC: u8 = 0;
 /// `minimal.xml` `MAV_TYPE_QUADROTOR = 2`.
 pub const MAV_TYPE_QUADROTOR: u8 = 2;
 /// `minimal.xml` `MAV_TYPE_GCS = 6`.
@@ -225,6 +227,8 @@ pub enum CompanionModeKind {
     TeleopVelocity = 1,
     AutonomousVelocity = 2,
     HoldPosition = 3,
+    LeggedJointTargets = 4,
+    BellyFlopPerch = 5,
 }
 
 impl CompanionModeKind {
@@ -235,6 +239,8 @@ impl CompanionModeKind {
             CompanionMode::TeleopVelocity { .. } => Self::TeleopVelocity,
             CompanionMode::AutonomousVelocity { .. } => Self::AutonomousVelocity,
             CompanionMode::HoldPosition => Self::HoldPosition,
+            CompanionMode::LeggedJointTargets(_) => Self::LeggedJointTargets,
+            CompanionMode::BellyFlopPerch => Self::BellyFlopPerch,
         }
     }
 
@@ -245,6 +251,8 @@ impl CompanionModeKind {
             1 => Some(Self::TeleopVelocity),
             2 => Some(Self::AutonomousVelocity),
             3 => Some(Self::HoldPosition),
+            4 => Some(Self::LeggedJointTargets),
+            5 => Some(Self::BellyFlopPerch),
             _ => None,
         }
     }
@@ -267,6 +275,7 @@ impl CompanionModeKind {
                 yaw_rate_rad_s: 0.0,
             },
             Self::HoldPosition => CompanionMode::HoldPosition,
+            Self::LeggedJointTargets | Self::BellyFlopPerch => CompanionMode::BellyFlopPerch,
         }
     }
 }
@@ -305,10 +314,10 @@ impl fmt::Display for CustomModeError {
             }
             Self::InvalidLinkTier(v) => write!(f, "link_tier nibble {v} out of range 0..=3"),
             Self::InvalidVehicleDomain(v) => {
-                write!(f, "vehicle_domain nibble {v} out of range 0..=2")
+                write!(f, "vehicle_domain nibble {v} out of range 0..=4")
             }
             Self::InvalidCompanionMode(v) => {
-                write!(f, "companion_mode nibble {v} out of range 0..=3")
+                write!(f, "companion_mode nibble {v} out of range 0..=5")
             }
             Self::InvalidControlAuthority(v) => {
                 write!(f, "control_authority byte {v} out of range 0..=3")
@@ -338,6 +347,7 @@ pub const fn domain_to_mav_type(domain: VehicleDomain) -> u8 {
         VehicleDomain::Quadcopter => MAV_TYPE_QUADROTOR,
         VehicleDomain::Rover => MAV_TYPE_GROUND_ROVER,
         VehicleDomain::SurfaceBoat => MAV_TYPE_SURFACE_BOAT,
+        VehicleDomain::Biped | VehicleDomain::Quadruped => MAV_TYPE_GENERIC,
     }
 }
 
@@ -346,6 +356,8 @@ const fn domain_to_nibble(domain: VehicleDomain) -> u8 {
         VehicleDomain::Quadcopter => 0,
         VehicleDomain::Rover => 1,
         VehicleDomain::SurfaceBoat => 2,
+        VehicleDomain::Biped => 3,
+        VehicleDomain::Quadruped => 4,
     }
 }
 
@@ -354,6 +366,8 @@ const fn domain_from_nibble(raw: u8) -> Option<VehicleDomain> {
         0 => Some(VehicleDomain::Quadcopter),
         1 => Some(VehicleDomain::Rover),
         2 => Some(VehicleDomain::SurfaceBoat),
+        3 => Some(VehicleDomain::Biped),
+        4 => Some(VehicleDomain::Quadruped),
         _ => None,
     }
 }
@@ -392,6 +406,8 @@ const fn companion_mode_to_nibble(mode: CompanionModeKind) -> u8 {
         CompanionModeKind::TeleopVelocity => 1,
         CompanionModeKind::AutonomousVelocity => 2,
         CompanionModeKind::HoldPosition => 3,
+        CompanionModeKind::LeggedJointTargets => 4,
+        CompanionModeKind::BellyFlopPerch => 5,
     }
 }
 
@@ -2923,8 +2939,15 @@ fn decode_set_mode_param2(
         return None;
     }
     let cm = decode_custom_mode(param2 as u32).ok()?;
-    (cm.domain == expected_domain && cm.companion_mode != CompanionModeKind::Disarmed)
-        .then_some(cm.companion_mode)
+    if cm.domain != expected_domain {
+        return None;
+    }
+    match cm.companion_mode {
+        CompanionModeKind::Disarmed
+        | CompanionModeKind::LeggedJointTargets
+        | CompanionModeKind::BellyFlopPerch => None,
+        kind => Some(kind),
+    }
 }
 
 const fn is_fresh_sample(now_us: u64, sample_us: u64, timeout_us: u64) -> bool {
@@ -3190,6 +3213,8 @@ mod tests {
             (0u32, VehicleDomain::Quadcopter, MAV_TYPE_QUADROTOR),
             (1, VehicleDomain::Rover, MAV_TYPE_GROUND_ROVER),
             (2, VehicleDomain::SurfaceBoat, MAV_TYPE_SURFACE_BOAT),
+            (3, VehicleDomain::Biped, MAV_TYPE_GENERIC),
+            (4, VehicleDomain::Quadruped, MAV_TYPE_GENERIC),
         ];
         let modes = [
             (0u32, CompanionModeKind::Disarmed, CompanionMode::Disarmed),
@@ -3217,6 +3242,23 @@ mod tests {
                 3,
                 CompanionModeKind::HoldPosition,
                 CompanionMode::HoldPosition,
+            ),
+            (
+                4,
+                CompanionModeKind::LeggedJointTargets,
+                CompanionMode::LeggedJointTargets(bbwire::LeggedJointTargets {
+                    active_mask: 0,
+                    pos_le: [0; bbwire::JOINT_SLAB_BYTES],
+                    vel_le: [0; bbwire::JOINT_SLAB_BYTES],
+                    trq_le: [0; bbwire::JOINT_SLAB_BYTES],
+                    kp_scale: [0; bbwire::MAX_JOINTS],
+                    kd_scale: [0; bbwire::MAX_JOINTS],
+                }),
+            ),
+            (
+                5,
+                CompanionModeKind::BellyFlopPerch,
+                CompanionMode::BellyFlopPerch,
             ),
         ];
         let authorities = [
@@ -3282,7 +3324,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(valid_count, 4 * 16 * 3 * 4 * 4 * 2);
+        assert_eq!(valid_count, 4 * 16 * 5 * 6 * 4 * 2);
 
         // Exhaustive invalid magic & out-of-range nibbles/bytes:
         assert_eq!(
@@ -3301,14 +3343,14 @@ mod tests {
             );
             assert_eq!(LinkTier::from_nibble(bad_tier), None);
         }
-        for bad_domain in 3u8..=15 {
+        for bad_domain in 5u8..=15 {
             let word = 0xB100_0000 | (u32::from(bad_domain) << 12);
             assert_eq!(
                 decode_custom_mode(word),
                 Err(CustomModeError::InvalidVehicleDomain(bad_domain))
             );
         }
-        for bad_mode in 4u8..=15 {
+        for bad_mode in 6u8..=15 {
             let word = 0xB100_0000 | (u32::from(bad_mode) << 8);
             assert_eq!(
                 decode_custom_mode(word),
@@ -4608,6 +4650,81 @@ mod tests {
                 .command
                 .is_none()
         );
+        // DO_SET_MODE into LeggedJointTargets (mode nibble 4) or BellyFlopPerch (mode nibble 5)
+        // on a rigid domain (SurfaceBoat = 2) is denied without mutating the staged HoldPosition:
+        for (idx, word) in [0xB100_2400u32, 0xB100_2500u32].into_iter().enumerate() {
+            let out = adapter.handle_inbound_frame(
+                1_539_000 + idx as u64,
+                &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, word as f32, 0.0, 0.0),
+            );
+            assert!(out.command.is_none());
+            assert!(matches!(
+                out.outbound_frames.as_slice(),
+                [MavlinkFrame {
+                    message: MavlinkMessage::CommandAck(CommandAckMsg {
+                        command: MAV_CMD_DO_SET_MODE,
+                        result: MAV_RESULT_DENIED,
+                        ..
+                    }),
+                    ..
+                }]
+            ));
+            assert_eq!(
+                adapter.current_companion_mode(1_539_000 + idx as u64),
+                Some(CompanionMode::HoldPosition)
+            );
+        }
+
+        // Cross-check all 5 domains: DO_SET_MODE denies BOTH BellyFlopPerch (5) and
+        // LeggedJointTargets (4) on every domain (Option R1) without mutating staged HoldPosition:
+        for (domain, dom_nibble) in [
+            (VehicleDomain::Quadcopter, 0u32),
+            (VehicleDomain::Rover, 1),
+            (VehicleDomain::SurfaceBoat, 2),
+            (VehicleDomain::Biped, 3),
+            (VehicleDomain::Quadruped, 4),
+        ] {
+            let mut dom_adapter = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                domain,
+                LinkTier::DirectBench,
+                EdgeIngress::LoopbackTrusted,
+            )
+            .unwrap();
+            let hold_word = 0xB100_0300u32 | (dom_nibble << 12);
+            let perch_word = 0xB100_0500u32 | (dom_nibble << 12);
+            let joint_word = 0xB100_0400u32 | (dom_nibble << 12);
+
+            let hold_res = dom_adapter.handle_inbound_frame(
+                2_000_000,
+                &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, hold_word as f32, 0.0, 0.0),
+            );
+            assert_eq!(hold_res.command.unwrap().mode, CompanionMode::HoldPosition);
+
+            for (step, word) in [perch_word, joint_word].into_iter().enumerate() {
+                let ts = 2_010_000 + (step as u64) * 10_000;
+                let res = dom_adapter.handle_inbound_frame(
+                    ts,
+                    &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, word as f32, 0.0, 0.0),
+                );
+                assert!(res.command.is_none());
+                assert!(matches!(
+                    res.outbound_frames.as_slice(),
+                    [MavlinkFrame {
+                        message: MavlinkMessage::CommandAck(CommandAckMsg {
+                            result: MAV_RESULT_DENIED,
+                            ..
+                        }),
+                        ..
+                    }]
+                ));
+                assert_eq!(
+                    dom_adapter.current_companion_mode(ts),
+                    Some(CompanionMode::HoldPosition)
+                );
+            }
+        }
 
         // NAV_LOITER_UNLIM (17) -> HoldPosition; NaN param -> DENIED; unsupported MAV_CMD (e.g. MAV_CMD_DO_PARACHUTE = 208) -> UNSUPPORTED; unaddressed COMMAND_LONG -> ignored:
         let loiter_out = adapter.handle_inbound_frame(
@@ -6210,6 +6327,7 @@ mod tests {
                 link_quality: 100,
                 arm_switch_active: arm,
                 override_switch_active: ovr,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,

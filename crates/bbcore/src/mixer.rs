@@ -375,6 +375,9 @@ pub const fn domain_actuator_config(domain: VehicleDomain) -> ActuatorConfig {
             profiles[1] = s;
             crate::actuator::SURFACE_PERIOD_US
         }
+        VehicleDomain::Biped | VehicleDomain::Quadruped => {
+            return ActuatorConfig::all_zero_safe();
+        }
     };
     ActuatorConfig {
         period_us,
@@ -449,7 +452,10 @@ pub fn mix_safe_envelope(
     safe: &SafeEnvelope,
     feedback: BodyFeedback,
 ) -> DomainMixOutput {
-    if !safe.is_armed() || !safe.is_all_finite() {
+    if !safe.is_armed()
+        || !safe.is_all_finite()
+        || matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped)
+    {
         return DomainMixOutput::disarmed();
     }
 
@@ -485,6 +491,7 @@ pub fn mix_safe_envelope(
                         DomainManualControl::SurfaceBoat(manual) => {
                             mix_surface_boat(ActiveMixerInput::Manual(manual), feedback)
                         }
+                        DomainManualControl::Unsupported => DomainMixOutput::disarmed(),
                     }
                 }
                 SafeDemand::CompanionTeleop(vel)
@@ -494,6 +501,7 @@ pub fn mix_safe_envelope(
                         VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
                             vel.is_surface_launch_demand()
                         }
+                        VehicleDomain::Biped | VehicleDomain::Quadruped => false,
                     };
                     if !safe.has_launched() && !has_launch_demand {
                         DomainMixOutput::armed_idle()
@@ -529,6 +537,7 @@ fn mix_velocity(
         VehicleDomain::Quadcopter => mix_quadcopter(ActiveMixerInput::Velocity(vel), feedback),
         VehicleDomain::Rover => mix_rover(ActiveMixerInput::Velocity(vel), feedback),
         VehicleDomain::SurfaceBoat => mix_surface_boat(ActiveMixerInput::Velocity(vel), feedback),
+        VehicleDomain::Biped | VehicleDomain::Quadruped => DomainMixOutput::disarmed(),
     }
 }
 
@@ -1007,6 +1016,9 @@ mod tests {
                     assert_eq!(&pulses[..2], &[DEFAULT_CENTER_PULSE_US; 2]);
                     assert_eq!(&pulses[2..], &[0; 7]);
                 }
+                VehicleDomain::Biped | VehicleDomain::Quadruped => {
+                    assert_eq!(pulses, [0; 9]);
+                }
             }
 
             for bad_env in [
@@ -1297,6 +1309,7 @@ mod tests {
                         link_quality: 99,
                         arm_switch_active: false,
                         override_switch_active: false,
+                        aux_posture_stand: false,
                         roll_norm: 0.0,
                         pitch_norm: 0.0,
                         yaw_norm: 0.0,
@@ -1310,6 +1323,7 @@ mod tests {
                         link_quality: 99,
                         arm_switch_active: true,
                         override_switch_active: false,
+                        aux_posture_stand: false,
                         roll_norm: 0.0,
                         pitch_norm: 0.0,
                         yaw_norm: 0.0,
@@ -1333,6 +1347,7 @@ mod tests {
                         link_quality: 99,
                         arm_switch_active: true,
                         override_switch_active: false,
+                        aux_posture_stand: false,
                         roll_norm: 0.0,
                         pitch_norm: 0.0,
                         yaw_norm: 0.0,
@@ -1366,6 +1381,7 @@ mod tests {
                     link_quality: 99,
                     arm_switch_active: false,
                     override_switch_active: false,
+                    aux_posture_stand: false,
                     roll_norm: 0.0,
                     pitch_norm: 0.0,
                     yaw_norm: 0.0,
@@ -1379,6 +1395,7 @@ mod tests {
                     link_quality: 99,
                     arm_switch_active: true,
                     override_switch_active: false,
+                    aux_posture_stand: false,
                     roll_norm: 0.0,
                     pitch_norm: 0.0,
                     yaw_norm: 0.0,
@@ -1393,6 +1410,7 @@ mod tests {
                         link_quality: 99,
                         arm_switch_active: true,
                         override_switch_active: false,
+                        aux_posture_stand: false,
                         roll_norm: 0.0,
                         pitch_norm: 0.0,
                         yaw_norm: 0.0,
@@ -1438,6 +1456,7 @@ mod tests {
                     link_quality: 99,
                     arm_switch_active: true,
                     override_switch_active: false,
+                    aux_posture_stand: false,
                     roll_norm: 0.0,
                     pitch_norm: 0.0,
                     yaw_norm: 0.0,

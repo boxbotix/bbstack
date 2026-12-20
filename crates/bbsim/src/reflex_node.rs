@@ -1163,7 +1163,9 @@ mod tests {
                 let surge = match domain {
                     VehicleDomain::Rover => st.actuators[1],
                     VehicleDomain::SurfaceBoat => 0.5 * (st.actuators[0] + st.actuators[1]),
-                    VehicleDomain::Quadcopter => unreachable!(),
+                    VehicleDomain::Quadcopter | VehicleDomain::Biped | VehicleDomain::Quadruped => {
+                        unreachable!()
+                    }
                 };
                 if pitch_tick == 992 {
                     assert_eq!(surge, 0.0);

@@ -43,7 +43,7 @@ pub use param::{
     MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP, PARAM_RECORD_SIZE, PARAM_SCHEMA_VERSION,
     PARAM_V1_PAYLOAD_BYTES, PARAM_V1_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError,
     ParamStore, ParamStoreError, PlainNorFlash, RcPolicy, RcReceiverMode, SlotReadFlash,
-    SplitEraseFlash, decode_v1_record, decode_vehicle_domain, encode_v1_record,
+    SplitEraseFlash, TrunkBaudProfile, decode_v1_record, decode_vehicle_domain, encode_v1_record,
     ensure_disarmed_for_param_save,
 };
 
@@ -63,6 +63,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,

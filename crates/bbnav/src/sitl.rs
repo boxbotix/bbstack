@@ -176,7 +176,7 @@ pub fn apply_drift(domain: VehicleDomain, physics: &mut SitlVehicle, drift_ned_m
         VehicleDomain::Quadcopter => {
             physics.set_wind_ned_m_s([drift_ned_m_s[0], drift_ned_m_s[1], 0.0]);
         }
-        VehicleDomain::Rover => {}
+        VehicleDomain::Rover | VehicleDomain::Biped | VehicleDomain::Quadruped => {}
     }
 }
 
