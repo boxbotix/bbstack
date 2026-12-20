@@ -119,4 +119,241 @@ mod tests {
         let out = step_inputs(&mut mux, [], Some((t + 1_000, cmd)), t + 1_000);
         assert_eq!(out.authority(), ControlAuthority::CompanionTeleop);
     }
+
+    // spec: crsf-mux / Neutral companion setpoint gate on RC-switch arming without override
+    // spec: crsf-mux / Shared MCU per-tick input ordering for firmware and SITL
+    #[test]
+    fn pending_non_neutral_or_stale_companion_command_on_rc_arm_step_disarms_and_requires_switch_cycle()
+     {
+        use crate::mixer::{BodyFeedback, DomainMixOutput, DomainWrench, mix_safe_envelope};
+        use bbwire::VehicleDomain;
+
+        let expected_disarmed = DomainMixOutput {
+            armed: false,
+            wrench: DomainWrench {
+                throttle_or_surge_norm: 0.0,
+                roll_torque_norm: 0.0,
+                pitch_torque_norm: 0.0,
+                yaw_or_steer_norm: 0.0,
+            },
+            actuators: [0.0; 9],
+        };
+        let expected_armed_idle = DomainMixOutput {
+            armed: true,
+            wrench: DomainWrench {
+                throttle_or_surge_norm: 0.0,
+                roll_torque_norm: 0.0,
+                pitch_torque_norm: 0.0,
+                yaw_or_steer_norm: 0.0,
+            },
+            actuators: [0.0; 9],
+        };
+        let cmd = |seq: u32, producer_mcu_us: u64, source_age_us: u64, mode: CompanionMode| {
+            CompanionCommand {
+                seq,
+                mcu_session_nonce: 1,
+                producer_mcu_us,
+                source_age_us,
+                mode,
+            }
+        };
+
+        let pending_reject_cases = [
+            (
+                "pending AutonomousVelocity (3, 0, -2, 0)",
+                cmd(
+                    2,
+                    29_800,
+                    0,
+                    CompanionMode::AutonomousVelocity {
+                        vx_m_s: 3.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -2.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                ),
+            ),
+            (
+                "pending TeleopVelocity (3, 0, -2, 0)",
+                cmd(
+                    2,
+                    29_800,
+                    0,
+                    CompanionMode::TeleopVelocity {
+                        vx_m_s: 3.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: -2.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                ),
+            ),
+            (
+                "pending TeleopVelocity(ZERO) with source_age_us = 200_001",
+                cmd(
+                    2,
+                    29_800,
+                    200_001,
+                    CompanionMode::TeleopVelocity {
+                        vx_m_s: 0.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                ),
+            ),
+        ];
+
+        for domain in [
+            VehicleDomain::Quadcopter,
+            VehicleDomain::Rover,
+            VehicleDomain::SurfaceBoat,
+        ] {
+            for (label, pending_cmd) in pending_reject_cases {
+                let mut mux = CommandMux::for_domain(domain);
+                // Idle RC low + override off + neutral HoldPosition at 10_000 us, stepped through 29_000 us.
+                let init = step_inputs(
+                    &mut mux,
+                    [rc(10_000, 99, false, false, 0.0)],
+                    Some((10_000, cmd(1, 10_000, 0, CompanionMode::HoldPosition))),
+                    10_000,
+                );
+                assert!(!init.armed);
+                let pre = step_inputs(&mut mux, [], None, 29_000);
+                assert!(!pre.armed && mux.seen_clean_disarm());
+
+                // At 30_000 us: RC high (29_900, override off) arrives before pending companion
+                // command (rx_us = 29_800, producer_mcu_us = 29_800) inside step_inputs.
+                let arm_step = step_inputs(
+                    &mut mux,
+                    [rc(29_900, 99, true, false, 0.0)],
+                    Some((29_800, pending_cmd)),
+                    30_000,
+                );
+                assert!(
+                    !arm_step.armed && !mux.seen_clean_disarm(),
+                    "{domain:?} {label}: must disarm and clear clean-disarm latch on arming step"
+                );
+                assert_eq!(
+                    mix_safe_envelope(
+                        domain,
+                        &arm_step.safe_envelope(),
+                        BodyFeedback::level_at_rest()
+                    ),
+                    expected_disarmed,
+                    "{domain:?} {label}: arming step must emit literal zero disarmed output"
+                );
+
+                // Held-high refusal: companion returning to fresh HoldPosition while RC arm switch
+                // stays high must NOT auto-arm.
+                let held_high = step_inputs(
+                    &mut mux,
+                    [rc(31_000, 99, true, false, 0.0)],
+                    Some((31_000, cmd(3, 31_000, 0, CompanionMode::HoldPosition))),
+                    31_000,
+                );
+                assert!(!held_high.armed && !mux.seen_clean_disarm());
+                assert_eq!(
+                    mix_safe_envelope(
+                        domain,
+                        &held_high.safe_envelope(),
+                        BodyFeedback::level_at_rest()
+                    ),
+                    expected_disarmed
+                );
+
+                // Clean switch-cycle retry (arm low -> arm high) against fresh HoldPosition arms at idle.
+                let disarm_cycle = step_inputs(
+                    &mut mux,
+                    [rc(32_000, 99, false, false, 0.0)],
+                    Some((32_000, cmd(4, 32_000, 0, CompanionMode::HoldPosition))),
+                    32_000,
+                );
+                assert!(!disarm_cycle.armed && mux.seen_clean_disarm());
+
+                let clean_arm = step_inputs(
+                    &mut mux,
+                    [rc(33_000, 99, true, false, 0.0)],
+                    Some((33_000, cmd(5, 33_000, 0, CompanionMode::HoldPosition))),
+                    33_000,
+                );
+                assert!(clean_arm.armed && !clean_arm.has_launched);
+                assert_eq!(
+                    mix_safe_envelope(
+                        domain,
+                        &clean_arm.safe_envelope(),
+                        BodyFeedback::level_at_rest()
+                    ),
+                    expected_armed_idle
+                );
+
+                // Ordinary post-arm motion on the NEXT step executes normally (first-step check consumed).
+                let post_arm = step_inputs(
+                    &mut mux,
+                    [rc(34_000, 99, true, false, 0.0)],
+                    Some((
+                        34_000,
+                        cmd(
+                            6,
+                            34_000,
+                            0,
+                            CompanionMode::AutonomousVelocity {
+                                vx_m_s: 3.0,
+                                vy_m_s: 0.0,
+                                vz_m_s: -2.0,
+                                yaw_rate_rad_s: 0.0,
+                            },
+                        ),
+                    )),
+                    34_000,
+                );
+                assert!(post_arm.armed);
+                let post_mix = mix_safe_envelope(
+                    domain,
+                    &post_arm.safe_envelope(),
+                    BodyFeedback::level_at_rest(),
+                );
+                assert!(post_mix.armed && post_mix.wrench.throttle_or_surge_norm > 0.5);
+            }
+
+            // Override-on arming with a pending non-neutral companion command stays armed in P1,
+            // and releasing override on a later step hands over cleanly to P3.
+            let mut ovr_mux = CommandMux::for_domain(domain);
+            let _ = step_inputs(
+                &mut ovr_mux,
+                [rc(10_000, 99, false, true, 0.0)],
+                Some((10_000, cmd(1, 10_000, 0, CompanionMode::HoldPosition))),
+                10_000,
+            );
+            let ovr_arm = step_inputs(
+                &mut ovr_mux,
+                [rc(29_900, 99, true, true, 0.0)],
+                Some((
+                    29_800,
+                    cmd(
+                        2,
+                        29_800,
+                        0,
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: 3.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -2.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                    ),
+                )),
+                30_000,
+            );
+            assert!(ovr_arm.armed);
+            assert_eq!(ovr_arm.authority(), ControlAuthority::DirectCrsfOverride);
+
+            let handover = step_inputs(
+                &mut ovr_mux,
+                [rc(31_000, 99, true, false, 0.0)],
+                None,
+                31_000,
+            );
+            assert!(handover.armed);
+            assert_eq!(handover.authority(), ControlAuthority::CompanionAutonomous);
+        }
+    }
 }
