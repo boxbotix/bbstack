@@ -819,18 +819,22 @@ mod tests {
         );
     }
 
-    fn hold_bytes(seq: u32, producer_mcu_us: u64) -> Vec<u8> {
+    fn hold_bytes_with_age(seq: u32, producer_mcu_us: u64, source_age_us: u64) -> Vec<u8> {
         let mut buf = [0u8; bbwire::MAX_WIRE_FRAME_LEN];
         let frame = bbwire::CompanionFrame::Command(bbwire::CompanionCommand {
             seq,
             mcu_session_nonce: 1,
             producer_mcu_us,
-            source_age_us: 0,
+            source_age_us,
             mode: CompanionMode::HoldPosition,
         });
         bbwire::encode_companion_frame(&frame, &mut buf)
             .unwrap()
             .to_vec()
+    }
+
+    fn hold_bytes(seq: u32, producer_mcu_us: u64) -> Vec<u8> {
+        hold_bytes_with_age(seq, producer_mcu_us, 0)
     }
 
     fn last_rx(mcu: &SimMcu) -> Option<u64> {
@@ -882,6 +886,100 @@ mod tests {
             elapsed_us > 200_000 && elapsed_us <= 204_000,
             "failsafe reported {elapsed_us} us after the last command"
         );
+    }
+
+    /// Deterministic armed quad SITL replay on the 1 ms `SimMcu` tick grid matching CI run
+    /// `50534453197`: start at `3_446_586 us`, HoldPosition #1 at `3_447_586`, arm at `3_449_586`,
+    /// HoldPosition #2 arriving at `3_457_100` (delivered on tick `3_456_586`) with
+    /// `producer_mcu_us = 3_456_911` and the given `source_age_us`, 350 ms blackout at `3_458_586`,
+    /// stepped 1 ms at a time through `3_660_586`.
+    fn replay_armed_quad_blackout_on_1ms_grid(
+        source_age_us: u64,
+    ) -> (SimObservation, SimObservation, SimObservation) {
+        const START_US: u64 = 3_446_586;
+        let mut mcu = SimMcu::new(VehicleDomain::Quadcopter, START_US);
+        mcu.queue_bytes(3_447_586, hold_bytes_with_age(1, 3_447_586, 0));
+        mcu.queue_directive(3_449_586, directive(0, None, Some(true)));
+        mcu.queue_bytes(3_457_100, hold_bytes_with_age(2, 3_456_911, source_age_us));
+        mcu.queue_directive(3_458_586, directive(350, None, None));
+
+        for t in (START_US + 1_000..=3_655_586).step_by(1_000) {
+            assert_eq!(mcu.run_due(t, 100), 1);
+        }
+        let at_3_655_586 = mcu.observe();
+        assert_eq!(mcu.run_due(3_656_586, 100), 1);
+        let at_3_656_586 = mcu.observe();
+        for t in (3_657_586..=3_660_586).step_by(1_000) {
+            assert_eq!(mcu.run_due(t, 100), 1);
+        }
+        (at_3_655_586, at_3_656_586, mcu.observe())
+    }
+
+    // spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+    #[test]
+    fn armed_quad_sitl_replay_reproduces_ci_run_50534453197_with_source_age_and_zero_age_control() {
+        // Replay with source_age_us = 2: reproduces CI run 50534453197 to the exact microsecond.
+        let (at_3_655_586, at_3_656_586, final_obs) = replay_armed_quad_blackout_on_1ms_grid(2);
+        assert!(at_3_655_586.armed);
+        assert_eq!(
+            at_3_655_586.authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert_eq!(
+            at_3_655_586.reported_authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert!(
+            !at_3_656_586.armed,
+            "pre-launch quad disarms on failsafe tick"
+        );
+        assert_eq!(at_3_656_586.authority, ControlAuthority::McuFailsafe);
+        assert!(
+            !final_obs.armed,
+            "pre-launch quad stays disarmed after failsafe"
+        );
+        assert_eq!(final_obs.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(final_obs.last_command_rx_mcu_us, Some(3_456_586));
+        assert_eq!(final_obs.last_command_producer_mcu_us, Some(3_456_911));
+        assert_eq!(final_obs.last_command_source_mcu_us, Some(3_456_909));
+        assert_eq!(
+            final_obs.authority_since,
+            Transition {
+                at_mcu_us: 3_656_586,
+                prev_tick_mcu_us: 3_655_586,
+            }
+        );
+        assert_eq!(final_obs.reported_authority, ControlAuthority::McuFailsafe);
+        assert_eq!(final_obs.reported_authority_since.at_mcu_us, 3_658_586);
+
+        // Zero-age control (source_age_us = 0): tick 3_656_586 is still fresh (200_000 us elapsed),
+        // so failsafe moves one 1 ms tick later to 3_657_586 while telemetry still reports at
+        // 3_658_586.
+        let (at_3_655_586, at_3_656_586, final_obs) = replay_armed_quad_blackout_on_1ms_grid(0);
+        assert!(at_3_655_586.armed);
+        assert_eq!(
+            at_3_655_586.reported_authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert!(at_3_656_586.armed);
+        assert_eq!(
+            at_3_656_586.authority,
+            ControlAuthority::CompanionAutonomous
+        );
+        assert!(!final_obs.armed);
+        assert_eq!(final_obs.authority, ControlAuthority::McuFailsafe);
+        assert_eq!(final_obs.last_command_rx_mcu_us, Some(3_456_586));
+        assert_eq!(final_obs.last_command_producer_mcu_us, Some(3_456_911));
+        assert_eq!(final_obs.last_command_source_mcu_us, Some(3_456_911));
+        assert_eq!(
+            final_obs.authority_since,
+            Transition {
+                at_mcu_us: 3_657_586,
+                prev_tick_mcu_us: 3_656_586,
+            }
+        );
+        assert_eq!(final_obs.reported_authority, ControlAuthority::McuFailsafe);
+        assert_eq!(final_obs.reported_authority_since.at_mcu_us, 3_658_586);
     }
 
     // spec: sitl-runner / Live loopback MAVLink UDP multi-vehicle SITL runner
