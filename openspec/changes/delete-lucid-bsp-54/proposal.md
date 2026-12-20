@@ -3,7 +3,7 @@
 Track: `design` (modifies gate file `Taskfile.yml`, touches safety-path and boot-path files `firmware/bbpilot/src/bsp/{mod.rs,lucid_h7.rs}`, and updates `openspec/specs/firmware-bsp/spec.md`)
 Addresses: #54
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by: cglusky (2026-12-20) sha256:0e739aa3ad36
+Approved-by:
 
 ## Decisions you are making by approving
 

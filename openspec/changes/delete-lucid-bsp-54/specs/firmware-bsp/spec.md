@@ -26,8 +26,8 @@ The `firmware/bbpilot` crate SHALL default to `bsp-ark-h7` (`embassy-stm32/stm32
 - **THEN** `cargo check`, `cargo build`, and `cargo build --release` for `--features bsp-ark-h7` on `thumbv7em-none-eabihf` exit `0` with zero compiler or linker warnings and link `Reset`, stackless `HardFault` (`msr msp` onto `BBPILOT_FAULT_STACK` prior to any stack push), `_stack_start` (`0x24018000`), and `_stack_end` (`0x24008000`)
 
 #### Scenario: Missing or removed board features fail compilation
-- **WHEN** `firmware/bbpilot` is checked with `--no-default-features` alone or with `--no-default-features --features bsp-lucid-h7`
-- **THEN** compilation fails deterministically rather than silently selecting an ambiguous or stubbed MCU pinout
+- **WHEN** `firmware/bbpilot` is checked with `--no-default-features` alone, with chip-only `--no-default-features --features embassy-stm32/stm32h743ii`, or with `--no-default-features --features bsp-lucid-h7`
+- **THEN** compilation fails deterministically (`stm32-metapac` missing chip feature, `src/bsp/mod.rs` `compile_error!` guard, or Cargo unknown feature) rather than silently selecting an ambiguous or stubbed MCU pinout
 
 ### Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
 On `bsp-ark-h7`, `firmware/bbpilot` SHALL derive `PLL1_Q = 160 MHz` from shared `bbdrv::stm32h7` `PLL1` inputs (checking `ARK FPV` `HSE`/predivider/multiplier), assert `PI11`, probe `SPI1` Mode 3 via `bbdrv::imu::ImuSession` using derived `/256`, `/8`, `/16` targets (rejecting unsupported requests, keeping clock validation), pace `1 kHz` DMA by `PF2` `DRDY`, and load `ParamStore` on `Bank2Region` (`bbdrv::stm32h7` ECC/erase) while keeping `PE6` disarmed.
@@ -39,12 +39,13 @@ On `bsp-ark-h7`, `firmware/bbpilot` SHALL derive `PLL1_Q = 160 MHz` from shared 
 - **AND** `1 kHz` sampling retains bounded `DRDY` timeout fallback, and `ParamStore` uses `Bank2Region` (`0x000C_0000`/`0x000E_0000`) with `bbdrv::stm32h7` ECC-probe and non-masking erase helpers
 
 ### Requirement: `ARK FPV` `UART7` `RTS`/`CTS` ring-buffered DMA companion trunk and non-blocking reflex bridge (`bsp-ark-h7`)
-On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `UART7` (`PE8`/`PF6`/`PF8`/`PE10`, `921_600..=3_000_000` bps, default `921_600`) with `DMA1_CH2` async TX and `DMA1_CH3` `RingBufferedUartRx` in `D1 AXISRAM`, run decoupled async RX/TX `bbwire` COBS tasks (immediate `Ping`->`Pong`, `250 Hz` `McuTelemetry`, watch-buffered `CompanionCommand` into the `1 kHz` `CommandMux` without blocking on `CTS`), and keep `PE6` (`nARMED`) disarmed until valid RC pre-arm.
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `UART7` (`PE8`/`PF6`/`PF8`/`PE10`, `921_600..=3_000_000` bps, default `921_600`) with hardware `RTS`/`CTS`, `DMA1_CH2` TX, and `DMA1_CH3` `RingBufferedUartRx` in `D1 AXISRAM`, run decoupled RX/TX COBS tasks replying immediately to `Ping` with `Instant::now()`-timestamped `Pong`, publish fresh commands and transport heartbeats into `CommandMux` without blocking `1 kHz` on `CTS`, stream `250 Hz` telemetry, and keep `PE6` disarmed.
 
 #### Scenario: `bsp-ark-h7` firmware builds link cleanly with `UART7` DMA buffers in `AXI SRAM` and disarmed boot safety preserved
 - **WHEN** `task verify` and `cargo build --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` run
-- **THEN** the target compiles and links cleanly with zero warnings and places `UART7` (`PE8` `TX`, `PF6` `RX`, `PF8` `RTS`, `PE10` `CTS`) RX/TX DMA buffers in `D1 AXISRAM` (`0x2401_8000..0x2408_0000`)
-- **AND** decoupled RX/TX tasks decode `bbwire` COBS frames without stalling the `1 kHz` loop on `CTS` backpressure, while `PE6` (`nARMED`) and all 9 PWM outputs stay locked in their disarmed safe state across boot and companion link stalls
+- **THEN** the target compiles and links cleanly with zero warnings, configures hardware `RTS`/`CTS` flow control (`Uart::new_with_rtscts` on `PE8` `TX`, `PF6` `RX`, `PF8` `RTS`, `PE10` `CTS`), and places `UART7` RX/TX DMA buffers in `D1 AXISRAM` (`0x2401_8000..0x2408_0000`)
+- **AND** decoupled async RX/TX trunk tasks decode `bbwire` COBS frames, sample `Instant::now()` at RX ingest and TX serialization for immediate hardware-timestamped `Pong` replies, and stream `250 Hz` (`4_000 us`) `McuTelemetry` without blocking the `1 kHz` loop on `CTS` backpressure
+- **AND** fresh `CompanionCommand` frames and companion transport heartbeats publish via `embassy-sync` watch/shared state into the `1 kHz` `CommandMux` reflex loop (keeping transport heartbeats distinct from command freshness per `wire-link`), while `PE6` (`nARMED`) and all 9 PWM outputs stay locked disarmed until valid RC pre-arm
 
 ### Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge (`bsp-ark-h7`)
 On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `USART6` (`420,000` baud: 1-wire `GHST` or 2-wire `CRSF` on `PC6`/`PC7`) with `32`-byte `DMA1_CH4`/`DMA1_CH5` `RingBufferedUartRx` in `D1 AXISRAM`, hold `CommandMux` and `McuRcEndpoint` in `ThreadModeRawMutex`-locked `RcSharedState` installed before spawn, apply decoded RC snapshots to `CommandMux::update_crsf` with `RC_MUX_WAKE` (modelled `< 2 ms` budget; unmeasured on hardware), and inhibit `Auto` while armed.
