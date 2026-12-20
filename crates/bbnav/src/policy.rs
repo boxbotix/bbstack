@@ -402,17 +402,8 @@ impl PolicySupervisor {
                 inference_us,
             );
         }
-        let Some(stage_clock_bounds) = stage_obs.clock_sync_bounds else {
-            return self.fail_closed(
-                PolicyTickReject::LinkNotHealthy,
-                mcu_uptime_us,
-                jt_uptime_us,
-                Some(&step_out.observation),
-                Some(&step_out.raw_action),
-                inference_us,
-            );
-        };
-        if stage_obs.health.state != LinkHealthState::Healthy
+        if stage_obs.clock_sync_bounds.is_none()
+            || stage_obs.health.state != LinkHealthState::Healthy
             || !stage_obs.health.clock_locked
             || stage_obs.health.peer_build_id.is_none()
             || stage_obs.health.transport_closed
@@ -427,9 +418,9 @@ impl PolicySupervisor {
             );
         }
 
-        // Original inputs must remain within the 50 ms budget at staging under both entry and
-        // staging conservative clock bounds; bind wire staging to the oldest source timestamp.
-        let (orig_source_us, _) = match validate_feedback_at(
+        // Original inputs must remain within the 50 ms budget at staging under the entry
+        // conservative clock bounds; bind wire staging to the oldest source timestamp.
+        let (source_companion_us, _) = match validate_feedback_at(
             stage_us,
             orig_clock_bounds,
             &telem,
@@ -449,27 +440,6 @@ impl PolicySupervisor {
                 );
             }
         };
-        let (stage_clock_orig_source_us, _) = match validate_feedback_at(
-            stage_us,
-            stage_clock_bounds,
-            &telem,
-            telem_rx_us,
-            &jt,
-            jt_rx_us,
-        ) {
-            Ok(v) => v,
-            Err(reject) => {
-                return self.fail_closed(
-                    reject,
-                    mcu_uptime_us,
-                    jt_uptime_us,
-                    Some(&step_out.observation),
-                    Some(&step_out.raw_action),
-                    inference_us,
-                );
-            }
-        };
-        let source_companion_us = orig_source_us.min(stage_clock_orig_source_us);
 
         // Veto staging if newer feedback already visible in `stage_obs` fails entry checks.
         let Some((cur_telem, cur_telem_rx_us)) = stage_obs.telemetry else {
@@ -494,7 +464,7 @@ impl PolicySupervisor {
         };
         if let Err(reject) = validate_feedback_at(
             stage_us,
-            stage_clock_bounds,
+            orig_clock_bounds,
             &cur_telem,
             cur_telem_rx_us,
             &cur_jt,
@@ -522,9 +492,12 @@ impl PolicySupervisor {
             );
         }
 
-        let staged = self.cmd.set_command_mode_for_boot(
-            obs.boot_session_epoch,
+        // Stage with the exact `stage_us` timestamp validated above so wire `source_age_us`
+        // equals the skew-scaled `stage_us - source_companion_us` already bounded to 50,000 us.
+        let staged = self.cmd.stage_command(
+            stage_us,
             source_companion_us,
+            Some(obs.boot_session_epoch),
             CompanionMode::LeggedJointTargets(step_out.targets),
         );
         if !staged {

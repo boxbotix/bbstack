@@ -1568,7 +1568,7 @@ impl TrunkCommandHandle {
         self.stage_command(now_us, source_companion_us, Some(boot_session_epoch), mode)
     }
 
-    fn stage_command(
+    pub(crate) fn stage_command(
         &self,
         now_us: u64,
         source_companion_us: u64,

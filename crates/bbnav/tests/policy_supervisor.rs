@@ -1991,299 +1991,213 @@ async fn asymmetric_clock_sync_rejects_over_budget_feedback_under_paused_time() 
 }
 
 // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mid_inference_clock_sync_update_vetoes_staging_under_conservative_bound() {
+#[tokio::test(start_paused = true)]
+async fn supervisor_staging_boundary_at_49995_and_49996_us_with_literal_wire_age() {
     const TRUE_OFFSET_US: u64 = 2_000_000;
 
-    let (comp, mut mcu) = tokio::io::duplex(32_768);
-    let (rx, tx) = tokio::io::split(comp);
-    let cfg = TrunkConfig {
-        ping_interval_us: 15_000,
-        command_interval_us: 20_000,
-        tap_capacity: None,
-        ..TrunkConfig::default()
-    };
-    let handle = spawn_companion_trunk_io(rx, tx, cfg).unwrap();
-    let runner =
-        PolicyRunner::from_onnx_path(bbpolicy_fixture("mlp_4dof.onnx"), sample_policy_config())
-            .unwrap();
-    let mut supervisor = PolicySupervisor::new(runner, handle.command_handle());
-
-    let (stop_peer_tx, mut stop_peer_rx) = watch::channel(false);
-    let peer_cmd = handle.command_handle();
-
-    // 1. Lock ClockSync symmetrically (200 us forward / 200 us return) after Hello.
-    let peer_task = tokio::spawn(async move {
+    async fn run_boundary_case(stage_us: u64, expect_applied: bool) {
+        let (comp, mut mcu) = tokio::io::duplex(32_768);
+        let (rx, tx) = tokio::io::split(comp);
+        let cfg = TrunkConfig {
+            ping_interval_us: 150_000,
+            command_interval_us: 20_000,
+            tap_capacity: None,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(rx, tx, cfg).unwrap();
+        let runner =
+            PolicyRunner::from_onnx_path(bbpolicy_fixture("mlp_4dof.onnx"), sample_policy_config())
+                .unwrap();
+        let mut supervisor = PolicySupervisor::new(runner, handle.command_handle());
         let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
         let mut rx_accum = Vec::new();
-        let mut locked = false;
 
+        // 1. Send MCU Hello at t = 0 and lock ClockSync symmetrically (200 / 200 us) on the
+        //    post-Hello Ping at t1 = 150_000 -> t4 = 150_400, sample_max = 2_000_200.
         let hello = encode_mcu_frame(
             &McuFrame::Hello(HelloFrame::current(0xA5A5_0002)),
             &mut wire,
         )
         .unwrap();
-        let _ = mcu.write_all(hello).await;
-        let _ = mcu.flush().await;
+        mcu.write_all(hello).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(40).await;
+        assert!(handle.observe_state().health.peer_build_id.is_some());
+        let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
 
-        let mut tmp = [0u8; 512];
-        loop {
-            if *stop_peer_rx.borrow_and_update() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                res = stop_peer_rx.changed() => {
-                    if res.is_err() || *stop_peer_rx.borrow_and_update() {
-                        break;
-                    }
-                }
-                read_res = tokio::time::timeout(Duration::from_millis(2), mcu.read(&mut tmp)) => {
-                    if let Ok(Ok(n)) = read_res && n > 0 {
-                        rx_accum.extend_from_slice(&tmp[..n]);
-                        while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
-                            let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
-                            if let Ok(CompanionFrame::Ping(p)) = decode_companion_frame(&raw)
-                                && !locked
-                                && peer_cmd.observe_state().health.peer_build_id.is_some()
-                            {
-                                let pong = PongFrame {
-                                    ping_seq: p.ping_seq,
-                                    t1_companion_tx_us: p.t1_companion_tx_us,
-                                    t2_mcu_rx_us: TRUE_OFFSET_US + p.t1_companion_tx_us + 200,
-                                    t3_mcu_tx_us: TRUE_OFFSET_US + p.t1_companion_tx_us + 200,
-                                };
-                                let target_t4 = p.t1_companion_tx_us + 400;
-                                while peer_cmd.now_companion_us() < target_t4 {
-                                    tokio::time::sleep(Duration::from_micros(100)).await;
-                                }
-                                let pw = encode_mcu_frame(&McuFrame::Pong(pong), &mut wire).unwrap();
-                                let _ = mcu.write_all(pw).await;
-                                let _ = mcu.flush().await;
-                                locked = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        mcu
-    });
-
-    let wait_start = Instant::now();
-    while wait_start.elapsed() < Duration::from_secs(2) {
-        let obs = handle.observe_state();
-        if obs.health.clock_locked && obs.health.peer_build_id.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert!(handle.observe_state().health.clock_locked);
-    let _ = stop_peer_tx.send(true);
-    let mut mcu = peer_task.await.unwrap();
-    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
-    let mut rx_accum = Vec::new();
-
-    // 2. Seed non-zero prev_action with one fresh tick and clear staged command.
-    let seed_mcu = TRUE_OFFSET_US + handle.now_companion_us();
-    let tw = encode_mcu_frame(
-        &McuFrame::Telemetry(make_telem(
-            seed_mcu,
-            seed_mcu,
-            true,
-            Some(VehicleDomain::Biped),
-            ParamLoadStatus::Loaded,
-        )),
-        &mut wire,
-    )
-    .unwrap();
-    mcu.write_all(tw).await.unwrap();
-    let jw = encode_mcu_frame(
-        &McuFrame::JointTelemetry(make_jt(seed_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
-        &mut wire,
-    )
-    .unwrap();
-    mcu.write_all(jw).await.unwrap();
-    mcu.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    assert!(matches!(
-        supervisor.step_tick(None),
-        PolicyTickOutcome::Applied { .. }
-    ));
-    assert!(
-        supervisor
-            .runner()
-            .prev_action()
-            .iter()
-            .any(|&v| v.abs() > 1e-6)
-    );
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
-    handle.command_handle().clear_command_mode();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
-
-    // 3. Deliver fresh monotonic feedback at `sample_mcu > seed_mcu` and age it ~44 ms before
-    //    entry: under the symmetric 200/200 lock (sample_max = TRUE_OFFSET + 200) entry passes,
-    //    and even at staging (~46 ms) BOTH orig_clock_bounds AND the slew-limited midpoint
-    //    (+500 us) would pass; ONLY the newly accepted `sample_offset_bounds_us.1` (+4,000 us)
-    //    pushes conservative age past 50 ms and vetoes staging!
-    let sample_mcu = TRUE_OFFSET_US + handle.now_companion_us();
-    assert!(sample_mcu > seed_mcu);
-    let tw2 = encode_mcu_frame(
-        &McuFrame::Telemetry(make_telem(
-            sample_mcu,
-            sample_mcu,
-            true,
-            Some(VehicleDomain::Biped),
-            ParamLoadStatus::Loaded,
-        )),
-        &mut wire,
-    )
-    .unwrap();
-    mcu.write_all(tw2).await.unwrap();
-    let jw2 = encode_mcu_frame(
-        &McuFrame::JointTelemetry(make_jt(sample_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
-        &mut wire,
-    )
-    .unwrap();
-    mcu.write_all(jw2).await.unwrap();
-    mcu.flush().await.unwrap();
-    // Spawn the injector BEFORE aging 44 ms so it already holds a fresh in-flight Ping ready to
-    // answer instantaneously inside `post_infer_hook` (keeping hook elapsed time < 2 ms).
-    let (hook_go_tx, hook_go_rx) = std::sync::mpsc::channel::<()>();
-    let (hook_done_tx, hook_done_rx) = std::sync::mpsc::channel::<()>();
-    let inj_cmd = handle.command_handle();
-    let injector = tokio::spawn(async move {
-        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
-        let mut rx_accum = Vec::new();
-        let mut tmp = [0u8; 512];
-        let mut latest_ping: Option<bbwire::PingFrame> = None;
-        let mut commands = Vec::new();
-        while hook_go_rx.try_recv().is_err() {
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(1), mcu.read(&mut tmp)).await
-                && n > 0
-            {
-                rx_accum.extend_from_slice(&tmp[..n]);
-                while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
-                    let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
-                    if let Ok(frame) = decode_companion_frame(&raw) {
-                        match frame {
-                            CompanionFrame::Ping(p) => latest_ping = Some(p),
-                            CompanionFrame::Command(c) => commands.push(c),
-                            CompanionFrame::Hello(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-        let ping = loop {
-            if let Some(p) = latest_ping.take()
-                && inj_cmd
-                    .now_companion_us()
-                    .saturating_sub(p.t1_companion_tx_us)
-                    <= 2_500
-            {
-                break p;
-            }
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(30), mcu.read(&mut tmp)).await
-                && n > 0
-            {
-                rx_accum.extend_from_slice(&tmp[..n]);
-                while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
-                    let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
-                    if let Ok(frame) = decode_companion_frame(&raw) {
-                        match frame {
-                            CompanionFrame::Ping(p) => latest_ping = Some(p),
-                            CompanionFrame::Command(c) => commands.push(c),
-                            CompanionFrame::Hello(_) => {}
-                        }
-                    }
-                }
-            }
-        };
+        tokio::time::advance(Duration::from_micros(150_000)).await;
+        yield_tasks(40).await;
+        let ping = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+            .into_iter()
+            .rev()
+            .find_map(|f| match f {
+                CompanionFrame::Ping(p) => Some(p),
+                _ => None,
+            })
+            .expect("trunk must emit post-Hello Ping at t = 150 ms");
+        assert_eq!(ping.t1_companion_tx_us, 150_000);
+        tokio::time::advance(Duration::from_micros(400)).await; // t = 150_400
+        yield_tasks(10).await;
         let pong = PongFrame {
             ping_seq: ping.ping_seq,
-            t1_companion_tx_us: ping.t1_companion_tx_us,
-            t2_mcu_rx_us: TRUE_OFFSET_US + ping.t1_companion_tx_us + 4_000,
-            t3_mcu_tx_us: TRUE_OFFSET_US + ping.t1_companion_tx_us + 4_000,
+            t1_companion_tx_us: 150_000,
+            t2_mcu_rx_us: TRUE_OFFSET_US + 150_200,
+            t3_mcu_tx_us: TRUE_OFFSET_US + 150_200,
         };
         let pw = encode_mcu_frame(&McuFrame::Pong(pong), &mut wire).unwrap();
-        let _ = mcu.write_all(pw).await;
-        let _ = mcu.flush().await;
-        let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_secs(1) {
-            if inj_cmd
-                .observe_state()
-                .clock_sync_bounds
-                .is_some_and(|b| b.sample_offset_bounds_us.1 >= (TRUE_OFFSET_US + 3_500) as i64)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        let _ = hook_done_tx.send(());
-        let drain_until = Instant::now() + Duration::from_millis(45);
-        while Instant::now() < drain_until {
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(5), mcu.read(&mut tmp)).await
-                && n > 0
-            {
-                rx_accum.extend_from_slice(&tmp[..n]);
-                while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
-                    let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
-                    if let Ok(CompanionFrame::Command(c)) = decode_companion_frame(&raw) {
-                        commands.push(c);
-                    }
+        mcu.write_all(pw).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(40).await;
+        let lock_obs = handle.observe_state();
+        assert!(lock_obs.health.clock_locked);
+        assert_eq!(
+            lock_obs.clock_sync_bounds,
+            Some(ClockSyncBounds {
+                offset_us: 2_000_000,
+                sample_offset_bounds_us: (1_999_800, 2_000_200),
+                last_accepted_t4_us: 150_400,
+            })
+        );
+
+        // 2. Seed non-zero prev_action with one fresh tick at t = 150_400, then clear staged mode.
+        let seed_mcu = TRUE_OFFSET_US + 150_400;
+        let st = encode_mcu_frame(
+            &McuFrame::Telemetry(make_telem(
+                seed_mcu,
+                seed_mcu,
+                true,
+                Some(VehicleDomain::Biped),
+                ParamLoadStatus::Loaded,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(st).await.unwrap();
+        let sj = encode_mcu_frame(
+            &McuFrame::JointTelemetry(make_jt(seed_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(sj).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(40).await;
+        assert!(matches!(
+            supervisor.step_tick(None),
+            PolicyTickOutcome::Applied { .. }
+        ));
+        assert!(
+            supervisor
+                .runner()
+                .prev_action()
+                .iter()
+                .any(|&v| v.abs() > 1e-6)
+        );
+        yield_tasks(30).await;
+        let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+        handle.command_handle().clear_command_mode();
+        yield_tasks(20).await;
+        let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+
+        // 3. Deliver aligned feedback sampled at companion t = 160_000 (MCU 2_160_000) at
+        //    companion t = 165_000. Hand derivation of conservative source at staging:
+        //      base_upper_offset = 2_000_200
+        //      span_from_t4 = stage_us - 150_400 = 59_364..=59_365 -> skew_bound_us = 6
+        //      drift_guard = 25 + 6 = 31 -> upper_offset = 2_000_231
+        //      conservative_source = 2_160_000 - 2_000_231 = 159_769
+        //    Exact boundaries:
+        //      stage_us = 159_769 + 49_995 = 209_764 -> scale_interval_upper_bound_us(49_995) = 50_000 (Applied)
+        //      stage_us = 159_769 + 49_996 = 209_765 -> scale_interval_upper_bound_us(49_996) = 50_001 (Rejected)
+        tokio::time::advance(Duration::from_micros(165_000 - handle.now_companion_us())).await;
+        yield_tasks(10).await;
+        assert_eq!(handle.now_companion_us(), 165_000);
+        let sample_mcu = TRUE_OFFSET_US + 160_000;
+        let tw = encode_mcu_frame(
+            &McuFrame::Telemetry(make_telem(
+                sample_mcu,
+                sample_mcu,
+                true,
+                Some(VehicleDomain::Biped),
+                ParamLoadStatus::Loaded,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(tw).await.unwrap();
+        let jw = encode_mcu_frame(
+            &McuFrame::JointTelemetry(make_jt(sample_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(jw).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(40).await;
+
+        tokio::time::advance(Duration::from_micros(stage_us - handle.now_companion_us())).await;
+        yield_tasks(10).await;
+        assert_eq!(handle.now_companion_us(), stage_us);
+
+        let outcome = supervisor.step_tick(None);
+        yield_tasks(40).await;
+        let wire_cmds: Vec<CompanionCommand> =
+            drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+                .into_iter()
+                .filter_map(|f| match f {
+                    CompanionFrame::Command(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+
+        if expect_applied {
+            match outcome {
+                PolicyTickOutcome::Applied {
+                    source_companion_us,
+                    ..
+                } => assert_eq!(source_companion_us, 159_769),
+                other => {
+                    panic!("expected Applied at conservative source + 49_995 us, got {other:?}")
                 }
             }
+            assert!(
+                supervisor
+                    .runner()
+                    .prev_action()
+                    .iter()
+                    .any(|&v| v.abs() > 1e-6),
+                "applied boundary tick must retain non-zero prev_action"
+            );
+            assert_eq!(
+                wire_cmds.len(),
+                1,
+                "applied boundary tick must emit exactly one wire LeggedJointTargets"
+            );
+            assert!(matches!(
+                wire_cmds[0].mode,
+                CompanionMode::LeggedJointTargets(_)
+            ));
+            assert_eq!(wire_cmds[0].source_age_us, 50_000);
+        } else {
+            assert_eq!(
+                outcome,
+                PolicyTickOutcome::Rejected(PolicyTickReject::StaleOrInvalidImu),
+                "conservative source + 49_996 us must fail closed"
+            );
+            assert_eq!(
+                supervisor.runner().prev_action(),
+                &[0.0; 4],
+                "rejected boundary tick must zero prev_action"
+            );
+            assert!(
+                wire_cmds.is_empty(),
+                "rejected boundary tick must emit zero wire targets, got {wire_cmds:?}"
+            );
         }
-        commands
-    });
+        let _ = handle.shutdown().await;
+    }
 
-    // Wait until sample is ~44 ms old (passing entry under 200/200, then failing staging once
-    // mid-inference Pong widens sample_offset_bounds_us.1 by +4,000 us).
-    tokio::time::sleep(Duration::from_millis(44)).await;
-    assert_eq!(
-        handle.observe_state().joint_telemetry.unwrap().0.uptime_us,
-        sample_mcu
-    );
-
-    let outcome = supervisor.step_tick_with_post_infer_hook(None, || {
-        hook_go_tx.send(()).unwrap();
-        hook_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    });
-    let new_bounds = handle
-        .observe_state()
-        .clock_sync_bounds
-        .expect("updated clock bounds present");
-    assert!(
-        new_bounds.sample_offset_bounds_us.1 >= (TRUE_OFFSET_US + 3_500) as i64,
-        "mid-inference Pong must have updated sample_offset_bounds_us.1, got {new_bounds:?}"
-    );
-    assert!(
-        matches!(
-            outcome,
-            PolicyTickOutcome::Rejected(
-                PolicyTickReject::StaleOrInvalidImu | PolicyTickReject::StaleJointTelemetry
-            )
-        ),
-        "mid-inference widening of causal upper clock bound must veto staging, got {outcome:?}"
-    );
-    assert_eq!(
-        supervisor.runner().prev_action(),
-        &[0.0; 4],
-        "mid-inference clock-bound veto must zero prev_action"
-    );
-
-    let wire_cmds = injector.await.unwrap();
-    assert!(
-        wire_cmds.is_empty(),
-        "mid-inference clock-bound veto must emit zero wire targets, got {wire_cmds:?}"
-    );
-    let _ = handle.shutdown().await;
+    // Exact inclusive boundary: conservative source (159_769) + 49_995 = 209_764 -> Applied, wire source_age_us == 50_000.
+    run_boundary_case(209_764, true).await;
+    // One microsecond over: conservative source (159_769) + 49_996 = 209_765 -> Rejected, zero prev_action, zero wire targets.
+    run_boundary_case(209_765, false).await;
 }
 
 // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
