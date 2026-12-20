@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Owner approved the Option R1 proposal and design at `sha256:811b0e6894ce`.
   - Premise: `.agents/protocol.md:19`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/wire-v6-jointbus-163/{proposal.md,design.md,specs/{wire-link,param-store,crsf-mux,firmware-bsp,mavlink-edge}/spec.md}` (planned gate files in `tasks.md`: `none`). Acceptance: owner records `Approved-by:` matching `ateam state spec-queue` Option-R1 digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Wire v6 16-Axis Fixed-LE Schema (`crates/bbwire`)

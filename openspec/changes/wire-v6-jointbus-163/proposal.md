@@ -3,7 +3,7 @@
 Track: `design` (safety-path changes across `bbwire`, `bbcrsf`, `bbcore`, `bbnav`, and `firmware/bbpilot` per `.agents/rules/safety-path.md`, plus new requirements across five capabilities)
 Addresses: #163
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-20) sha256:811b0e6894ce
 
 ## Decisions you are making by approving
 
