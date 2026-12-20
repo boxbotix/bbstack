@@ -6,6 +6,7 @@ members = [
     "crates/bbwire",
     "crates/bbcrsf",
     "crates/bbdxl",
+    "crates/bbpolicy",
     "crates/bbnav",
     "crates/bblink",
     "crates/bbsim",

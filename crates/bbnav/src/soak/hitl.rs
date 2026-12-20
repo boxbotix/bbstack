@@ -1161,6 +1161,7 @@ where
                             }
                         }
                     }
+                    Ok(TrunkTapEvent::PolicyObservation(_) | TrunkTapEvent::PolicyAction(_)) => {}
                 }
             }
             _ = cmd_ticker.tick(), if drive_producer => {
