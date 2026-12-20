@@ -29,7 +29,7 @@ pub fn step_inputs(
     if let Some((rx_us, cmd)) = latest_cmd {
         mux.update_companion_command(rx_us, cmd);
     }
-    let arm_outcome = latest_arm.map(|(rx_us, req)| mux.request_network_arm(rx_us, req));
+    let arm_outcome = latest_arm.map(|(rx_us, req)| mux.request_network_arm_at(rx_us, now_us, req));
     (mux.step(now_us), arm_outcome)
 }
 
@@ -698,5 +698,323 @@ mod tests {
         assert_eq!(rc_arm_res, Some(Err(NetworkArmReject::AlreadyArmed)));
         assert!(rc_out.armed);
         assert_eq!(rc_out.authority(), ControlAuthority::DirectCrsfOverride);
+    }
+
+    // spec: crsf-mux / Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
+    #[test]
+    fn network_arm_refuses_active_rc_override_across_domains_and_enforces_consumption_time_expiry()
+    {
+        use crate::mixer::{BodyFeedback, DomainMixOutput, mix_safe_envelope};
+        use crate::param::RcPolicy;
+        use bbwire::VehicleDomain;
+
+        let mk_cmd = |seq: u32, t: u64, mode: CompanionMode| CompanionCommand {
+            seq,
+            mcu_session_nonce: 1,
+            producer_mcu_us: t,
+            source_age_us: 0,
+            mode,
+        };
+        let mk_arm = |seq: u32, ts: u64| NetworkArmRequest {
+            seq,
+            timestamp_us: ts,
+            clock_locked: true,
+            vehicle_stationary: true,
+        };
+        let mk_rc = |t_us: u64,
+                     arm: bool,
+                     override_on: bool,
+                     roll: f32,
+                     pitch: f32,
+                     yaw: f32,
+                     throttle: f32| CrsfInput {
+            last_frame_us: t_us,
+            last_link_stats_us: t_us,
+            link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
+            link_quality: 99,
+            arm_switch_active: arm,
+            override_switch_active: override_on,
+            aux_posture_stand: false,
+            roll_norm: roll,
+            pitch_norm: pitch,
+            yaw_norm: yaw,
+            throttle_norm: throttle,
+        };
+
+        // 1. Finding 1: Active RC override with arm high (no low->high independent RC cycle) must
+        //    NEVER allow network arming to drive motors across Quad/Rover/Boat, including full
+        //    roll deflection (1811), sub-deadband pitch (1024 -> 0.03907), and centered sticks on
+        //    a tilted slope — and the next tick with the same held sticks must stay disarmed.
+        let tilted_rest = BodyFeedback {
+            quat_wxyz: [0.996_194_7, 0.087_155_74, 0.0, 0.0], // ~10 deg roll
+            body_rates_rad_s: [0.0; 3],
+            vel_ned_m_s: [0.0; 3],
+        };
+        let cases = [
+            (
+                VehicleDomain::Quadcopter,
+                mk_rc(519_300, true, true, 1.0, 0.0, 0.0, 0.0),
+                BodyFeedback::level_at_rest(),
+            ),
+            (
+                VehicleDomain::Quadcopter,
+                mk_rc(519_300, true, true, 0.0, 0.0, 0.0, 0.0),
+                tilted_rest,
+            ),
+            (
+                VehicleDomain::Rover,
+                mk_rc(519_300, true, true, 0.0, 0.039_072_04, 0.0, 0.0),
+                BodyFeedback::level_at_rest(),
+            ),
+            (
+                VehicleDomain::SurfaceBoat,
+                mk_rc(519_300, true, true, 0.0, 0.039_072_04, 0.0, 0.0),
+                BodyFeedback::level_at_rest(),
+            ),
+        ];
+        for (domain, ovr_rc, fb) in cases {
+            let mut mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+            let _ = step_inputs(
+                &mut mux,
+                [],
+                Some((517_000, mk_cmd(1, 517_000, CompanionMode::Disarmed))),
+                None,
+                517_000,
+            );
+            let _ = step_inputs(
+                &mut mux,
+                [],
+                Some((518_000, mk_cmd(2, 518_000, CompanionMode::HoldPosition))),
+                None,
+                518_000,
+            );
+            let (out, res) = step_inputs(
+                &mut mux,
+                [ovr_rc],
+                None,
+                Some((519_600, mk_arm(1, 519_600))),
+                520_000,
+            );
+            assert_eq!(
+                res,
+                Some(Err(NetworkArmReject::SetpointNotNeutral)),
+                "{domain:?} must refuse network arm under active RC override"
+            );
+            assert!(!out.armed);
+            assert_eq!(
+                mix_safe_envelope(domain, &out.safe_envelope(), fb),
+                DomainMixOutput::disarmed()
+            );
+
+            // Next tick with the same held override sticks must remain disarmed ([0.0; 9]).
+            let held_next = CrsfInput {
+                last_frame_us: 521_000,
+                last_link_stats_us: 521_000,
+                ..ovr_rc
+            };
+            let (next_out, next_res) = step_inputs(&mut mux, [held_next], None, None, 521_000);
+            assert_eq!(next_res, None);
+            assert!(!next_out.armed);
+            assert_eq!(
+                mix_safe_envelope(domain, &next_out.safe_envelope(), fb),
+                DomainMixOutput::disarmed()
+            );
+
+            // Already-armed P1 takeover remains intact once armed cleanly without override:
+            let mut p1_mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+            let _ = step_inputs(
+                &mut p1_mux,
+                [],
+                Some((517_000, mk_cmd(1, 517_000, CompanionMode::Disarmed))),
+                None,
+                517_000,
+            );
+            let _ = step_inputs(
+                &mut p1_mux,
+                [],
+                Some((518_000, mk_cmd(2, 518_000, CompanionMode::HoldPosition))),
+                None,
+                518_000,
+            );
+            let (armed_out, armed_res) = step_inputs(
+                &mut p1_mux,
+                [],
+                None,
+                Some((519_600, mk_arm(1, 519_600))),
+                520_000,
+            );
+            assert_eq!(armed_res, Some(Ok(())));
+            assert!(armed_out.armed);
+            assert_eq!(
+                mix_safe_envelope(domain, &armed_out.safe_envelope(), fb),
+                DomainMixOutput::armed_idle()
+            );
+            let (takeover_out, _) = step_inputs(&mut p1_mux, [held_next], None, None, 521_000);
+            assert!(takeover_out.armed);
+            assert_eq!(
+                takeover_out.authority(),
+                ControlAuthority::DirectCrsfOverride
+            );
+        }
+
+        // 2. Finding 2: Freshness of request, heartbeat, neutral command, and RC is judged at
+        //    reflex evaluation time `now_us` (520_000), while #88 future skew stays relative to
+        //    actual `rx_us` (519_600).
+        let setup_ready = || {
+            let mut m = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
+            let _ = step_inputs(
+                &mut m,
+                [],
+                Some((517_000, mk_cmd(1, 517_000, CompanionMode::Disarmed))),
+                None,
+                517_000,
+            );
+            let _ = step_inputs(
+                &mut m,
+                [],
+                Some((518_000, mk_cmd(2, 518_000, CompanionMode::HoldPosition))),
+                None,
+                518_000,
+            );
+            m
+        };
+
+        // 2a. ts = 319_999 (199_601 us old at rx_us = 519_600, 200_001 us old at step 520_000) -> rejected!
+        let mut m_exp = setup_ready();
+        let (out_exp, res_exp) = step_inputs(
+            &mut m_exp,
+            [],
+            None,
+            Some((519_600, mk_arm(1, 319_999))),
+            520_000,
+        );
+        assert_eq!(res_exp, Some(Err(NetworkArmReject::ReplayOrStaleRequest)));
+        assert!(!out_exp.armed);
+
+        // 2b. ts = 320_000 (exact 200_000 us old at step 520_000) -> accepted into idle!
+        let (out_ok, res_ok) = step_inputs(
+            &mut m_exp,
+            [],
+            None,
+            Some((519_600, mk_arm(2, 320_000))),
+            520_000,
+        );
+        assert_eq!(res_ok, Some(Ok(())));
+        assert!(out_ok.armed);
+
+        // 2c. #88 future skew stays relative to actual rx_us (519_600), not step (520_000):
+        //     rx_us + 2_001 = 521_601 rejected; rx_us + 2_000 = 521_600 accepted!
+        let mut m_skew = setup_ready();
+        let (out_f1, res_f1) = step_inputs(
+            &mut m_skew,
+            [],
+            None,
+            Some((519_600, mk_arm(1, 521_601))),
+            520_000,
+        );
+        assert_eq!(res_f1, Some(Err(NetworkArmReject::ReplayOrStaleRequest)));
+        assert!(!out_f1.armed);
+        let (out_f2, res_f2) = step_inputs(
+            &mut m_skew,
+            [],
+            None,
+            Some((519_600, mk_arm(2, 521_600))),
+            520_000,
+        );
+        assert_eq!(res_f2, Some(Ok(())));
+        assert!(out_f2.armed);
+
+        // 2d. Companion heartbeat & neutral command fresh at rx_us (519_600) but expired at
+        //     step now_us (520_000, age = 200_001 from 319_999) -> rejected!
+        let mut m_hb = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        let _ = step_inputs(
+            &mut m_hb,
+            [],
+            Some((319_000, mk_cmd(1, 319_000, CompanionMode::Disarmed))),
+            None,
+            319_000,
+        );
+        let _ = step_inputs(
+            &mut m_hb,
+            [],
+            Some((319_999, mk_cmd(2, 319_999, CompanionMode::HoldPosition))),
+            None,
+            319_999,
+        );
+        let (out_hb, res_hb) = step_inputs(
+            &mut m_hb,
+            [],
+            None,
+            Some((519_600, mk_arm(1, 519_600))),
+            520_000,
+        );
+        assert_eq!(
+            res_hb,
+            Some(Err(NetworkArmReject::CompanionUnhealthyOrUnlocked))
+        );
+        assert!(!out_hb.armed);
+
+        // 2e. Fresh heartbeat at 519_600, neutral command source_age expired at step 520_000
+        //     (producer 319_999 -> age 200_001 at 520_000, 199_601 at rx_us 519_600) -> SetpointNotNeutral!
+        let mut m_neut = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        let _ = step_inputs(
+            &mut m_neut,
+            [],
+            Some((319_000, mk_cmd(1, 319_000, CompanionMode::Disarmed))),
+            None,
+            319_000,
+        );
+        let _ = step_inputs(
+            &mut m_neut,
+            [],
+            Some((319_999, mk_cmd(2, 319_999, CompanionMode::HoldPosition))),
+            None,
+            319_999,
+        );
+        m_neut.note_companion_heartbeat(519_600);
+        let (out_neut, res_neut) = step_inputs(
+            &mut m_neut,
+            [],
+            None,
+            Some((519_600, mk_arm(1, 519_600))),
+            520_000,
+        );
+        assert_eq!(res_neut, Some(Err(NetworkArmReject::SetpointNotNeutral)));
+        assert!(!out_neut.armed);
+
+        // 2f. RC arm-low veto fresh at rx_us (519_600) but expired at step now_us (520_000):
+        //     RC at 369_999 (149_601 us old at rx_us 519_600, 150_001 us old at step 520_000)
+        //     no longer vetoes at step 520_000.
+        let mut m_rc = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        let _ = step_inputs(
+            &mut m_rc,
+            [mk_rc(369_999, false, false, 0.0, 0.0, 0.0, 0.0)],
+            None,
+            None,
+            369_999,
+        );
+        let _ = step_inputs(
+            &mut m_rc,
+            [],
+            Some((517_000, mk_cmd(1, 517_000, CompanionMode::Disarmed))),
+            None,
+            517_000,
+        );
+        let _ = step_inputs(
+            &mut m_rc,
+            [],
+            Some((518_000, mk_cmd(2, 518_000, CompanionMode::HoldPosition))),
+            None,
+            518_000,
+        );
+        let (out_rc, res_rc) = step_inputs(
+            &mut m_rc,
+            [],
+            None,
+            Some((519_600, mk_arm(1, 519_600))),
+            520_000,
+        );
+        assert_eq!(res_rc, Some(Ok(())));
+        assert!(out_rc.armed);
     }
 }

@@ -1296,10 +1296,28 @@ impl CommandMux {
         }
     }
 
-    /// Evaluates a one-shot headless companion arm request against all `#31` safety preconditions.
+    /// Evaluates a one-shot headless companion arm request against all `#31` safety preconditions,
+    /// using `rx_us` for both the `#88` future-timestamp skew check and freshness evaluation.
     pub fn request_network_arm(
         &mut self,
         rx_us: u64,
+        req: NetworkArmRequest,
+    ) -> Result<(), NetworkArmReject> {
+        self.request_network_arm_at(rx_us, rx_us, req)
+    }
+
+    /// Evaluates a one-shot headless companion arm request received at `rx_us` when consumed at
+    /// reflex tick `eval_us`.
+    ///
+    /// Keeps actual `rx_us` for the `#88` `+2_000 us` future-timestamp skew check while advancing
+    /// the freshness evaluation clock to `max(last_step_us, rx_us, eval_us, last_valid_crsf)` so
+    /// requests, companion heartbeats, neutral commands, and RC snapshots are judged at consumption
+    /// time. Refuses any fresh RC override (`override_switch_active == true`) so network arming
+    /// can never hand off immediately into P1 motion or attitude correction across Quad/Rover/Boat.
+    pub fn request_network_arm_at(
+        &mut self,
+        rx_us: u64,
+        eval_us: u64,
         req: NetworkArmRequest,
     ) -> Result<(), NetworkArmReject> {
         let Some((domain, rc_policy)) = self.config else {
@@ -1325,8 +1343,9 @@ impl CommandMux {
 
         let eval_now_us = self
             .last_step_us
-            .unwrap_or(rx_us)
+            .unwrap_or(eval_us)
             .max(rx_us)
+            .max(eval_us)
             .max(self.last_valid_crsf.map_or(0, ValidCrsfStamps::latest_us));
         if req.timestamp_us > rx_us.saturating_add(COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US)
             || !is_fresh(
@@ -1341,15 +1360,10 @@ impl CommandMux {
         let fresh_rc = self.crsf.filter(|rc| {
             rc.link_quality > 0 && rc.has_finite_axes() && rc.is_fresh_at(eval_now_us)
         });
-        if let Some(rc) = fresh_rc {
-            if !rc.arm_switch_active {
-                return Err(NetworkArmReject::RcSwitchVeto);
-            }
-            if rc.override_switch_active
-                && !DomainManualControl::is_raw_propulsion_idle(domain, &rc)
-            {
-                return Err(NetworkArmReject::SetpointNotNeutral);
-            }
+        if let Some(rc) = fresh_rc
+            && !rc.arm_switch_active
+        {
+            return Err(NetworkArmReject::RcSwitchVeto);
         }
 
         if !req.clock_locked || !self.is_companion_heartbeat_fresh(eval_now_us) {
@@ -1360,7 +1374,9 @@ impl CommandMux {
             return Err(NetworkArmReject::MissingPriorDisarmCommand);
         }
 
-        if !self.has_fresh_neutral_companion_cmd(eval_now_us) {
+        if fresh_rc.is_some_and(|rc| rc.override_switch_active)
+            || !self.has_fresh_neutral_companion_cmd(eval_now_us)
+        {
             return Err(NetworkArmReject::SetpointNotNeutral);
         }
 
@@ -5795,11 +5811,15 @@ mod tests {
         // Network-arm RC edge cases:
         // (i) lq == 0 with arm_switch_active == false does NOT veto network arm (link is disconnected)
         // (ii) fresh hot-switch arm=true with override=false and throttle=0.8 succeeds (override is off)
-        // (iii) fresh hot-switch arm=true with override=true and idle throttle=0.0 succeeds
-        for rc_case in [
-            rc_frame(10_000, 0, false, false, 0.0),
-            rc_frame(10_000, 99, true, false, 0.8),
-            rc_frame(10_000, 99, true, true, 0.0),
+        // (iii) fresh hot-switch arm=true with override=true is refused even at idle throttle=0.0
+        //       so network arming never hands off straight into P1 override motion/attitude torque.
+        for (rc_case, expected) in [
+            (rc_frame(10_000, 0, false, false, 0.0), Ok(())),
+            (rc_frame(10_000, 99, true, false, 0.8), Ok(())),
+            (
+                rc_frame(10_000, 99, true, true, 0.0),
+                Err(NetworkArmReject::SetpointNotNeutral),
+            ),
         ] {
             let mut na = CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
             na.update_crsf(rc_case);
@@ -5834,8 +5854,9 @@ mod tests {
                         vehicle_stationary: true,
                     }
                 ),
-                Ok(())
+                expected
             );
+            assert_eq!(na.is_armed(), expected.is_ok());
         }
 
         // Stale CompanionMode::Disarmed (200_000 vs 200_001 us) with fresh Ping heartbeat:
@@ -7862,12 +7883,12 @@ mod tests {
             }
 
             // 3. Request skew check stays relative to actual rx_us (NOT the newer RC eval_now_us):
-            //    RC is at 105_000 (idle neutral override), rx_us = 100_500:
+            //    RC is at 105_000 (arm high, override off), rx_us = 100_500:
             //    - ts = 102_501 (rx_us + 2_001, even though < 105_000) MUST fail ReplayOrStaleRequest!
-            //    - ts = 102_500 (rx_us + 2_000) passes skew & arms cleanly when RC override is neutral!
+            //    - ts = 102_500 (rx_us + 2_000) passes skew & arms cleanly!
             let mut skew_mux =
                 CommandMux::with_rc_policy(VehicleDomain::Quadcopter, RcPolicy::Optional);
-            skew_mux.update_crsf(make_rc(105_000, 105_000, timeout, true, true, 0.0));
+            skew_mux.update_crsf(make_rc(105_000, 105_000, timeout, true, false, 0.0));
             feed_comp(&mut skew_mux, 1, 100_000, CompanionMode::Disarmed);
             feed_comp(&mut skew_mux, 2, 100_200, CompanionMode::HoldPosition);
             assert_eq!(
