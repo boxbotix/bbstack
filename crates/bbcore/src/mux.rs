@@ -926,19 +926,30 @@ impl MuxOutput {
 enum CompanionIntent {
     Teleop(VelocitySetpoint),
     Autonomous(AutonomousAction),
-    InvalidNonFinite,
+    Invalid,
 }
 
 impl CompanionIntent {
     #[inline]
-    fn from_wire(mode: CompanionMode) -> Self {
+    fn from_wire_for_domain(domain: VehicleDomain, mode: CompanionMode) -> Self {
+        let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
         match mode {
             CompanionMode::Disarmed => Self::Autonomous(AutonomousAction::Disarm),
             CompanionMode::HoldPosition => Self::Autonomous(AutonomousAction::HoldPosition),
             CompanionMode::LeggedJointTargets(targets) => {
-                Self::Autonomous(AutonomousAction::LeggedJointTargets(targets))
+                if is_legged {
+                    Self::Autonomous(AutonomousAction::LeggedJointTargets(targets))
+                } else {
+                    Self::Invalid
+                }
             }
-            CompanionMode::BellyFlopPerch => Self::Autonomous(AutonomousAction::BellyFlopPerch),
+            CompanionMode::BellyFlopPerch => {
+                if is_legged {
+                    Self::Autonomous(AutonomousAction::BellyFlopPerch)
+                } else {
+                    Self::Invalid
+                }
+            }
             CompanionMode::TeleopVelocity {
                 vx_m_s,
                 vy_m_s,
@@ -953,7 +964,7 @@ impl CompanionIntent {
                 };
                 match sp.sanitized() {
                     Some(clean) => Self::Teleop(clean),
-                    None => Self::InvalidNonFinite,
+                    None => Self::Invalid,
                 }
             }
             CompanionMode::AutonomousVelocity {
@@ -970,7 +981,7 @@ impl CompanionIntent {
                 };
                 match sp.sanitized() {
                     Some(clean) => Self::Autonomous(AutonomousAction::Velocity(clean)),
-                    None => Self::InvalidNonFinite,
+                    None => Self::Invalid,
                 }
             }
         }
@@ -1166,6 +1177,7 @@ impl CommandMux {
             self.config = Some((domain, rc_policy));
             self.disarm_now();
             self.seen_clean_disarm = false;
+            self.last_companion_cmd = None;
         }
     }
 
@@ -1261,11 +1273,13 @@ impl CommandMux {
             && match self.last_companion_cmd {
                 Some(cmd) => match cmd.intent {
                     CompanionIntent::Teleop(_) => cmd.is_source_fresh(now_us, TELEOP_DEADMAN_US),
-                    CompanionIntent::Autonomous(
-                        AutonomousAction::Velocity(_)
-                        | AutonomousAction::LeggedJointTargets(_)
-                        | AutonomousAction::BellyFlopPerch,
-                    ) => cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US),
+                    CompanionIntent::Autonomous(AutonomousAction::Velocity(_)) => {
+                        cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US)
+                    }
+                    CompanionIntent::Autonomous(AutonomousAction::LeggedJointTargets(targets)) => {
+                        targets.active_mask != 0
+                            && cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US)
+                    }
                     _ => false,
                 },
                 None => false,
@@ -1352,7 +1366,7 @@ impl CommandMux {
                 CompanionIntent::Autonomous(
                     AutonomousAction::LeggedJointTargets(_) | AutonomousAction::Disarm,
                 )
-                | CompanionIntent::InvalidNonFinite => false,
+                | CompanionIntent::Invalid => false,
             },
             _ => false,
         }
@@ -1609,7 +1623,7 @@ impl CommandMux {
             return;
         }
         let producer_ts = cmd.producer_mcu_us.min(rx_us);
-        let intent = CompanionIntent::from_wire(cmd.mode);
+        let intent = CompanionIntent::from_wire_for_domain(domain, cmd.mode);
         let stored_cmd = StampedCompanionCmd {
             producer_ts_us: producer_ts,
             source_age_us: cmd.source_age_us,
@@ -1637,16 +1651,17 @@ impl CommandMux {
                     stored_cmd.is_source_fresh(rx_us, COMPANION_TIMEOUT_US)
                         && Self::velocity_has_launch_demand(domain, &vel)
                 }
-                CompanionIntent::Autonomous(
-                    AutonomousAction::LeggedJointTargets(_) | AutonomousAction::BellyFlopPerch,
-                ) => {
+                CompanionIntent::Autonomous(AutonomousAction::LeggedJointTargets(targets)) => {
                     matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped)
+                        && targets.active_mask != 0
                         && stored_cmd.is_source_fresh(rx_us, COMPANION_TIMEOUT_US)
                 }
                 CompanionIntent::Autonomous(
-                    AutonomousAction::HoldPosition | AutonomousAction::Disarm,
+                    AutonomousAction::HoldPosition
+                    | AutonomousAction::Disarm
+                    | AutonomousAction::BellyFlopPerch,
                 )
-                | CompanionIntent::InvalidNonFinite => false,
+                | CompanionIntent::Invalid => false,
             };
         if new_launch_active {
             self.companion_launch_since_us.get_or_insert(eval_now_us);
@@ -1742,7 +1757,7 @@ impl CommandMux {
                     {
                         CandidateCmd::CompanionAutonomous(action)
                     }
-                    CompanionIntent::Autonomous(_) | CompanionIntent::InvalidNonFinite => {
+                    CompanionIntent::Autonomous(_) | CompanionIntent::Invalid => {
                         self.companion_launch_since_us = None;
                         CandidateCmd::McuFailsafe {
                             from_companion_disarm: false,
@@ -1826,19 +1841,21 @@ impl CommandMux {
             && !self.has_launched
             && let Some(armed_since_us) = self.armed_since_us
         {
-            let source_launch_since_us = match command {
-                MuxCommand::DirectCrsfOverride(_) => self.rc_launch_since_us,
-                MuxCommand::CompanionTeleop {
-                    deadman_active: false,
-                    ..
-                }
-                | MuxCommand::CompanionAutonomous(
-                    AutonomousAction::Velocity(_)
-                    | AutonomousAction::LeggedJointTargets(_)
-                    | AutonomousAction::BellyFlopPerch,
-                ) => self.companion_launch_since_us,
-                _ => None,
-            };
+            let source_launch_since_us =
+                match command {
+                    MuxCommand::DirectCrsfOverride(_) => self.rc_launch_since_us,
+                    MuxCommand::CompanionTeleop {
+                        deadman_active: false,
+                        ..
+                    }
+                    | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(_)) => {
+                        self.companion_launch_since_us
+                    }
+                    MuxCommand::CompanionAutonomous(AutonomousAction::LeggedJointTargets(
+                        targets,
+                    )) if targets.active_mask != 0 => self.companion_launch_since_us,
+                    _ => None,
+                };
             let active_launch_since_us = match source_launch_since_us {
                 Some(src_since_us) => {
                     let eff_src = src_since_us.max(armed_since_us);

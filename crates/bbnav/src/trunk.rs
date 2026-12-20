@@ -1046,6 +1046,7 @@ impl CompanionTrunkCore {
                                 });
                             if regressed {
                                 self.invalidate_boot_session();
+                                chunk_telemetry = None;
                             }
                             self.last_mcu_telem_uptime_us = Some(jt.uptime_us);
                             self.latest_joint_telemetry = Some(jt);
@@ -8299,6 +8300,125 @@ mod tests {
         assert_eq!(handle.latest_telemetry(), None);
         assert_eq!(handle.latest_health().mcu_domain, None);
         assert_eq!(handle.latest_health().mcu_param_status, None);
+
+        // 7b. Coalesced and split [Telemetry(Loaded armed Rover @ 1_000_000 us), JointTelemetry(@ 1_000 us)]
+        //     must clear chunk_telemetry, watch, and health while preserving the new-boot JointTelemetry
+        //     and accepting a following new-boot Telemetry frame:
+        let mut armed_rover =
+            sample_mcu_telemetry(1_000_000, ControlAuthority::CompanionAutonomous, 0, 0);
+        armed_rover.armed = true;
+        armed_rover.domain = Some(VehicleDomain::Rover);
+        armed_rover.param_status = ParamLoadStatus::Loaded;
+        let jt_new = bbwire::JointTelemetry::from_physical(
+            1_000,
+            0x0FFF,
+            &[0.25; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[1.0; bbwire::MAX_JOINTS],
+            &[1.5; bbwire::MAX_JOINTS],
+            [16_400, 16_300],
+            [32; bbwire::MAX_JOINTS],
+            [0; bbwire::MAX_JOINTS],
+        )
+        .unwrap();
+        let mut new_boot_telem = sample_mcu_telemetry(2_000, ControlAuthority::McuFailsafe, 0, 0);
+        new_boot_telem.armed = false;
+        new_boot_telem.domain = Some(VehicleDomain::Quadruped);
+        new_boot_telem.param_status = ParamLoadStatus::Loaded;
+
+        // Direct CompanionTrunkCore coalesced read check:
+        let mut jt_core = CompanionTrunkCore::new(
+            TrunkConfig::default().stale_timeout_us,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut coal_jt = Vec::new();
+        coal_jt.extend_from_slice(
+            encode_mcu_frame(&McuFrame::Telemetry(armed_rover), &mut wire_buf).unwrap(),
+        );
+        coal_jt.extend_from_slice(
+            encode_mcu_frame(&McuFrame::JointTelemetry(jt_new), &mut wire_buf).unwrap(),
+        );
+        assert_eq!(jt_core.ingest_rx_bytes(10_000, &coal_jt), None);
+        assert_eq!(jt_core.observe_state(10_000).telemetry, None);
+        assert_eq!(jt_core.latest_joint_telemetry(), Some(jt_new));
+        let jt_snap = jt_core.snapshot(10_000);
+        assert_eq!(jt_snap.mcu_domain, None);
+        assert_eq!(jt_snap.mcu_param_status, None);
+
+        // Async handle: coalesced read + following new-boot telemetry + split read:
+        let (comp_jt, mut mcu_jt) = tokio::io::duplex(4096);
+        let (comp_jt_rx, comp_jt_tx) = tokio::io::split(comp_jt);
+        let jt_handle =
+            spawn_companion_trunk_io(comp_jt_rx, comp_jt_tx, TrunkConfig::default()).unwrap();
+
+        mcu_jt.write_all(&coal_jt).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), None);
+        assert_eq!(jt_handle.latest_health().mcu_domain, None);
+        assert_eq!(jt_handle.latest_health().mcu_param_status, None);
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        // Following new-boot Telemetry frame (uptime 2_000 >= 1_000) updates watch/health and keeps jt_new:
+        let w_new_telem =
+            encode_mcu_frame(&McuFrame::Telemetry(new_boot_telem), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_new_telem).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), Some(new_boot_telem));
+        assert_eq!(
+            jt_handle.latest_health().mcu_domain,
+            Some(VehicleDomain::Quadruped)
+        );
+        assert_eq!(
+            jt_handle.latest_health().mcu_param_status,
+            Some(ParamLoadStatus::Loaded)
+        );
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        // Split reads: Read 1 establishes armed Rover at 1_000_000 us, Read 2 regresses via JointTelemetry @ 1_000 us:
+        let w_armed = encode_mcu_frame(&McuFrame::Telemetry(armed_rover), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_armed).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), Some(armed_rover));
+        assert_eq!(
+            jt_handle.latest_health().mcu_domain,
+            Some(VehicleDomain::Rover)
+        );
+
+        let w_jt_only = encode_mcu_frame(&McuFrame::JointTelemetry(jt_new), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_jt_only).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), None);
+        assert_eq!(jt_handle.latest_health().mcu_domain, None);
+        assert_eq!(jt_handle.latest_health().mcu_param_status, None);
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        // New-boot telemetry after split regression also updates watch/health while keeping jt_new:
+        let w_new_telem2 =
+            encode_mcu_frame(&McuFrame::Telemetry(new_boot_telem), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_new_telem2).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), Some(new_boot_telem));
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        drop(mcu_jt);
+        let _ = jt_handle.shutdown().await;
 
         drop(mcu_side);
         let _ = handle.shutdown().await;

@@ -1,10 +1,9 @@
 # Proposal: Wire v6 16-axis fixed-LE JointBus schema, 3 Mbps trunk baud, and legged P1 crouch-safe mux
 
-Track: `design` (safety-path changes across `bbwire`, `bbcrsf`, `bbcore`, `bbnav`, and `firmware/bbpilot` per `.agents/rules/safety-path.md`, plus new requirements across four capabilities)
+Track: `design` (safety-path changes across `bbwire`, `bbcrsf`, `bbcore`, `bbnav`, and `firmware/bbpilot` per `.agents/rules/safety-path.md`, plus new requirements across five capabilities)
 Addresses: #163
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
-Judged-by: codex (gpt-6.3-astra, medium) sha256:627367d45aee
 
 ## Decisions you are making by approving
 
@@ -23,13 +22,13 @@ Approving accepts the recommended option of each decision unless you name anothe
 
 - `crates/bbwire`: bump `WIRE_PROTOCOL_VERSION` to `6`, add `VehicleDomain::{Biped, Quadruped}`, `MAX_JOINTS = 16`, fixed-LE 16-axis `LeggedJointTargets` + `BellyFlopPerch` in `CompanionMode`, and `McuFrame::JointTelemetry` (`<= 244 B` raw / `<= 256 B` COBS across `i16::MIN..=i16::MAX` with strict endpoint quantization checks).
 - `crates/bbcore` & `crates/bbcrsf`: add `TrunkBaudProfile` (`BBPM` v2-compatible) + legged domain IDs in `ParamBlock`, `aux_posture_stand` switch mapping in `RcChannelMap` -> `CrsfInput`, legged `CommandMux` crouch request, and `#![no_std]` `JointBus` traits + single-owner-timed `LeggedPostureSupervisor`.
-- `firmware/bbpilot`, `crates/bbnav`, `crates/bbsim`: wire provisioned trunk baud into `UART7`, keep existing `bbnav::trunk` serial builder/CLI tested on `/dev/ttyAMA3` and `/dev/ttyAMA2` at `3_000_000` bps (`RTS`/`CTS`), and handle `McuFrame::JointTelemetry` and legged domains/modes across `bbnav` and `bbsim`.
+- `firmware/bbpilot`, `crates/bbnav`, `crates/bbsim`: wire provisioned trunk baud into `UART7`, keep existing `bbnav::trunk` serial builder/CLI tested on `/dev/ttyAMA3` and `/dev/ttyAMA2` at `3_000_000` bps (`RTS`/`CTS`), handle `McuFrame::JointTelemetry` and legged domains/modes across `bbnav` and `bbsim`, and update `mavlink-edge` for `0xB1` domains `0..=4` (`MAV_TYPE_GENERIC = 0` for legged) and modes `0..=5` while denying `LeggedJointTargets` on all domains and `BellyFlopPerch` on rigid domains at both `MAV_CMD_DO_SET_MODE` and MCU `CommandMux` ingress.
 
 Out of scope: `bbdxl` `USART1` driver (`#164`), `bbmoteus` `FDCAN1` driver, 4-bar knee Jacobian, `P1_KINEMATIC_STAND` stick trim (Gate-3 M4.2), `#90` wire `ArmRequest`, and lifting `board.enforce_disarmed()`.
 
 ## Capabilities
 
-- Modified capabilities: `wire-link`, `param-store`, `crsf-mux`, `firmware-bsp`.
+- Modified capabilities: `wire-link`, `param-store`, `crsf-mux`, `firmware-bsp`, `mavlink-edge`.
 
 ## Impact
 

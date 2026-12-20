@@ -326,6 +326,7 @@ pub fn cosine_ramp_fraction(elapsed_us: u64, duration_us: u64) -> f32 {
 pub struct LeggedPostureSupervisor {
     config: LeggedPostureConfig,
     phase: PosturePhase,
+    in_continuous_p1_stand: bool,
     crouch_start_us: Option<u64>,
     crouch_q_start: [f32; MAX_JOINTS],
     vbus_fault_latched: bool,
@@ -337,6 +338,7 @@ impl LeggedPostureSupervisor {
         Self {
             config,
             phase: PosturePhase::TorqueOff,
+            in_continuous_p1_stand: false,
             crouch_start_us: None,
             crouch_q_start: [0.0; MAX_JOINTS],
             vbus_fault_latched: false,
@@ -453,6 +455,9 @@ impl LeggedPostureSupervisor {
         vbus_mv: [u16; 2],
         q_meas: &[f32; MAX_JOINTS],
     ) -> JointBusCommand {
+        let was_continuous_p1_stand = self.in_continuous_p1_stand;
+        self.in_continuous_p1_stand = false;
+
         let vbus_under = self.is_vbus_under_cutoff(vbus_mv);
         if vbus_under {
             self.vbus_fault_latched = true;
@@ -489,7 +494,7 @@ impl LeggedPostureSupervisor {
             MuxCommand::DirectCrsfOverride(rc) => {
                 if self.config.domain == VehicleDomain::Biped || !rc.aux_posture_stand {
                     true
-                } else if self.phase == PosturePhase::KinematicStand {
+                } else if was_continuous_p1_stand {
                     false
                 } else {
                     !rc_sticks_centered(&rc)
@@ -532,6 +537,7 @@ impl LeggedPostureSupervisor {
                 // stick deflections are ignored here until Gate-3 M4.2 adds bounded posture trim).
                 // shortcut: Quadruped P1_KINEMATIC_STAND holds q_stand_neutral directly without a 1.0 s stand-up ramp or stick roll/pitch/height trim, add ramp and trim in Gate-3 M4.2
                 self.phase = PosturePhase::KinematicStand;
+                self.in_continuous_p1_stand = true;
                 self.build_stand_neutral_command()
             }
             MuxCommand::CompanionAutonomous(AutonomousAction::LeggedJointTargets(targets)) => {
@@ -1387,6 +1393,345 @@ mod tests {
                 armed.command,
                 MuxCommand::CompanionAutonomous(AutonomousAction::BellyFlopPerch)
             );
+        }
+    }
+
+    // spec: crsf-mux / `#![no_std]` legged `CommandMux`, `JointBus` traits, and single-owner-timed `LeggedPostureSupervisor`
+    #[test]
+    fn quadruped_p1_reentry_after_any_companion_authority_enforces_centered_stick_gate() {
+        let q_cfg = quad_config();
+        let vbus_quad = [16_500, 16_500];
+        let mut q_meas = [0.0f32; MAX_JOINTS];
+        q_meas[0] = 0.1;
+        q_meas[1] = -0.2;
+
+        let companion_modes = [
+            CompanionMode::HoldPosition,
+            CompanionMode::AutonomousVelocity {
+                vx_m_s: 0.4,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+            CompanionMode::TeleopVelocity {
+                vx_m_s: 0.3,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        ];
+
+        for mode in companion_modes {
+            let mut mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+            let mut sup = LeggedPostureSupervisor::new(q_cfg);
+
+            // Clean disarm -> arm into centered P1 KinematicStand.
+            mux.update_crsf(rc(10_000, false, true, false, 0.0, 0.0, 0.0, 0.5));
+            let _ = sup.step(
+                10_000,
+                mux.step(10_000),
+                mux.rc_arm_low_veto(),
+                vbus_quad,
+                &q_meas,
+            );
+            mux.update_crsf(rc(20_000, true, true, true, 0.0, 0.0, 0.0, 0.5));
+            let c_stand = sup.step(
+                20_000,
+                mux.step(20_000),
+                mux.rc_arm_low_veto(),
+                vbus_quad,
+                &q_meas,
+            );
+            assert_eq!(sup.phase(), PosturePhase::KinematicStand);
+            assert_eq!(c_stand.axes[0].pos_rad, q_cfg.q_stand_neutral()[0]);
+
+            // Positive control: continuous P1 with deflected roll stays KinematicStand.
+            mux.update_crsf(rc(30_000, true, true, true, 0.7, 0.0, 0.0, 0.5));
+            let c_cont = sup.step(
+                30_000,
+                mux.step(30_000),
+                mux.rc_arm_low_veto(),
+                vbus_quad,
+                &q_meas,
+            );
+            assert_eq!(sup.phase(), PosturePhase::KinematicStand);
+            assert_eq!(c_cont.axes[0].pos_rad, q_cfg.q_stand_neutral()[0]);
+            assert_eq!(c_cont.axes[0].kd_scale, 1.0);
+
+            // Exit override for one fresh companion tick: neutral hold pose is preserved,
+            // while continuous-P1 stand eligibility is cleared.
+            mux.update_companion_command(40_000, cmd(1, 40_000, mode));
+            mux.update_crsf(rc(40_000, true, false, true, 0.0, 0.0, 0.0, 0.5));
+            let out_comp = mux.step(40_000);
+            assert!(out_comp.armed);
+            let c_comp = sup.step(40_000, out_comp, mux.rc_arm_low_veto(), vbus_quad, &q_meas);
+            assert_eq!(c_comp.mode, JointOutputMode::ImpedanceControl);
+            assert_eq!(c_comp.axes[0].pos_rad, q_cfg.q_stand_neutral()[0]);
+
+            // Re-enter P1 with stand high and roll = 0.7 -> MUST start crouch from q_meas
+            // with configured crouch_kd_scale and complete the full 700 ms descent to TorqueOff.
+            let t_reenter = 50_000;
+            mux.update_crsf(rc(t_reenter, true, true, true, 0.7, 0.0, 0.0, 0.5));
+            let c_re = sup.step(
+                t_reenter,
+                mux.step(t_reenter),
+                mux.rc_arm_low_veto(),
+                vbus_quad,
+                &q_meas,
+            );
+            assert_eq!(sup.phase(), PosturePhase::Crouching);
+            assert_eq!(c_re.axes[0].kd_scale, q_cfg.crouch_kd_scale());
+            assert!((c_re.axes[0].pos_rad - q_meas[0]).abs() <= 1e-6);
+
+            let t_mid = t_reenter + 350_000;
+            mux.update_crsf(rc(t_mid, true, true, true, 0.0, 0.0, 0.0, 0.5));
+            let c_mid = sup.step(
+                t_mid,
+                mux.step(t_mid),
+                mux.rc_arm_low_veto(),
+                vbus_quad,
+                &q_meas,
+            );
+            assert_eq!(sup.phase(), PosturePhase::Crouching);
+            let expected_mid = 0.5 * (q_meas[0] + q_cfg.q_belly_rest()[0]);
+            assert!((c_mid.axes[0].pos_rad - expected_mid).abs() <= 1e-5);
+            assert_eq!(c_mid.axes[0].kd_scale, q_cfg.crouch_kd_scale());
+
+            let t_done = t_reenter + 700_000;
+            mux.update_crsf(rc(t_done, true, true, true, 0.0, 0.0, 0.0, 0.5));
+            let c_done = sup.step(
+                t_done,
+                mux.step(t_done),
+                mux.rc_arm_low_veto(),
+                vbus_quad,
+                &q_meas,
+            );
+            assert_eq!(sup.phase(), PosturePhase::TorqueOff);
+            assert_eq!(c_done, JointBusCommand::torque_off(q_cfg.active_mask()));
+        }
+    }
+
+    // spec: crsf-mux / `#![no_std]` legged `CommandMux`, `JointBus` traits, and single-owner-timed `LeggedPostureSupervisor`
+    #[test]
+    fn rigid_domains_reject_legged_modes_on_arming_post_launch_and_domain_switch() {
+        use crate::mixer::{BodyFeedback, mix_safe_envelope};
+        use crate::mux::{NetworkArmReject, NetworkArmRequest};
+
+        let targets = sample_targets(0x000F, 0.5, -0.5);
+        let legged_modes = [
+            CompanionMode::BellyFlopPerch,
+            CompanionMode::LeggedJointTargets(targets),
+        ];
+
+        for (domain, expected_p4) in [
+            (VehicleDomain::Quadcopter, FailsafeAction::LevelDescent),
+            (VehicleDomain::Rover, FailsafeAction::SurfaceBrake),
+            (VehicleDomain::SurfaceBoat, FailsafeAction::ZeroThrust),
+        ] {
+            for mode in legged_modes {
+                // 1. Override-off RC arming MUST reject both BellyFlopPerch and LeggedJointTargets.
+                let mut rc_mux = CommandMux::for_domain(domain);
+                rc_mux.update_companion_command(10_000, cmd(1, 10_000, mode));
+                rc_mux.update_crsf(rc(10_000, false, false, false, 0.0, 0.0, 0.0, 0.0));
+                assert!(rc_mux.seen_clean_disarm());
+                rc_mux.update_crsf(rc(20_000, true, false, false, 0.0, 0.0, 0.0, 0.0));
+                let rc_arm_out = rc_mux.step(20_000);
+                assert!(!rc_arm_out.armed);
+                assert!(!rc_mux.seen_clean_disarm());
+
+                // 2. Network arming (RcPolicy::Optional) after prior Disarm MUST also reject both.
+                let mut net_mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+                net_mux.update_companion_command(10_000, cmd(1, 10_000, CompanionMode::Disarmed));
+                let _ = net_mux.step(10_000);
+                net_mux.update_companion_command(20_000, cmd(2, 20_000, mode));
+                let _ = net_mux.step(20_000);
+                let net_res = net_mux.request_network_arm(
+                    25_000,
+                    NetworkArmRequest {
+                        seq: 1,
+                        timestamp_us: 25_000,
+                        clock_locked: true,
+                        vehicle_stationary: true,
+                    },
+                );
+                assert_eq!(net_res, Err(NetworkArmReject::SetpointNotNeutral));
+                assert!(!net_mux.is_armed());
+
+                // 3. Post-launch rigid vehicle receiving either legged mode MUST enter domain
+                //    McuFailsafe (not cut quad motors to 0 / disarm).
+                let mut air_mux = CommandMux::for_domain(domain);
+                air_mux
+                    .update_companion_command(10_000, cmd(1, 10_000, CompanionMode::HoldPosition));
+                air_mux.update_crsf(rc(10_000, false, false, false, 0.0, 0.0, 0.0, 0.0));
+                let _ = air_mux.step(10_000);
+                air_mux.update_crsf(rc(20_000, true, false, false, 0.0, 0.0, 0.0, 0.0));
+                assert!(air_mux.step(20_000).armed);
+                // Launch via 600 ms of domain-appropriate active velocity.
+                let mut seq = 2u32;
+                let mut t = 100_000u64;
+                for _ in 0..7 {
+                    let launch_mode = if domain == VehicleDomain::Quadcopter {
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -1.0,
+                            yaw_rate_rad_s: 0.0,
+                        }
+                    } else {
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: 1.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        }
+                    };
+                    air_mux.update_companion_command(t, cmd(seq, t, launch_mode));
+                    air_mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0, 0.0));
+                    let _ = air_mux.step(t);
+                    seq += 1;
+                    t += 100_000;
+                }
+                assert!(air_mux.has_launched());
+
+                // Inject legged mode while airborne/launched -> domain P4 failsafe, stays armed.
+                air_mux.update_companion_command(t, cmd(seq, t, mode));
+                air_mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0, 0.0));
+                let out = air_mux.step(t);
+                assert!(out.armed && out.has_launched);
+                assert_eq!(out.command, MuxCommand::McuFailsafe(expected_p4));
+                if domain == VehicleDomain::Quadcopter {
+                    let mixed =
+                        mix_safe_envelope(domain, &out.safe_envelope(), BodyFeedback::default());
+                    assert!(mixed.armed);
+                    assert!(mixed.actuators[0] > 0.0);
+                }
+            }
+        }
+
+        // 4. Switching from Quadruped (with fresh BellyFlopPerch) to Quadcopter via set_domain
+        //    clears last_companion_cmd so the stale perch cannot arm Quadcopter.
+        let mut sw_mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+        sw_mux.update_companion_command(10_000, cmd(1, 10_000, CompanionMode::BellyFlopPerch));
+        sw_mux.set_domain(VehicleDomain::Quadcopter);
+        sw_mux.update_crsf(rc(20_000, false, false, false, 0.0, 0.0, 0.0, 0.0));
+        sw_mux.update_crsf(rc(30_000, true, false, false, 0.0, 0.0, 0.0, 0.0));
+        assert!(!sw_mux.step(30_000).armed);
+    }
+
+    // spec: crsf-mux / `#![no_std]` legged `CommandMux`, `JointBus` traits, and single-owner-timed `LeggedPostureSupervisor`
+    #[test]
+    fn legged_perch_and_zero_mask_targets_obey_ground_idle_disarm_and_interrupt_partial_dwell() {
+        let zero_mask_targets = sample_targets(0, 0.5, -0.5);
+        let active_targets = sample_targets(0x0001, 0.5, -0.5);
+
+        for domain in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            // 1. Both BellyFlopPerch and zero-mask LeggedJointTargets must never latch
+            //    has_launched and must auto-disarm past 10 s GROUND_IDLE_DISARM_US.
+            for idle_mode in [
+                CompanionMode::BellyFlopPerch,
+                CompanionMode::LeggedJointTargets(zero_mask_targets),
+            ] {
+                let mut mux = CommandMux::for_domain(domain);
+                mux.update_companion_command(50_000, cmd(1, 50_000, CompanionMode::HoldPosition));
+                mux.update_crsf(rc(50_000, false, false, false, 0.0, 0.0, 0.0, 0.5));
+                let _ = mux.step(50_000);
+
+                // Arm at 100 ms on HoldPosition.
+                mux.update_companion_command(100_000, cmd(2, 100_000, CompanionMode::HoldPosition));
+                mux.update_crsf(rc(100_000, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                let armed = mux.step(100_000);
+                assert!(armed.armed && !armed.has_launched);
+
+                let mut seq = 3u32;
+                let mut t = 200_000u64;
+                while t <= 10_200_000 {
+                    mux.update_companion_command(t, cmd(seq, t, idle_mode));
+                    mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                    let out = mux.step(t);
+                    assert!(!out.has_launched, "idle legged mode launched at t={t}");
+                    if t <= 10_100_000 {
+                        assert!(out.armed);
+                    } else {
+                        assert!(!out.armed, "expected ground idle disarm at t={t}");
+                    }
+                    seq += 1;
+                    t += 100_000;
+                }
+            }
+
+            // 2. Partial dwell interruption: 300 ms of active targets interrupted by perch or
+            //    zero-mask targets resets dwell; a fresh 500 ms continuous active dwell launches
+            //    and stays armed past 10.2 s.
+            for interrupt_mode in [
+                CompanionMode::BellyFlopPerch,
+                CompanionMode::LeggedJointTargets(zero_mask_targets),
+            ] {
+                let mut mux = CommandMux::for_domain(domain);
+                mux.update_companion_command(50_000, cmd(1, 50_000, CompanionMode::HoldPosition));
+                mux.update_crsf(rc(50_000, false, false, false, 0.0, 0.0, 0.0, 0.5));
+                let _ = mux.step(50_000);
+                mux.update_companion_command(100_000, cmd(2, 100_000, CompanionMode::HoldPosition));
+                mux.update_crsf(rc(100_000, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                assert!(mux.step(100_000).armed);
+
+                let mut seq = 3u32;
+                // Active dwell: 200, 300, 400, 500 ms (300 ms elapsed < 500 ms).
+                for t in [200_000u64, 300_000, 400_000, 500_000] {
+                    mux.update_companion_command(
+                        t,
+                        cmd(seq, t, CompanionMode::LeggedJointTargets(active_targets)),
+                    );
+                    mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                    let out = mux.step(t);
+                    assert!(out.armed && !out.has_launched);
+                    seq += 1;
+                }
+                // Interrupt at 600 ms.
+                mux.update_companion_command(600_000, cmd(seq, 600_000, interrupt_mode));
+                mux.update_crsf(rc(600_000, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                let out_int = mux.step(600_000);
+                assert!(out_int.armed && !out_int.has_launched);
+                seq += 1;
+
+                // Resume active targets at 700..=1_100 ms (< 500 ms since 700 ms -> not launched).
+                for t in [700_000u64, 800_000, 900_000, 1_000_000, 1_100_000] {
+                    mux.update_companion_command(
+                        t,
+                        cmd(seq, t, CompanionMode::LeggedJointTargets(active_targets)),
+                    );
+                    mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                    let out = mux.step(t);
+                    assert!(out.armed && !out.has_launched);
+                    seq += 1;
+                }
+                // At 1_200 ms (500 ms continuous active dwell since 700 ms) -> launched!
+                mux.update_companion_command(
+                    1_200_000,
+                    cmd(
+                        seq,
+                        1_200_000,
+                        CompanionMode::LeggedJointTargets(active_targets),
+                    ),
+                );
+                mux.update_crsf(rc(1_200_000, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                let out_launch = mux.step(1_200_000);
+                assert!(out_launch.armed && out_launch.has_launched);
+                seq += 1;
+
+                // Positive control: stays armed past 10.2 s once launched.
+                let mut t = 1_300_000u64;
+                while t <= 10_200_000 {
+                    mux.update_companion_command(
+                        t,
+                        cmd(seq, t, CompanionMode::LeggedJointTargets(active_targets)),
+                    );
+                    mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0, 0.5));
+                    let out = mux.step(t);
+                    assert!(out.armed && out.has_launched);
+                    seq += 1;
+                    t += 100_000;
+                }
+            }
         }
     }
 }
