@@ -1021,9 +1021,7 @@ mod tests {
         assert!((sim.state().accel_body_m_s2[1] - speed * omega).abs() < 0.25);
 
         // North-facing rover (`yaw == 0`) commanded a North-East NED velocity (`vx = vy = 1.5`,
-        // course 45 deg) steers right while pulling away and settles onto the course. (A course
-        // more than 90 deg off heading is not reachable from rest with today's rover mixer; see
-        // #98.)
+        // course 45 deg) steers right while pulling away and settles onto the course.
         let mut ne_rover = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
         let ne_vel = armed_vel(1.5, 1.5, 0.0, 0.0);
         let first_mix = ne_rover.step(1_000, &ne_vel);
@@ -1073,6 +1071,93 @@ mod tests {
             (omega + 0.5).abs() < 0.02,
             "expected ~-0.5 rad/s, got {omega}"
         );
+    }
+
+    // spec: sitl-physics / Rover velocity mixer breaks >=90-degree standstill deadlock with bounded forward turn-in creep
+    #[test]
+    fn rover_deadlock_recovery_from_rest_reaches_90_135_and_180_deg_courses() {
+        // Independent physical oracle:
+        // On a kinematic bicycle (`R_min = 3.0 m`), a stopped North-facing rover given a zero-yaw
+        // NED velocity command at attainable speed (90 deg East, 135 deg SE, 180 deg South, or a
+        // slow 0.3 m/s 180 deg South command) must break standstill by driving forward at no more
+        // than `min(course_speed, 0.5 m/s)` while forward projection is below that floor, then
+        // accelerate once aligned and settle onto the commanded NED velocity and course heading.
+        let cases: [(&str, f32, f32, usize); 4] = [
+            ("90 deg East", 0.0, 2.0, 10_000),
+            ("135 deg South-East", -1.5, 1.5, 15_000),
+            ("180 deg South", -2.0, 0.0, 20_000),
+            ("180 deg slow South", -0.3, 0.0, 50_000),
+        ];
+
+        for (label, vx_sp, vy_sp, ticks) in cases {
+            let mut sim = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+            let cmd = armed_vel(vx_sp, vy_sp, 0.0, 0.0);
+            let course_speed = (vx_sp * vx_sp + vy_sp * vy_sp).sqrt();
+            let turn_in_bound = course_speed.min(0.5);
+            let target_yaw = vy_sp.atan2(vx_sp);
+
+            let first_mix = sim.step(1_000, &cmd);
+            assert!(
+                first_mix.actuators[1] > 0.0,
+                "{label}: stopped rover must apply positive forward drive to break deadlock, got {}",
+                first_mix.actuators[1]
+            );
+
+            let mut max_turn_in_fwd = 0.0_f32;
+            let mut max_aligned_fwd = 0.0_f32;
+            for _ in 1..ticks {
+                let yaw = sim.state().yaw_rad();
+                let (sin_y, cos_y) = yaw.sin_cos();
+                let v_fwd_proj = cos_y * vx_sp + sin_y * vy_sp;
+                let u_fwd = cos_y * sim.state().vel_ned_m_s[0] + sin_y * sim.state().vel_ned_m_s[1];
+                if v_fwd_proj < turn_in_bound {
+                    max_turn_in_fwd = max_turn_in_fwd.max(u_fwd);
+                } else {
+                    max_aligned_fwd = max_aligned_fwd.max(u_fwd);
+                }
+                let _ = sim.step(1_000, &cmd);
+                assert_eq!(sim.state().pos_ned_m[2], 0.0);
+                assert_eq!(sim.state().vel_ned_m_s[2], 0.0);
+            }
+
+            assert!(
+                max_turn_in_fwd <= turn_in_bound + 0.05,
+                "{label}: turn-in forward speed {max_turn_in_fwd} exceeded floor {turn_in_bound}"
+            );
+            if course_speed > 1.0 {
+                assert!(
+                    max_aligned_fwd > 1.5,
+                    "{label}: expected acceleration above floor once aligned, got {max_aligned_fwd}"
+                );
+            }
+            let final_vel = sim.state().vel_ned_m_s;
+            assert!(
+                (final_vel[0] - vx_sp).abs() < 0.08 && (final_vel[1] - vy_sp).abs() < 0.08,
+                "{label}: expected NED vel ({vx_sp}, {vy_sp}), got ({}, {})",
+                final_vel[0],
+                final_vel[1]
+            );
+            let heading_err = wrap_pi(sim.state().yaw_rad() - target_yaw).abs();
+            assert!(
+                heading_err < 0.05,
+                "{label}: expected heading {target_yaw}, got {} (err {heading_err})",
+                sim.state().yaw_rad()
+            );
+        }
+
+        // HoldPosition and SurfaceBrake at rest remain stationary with zero creep:
+        for env in [
+            SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+            SafeEnvelope::mcu_failsafe(FailsafeAction::SurfaceBrake),
+        ] {
+            let mut stopped = SitlVehicle::new(VehicleDomain::Rover, SitlConfig::default());
+            for _ in 0..2_000 {
+                let mix = stopped.step(1_000, &env);
+                assert_eq!(mix.actuators[1], 0.0);
+            }
+            assert_eq!(stopped.state().pos_ned_m, [0.0; 3]);
+            assert_eq!(stopped.state().vel_ned_m_s, [0.0; 3]);
+        }
     }
 
     // spec: sitl-physics / SITL step reports time dropped beyond the per-call cap
