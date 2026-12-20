@@ -6,6 +6,7 @@ use bbnav::{
     CompanionTrunkHandle, HitlSoakConfig, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or,
     format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args, parse_trunk_args,
     run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_mavlink_udp,
+    start_trunk_policy,
 };
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
@@ -103,6 +104,7 @@ where
             Ok(edge) => Some(edge),
             Err(err) => {
                 eprintln!("bbnav trunk --mavlink-udp error: {err}");
+                let _ = handle.shutdown().await;
                 if let Some(live) = live {
                     let _ = live.stop().await;
                 }
@@ -112,12 +114,35 @@ where
     } else {
         None
     };
+    let policy_task = match (&cfg.policy_onnx, &cfg.policy_config) {
+        (Some(onnx_path), Some(config_path)) => {
+            match start_trunk_policy(onnx_path, config_path, &handle) {
+                Ok(task) => Some(task),
+                Err(err) => {
+                    eprintln!("bbnav trunk --policy-onnx error: {err}");
+                    let _ = handle.shutdown().await;
+                    if let Some(edge) = mavlink_edge {
+                        edge.stop().await;
+                    }
+                    if let Some(live) = live {
+                        let _ = live.stop().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => None,
+    };
     let recorder_task = match (&cfg.mcap_out, recorder_rx) {
         (Some(path), Some(rx)) => {
             let file = match create_recording(path) {
                 Ok(f) => BufWriter::new(f),
                 Err(err) => {
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
+                    let _ = handle.shutdown().await;
+                    if let Some(policy) = policy_task {
+                        policy.stop().await;
+                    }
                     if let Some(edge) = mavlink_edge {
                         edge.stop().await;
                     }
@@ -141,6 +166,10 @@ where
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
                     // This run created the file; remove it so the path can be retried.
                     let _ = std::fs::remove_file(path);
+                    let _ = handle.shutdown().await;
+                    if let Some(policy) = policy_task {
+                        policy.stop().await;
+                    }
                     if let Some(edge) = mavlink_edge {
                         edge.stop().await;
                     }
@@ -158,6 +187,9 @@ where
     };
 
     let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, stop).await;
+    if let Some(policy) = policy_task {
+        policy.stop().await;
+    }
     if let Some(edge) = mavlink_edge {
         edge.stop().await;
     }
@@ -535,6 +567,103 @@ mod tests {
         assert!(bytes.ends_with(b"\x89MCAP0\r\n"), "recording not finalized");
 
         drop(occupied);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_policy_files_fail_before_recording_and_leave_no_partial_mcap() {
+        let dir = std::env::temp_dir().join(format!("bbnav-policy-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flight.mcap");
+        let _ = std::fs::remove_file(&path);
+
+        // 1. Missing model/config files fail before creating any `.mcap` file.
+        let cfg = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            policy_onnx: Some(dir.join("missing.onnx")),
+            policy_config: Some(dir.join("missing.json")),
+            foxglove_listen: Some("127.0.0.1:0".parse().unwrap()),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_trunk_session(&cfg, handle, std::future::pending()),
+        )
+        .await
+        .expect("bad policy startup with live server must not hang");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            !path.exists(),
+            "failed policy start left {}",
+            path.display()
+        );
+
+        // 2. Valid JSON config paired with a fixture whose declared ONNX signature mismatches
+        //    (e.g. 3 active joints expecting [1, 18] vs fixture [1, 21]) fails before `.mcap` creation.
+        let cfg_path = dir.join("mismatch_3dof.json");
+        let mismatch_cfg = bbpolicy::PolicyConfig {
+            active_mask: 0b0000_0000_0000_0111,
+            q_default_rad: [0.0; bbwire::MAX_JOINTS],
+            q_min_rad: [-1.0; bbwire::MAX_JOINTS],
+            q_max_rad: [1.0; bbwire::MAX_JOINTS],
+            action_scale: [0.25; bbwire::MAX_JOINTS],
+            action_clip: 1.0,
+            kp_scale: [1.0; bbwire::MAX_JOINTS],
+            kd_scale: [0.5; bbwire::MAX_JOINTS],
+        };
+        std::fs::write(&cfg_path, serde_json::to_string(&mismatch_cfg).unwrap()).unwrap();
+        let onnx_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("bbpolicy")
+            .join("tests")
+            .join("fixtures")
+            .join("mlp_4dof.onnx");
+        let cfg_mismatch = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            policy_onnx: Some(onnx_fixture),
+            policy_config: Some(cfg_path),
+            foxglove_listen: Some("127.0.0.1:0".parse().unwrap()),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg_mismatch);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_trunk_session(&cfg_mismatch, handle, std::future::pending()),
+        )
+        .await
+        .expect("mismatched ONNX startup with live server must not hang");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            !path.exists(),
+            "mismatched ONNX start left {}",
+            path.display()
+        );
+
+        // 3. Existing `.mcap` path with live Foxglove enabled also fails promptly without hanging.
+        std::fs::write(&path, b"earlier recording").unwrap();
+        let cfg_existing = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            foxglove_listen: Some("127.0.0.1:0".parse().unwrap()),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg_existing);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_trunk_session(&cfg_existing, handle, std::future::pending()),
+        )
+        .await
+        .expect("existing mcap path with live server must not hang");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier recording");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

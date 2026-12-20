@@ -3,6 +3,7 @@
 pub mod mavlink;
 pub mod mavlink_udp;
 pub mod mcap_log;
+pub mod policy;
 pub mod sitl;
 pub mod soak;
 pub mod trunk;
@@ -25,6 +26,11 @@ pub use mavlink::{
     encode_vehicle_heartbeat, signing_timestamp_from_unix_us,
 };
 pub use mavlink_udp::{MAVLINK_EDGE_PERIOD_US, TrunkMavlinkEdge, start_trunk_mavlink_udp};
+pub use policy::{
+    POLICY_FEEDBACK_BUDGET_US, POLICY_MAX_JOINTS, POLICY_PERIOD_US, PolicySupervisor,
+    PolicyTickOutcome, PolicyTickReject, StampedTwist, TrunkPolicyTask, resolve_twist,
+    start_trunk_policy, validate_feedback_at,
+};
 pub use soak::{
     BlackoutCycleBracket, BracketRejectReason, CampaignReport, DEFAULT_HITL_BLACKOUT_INTERVAL_S,
     DEFAULT_HITL_BLACKOUT_MS, DEFAULT_HITL_DURATION_S, DEFAULT_HITL_MAX_LOOP_DT_US,
@@ -35,11 +41,12 @@ pub use soak::{
     run_fault_campaign, run_hitl_soak, run_soak, validate_blackout_bracket,
 };
 pub use trunk::{
-    CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
+    ClockSyncBounds, CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
     DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY,
-    DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, TrunkCommandHandle, TrunkConfig,
-    TrunkError, TrunkHealthSnapshot, TrunkRunOutcome, TrunkStateObservation, TrunkTapEvent,
-    build_serial_port_builder, drive_trunk_until_exit, drive_trunk_until_exit_or,
-    open_serial_trunk, parse_trunk_args, spawn_companion_trunk_io,
-    spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk, spawn_serial_trunk_stream,
+    DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, PolicyActionTap,
+    PolicyObservationTap, TrunkCommandHandle, TrunkConfig, TrunkError, TrunkHealthSnapshot,
+    TrunkRunOutcome, TrunkStateObservation, TrunkTapEvent, build_serial_port_builder,
+    drive_trunk_until_exit, drive_trunk_until_exit_or, open_serial_trunk, parse_trunk_args,
+    spawn_companion_trunk_io, spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk,
+    spawn_serial_trunk_stream,
 };

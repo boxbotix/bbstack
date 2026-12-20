@@ -22,7 +22,7 @@ use bbwire::{
     ArmRequestFrame, ClockSync, CompanionCommand, CompanionFrame, CompanionMode,
     DEFAULT_HELLO_INTERVAL_US, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US,
     DEFAULT_TRUNK_BAUD, DecodeError, EncodeError, HelloFrame, ImuTelemetry, JointTelemetry,
-    MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame,
+    MAX_COBS_BODY_LEN, MAX_JOINTS, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame,
     McuFrameDecoder, McuTelemetry, ParamLoadStatus, PingFrame, VehicleDomain,
     encode_companion_frame, is_valid_trunk_baud, scale_interval_upper_bound_us, seq_is_newer,
 };
@@ -123,6 +123,12 @@ pub struct TrunkConfig {
     pub mavlink_allow_network_bind: bool,
     /// `--mavlink-peer`: optional initial outbound destination `ip:port` for `--mavlink-udp` telemetry.
     pub mavlink_peer: Option<SocketAddr>,
+    /// `--policy-onnx`: optional path to a `MuJoCo MJX` `.onnx` locomotion policy (paired with
+    /// `--policy-config`; mutually exclusive with `--bench-hold` and `--mavlink-udp`).
+    pub policy_onnx: Option<PathBuf>,
+    /// `--policy-config`: optional path to the JSON `bbpolicy::PolicyConfig` paired with
+    /// `--policy-onnx`.
+    pub policy_config: Option<PathBuf>,
 }
 
 impl Default for TrunkConfig {
@@ -145,6 +151,8 @@ impl Default for TrunkConfig {
             mavlink_udp: None,
             mavlink_allow_network_bind: false,
             mavlink_peer: None,
+            policy_onnx: None,
+            policy_config: None,
         }
     }
 }
@@ -238,6 +246,17 @@ impl TrunkConfig {
                 }
             }
         }
+        if self.policy_onnx.is_some() != self.policy_config.is_some() {
+            return Err("--policy-onnx and --policy-config must be specified together".to_string());
+        }
+        if self.policy_onnx.is_some() {
+            if self.bench_hold {
+                return Err("--policy-onnx cannot be combined with --bench-hold".to_string());
+            }
+            if self.mavlink_udp.is_some() {
+                return Err("--policy-onnx cannot be combined with --mavlink-udp".to_string());
+            }
+        }
         Ok(())
     }
 }
@@ -317,6 +336,18 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
                     val.parse::<SocketAddr>()
                         .map_err(|e| format!("invalid --mavlink-peer '{val}': {e}"))?,
                 );
+            }
+            "--policy-onnx" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --policy-onnx".to_string());
+                };
+                cfg.policy_onnx = Some(PathBuf::from(val));
+            }
+            "--policy-config" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --policy-config".to_string());
+                };
+                cfg.policy_config = Some(PathBuf::from(val));
             }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
@@ -401,22 +432,74 @@ struct StagedCommand {
     mode: CompanionMode,
 }
 
+/// Atomic snapshot of the locked `ClockSync` offset, causal sample offset bounds, and sync anchor
+/// exposed on [`TrunkStateObservation`] for conservative MCU-to-companion sample-time bounding
+/// while keeping [`TrunkHealthSnapshot::offset_us`] as the filtered midpoint offset for reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSyncBounds {
+    /// Filtered MCU-minus-companion offset (`mcu_us - companion_us`).
+    pub offset_us: i64,
+    /// Latest accepted `Pong` causal offset interval `(t3 - t4, t2 - t1)` where
+    /// `sample_min_offset_us <= true_offset_us <= sample_max_offset_us`.
+    pub sample_offset_bounds_us: (i64, i64),
+    /// Companion monotonic RX timestamp (`t4`) of the latest accepted `Pong`.
+    pub last_accepted_t4_us: u64,
+}
+
 /// Atomic point-in-time observation of the trunk's current MCU boot session, first `Loaded`
-/// known-domain confirmation timestamp for that boot, newest telemetry sample (with its companion
-/// monotonic receive timestamp), and link health snapshot.
+/// known-domain confirmation timestamp for that boot, newest `McuTelemetry` and `JointTelemetry`
+/// samples (each paired with its companion monotonic receive timestamp), locked `ClockSync`
+/// causal bounds, and link health snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrunkStateObservation {
     pub boot_session_epoch: u64,
     pub boot_loaded_confirmed_us: Option<u64>,
     pub telemetry: Option<(McuTelemetry, u64)>,
+    pub joint_telemetry: Option<(JointTelemetry, u64)>,
+    pub clock_sync_bounds: Option<ClockSyncBounds>,
     pub health: TrunkHealthSnapshot,
+}
+
+/// Non-blocking tap payload carrying one policy tick's observation (or fail-closed rejection)
+/// for `/policy/observation`. Non-finite floats are stored as `None` so JSON serialization never
+/// fails on faulted ticks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyObservationTap {
+    pub tick_companion_us: u64,
+    pub clock_offset_us: Option<i64>,
+    pub mcu_telemetry_uptime_us: Option<u64>,
+    pub joint_telemetry_uptime_us: Option<u64>,
+    pub active_mask: u16,
+    pub gravity_flu: Option<[Option<f32>; 3]>,
+    pub body_rates_flu: Option<[Option<f32>; 3]>,
+    pub twist_flu: Option<[Option<f32>; 3]>,
+    pub q_delta_rad: Option<Vec<Option<f32>>>,
+    pub dq_rad_s: Option<Vec<Option<f32>>>,
+    pub prev_action: Option<Vec<Option<f32>>>,
+    pub flat: Option<Vec<Option<f32>>>,
+    pub reject_reason: Option<String>,
+}
+
+/// Non-blocking tap payload carrying one policy tick's action, target, inference latency, and
+/// fail-closed rejection status for `/policy/action`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyActionTap {
+    pub tick_companion_us: u64,
+    pub clock_offset_us: Option<i64>,
+    pub active_mask: u16,
+    pub raw_action: Option<Vec<Option<f32>>>,
+    pub clamped_action: Option<Vec<Option<f32>>>,
+    pub q_target_rad: Option<[Option<f32>; MAX_JOINTS]>,
+    pub inference_us: u32,
+    pub applied: bool,
+    pub reject_reason: Option<String>,
 }
 
 /// Deterministic companion-side wire protocol & `ClockSync` state machine.
 /// One item published on the opt-in trunk tap (`telemetry-mcap`). Publishing never awaits a
 /// consumer: a lagging receiver loses its oldest items and learns how many from
 /// [`broadcast::error::RecvError::Lagged`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrunkTapEvent {
     /// A decoded [`McuTelemetry`] frame, stamped with its companion receive time and the
     /// `ClockSync` offset (`mcu_us - companion_us`) in force when it was decoded, if locked.
@@ -436,6 +519,10 @@ pub enum TrunkTapEvent {
         companion_us: u64,
         health: TrunkHealthSnapshot,
     },
+    /// A policy tick observation (or fail-closed input rejection) for `/policy/observation`.
+    PolicyObservation(Arc<PolicyObservationTap>),
+    /// A policy tick action / target / fail-closed rejection for `/policy/action`.
+    PolicyAction(Arc<PolicyActionTap>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,6 +563,7 @@ pub struct CompanionTrunkCore {
     latest_telemetry: Option<McuTelemetry>,
     latest_telemetry_rx_companion_us: Option<u64>,
     latest_joint_telemetry: Option<JointTelemetry>,
+    latest_joint_telemetry_rx_companion_us: Option<u64>,
     current_boot_loaded_confirmed_us: Option<u64>,
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
@@ -493,6 +581,7 @@ pub struct CompanionTrunkCore {
     tap: Option<broadcast::Sender<TrunkTapEvent>>,
     pending_tap_command: Option<(CompanionCommand, Option<i64>)>,
     last_tap_health_us: u64,
+    last_tap_policy_us: u64,
 }
 
 impl CompanionTrunkCore {
@@ -538,6 +627,7 @@ impl CompanionTrunkCore {
             latest_telemetry: None,
             latest_telemetry_rx_companion_us: None,
             latest_joint_telemetry: None,
+            latest_joint_telemetry_rx_companion_us: None,
             current_boot_loaded_confirmed_us: None,
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
@@ -555,6 +645,7 @@ impl CompanionTrunkCore {
             tap: None,
             pending_tap_command: None,
             last_tap_health_us: 0,
+            last_tap_policy_us: 0,
         }
     }
 
@@ -660,6 +751,7 @@ impl CompanionTrunkCore {
         self.latest_telemetry = None;
         self.latest_telemetry_rx_companion_us = None;
         self.latest_joint_telemetry = None;
+        self.latest_joint_telemetry_rx_companion_us = None;
         self.current_boot_loaded_confirmed_us = None;
         self.boot_session_epoch = self.boot_session_epoch.wrapping_add(1);
     }
@@ -672,6 +764,13 @@ impl CompanionTrunkCore {
     /// published to.
     pub fn set_tap(&mut self, tap: broadcast::Sender<TrunkTapEvent>) {
         self.tap = Some(tap);
+    }
+
+    /// Returns `true` iff an opt-in telemetry tap is attached to this trunk core.
+    #[inline]
+    #[must_use]
+    pub const fn has_tap(&self) -> bool {
+        self.tap.is_some()
     }
 
     fn publish_tap(&self, event: TrunkTapEvent) {
@@ -699,6 +798,44 @@ impl CompanionTrunkCore {
             companion_us,
             health,
         });
+    }
+
+    /// Publishes one `/policy/observation` event onto the opt-in tap with a monotonic companion
+    /// timestamp. Does zero work when no tap is attached.
+    pub fn publish_tap_policy_observation(
+        &mut self,
+        companion_us: u64,
+        build: impl FnOnce(u64, Option<i64>) -> PolicyObservationTap,
+    ) {
+        if self.tap.is_none() {
+            return;
+        }
+        let stamp_us = companion_us.max(self.last_tap_policy_us);
+        self.last_tap_policy_us = stamp_us;
+        let offset = self.locked_clock_offset_us();
+        let mut payload = build(stamp_us, offset);
+        payload.tick_companion_us = stamp_us;
+        payload.clock_offset_us = offset;
+        self.publish_tap(TrunkTapEvent::PolicyObservation(Arc::new(payload)));
+    }
+
+    /// Publishes one `/policy/action` event onto the opt-in tap with a monotonic companion
+    /// timestamp. Does zero work when no tap is attached.
+    pub fn publish_tap_policy_action(
+        &mut self,
+        companion_us: u64,
+        build: impl FnOnce(u64, Option<i64>) -> PolicyActionTap,
+    ) {
+        if self.tap.is_none() {
+            return;
+        }
+        let stamp_us = companion_us.max(self.last_tap_policy_us);
+        self.last_tap_policy_us = stamp_us;
+        let offset = self.locked_clock_offset_us();
+        let mut payload = build(stamp_us, offset);
+        payload.tick_companion_us = stamp_us;
+        payload.clock_offset_us = offset;
+        self.publish_tap(TrunkTapEvent::PolicyAction(Arc::new(payload)));
     }
 
     pub fn expire_if_stale(&mut self, now_companion_us: u64) {
@@ -1145,6 +1282,7 @@ impl CompanionTrunkCore {
                             }
                             self.last_mcu_telem_uptime_us = Some(jt.uptime_us);
                             self.latest_joint_telemetry = Some(jt);
+                            self.latest_joint_telemetry_rx_companion_us = Some(rx_companion_us);
                         }
                     }
                 }
@@ -1316,17 +1454,41 @@ impl CompanionTrunkCore {
     }
 
     /// Synthesizes an atomic [`TrunkStateObservation`] pairing the current `boot_session_epoch`,
-    /// first `Loaded` known-domain confirmation timestamp for that boot, newest telemetry frame
-    /// with its companion receive timestamp, and [`TrunkHealthSnapshot`].
+    /// first `Loaded` known-domain confirmation timestamp for that boot, newest telemetry and
+    /// joint-telemetry frames with companion receive timestamps, locked `ClockSync` causal bounds,
+    /// and [`TrunkHealthSnapshot`].
     #[must_use]
     pub fn observe_state(&self, now_companion_us: u64) -> TrunkStateObservation {
+        let health = self.snapshot(now_companion_us);
+        let clock_sync_bounds = if health.clock_locked {
+            match (
+                self.clock_sync.offset_us(),
+                self.clock_sync.sample_offset_bounds_us(),
+                self.clock_sync.last_accepted_t4_us(),
+            ) {
+                (Some(offset_us), Some(sample_offset_bounds_us), Some(last_accepted_t4_us)) => {
+                    Some(ClockSyncBounds {
+                        offset_us,
+                        sample_offset_bounds_us,
+                        last_accepted_t4_us,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         TrunkStateObservation {
             boot_session_epoch: self.boot_session_epoch,
             boot_loaded_confirmed_us: self.current_boot_loaded_confirmed_us,
             telemetry: self
                 .latest_telemetry
                 .zip(self.latest_telemetry_rx_companion_us),
-            health: self.snapshot(now_companion_us),
+            joint_telemetry: self
+                .latest_joint_telemetry
+                .zip(self.latest_joint_telemetry_rx_companion_us),
+            clock_sync_bounds,
+            health,
         }
     }
 
@@ -1413,9 +1575,49 @@ pub struct TrunkCommandHandle {
     mode_tx: watch::Sender<Option<StagedCommand>>,
     pending_arm: Arc<Mutex<Option<PendingArmRequest>>>,
     arm_wake: Arc<Notify>,
+    has_tap: bool,
 }
 
 impl TrunkCommandHandle {
+    /// Returns `true` iff this trunk was spawned with an active telemetry tap.
+    #[inline]
+    #[must_use]
+    pub const fn has_tap(&self) -> bool {
+        self.has_tap
+    }
+
+    /// Publishes one `/policy/observation` event onto the opt-in tap with a monotonic companion
+    /// timestamp. Performs zero work (does not lock the core or invoke `build`) when no tap is
+    /// attached.
+    pub fn publish_policy_observation(
+        &self,
+        build: impl FnOnce(u64, Option<i64>) -> PolicyObservationTap,
+    ) {
+        if !self.has_tap {
+            return;
+        }
+        let mut guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_us = elapsed_us(self.boot);
+        guard.publish_tap_policy_observation(now_us, build);
+    }
+
+    /// Publishes one `/policy/action` event onto the opt-in tap with a monotonic companion
+    /// timestamp. Performs zero work (does not lock the core or invoke `build`) when no tap is
+    /// attached.
+    pub fn publish_policy_action(&self, build: impl FnOnce(u64, Option<i64>) -> PolicyActionTap) {
+        if !self.has_tap {
+            return;
+        }
+        let mut guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_us = elapsed_us(self.boot);
+        guard.publish_tap_policy_action(now_us, build);
+    }
     /// Returns the current timestamp in this trunk's companion monotonic microsecond domain.
     #[must_use]
     pub fn now_companion_us(&self) -> u64 {
@@ -1463,7 +1665,7 @@ impl TrunkCommandHandle {
         self.stage_command(now_us, source_companion_us, Some(boot_session_epoch), mode)
     }
 
-    fn stage_command(
+    pub(crate) fn stage_command(
         &self,
         now_us: u64,
         source_companion_us: u64,
@@ -2329,6 +2531,7 @@ where
             mode_tx,
             pending_arm,
             arm_wake,
+            has_tap: tap.is_some(),
         },
         bench_hold,
         command_interval_us,
