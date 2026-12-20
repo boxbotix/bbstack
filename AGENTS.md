@@ -8,7 +8,7 @@ Zero ROS 2. Hard split between bare-metal STM32 reflex (`firmware/bbpilot` + `bb
 - `crates/bbdrv`: `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap (`alloc` banned). Host-testable sans-IO chip drivers (`IIM-42653` / `LSM6DSV32X` SPI IMU codecs & `ImuSession`) and `STM32H7` / Cortex-M7 hardware helpers (`PLL1` / `SPI1` clocks, Bank 2 erase & ECC flashword classifiers, stack-guard & RTT panic models).
 - `crates/bbwire`: `#![no_std]`, shared `postcard` + COBS wire frames + CRC/timestamps between Linux companion and STM32.
 - `crates/bbcrsf`: `#![no_std]`, zero-allocation 420k baud CRSF parser and telemetry packer.
-- `firmware/bbpilot`: `#![no_std]` Embassy MCU firmware (`embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for the 4 kHz rate loop per #50; RTIC not adopted; excluded from host workspace default build). Primary target: `bsp-ark-h7` (`stm32h743ii`, ARK FPV). Alternate target: `bsp-lucid-h7` (`stm32h743vi`).
+- `firmware/bbpilot`: `#![no_std]` Embassy MCU firmware (`embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for the 4 kHz rate loop per #50; RTIC not adopted; excluded from host workspace default build). Target: `bsp-ark-h7` (`stm32h743ii`, ARK FPV).
 - `crates/bbnav`: Linux `std` (`tokio`) mission orchestrator, trajectory generator, `.mcap` logger, Foxglove WebSocket server.
 - `crates/bblink`: Linux `std` Reticulum (Wi-Fi / 900MHz HaLow / LoRa) transport daemon & adaptive CRSF teleop rate-limiter.
 - `crates/bbsim`: Host `std` 6-DOF Quad/Rover/Boat SITL physics harness feeding `bbcore`.
@@ -16,7 +16,7 @@ Zero ROS 2. Hard split between bare-metal STM32 reflex (`firmware/bbpilot` + `bb
 ## Verification Gates (Run Before Completing Any Task)
 1. Host workspace & golden-vector tests: `cargo test --workspace`
 2. Strict `no_std` check: `cargo check -p bbcore -p bbwire -p bbcrsf --target thumbv7em-none-eabihf`
-3. MCU firmware check: `cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` (and `--no-default-features --features bsp-lucid-h7`)
+3. MCU firmware check: `cargo check --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7`
 4. Lints: `cargo clippy --workspace -- -D warnings`
 
 ## Ponytail decision ladder
@@ -41,7 +41,7 @@ Defensive code names the concrete failure it prevents and how that failure occur
 | Gate | Rule | Where |
 | --- | --- | --- |
 | `review` | `PROVENANCE.md` and `.agents/rules/ip-cleanroom.md` are authoritative; the agent harness adds nothing to them and overrides nothing in them | `PROVENANCE.md`; `.agents/rules/ip-cleanroom.md` |
-| `verify` | `task verify` passes: `cargo fmt --all -- --check` (plus `firmware/bbpilot`), `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, the `no_std` check, the firmware check for both BSP features, the crate-boundary ratchet (`tools/check_boundary.sh`), `ateam state spec-check`, `ateam test-spec`, and `ateam doctor --check` | `Taskfile.yml` |
+| `verify` | `task verify` passes: `cargo fmt --all -- --check` (plus `firmware/bbpilot`), `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, the `no_std` check, the firmware check for `bsp-ark-h7`, the crate-boundary ratchet (`tools/check_boundary.sh`), `ateam state spec-check`, `ateam test-spec`, and `ateam doctor --check` | `Taskfile.yml` |
 | `verify` | `AGENTS.md` stays under 24,000 bytes, `CLAUDE.md` only imports `@AGENTS.md`, and this table matches `.agents/rules-index.md` | `ateam doctor --check` |
 | `review` | Work happens in a worktree at `.worktrees/<agent>-<topic>` on an agent-prefixed branch with a draft PR; non-trivial work carries an owner-approved OpenSpec change | `.agents/protocol.md` |
 | `review` | Follow the 6-step Ponytail decision ladder (smallest complete change; no unrequested abstractions, bespoke harness wrappers, or dependencies); mark each intentional deferral `// shortcut: <the limit>, <when to upgrade>`; end task conclusions and handoffs with what was skipped and any residual risk | `.agents/skills/ponytail/SKILL.md` |

@@ -22,8 +22,7 @@ embedded-storage = "0.3"
 
 [features]
 default = ["bsp-ark-h7"]
-bsp-ark-h7   = ["embassy-stm32/stm32h743ii"]
-bsp-lucid-h7 = ["embassy-stm32/stm32h743vi"]
+bsp-ark-h7 = ["embassy-stm32/stm32h743ii"]
 
 [profile.dev]
 opt-level = 1

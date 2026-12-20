@@ -17,9 +17,10 @@ use bbnav::{
     start_trunk_mavlink_udp,
 };
 use bbwire::{
-    CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority, HelloFrame,
-    ImuTelemetry, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry, McuTrunkEndpoint,
-    ParamLoadStatus, VehicleDomain, decode_companion_frame, encode_mcu_frame,
+    CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority,
+    HelloFrame, ImuTelemetry, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry,
+    McuTrunkEndpoint, ParamLoadStatus, PingFrame, VehicleDomain, decode_companion_frame,
+    encode_companion_frame, encode_mcu_frame,
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -212,13 +213,87 @@ struct McuSimControl {
 #[derive(Debug, Clone, Default)]
 struct McuSimObserved {
     boot_id: u64,
+    active_boot_nonce: u32,
     raw_commands_in_boot: u64,
+    raw_stale_nonce_commands_in_boot: u64,
     commands_in_boot: u64,
     last_command_mode: Option<CompanionMode>,
     authority: Option<ControlAuthority>,
     mux_teleop_vx: Option<f32>,
     safe_zero_motion: bool,
     ever_companion_in_boot: bool,
+}
+
+impl McuSimObserved {
+    fn reset_for_reboot(&mut self, active_boot_nonce: u32) {
+        self.boot_id += 1;
+        self.active_boot_nonce = active_boot_nonce;
+        self.raw_commands_in_boot = 0;
+        self.raw_stale_nonce_commands_in_boot = 0;
+        self.commands_in_boot = 0;
+        self.last_command_mode = None;
+        self.authority = Some(ControlAuthority::McuFailsafe);
+        self.mux_teleop_vx = None;
+        self.safe_zero_motion = true;
+        self.ever_companion_in_boot = false;
+    }
+}
+
+/// Classifies one decoded raw `CompanionCommand` against the active boot's `mcu_session_nonce`
+/// before `McuTrunkEndpoint` filtering: frames targeting `active_boot_nonce` increment
+/// `raw_commands_in_boot`, while pre-reboot in-flight frames carrying an older nonce increment
+/// `raw_stale_nonce_commands_in_boot`.
+fn record_raw_command_for_boot(
+    obs: &mut McuSimObserved,
+    active_boot_nonce: u32,
+    cmd: &CompanionCommand,
+) {
+    if cmd.mcu_session_nonce == active_boot_nonce {
+        obs.raw_commands_in_boot += 1;
+    } else {
+        obs.raw_stale_nonce_commands_in_boot += 1;
+    }
+}
+
+/// Feeds one raw RX byte slice into the simulated MCU peer's raw frame decoder,
+/// `McuTrunkEndpoint`, and `CommandMux`, scoping `raw_commands_in_boot` to `active_boot_nonce`.
+fn ingest_mcu_sim_rx_bytes(
+    raw_dec: &mut CompanionFrameDecoder<MAX_COBS_BODY_LEN>,
+    ep: &mut McuTrunkEndpoint<8>,
+    mux: &mut CommandMux,
+    obs: &mut McuSimObserved,
+    active_boot_nonce: u32,
+    now_mcu_us: u64,
+    bytes: &[u8],
+) {
+    debug_assert_eq!(active_boot_nonce, ep.session_nonce());
+    for &byte in bytes {
+        if let Some(Ok(CompanionFrame::Command(cmd))) = raw_dec.push_byte(byte) {
+            record_raw_command_for_boot(obs, active_boot_nonce, &cmd);
+        }
+    }
+    let rx = ep.ingest_rx_bytes(now_mcu_us, bytes);
+    if let Some((rx_us, cmd)) = rx.latest_command {
+        mux.update_companion_command(rx_us, cmd);
+        obs.commands_in_boot += 1;
+        obs.last_command_mode = Some(cmd.mode);
+    }
+}
+
+/// Returns `true` iff `obs` shows a quiet rebooted boot prior to any fresh operator command:
+/// matching `expected_boot_id` and `expected_boot_nonce`, zero raw commands targeting the active
+/// boot nonce, zero accepted commands, zero companion authority transitions, and `McuFailsafe`.
+fn rebooted_boot_is_quiet_before_fresh_command(
+    obs: &McuSimObserved,
+    expected_boot_id: u64,
+    expected_boot_nonce: u32,
+) -> bool {
+    obs.boot_id == expected_boot_id
+        && obs.active_boot_nonce == expected_boot_nonce
+        && obs.raw_commands_in_boot == 0
+        && obs.commands_in_boot == 0
+        && !obs.ever_companion_in_boot
+        && obs.authority == Some(ControlAuthority::McuFailsafe)
 }
 
 fn spawn_mcu_peer(
@@ -232,6 +307,8 @@ fn spawn_mcu_peer(
         let (mut rd, mut wr) = tokio::io::split(mcu_io);
         let mut ep = McuTrunkEndpoint::<8>::new();
         ep.reseed_session_nonce(initial_nonce);
+        let mut active_boot_nonce = ep.session_nonce();
+        obs.lock().unwrap().active_boot_nonce = active_boot_nonce;
         let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
         let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
         let mut boot_origin = Instant::now();
@@ -255,17 +332,17 @@ fn spawn_mcu_peer(
                     }
                     let now_mcu_us = mcu_base_offset_us
                         + u64::try_from(boot_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    for &byte in &rx_buf[..n] {
-                        if let Some(Ok(CompanionFrame::Command(_))) = raw_dec.push_byte(byte) {
-                            obs.lock().unwrap().raw_commands_in_boot += 1;
-                        }
-                    }
-                    let rx = ep.ingest_rx_bytes(now_mcu_us, &rx_buf[..n]);
-                    if let Some((rx_us, cmd)) = rx.latest_command {
-                        mux.update_companion_command(rx_us, cmd);
+                    {
                         let mut g = obs.lock().unwrap();
-                        g.commands_in_boot += 1;
-                        g.last_command_mode = Some(cmd.mode);
+                        ingest_mcu_sim_rx_bytes(
+                            &mut raw_dec,
+                            &mut ep,
+                            &mut mux,
+                            &mut g,
+                            active_boot_nonce,
+                            now_mcu_us,
+                            &rx_buf[..n],
+                        );
                     }
                     // Answer queued Pongs immediately so ClockSync stays tight.
                     while let Ok(Some(pong_wire)) = ep.encode_next_pong(now_mcu_us, &mut wire_buf) {
@@ -285,20 +362,11 @@ fn spawn_mcu_peer(
                     if let Some(new_nonce) = reboot_to {
                         ep = McuTrunkEndpoint::<8>::new();
                         ep.reseed_session_nonce(new_nonce);
+                        active_boot_nonce = ep.session_nonce();
                         raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
                         mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
                         boot_origin = Instant::now();
-                        {
-                            let mut g = obs.lock().unwrap();
-                            g.boot_id += 1;
-                            g.raw_commands_in_boot = 0;
-                            g.commands_in_boot = 0;
-                            g.last_command_mode = None;
-                            g.authority = Some(ControlAuthority::McuFailsafe);
-                            g.mux_teleop_vx = None;
-                            g.safe_zero_motion = true;
-                            g.ever_companion_in_boot = false;
-                        }
+                        obs.lock().unwrap().reset_for_reboot(active_boot_nonce);
                         // Send the new boot's Hello immediately.
                         let now_mcu_us = mcu_base_offset_us;
                         if let Ok((Some(hello_wire), _)) =
@@ -931,9 +999,10 @@ async fn pre_tick_mcu_reboot_and_clock_relock_never_replays_old_staged_hold_whil
     {
         let snap = mcu_obs.lock().unwrap().clone();
         assert_eq!(snap.boot_id, 1);
+        assert_eq!(snap.active_boot_nonce, 0xCC02_0002);
         assert_eq!(
             snap.raw_commands_in_boot, 0,
-            "zero raw CompanionCommand frames may reach rebooted MCU before fresh command"
+            "zero raw CompanionCommand frames targeting Boot 2 may reach rebooted MCU before fresh command"
         );
         assert_eq!(
             snap.commands_in_boot, 0,
@@ -944,6 +1013,10 @@ async fn pre_tick_mcu_reboot_and_clock_relock_never_replays_old_staged_hold_whil
             "rebooted mux must never retake companion authority from old staged Hold"
         );
         assert_eq!(snap.authority, Some(ControlAuthority::McuFailsafe));
+        assert!(
+            rebooted_boot_is_quiet_before_fresh_command(&snap, 1, 0xCC02_0002),
+            "rebooted MCU boot must stay quiet before a fresh operator command: {snap:?}"
+        );
     }
 
     // 4. After current-boot confirmation, a fresh operator DO_SET_MODE succeeds and takes authority.
@@ -961,11 +1034,15 @@ async fn pre_tick_mcu_reboot_and_clock_relock_never_replays_old_staged_hold_whil
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        mcu_obs.lock().unwrap().authority,
-        Some(ControlAuthority::CompanionAutonomous)
-    );
-    assert!(mcu_obs.lock().unwrap().commands_in_boot >= 1);
+    {
+        let snap = mcu_obs.lock().unwrap().clone();
+        assert_eq!(snap.authority, Some(ControlAuthority::CompanionAutonomous));
+        assert!(
+            snap.raw_commands_in_boot >= 1,
+            "fresh Boot 2 operator command must increment Boot 2 raw-command count"
+        );
+        assert!(snap.commands_in_boot >= 1);
+    }
 
     edge.stop().await;
     let _ = mcu_stop_tx.send(true);
@@ -1643,4 +1720,353 @@ async fn pre_tick_reboot_relock_consumes_zero_command_seq_before_edge_ticks() {
     );
 
     let _ = handle.shutdown().await;
+}
+
+fn encode_test_command(
+    seq: u32,
+    mcu_session_nonce: u32,
+    producer_mcu_us: u64,
+    mode: CompanionMode,
+) -> Vec<u8> {
+    let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    encode_companion_frame(
+        &CompanionFrame::Command(CompanionCommand {
+            seq,
+            mcu_session_nonce,
+            producer_mcu_us,
+            source_age_us: 0,
+            mode,
+        }),
+        &mut wire_buf,
+    )
+    .expect("valid CompanionCommand frame")
+    .to_vec()
+}
+
+// spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
+#[test]
+fn mcu_sim_rx_stale_boot1_inflight_command_leaves_boot2_raw_count_zero_and_is_rejected() {
+    let mut obs = McuSimObserved {
+        boot_id: 0,
+        active_boot_nonce: 0xCC01_0001,
+        raw_commands_in_boot: 5,
+        raw_stale_nonce_commands_in_boot: 2,
+        commands_in_boot: 5,
+        last_command_mode: Some(CompanionMode::HoldPosition),
+        authority: Some(ControlAuthority::CompanionAutonomous),
+        mux_teleop_vx: Some(1.0),
+        safe_zero_motion: false,
+        ever_companion_in_boot: true,
+    };
+    obs.reset_for_reboot(0xCC02_0002);
+    assert_eq!(obs.boot_id, 1);
+    assert_eq!(obs.active_boot_nonce, 0xCC02_0002);
+    assert_eq!(obs.raw_commands_in_boot, 0);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 0);
+    assert_eq!(obs.commands_in_boot, 0);
+    assert_eq!(obs.last_command_mode, None);
+    assert_eq!(obs.authority, Some(ControlAuthority::McuFailsafe));
+    assert_eq!(obs.mux_teleop_vx, None);
+    assert!(obs.safe_zero_motion);
+    assert!(!obs.ever_companion_in_boot);
+
+    let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    let mut ep = McuTrunkEndpoint::<8>::new();
+    ep.reseed_session_nonce(0xCC02_0002);
+    let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+    let active_boot_nonce = ep.session_nonce();
+
+    // Non-command Ping frame does not increment either command counter.
+    let mut ping_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let ping_wire = encode_companion_frame(
+        &CompanionFrame::Ping(PingFrame {
+            ping_seq: 1,
+            t1_companion_tx_us: 100_000,
+        }),
+        &mut ping_buf,
+    )
+    .expect("valid Ping frame")
+    .to_vec();
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_005_000,
+        &ping_wire,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 0);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 0);
+    assert_eq!(obs.commands_in_boot, 0);
+
+    // Pre-reboot in-flight Boot 1 HoldPosition arriving after Boot 2 reset stays isolated from
+    // Boot 2's raw-command counter and is rejected by McuTrunkEndpoint.
+    let stale_boot1_hold =
+        encode_test_command(7, 0xCC01_0001, 1_010_000, CompanionMode::HoldPosition);
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_010_000,
+        &stale_boot1_hold,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 0);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 1);
+    assert_eq!(obs.commands_in_boot, 0);
+    assert_eq!(obs.last_command_mode, None);
+    assert_eq!(
+        mux.step(1_010_000).authority(),
+        ControlAuthority::McuFailsafe
+    );
+    assert!(rebooted_boot_is_quiet_before_fresh_command(
+        &obs,
+        1,
+        0xCC02_0002
+    ));
+
+    // A second stale Boot 1 frame still leaves Boot 2 raw-command count at 0 and accepted count at 0.
+    let stale_boot1_teleop = encode_test_command(
+        8,
+        0xCC01_0001,
+        1_020_000,
+        CompanionMode::TeleopVelocity {
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        },
+    );
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_020_000,
+        &stale_boot1_teleop,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 0);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 2);
+    assert_eq!(obs.commands_in_boot, 0);
+    assert_eq!(obs.last_command_mode, None);
+    assert_eq!(
+        mux.step(1_020_000).authority(),
+        ControlAuthority::McuFailsafe
+    );
+    assert!(rebooted_boot_is_quiet_before_fresh_command(
+        &obs,
+        1,
+        0xCC02_0002
+    ));
+}
+
+// spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
+#[test]
+fn mcu_sim_rx_boot2_raw_command_before_fresh_command_increments_raw_count_and_fails_quiet_check() {
+    let mut base_obs = McuSimObserved::default();
+    base_obs.reset_for_reboot(0xCC02_0002);
+    assert!(rebooted_boot_is_quiet_before_fresh_command(
+        &base_obs,
+        1,
+        0xCC02_0002
+    ));
+
+    // Any raw Boot 2 command alone (even with commands_in_boot == 0 and McuFailsafe) fails the check.
+    let mut raw_only_obs = base_obs.clone();
+    record_raw_command_for_boot(
+        &mut raw_only_obs,
+        0xCC02_0002,
+        &CompanionCommand {
+            seq: 1,
+            mcu_session_nonce: 0xCC02_0002,
+            producer_mcu_us: 1_010_000,
+            source_age_us: 0,
+            mode: CompanionMode::HoldPosition,
+        },
+    );
+    assert_eq!(raw_only_obs.raw_commands_in_boot, 1);
+    assert_eq!(raw_only_obs.raw_stale_nonce_commands_in_boot, 0);
+    assert_eq!(raw_only_obs.commands_in_boot, 0);
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &raw_only_obs,
+        1,
+        0xCC02_0002
+    ));
+
+    // Each remaining quiet-boot guard must fail independently when violated.
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &base_obs,
+        2,
+        0xCC02_0002
+    ));
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &base_obs,
+        1,
+        0xCC01_0001
+    ));
+    let mut accepted_only = base_obs.clone();
+    accepted_only.commands_in_boot = 1;
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &accepted_only,
+        1,
+        0xCC02_0002
+    ));
+    let mut ever_comp = base_obs.clone();
+    ever_comp.ever_companion_in_boot = true;
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &ever_comp,
+        1,
+        0xCC02_0002
+    ));
+    let mut comp_auth = base_obs.clone();
+    comp_auth.authority = Some(ControlAuthority::CompanionAutonomous);
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &comp_auth,
+        1,
+        0xCC02_0002
+    ));
+    let mut no_auth = base_obs.clone();
+    no_auth.authority = None;
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &no_auth,
+        1,
+        0xCC02_0002
+    ));
+
+    // Mixed single-read chunk: stale Boot 1 frame followed by a Boot 2 raw frame increments stale
+    // count to 1, Boot 2 raw count to 1, and fails the pre-fresh-command check.
+    let mut obs = base_obs;
+    let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    let mut ep = McuTrunkEndpoint::<8>::new();
+    ep.reseed_session_nonce(0xCC02_0002);
+    let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+    let active_boot_nonce = ep.session_nonce();
+
+    let mut mixed_chunk =
+        encode_test_command(9, 0xCC01_0001, 1_010_000, CompanionMode::HoldPosition);
+    let boot2_cmd = encode_test_command(1, 0xCC02_0002, 1_010_000, CompanionMode::HoldPosition);
+    mixed_chunk.extend_from_slice(&boot2_cmd);
+
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_010_000,
+        &mixed_chunk,
+    );
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 1);
+    assert_eq!(obs.raw_commands_in_boot, 1);
+    assert_eq!(obs.commands_in_boot, 1);
+    assert_eq!(obs.last_command_mode, Some(CompanionMode::HoldPosition));
+    assert_eq!(
+        mux.step(1_010_000).authority(),
+        ControlAuthority::CompanionAutonomous
+    );
+    assert!(!rebooted_boot_is_quiet_before_fresh_command(
+        &obs,
+        1,
+        0xCC02_0002
+    ));
+
+    // Replayed-seq Boot 2 frame is dropped by McuTrunkEndpoint (commands_in_boot stays 1) while
+    // still incrementing raw_commands_in_boot to 2 before endpoint filtering.
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_015_000,
+        &boot2_cmd,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 2);
+    assert_eq!(obs.commands_in_boot, 1);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 1);
+}
+
+// spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
+#[test]
+fn mcu_sim_rx_fresh_boot2_operator_commands_increment_raw_and_accepted_counts() {
+    let mut obs = McuSimObserved::default();
+    obs.reset_for_reboot(0xCC02_0002);
+    let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    let mut ep = McuTrunkEndpoint::<8>::new();
+    ep.reseed_session_nonce(0xCC02_0002);
+    let mut mux = CommandMux::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+    let active_boot_nonce = ep.session_nonce();
+
+    // 1. Pre-reboot Boot 1 frame arrives first after reboot reset -> Boot 2 stays quiet.
+    let stale_boot1 = encode_test_command(10, 0xCC01_0001, 1_005_000, CompanionMode::HoldPosition);
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_005_000,
+        &stale_boot1,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 0);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 1);
+    assert_eq!(obs.commands_in_boot, 0);
+    assert_eq!(
+        mux.step(1_005_000).authority(),
+        ControlAuthority::McuFailsafe
+    );
+    assert!(rebooted_boot_is_quiet_before_fresh_command(
+        &obs,
+        1,
+        0xCC02_0002
+    ));
+
+    // 2. Fresh Boot 2 operator HoldPosition increments both raw_commands_in_boot and commands_in_boot.
+    let fresh_hold = encode_test_command(1, 0xCC02_0002, 1_020_000, CompanionMode::HoldPosition);
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_020_000,
+        &fresh_hold,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 1);
+    assert_eq!(obs.commands_in_boot, 1);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 1);
+    assert_eq!(obs.last_command_mode, Some(CompanionMode::HoldPosition));
+    assert_eq!(
+        mux.step(1_020_000).authority(),
+        ControlAuthority::CompanionAutonomous
+    );
+
+    // 3. Subsequent fresh Boot 2 operator TeleopVelocity increments both counters to 2.
+    let teleop_mode = CompanionMode::TeleopVelocity {
+        vx_m_s: 0.75,
+        vy_m_s: 0.0,
+        vz_m_s: 0.0,
+        yaw_rate_rad_s: 0.0,
+    };
+    let fresh_teleop = encode_test_command(2, 0xCC02_0002, 1_040_000, teleop_mode);
+    ingest_mcu_sim_rx_bytes(
+        &mut raw_dec,
+        &mut ep,
+        &mut mux,
+        &mut obs,
+        active_boot_nonce,
+        1_040_000,
+        &fresh_teleop,
+    );
+    assert_eq!(obs.raw_commands_in_boot, 2);
+    assert_eq!(obs.commands_in_boot, 2);
+    assert_eq!(obs.raw_stale_nonce_commands_in_boot, 1);
+    assert_eq!(obs.last_command_mode, Some(teleop_mode));
+    assert_eq!(
+        mux.step(1_040_000).authority(),
+        ControlAuthority::CompanionTeleop
+    );
 }
