@@ -28,11 +28,15 @@ Control handshake payloads (`flags=0x00`, LE) SHALL match:
 ### Requirement: Normative IPC wire table — Control status and CmdReject (ch=0xFF, 0x05..0x06)
 Control status payloads (`flags=0x00`, `bblink->bbops`, LE) SHALL match:
 - `0x05 LinkState` (`24 B`): `dest_hash[16]`, `link_tier:u8` (`2=HaLow,3=LoRa,0xFF=Unavail`), `pli_suppressed:u8` (`0|1`), `max_cop_payload:u16`, `cop_budget_bps:u32`
-- `0x06 CmdReject` (`4 B`): `sysid:u8`, `rejected_type:u8` (`0x02|0x03`), `rejected_cmd:u8` (`0` for velocity, `1..=6` for supervisory), `reason:u8` (`1..=6`)
+- `0x06 CmdReject` (`4 B`): `sysid:u8` (raw incoming `0..=255`), `rejected_type:u8` (`0x02|0x03`), `rejected_cmd:u8` (`0x00` for `0x02`; raw incoming `cmd` `0..=255` for `0x03`, including unknown tags), `reason:u8` (`1..=6`)
 
 #### Scenario: LinkState and CmdReject layouts round-trip identically across Rust and Go
 - **WHEN** Rust `bblink` and Go `bbops` encode and decode `LinkState (24 B)` and `CmdReject (4 B)` with `flags = 0x00`
 - **THEN** both frames round-trip bit-exact across Rust and Go and any length or direction mismatch closes the stream
+
+#### Scenario: Literal CmdReject payloads cover unknown supervisory tags, bad params, velocity, and subsequent valid frames
+- **WHEN** mapped `sysid=1` receives `SupervisoryCmd` with `cmd` `0`, `7`, `255` (`param=0.0`), `Arm` (`cmd=1`, `param=1.0`), `TeleopVelocity` with `vx=NaN`, and unmapped `sysid=0` `cmd=7`, followed by a valid `Hold` on the same stream
+- **THEN** `bblink` emits literal 4-byte `CmdReject` payloads `01 03 00 03`, `01 03 07 03`, `01 03 ff 03`, `01 03 01 03`, `01 02 00 03`, and `00 03 07 06` keeping the stream open, and accepts the next valid `Hold`
 
 ### Requirement: Normative IPC wire table — UxsTelemetry and TeleopVelocity (ch=0x00)
 `ch=0x00` (`flags=0x00`, LE; `sysid:u8` in `1..=254` and timestamps are IPC-only) SHALL carry:
@@ -47,8 +51,8 @@ Control status payloads (`flags=0x00`, `bblink->bbops`, LE) SHALL match:
 `0x03 SupervisoryCmd` (`bbops->bblink`, `flags=0x00`, `22 B` IPC, `8 B` RF, LE) SHALL carry `sysid:u8`, `created_mono_us:u64`, `deadline_mono_us:u64`, `cmd:u8`, `param:f32` (finite) for only the six `#128` commands: `1=Arm`, `2=Disarm` (stop), `3=Hold` (stop), `4=RTL` (`param == 0.0` required for `1..=4`), `5=NudgeHeading` (`[-pi, pi]` `rad` CW), `6=SetCruiseSpeed` (`> 0.0` `m/s`). RF SHALL carry `8 B`: `rf_op:u8(0x03)`, `remaining_ttl_ms:u16` (`1..=2000`), `cmd:u8`, `param:f32`.
 
 #### Scenario: Only the six commands with exact units and zero unused params are accepted
-- **WHEN** `bbops` sends valid commands `1..=6` versus unknown `cmd` (`0` or `7`), non-zero `param` on `1..=4`, non-finite/out-of-range `NudgeHeading`, or `<= 0.0` `SetCruiseSpeed`
-- **THEN** only valid commands `1..=6` enter the supervisory slot and encode `8 B` RF payloads, while invalid commands emit `CmdReject(reason=3)` keeping the stream open without mutating the slot
+- **WHEN** `bbops` sends valid commands `1..=6` versus unknown `cmd` (`0`, `7`, `255`), non-zero `param` on `1..=4`, non-finite/out-of-range `NudgeHeading`, or `<= 0.0` `SetCruiseSpeed`
+- **THEN** only valid commands `1..=6` enter the supervisory slot and encode `8 B` RF payloads, while invalid commands emit `CmdReject(reason=3)` echoing the raw `cmd` byte, keeping the stream open without mutating the slot
 
 ### Requirement: Normative IPC wire table — Channel 1 CopEnvelope (ch=0x01, type=0x01)
 `0x01 CopEnvelope` (bidirectional, `flags = 0x01` `P1` chat/pins/watermark or `0x02` `P2` responder PLI, `16+N B` IPC, `1<=N<=4096`) SHALL carry `peer_dest_hash[16]` (IPC-only, excluded from RF byte count; MUST be a nonzero configured peer hash; inbound carries the authenticated RNS sender hash) followed by `N` opaque `semengine#847`/watermark bytes. Zero-address (`[0;16]`) `CopEnvelope` sends and unconfigured peers SHALL be dropped without closing the stream or emitting `CmdReject`.

@@ -3,7 +3,7 @@
 Track: `design` (adds new capability spec `openspec/specs/bblink-ipc/spec.md`, defines cross-repo `bbops` adopter seam, and records Reticulum crate provenance under `PROVENANCE.md` per `#128`)
 Addresses: #128
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by: coby (2026-12-20) sha256:7f6736f9355c
+Approved-by:
 
 ## Decisions you are making by approving
 
