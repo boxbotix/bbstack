@@ -123,8 +123,10 @@ pub struct RcChannelMap {
     yaw: u8,
     arm: u8,
     override_sw: u8,
+    aux_posture_stand: u8,
     arm_threshold_ticks: u16,
     override_threshold_ticks: u16,
+    aux_posture_threshold_ticks: u16,
 }
 
 impl Default for RcChannelMap {
@@ -134,8 +136,9 @@ impl Default for RcChannelMap {
 }
 
 impl RcChannelMap {
-    /// Default workspace AETR + Aux1/Aux2 map (`roll = 0`, `pitch = 1`, `throttle = 2`, `yaw = 3`,
-    /// `arm = 4`, `override_sw = 5`, both switch thresholds = `1500` ticks).
+    /// Default workspace AETR + Aux1/Aux2/Aux3 map (`roll = 0`, `pitch = 1`, `throttle = 2`,
+    /// `yaw = 3`, `arm = 4`, `override_sw = 5`, `aux_posture_stand = 6`, all switch thresholds =
+    /// `1500` ticks).
     pub const AETR_DEFAULT: Self = Self {
         roll: 0,
         pitch: 1,
@@ -143,14 +146,16 @@ impl RcChannelMap {
         yaw: 3,
         arm: 4,
         override_sw: 5,
+        aux_posture_stand: 6,
         arm_threshold_ticks: CRSF_SWITCH_HIGH_TICKS,
         override_threshold_ticks: CRSF_SWITCH_HIGH_TICKS,
+        aux_posture_threshold_ticks: CRSF_SWITCH_HIGH_TICKS,
     };
 
     /// Constructs a validated [`RcChannelMap`] with pairwise-distinct stick indices (`roll`,
-    /// `pitch`, `throttle`, `yaw`) in `0..4`, distinct switch indices (`arm`, `override_sw`) in
-    /// `4..8`, and inclusive switch thresholds in `(CRSF_TICKS_MID + 1)..=CRSF_TICKS_MAX`
-    /// (`993..=1811`).
+    /// `pitch`, `throttle`, `yaw`) in `0..4`, pairwise-distinct switch indices (`arm`,
+    /// `override_sw`, `aux_posture_stand`) in `4..8`, and inclusive switch thresholds in
+    /// `(CRSF_TICKS_MID + 1)..=CRSF_TICKS_MAX` (`993..=1811`).
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         roll: u8,
@@ -159,8 +164,10 @@ impl RcChannelMap {
         yaw: u8,
         arm: u8,
         override_sw: u8,
+        aux_posture_stand: u8,
         arm_threshold_ticks: u16,
         override_threshold_ticks: u16,
+        aux_posture_threshold_ticks: u16,
     ) -> Result<Self, RcChannelMapError> {
         let sticks = [roll, pitch, throttle, yaw];
         let mut used_sticks: u8 = 0;
@@ -177,28 +184,35 @@ impl RcChannelMap {
             used_sticks |= bit;
             i += 1;
         }
-        if arm < 4 || arm >= 8 {
-            return Err(RcChannelMapError::ChannelIndexOutOfRange { channel: arm });
+        let switches = [arm, override_sw, aux_posture_stand];
+        let mut used_switches: u8 = 0;
+        let mut s = 0;
+        while s < switches.len() {
+            let ch = switches[s];
+            if ch < 4 || ch >= 8 {
+                return Err(RcChannelMapError::ChannelIndexOutOfRange { channel: ch });
+            }
+            let bit = 1u8 << (ch - 4);
+            if (used_switches & bit) != 0 {
+                return Err(RcChannelMapError::DuplicateChannel { channel: ch });
+            }
+            used_switches |= bit;
+            s += 1;
         }
-        if override_sw < 4 || override_sw >= 8 {
-            return Err(RcChannelMapError::ChannelIndexOutOfRange {
-                channel: override_sw,
-            });
-        }
-        if arm == override_sw {
-            return Err(RcChannelMapError::DuplicateChannel {
-                channel: override_sw,
-            });
-        }
-        if arm_threshold_ticks <= CRSF_TICKS_MID || arm_threshold_ticks > CRSF_TICKS_MAX {
-            return Err(RcChannelMapError::InvalidSwitchThreshold {
-                threshold_ticks: arm_threshold_ticks,
-            });
-        }
-        if override_threshold_ticks <= CRSF_TICKS_MID || override_threshold_ticks > CRSF_TICKS_MAX {
-            return Err(RcChannelMapError::InvalidSwitchThreshold {
-                threshold_ticks: override_threshold_ticks,
-            });
+        let thresholds = [
+            arm_threshold_ticks,
+            override_threshold_ticks,
+            aux_posture_threshold_ticks,
+        ];
+        let mut t = 0;
+        while t < thresholds.len() {
+            let thresh = thresholds[t];
+            if thresh <= CRSF_TICKS_MID || thresh > CRSF_TICKS_MAX {
+                return Err(RcChannelMapError::InvalidSwitchThreshold {
+                    threshold_ticks: thresh,
+                });
+            }
+            t += 1;
         }
         Ok(Self {
             roll,
@@ -207,8 +221,10 @@ impl RcChannelMap {
             yaw,
             arm,
             override_sw,
+            aux_posture_stand,
             arm_threshold_ticks,
             override_threshold_ticks,
+            aux_posture_threshold_ticks,
         })
     }
 
@@ -259,6 +275,18 @@ impl RcChannelMap {
     pub const fn override_threshold_ticks(&self) -> u16 {
         self.override_threshold_ticks
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn aux_posture_stand(&self) -> usize {
+        self.aux_posture_stand as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn aux_posture_threshold_ticks(&self) -> u16 {
+        self.aux_posture_threshold_ticks
+    }
 }
 
 /// Protocol-neutral, pre-arm-safe raw RC channel snapshot projected onto [`bbcore::CrsfInput`]
@@ -275,6 +303,20 @@ pub struct RcMuxSnapshot {
 }
 
 impl RcMuxSnapshot {
+    /// Returns the mapped `aux_posture_stand` switch state using `map`, failing closed to `false`
+    /// whenever `self.link_quality == 0` even if the last received channel sample was high.
+    #[inline]
+    #[must_use]
+    pub const fn aux_posture_stand(&self, map: &RcChannelMap) -> bool {
+        if self.link_quality == 0 {
+            return false;
+        }
+        ticks_to_switch_active(
+            self.channels[map.aux_posture_stand()],
+            map.aux_posture_threshold_ticks(),
+        )
+    }
+
     /// The one mapping from a raw RC snapshot to the [`bbcore::CrsfInput`] fed to `CommandMux`,
     /// parameterized by `map`. Derives `link_stats_timeout` from `self.protocol`, fails closed
     /// (`link_quality = 0`, switches `false`, zeroed sticks) whenever `self.link_quality == 0`,
@@ -295,6 +337,7 @@ impl RcMuxSnapshot {
                 link_quality: 0,
                 arm_switch_active: false,
                 override_switch_active: false,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,
@@ -315,6 +358,7 @@ impl RcMuxSnapshot {
                 self.channels[map.override_sw()],
                 map.override_threshold_ticks(),
             ),
+            aux_posture_stand: self.aux_posture_stand(map),
             roll_norm: ticks_to_bipolar(self.channels[map.roll()]),
             pitch_norm: ticks_to_bipolar(self.channels[map.pitch()]),
             yaw_norm: ticks_to_bipolar(self.channels[map.yaw()]),
@@ -2608,23 +2652,27 @@ mod tests {
         assert_eq!(def.yaw(), 3);
         assert_eq!(def.arm(), 4);
         assert_eq!(def.override_sw(), 5);
+        assert_eq!(def.aux_posture_stand(), 6);
         assert_eq!(def.arm_threshold_ticks(), 1500);
         assert_eq!(def.override_threshold_ticks(), 1500);
+        assert_eq!(def.aux_posture_threshold_ticks(), 1500);
 
         // Exact base-bank upper/lower bounds (`0..4` sticks, `4..8` switches) and inclusive
         // threshold boundaries (`993` / `1811`) are valid:
-        let edge_map = RcChannelMap::new(3, 2, 1, 0, 7, 6, 993, 1811).unwrap();
+        let edge_map = RcChannelMap::new(3, 2, 1, 0, 7, 6, 5, 993, 1811, 1500).unwrap();
         assert_eq!(edge_map.roll(), 3);
         assert_eq!(edge_map.pitch(), 2);
         assert_eq!(edge_map.throttle(), 1);
         assert_eq!(edge_map.yaw(), 0);
         assert_eq!(edge_map.arm(), 7);
         assert_eq!(edge_map.override_sw(), 6);
+        assert_eq!(edge_map.aux_posture_stand(), 5);
         assert_eq!(edge_map.arm_threshold_ticks(), 993);
         assert_eq!(edge_map.override_threshold_ticks(), 1811);
+        assert_eq!(edge_map.aux_posture_threshold_ticks(), 1500);
 
-        // Exhaustive base-bank permutation check: all 24 stick orders in `0..4` x all 12 distinct
-        // switch pairs in `4..8` (288 maps) construct cleanly with exact accessors:
+        // Exhaustive base-bank permutation check: all 24 stick orders in `0..4` x all 24 distinct
+        // switch triples in `4..8` (576 maps) construct cleanly with exact accessors:
         let mut valid_count = 0usize;
         for r in 0..4u8 {
             for pi in 0..4u8 {
@@ -2641,97 +2689,124 @@ mod tests {
                             if o == a {
                                 continue;
                             }
-                            let m = RcChannelMap::new(r, pi, th, y, a, o, 1500, 1500).unwrap();
-                            assert_eq!(
-                                (
-                                    m.roll(),
-                                    m.pitch(),
-                                    m.throttle(),
-                                    m.yaw(),
-                                    m.arm(),
-                                    m.override_sw()
-                                ),
-                                (
-                                    r as usize,
-                                    pi as usize,
-                                    th as usize,
-                                    y as usize,
-                                    a as usize,
-                                    o as usize
-                                )
-                            );
-                            valid_count += 1;
+                            for p in 4..8u8 {
+                                if p == a || p == o {
+                                    continue;
+                                }
+                                let m = RcChannelMap::new(r, pi, th, y, a, o, p, 1500, 1500, 1500)
+                                    .unwrap();
+                                assert_eq!(
+                                    (
+                                        m.roll(),
+                                        m.pitch(),
+                                        m.throttle(),
+                                        m.yaw(),
+                                        m.arm(),
+                                        m.override_sw(),
+                                        m.aux_posture_stand(),
+                                    ),
+                                    (
+                                        r as usize,
+                                        pi as usize,
+                                        th as usize,
+                                        y as usize,
+                                        a as usize,
+                                        o as usize,
+                                        p as usize,
+                                    )
+                                );
+                                valid_count += 1;
+                            }
                         }
                     }
                 }
             }
         }
-        assert_eq!(valid_count, 24 * 12);
+        assert_eq!(valid_count, 24 * 24);
 
         // Stick roles outside `0..4` (including `4` [Ch5], `8` [Ch9], `12` [Ch13], `16`, `255`)
         // are rejected in every stick slot:
         for bad_stick in [4_u8, 5, 8, 12, 16, u8::MAX] {
             assert_eq!(
-                RcChannelMap::new(bad_stick, 1, 2, 3, 4, 5, 1500, 1500),
+                RcChannelMap::new(bad_stick, 1, 2, 3, 4, 5, 6, 1500, 1500, 1500),
                 Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_stick })
             );
             assert_eq!(
-                RcChannelMap::new(0, bad_stick, 2, 3, 4, 5, 1500, 1500),
+                RcChannelMap::new(0, bad_stick, 2, 3, 4, 5, 6, 1500, 1500, 1500),
                 Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_stick })
             );
             assert_eq!(
-                RcChannelMap::new(0, 1, bad_stick, 3, 4, 5, 1500, 1500),
+                RcChannelMap::new(0, 1, bad_stick, 3, 4, 5, 6, 1500, 1500, 1500),
                 Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_stick })
             );
             assert_eq!(
-                RcChannelMap::new(0, 1, 2, bad_stick, 4, 5, 1500, 1500),
+                RcChannelMap::new(0, 1, 2, bad_stick, 4, 5, 6, 1500, 1500, 1500),
                 Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_stick })
             );
         }
 
         // Switch roles outside `4..8` (primary `0..4`, upper aux `8..16`, `>= 16`) are rejected
-        // in both arm and override slots:
+        // in arm, override, and aux_posture_stand slots:
         for bad_sw in [0_u8, 3, 8, 9, 12, 15, 16, u8::MAX] {
             assert_eq!(
-                RcChannelMap::new(0, 1, 2, 3, bad_sw, 5, 1500, 1500),
+                RcChannelMap::new(0, 1, 2, 3, bad_sw, 5, 6, 1500, 1500, 1500),
                 Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_sw })
             );
             assert_eq!(
-                RcChannelMap::new(0, 1, 2, 3, 4, bad_sw, 1500, 1500),
+                RcChannelMap::new(0, 1, 2, 3, 4, bad_sw, 6, 1500, 1500, 1500),
+                Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_sw })
+            );
+            assert_eq!(
+                RcChannelMap::new(0, 1, 2, 3, 4, 5, bad_sw, 1500, 1500, 1500),
                 Err(RcChannelMapError::ChannelIndexOutOfRange { channel: bad_sw })
             );
         }
 
         // Duplicate stick channels and duplicate switch channels are rejected:
         assert_eq!(
-            RcChannelMap::new(0, 0, 2, 3, 4, 5, 1500, 1500),
+            RcChannelMap::new(0, 0, 2, 3, 4, 5, 6, 1500, 1500, 1500),
             Err(RcChannelMapError::DuplicateChannel { channel: 0 })
         );
         assert_eq!(
-            RcChannelMap::new(0, 1, 1, 3, 4, 5, 1500, 1500),
+            RcChannelMap::new(0, 1, 1, 3, 4, 5, 6, 1500, 1500, 1500),
             Err(RcChannelMapError::DuplicateChannel { channel: 1 })
         );
         assert_eq!(
-            RcChannelMap::new(0, 1, 2, 2, 4, 5, 1500, 1500),
+            RcChannelMap::new(0, 1, 2, 2, 4, 5, 6, 1500, 1500, 1500),
             Err(RcChannelMapError::DuplicateChannel { channel: 2 })
         );
         for dup_sw in 4..8u8 {
+            let third = if dup_sw == 6 { 7 } else { 6 };
             assert_eq!(
-                RcChannelMap::new(0, 1, 2, 3, dup_sw, dup_sw, 1500, 1500),
+                RcChannelMap::new(0, 1, 2, 3, dup_sw, dup_sw, third, 1500, 1500, 1500),
+                Err(RcChannelMapError::DuplicateChannel { channel: dup_sw })
+            );
+            assert_eq!(
+                RcChannelMap::new(0, 1, 2, 3, dup_sw, third, dup_sw, 1500, 1500, 1500),
+                Err(RcChannelMapError::DuplicateChannel { channel: dup_sw })
+            );
+            assert_eq!(
+                RcChannelMap::new(0, 1, 2, 3, third, dup_sw, dup_sw, 1500, 1500, 1500),
                 Err(RcChannelMapError::DuplicateChannel { channel: dup_sw })
             );
         }
 
-        // Thresholds `<= 992` (midpoint/reset) or `> 1811` rejected on both arm and override:
+        // Thresholds `<= 992` (midpoint/reset) or `> 1811` rejected on all three switches:
         for bad_thresh in [0_u16, 172, 992, 1812, u16::MAX] {
             assert_eq!(
-                RcChannelMap::new(0, 1, 2, 3, 4, 5, bad_thresh, 1500),
+                RcChannelMap::new(0, 1, 2, 3, 4, 5, 6, bad_thresh, 1500, 1500),
                 Err(RcChannelMapError::InvalidSwitchThreshold {
                     threshold_ticks: bad_thresh,
                 })
             );
             assert_eq!(
-                RcChannelMap::new(0, 1, 2, 3, 4, 5, 1500, bad_thresh),
+                RcChannelMap::new(0, 1, 2, 3, 4, 5, 6, 1500, bad_thresh, 1500),
+                Err(RcChannelMapError::InvalidSwitchThreshold {
+                    threshold_ticks: bad_thresh,
+                })
+            );
+            assert_eq!(
+                RcChannelMap::new(0, 1, 2, 3, 4, 5, 6, 1500, 1500, bad_thresh),
                 Err(RcChannelMapError::InvalidSwitchThreshold {
                     threshold_ticks: bad_thresh,
                 })
@@ -2769,8 +2844,8 @@ mod tests {
     #[test]
     fn non_aetr_channel_map_and_inclusive_thresholds_on_crsf_and_ghst() {
         // TAER stick order (throttle=0, roll=1, pitch=2, yaw=3), moved arm=Ch7 (6), override=Ch8 (7),
-        // custom thresholds: arm >= 1200, override >= 1808 (inclusive).
-        let taer_map = RcChannelMap::new(1, 2, 0, 3, 6, 7, 1200, 1808).unwrap();
+        // posture=Ch5 (4), custom thresholds: arm >= 1200, override >= 1808, posture >= 1500 (inclusive).
+        let taer_map = RcChannelMap::new(1, 2, 0, 3, 6, 7, 4, 1200, 1808, 1500).unwrap();
 
         let mut ep = McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplex);
         let mut mux = CommandMux::new();
@@ -2829,8 +2904,8 @@ mod tests {
         // Inclusive upper-boundary comparison:
         // - GHST `Ch 5–8` high of 1808 (226 << 3) against 1808 (active) and 1811 (inactive)
         // - CRSF switch high of 1811 against 1811 (active) and 1810 against 1811 (inactive)
-        let map_1808 = RcChannelMap::new(1, 2, 0, 3, 6, 7, 1808, 1808).unwrap();
-        let map_1811 = RcChannelMap::new(1, 2, 0, 3, 6, 7, 1811, 1811).unwrap();
+        let map_1808 = RcChannelMap::new(1, 2, 0, 3, 6, 7, 4, 1808, 1808, 1808).unwrap();
+        let map_1811 = RcChannelMap::new(1, 2, 0, 3, 6, 7, 4, 1811, 1811, 1811).unwrap();
 
         let mut ghst_tracker = GhstLinkTracker::new();
         let ghst_primary_taer = [
@@ -2957,5 +3032,113 @@ mod tests {
             ),
             (0.0, 0.0, 0.0, 0.0)
         );
+    }
+
+    // spec: crsf-mux / `aux_posture_stand` RC switch projection in `RcChannelMap` and `CrsfInput`
+    #[test]
+    fn aux_posture_stand_projects_on_crsf_and_ghst_and_fails_closed_when_last_sample_high() {
+        let default_map = RcChannelMap::AETR_DEFAULT;
+        assert_eq!(default_map.aux_posture_stand(), 6);
+        assert_eq!(default_map.aux_posture_threshold_ticks(), 1500);
+
+        // Custom map moving aux_posture_stand to Ch 8 (index 7) with threshold 1600.
+        let custom_map = RcChannelMap::new(0, 1, 2, 3, 4, 5, 7, 1500, 1500, 1600).unwrap();
+
+        // 1. CRSF inclusive threshold boundaries + link loss with last channel sample high.
+        let mut ch = [CRSF_TICKS_MID; CRSF_NUM_CHANNELS];
+        ch[6] = 1499;
+        ch[7] = 1599;
+        let below = RcMuxSnapshot::from_crsf_channels(10_000, 10_000, 99, ch);
+        assert!(!below.aux_posture_stand(&default_map));
+        assert!(!below.to_crsf_input(&default_map).aux_posture_stand);
+        assert!(!below.aux_posture_stand(&custom_map));
+        assert!(!below.to_crsf_input(&custom_map).aux_posture_stand);
+
+        ch[6] = 1500;
+        ch[7] = 1600;
+        let at_thresh = RcMuxSnapshot::from_crsf_channels(12_000, 12_000, 99, ch);
+        assert!(at_thresh.aux_posture_stand(&default_map));
+        assert!(at_thresh.to_crsf_input(&default_map).aux_posture_stand);
+        assert!(at_thresh.aux_posture_stand(&custom_map));
+        assert!(at_thresh.to_crsf_input(&custom_map).aux_posture_stand);
+
+        // Link loss (link_quality == 0) while channels[6] and channels[7] STILL hold high ticks!
+        ch[6] = CRSF_TICKS_MAX;
+        ch[7] = CRSF_TICKS_MAX;
+        let lost_with_high_sample = RcMuxSnapshot {
+            protocol: RcWireProtocol::Crsf,
+            last_frame_us: 14_000,
+            last_link_stats_us: 14_000,
+            link_quality: 0,
+            channels: ch,
+        };
+        assert!(!lost_with_high_sample.aux_posture_stand(&default_map));
+        assert!(
+            !lost_with_high_sample
+                .to_crsf_input(&default_map)
+                .aux_posture_stand
+        );
+        assert!(!lost_with_high_sample.aux_posture_stand(&custom_map));
+        assert!(
+            !lost_with_high_sample
+                .to_crsf_input(&custom_map)
+                .aux_posture_stand
+        );
+
+        // 2. GHST 0x10 (Ch 5..8) wire decode with Ch 7 high then link_quality == 0 disconnect.
+        let mut g_ep = McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex);
+        let primary = [CRSF_TICKS_MID; 4];
+        let mut ls_ok = [0u8; 14];
+        encode_ghst_link_statistics(
+            &primary,
+            &GhstLinkStatistics {
+                link_quality: 99,
+                rssi_neg_dbm: 40,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+            &mut ls_ok,
+        )
+        .unwrap();
+        let mut ch5_8_high = [0u8; 14];
+        encode_ghst_rc_channels(
+            GhstAuxBank::Ch5To8,
+            &primary,
+            &[1808, 1808, 1808, 176],
+            &mut ch5_8_high,
+        )
+        .unwrap();
+        let mut ls_zero = [0u8; 14];
+        encode_ghst_link_statistics(
+            &primary,
+            &GhstLinkStatistics {
+                link_quality: 0,
+                rssi_neg_dbm: 120,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+            &mut ls_zero,
+        )
+        .unwrap();
+
+        let _ = g_ep.ingest_rx_bytes(1_000, &ls_ok, |_| {});
+        let mut saw_high = false;
+        let _ = g_ep.ingest_rx_bytes(5_000, &ch5_8_high, |snap| {
+            assert!(snap.aux_posture_stand(&default_map));
+            assert!(snap.to_crsf_input(&default_map).aux_posture_stand);
+            assert!(!snap.aux_posture_stand(&custom_map));
+            saw_high = true;
+        });
+        assert!(saw_high);
+
+        // Drop LQ to 0 immediately after Ch 7 was high: emitted disconnect fails closed to false.
+        let mut saw_disc = false;
+        let _ = g_ep.ingest_rx_bytes(9_000, &ls_zero, |snap| {
+            assert_eq!(snap.link_quality, 0);
+            assert!(!snap.aux_posture_stand(&default_map));
+            assert!(!snap.to_crsf_input(&default_map).aux_posture_stand);
+            saw_disc = true;
+        });
+        assert!(saw_disc);
     }
 }

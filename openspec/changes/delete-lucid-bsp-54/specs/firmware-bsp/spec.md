@@ -16,6 +16,10 @@
 **Reason**: Removes obsolete `bsp-lucid-h7` parity requirement and `Dual-BSP` scenario title per `#54` and the 2026-11-24 owner ruling.
 **Migration**: Replaced by `ARK FPV USART6 420,000-baud GHST/CRSF DMA RC link and modelled < 2 ms 1 kHz CommandMux bridge (bsp-ark-h7)` below; update the two `// spec:` citations in `crates/bbdrv/src/imu.rs` and `crates/bbcore/src/param.rs`.
 
+### Requirement: Provisioned `UART7` trunk baud selection from `ParamBlock` on `ARK FPV`
+**Reason**: Removes obsolete `bsp-lucid-h7` compile-parity wording and dual-target scenario from `#163`'s `ParamBlock`-driven `UART7` trunk baud requirement while preserving every `ARK FPV` obligation verbatim per `#54`.
+**Migration**: Replaced by `Provisioned UART7 trunk baud selection from ParamBlock on ARK FPV (bsp-ark-h7)` below (zero `// spec:` citations reference this heading).
+
 ## ADDED Requirements
 
 ### Requirement: Single-board ARK FPV H7 feature selection and verification gate
@@ -56,6 +60,13 @@ On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `USART6` (`420,000` baud: 1-
 - **THEN** the target compiles and links cleanly with zero warnings and places `USART6` DMA RX ring buffers in `D1 AXISRAM` (`0x2401_8000..0x2408_0000`)
 - **AND** `main` installs provisioned `CommandMux` into `ThreadModeRawMutex`-locked `RcSharedState` before spawning `usart6_rc_rx_task`, which applies decoded RC snapshots directly to `CommandMux::update_crsf` with `RC_MUX_WAKE` (targeting the modelled `< 2 ms` preemption budget; unmeasured on hardware)
 - **AND** `main` steps `CommandMux` on `RC_MUX_WAKE` and on `1 kHz` ticks, publishes board arm state before every yield, and inhibits `Auto` reconfiguration whenever armed
+
+### Requirement: Provisioned `UART7` trunk baud selection from `ParamBlock` on `ARK FPV` (`bsp-ark-h7`)
+`firmware/bbpilot` SHALL pass `boot_params.active_params.trunk_baud.as_bps()` (`921_600` bps default or `3_000_000` bps legged profile, validated within `921_600..=3_000_000`) to `board.spawn_companion_trunk` and report the effective baud rate in its boot banner, keeping `PE6` (`nARMED`) disarmed.
+
+#### Scenario: `bsp-ark-h7` links cleanly with `ParamBlock`-driven `UART7` trunk baud selection
+- **WHEN** `task check:firmware` builds dev and release ELFs for `bsp-ark-h7` on `thumbv7em-none-eabihf`
+- **THEN** `firmware/bbpilot/src/main.rs` passes `boot_params.active_params.trunk_baud.as_bps()` into `spawn_companion_trunk` and the boot banner, the target compiles and links cleanly within Bank 1 (`< 0x0810_0000`) with zero warnings, and `PE6` (`nARMED`) + all 9 PWM pins remain locked disarmed
 
 ## MODIFIED Requirements
 

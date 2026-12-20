@@ -61,7 +61,25 @@ const fn parse_u64_dec(s: &str) -> u64 {
 }
 
 /// Wire framing protocol version carried at byte `0` of the pre-deserialize header.
-pub const WIRE_PROTOCOL_VERSION: u8 = 5;
+pub const WIRE_PROTOCOL_VERSION: u8 = 6;
+
+/// Maximum joint count supported by fixed-LE `JointBus` wire frames (`16` axes).
+pub const MAX_JOINTS: usize = 16;
+
+/// Fixed little-endian byte length of one 16-axis `i16` joint slab (`16 * 2 = 32` bytes).
+pub const JOINT_SLAB_BYTES: usize = MAX_JOINTS * 2;
+
+/// Symmetric full-scale joint position range (`±2π rad` mapped across `±32767`).
+pub const JOINT_POS_MAX_RAD: f32 = core::f32::consts::TAU;
+
+/// Symmetric full-scale joint velocity range (`±60.0 rad/s` mapped across `±32767`).
+pub const JOINT_VEL_MAX_RAD_S: f32 = 60.0;
+
+/// Symmetric full-scale joint torque range (`±60.0 N·m` mapped across `±32767`).
+pub const JOINT_TRQ_MAX_NM: f32 = 60.0;
+
+/// Maximum PD gain scale multiplier (`0..=255` -> `0.0..=2.0x`).
+pub const JOINT_GAIN_SCALE_MAX: f32 = 2.0;
 
 /// Deterministic 32-bit Castagnoli `CRC-32C` fingerprint of the canonical `bbwire` type definitions,
 /// generated at compile time by `crates/bbwire/build.rs` and checked before `postcard` deserialization.
@@ -111,6 +129,18 @@ pub enum VehicleDomain {
     Quadcopter,
     Rover,
     SurfaceBoat,
+    Biped,
+    Quadruped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeggedJointTargets {
+    pub active_mask: u16,
+    pub pos_le: [u8; 32],
+    pub vel_le: [u8; 32],
+    pub trq_le: [u8; 32],
+    pub kp_scale: [u8; 16],
+    pub kd_scale: [u8; 16],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -138,6 +168,8 @@ pub enum CompanionMode {
         yaw_rate_rad_s: f32,
     },
     HoldPosition,
+    LeggedJointTargets(LeggedJointTargets),
+    BellyFlopPerch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +218,20 @@ pub struct McuTelemetry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointTelemetry {
+    pub uptime_us: u64,
+    pub active_mask: u16,
+    pub pos_le: [u8; 32],
+    pub vel_le: [u8; 32],
+    pub trq_le: [u8; 32],
+    pub kp_scale: [u8; 16],
+    pub kd_scale: [u8; 16],
+    pub vbus_mv: [u16; 2],
+    pub temp_c: [i8; 16],
+    pub fault: [u8; 16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingFrame {
     pub ping_seq: u32,
     pub t1_companion_tx_us: u64,
@@ -219,8 +265,269 @@ pub enum McuFrame {
     Telemetry(McuTelemetry),
     Pong(PongFrame),
     Hello(HelloFrame),
+    JointTelemetry(JointTelemetry),
 }
 // END_WIRE_SCHEMA
+
+/// Packs `16` signed `i16` joint samples into an invariant `32`-byte little-endian slab.
+#[must_use]
+pub const fn pack_i16_slab_le(values: &[i16; MAX_JOINTS]) -> [u8; JOINT_SLAB_BYTES] {
+    let mut slab = [0u8; JOINT_SLAB_BYTES];
+    let mut i = 0;
+    while i < MAX_JOINTS {
+        let le = values[i].to_le_bytes();
+        slab[2 * i] = le[0];
+        slab[2 * i + 1] = le[1];
+        i += 1;
+    }
+    slab
+}
+
+/// Unpacks an invariant `32`-byte little-endian slab into `16` signed `i16` joint samples.
+#[must_use]
+pub const fn unpack_i16_slab_le(slab: &[u8; JOINT_SLAB_BYTES]) -> [i16; MAX_JOINTS] {
+    let mut values = [0i16; MAX_JOINTS];
+    let mut i = 0;
+    while i < MAX_JOINTS {
+        values[i] = i16::from_le_bytes([slab[2 * i], slab[2 * i + 1]]);
+        i += 1;
+    }
+    values
+}
+
+#[inline]
+fn quantize_signed_i16(value: f32, full_scale: f32) -> Option<i16> {
+    if !value.is_finite() || value < -full_scale || value > full_scale {
+        return None;
+    }
+    if value == 0.0 {
+        return Some(0);
+    }
+    let scaled = (f64::from(value) / f64::from(full_scale)) * 32_767.0;
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    };
+    Some(rounded.clamp(-32_767, 32_767) as i16)
+}
+
+#[inline]
+fn dequantize_signed_i16(raw: i16, full_scale: f32) -> f32 {
+    if raw == i16::MIN {
+        return -full_scale;
+    }
+    if raw == i16::MAX {
+        return full_scale;
+    }
+    if raw == 0 {
+        return 0.0;
+    }
+    let val = ((f64::from(raw) / 32_767.0) * f64::from(full_scale)) as f32;
+    val.clamp(-full_scale, full_scale)
+}
+
+/// Quantizes a joint angle in `[-2π, +2π]` rad onto `[-32767, +32767]`, rejecting non-finite and
+/// out-of-range inputs.
+#[inline]
+#[must_use]
+pub fn quantize_joint_pos_rad(pos_rad: f32) -> Option<i16> {
+    quantize_signed_i16(pos_rad, JOINT_POS_MAX_RAD)
+}
+
+/// Decodes a quantized joint angle onto `[-2π, +2π]` rad, clamping `i16::MIN` (`-32768`) to `-2π`.
+#[inline]
+#[must_use]
+pub fn dequantize_joint_pos_rad(raw: i16) -> f32 {
+    dequantize_signed_i16(raw, JOINT_POS_MAX_RAD)
+}
+
+/// Quantizes a joint velocity in `[-60.0, +60.0]` rad/s onto `[-32767, +32767]`, rejecting
+/// non-finite and out-of-range inputs.
+#[inline]
+#[must_use]
+pub fn quantize_joint_vel_rad_s(vel_rad_s: f32) -> Option<i16> {
+    quantize_signed_i16(vel_rad_s, JOINT_VEL_MAX_RAD_S)
+}
+
+/// Decodes a quantized joint velocity onto `[-60.0, +60.0]` rad/s, clamping `-32768` to `-60.0`.
+#[inline]
+#[must_use]
+pub fn dequantize_joint_vel_rad_s(raw: i16) -> f32 {
+    dequantize_signed_i16(raw, JOINT_VEL_MAX_RAD_S)
+}
+
+/// Quantizes a joint torque in `[-60.0, +60.0]` N·m onto `[-32767, +32767]`, rejecting non-finite
+/// and out-of-range inputs.
+#[inline]
+#[must_use]
+pub fn quantize_joint_trq_nm(trq_nm: f32) -> Option<i16> {
+    quantize_signed_i16(trq_nm, JOINT_TRQ_MAX_NM)
+}
+
+/// Decodes a quantized joint torque onto `[-60.0, +60.0]` N·m, clamping `-32768` to `-60.0`.
+#[inline]
+#[must_use]
+pub fn dequantize_joint_trq_nm(raw: i16) -> f32 {
+    dequantize_signed_i16(raw, JOINT_TRQ_MAX_NM)
+}
+
+/// Quantizes a PD gain scale in `[0.0, 2.0]` onto `0..=255`, rejecting non-finite and out-of-range
+/// inputs.
+#[inline]
+#[must_use]
+pub fn quantize_gain_scale(scale: f32) -> Option<u8> {
+    if !scale.is_finite() || !(0.0..=JOINT_GAIN_SCALE_MAX).contains(&scale) {
+        return None;
+    }
+    if scale == 0.0 {
+        return Some(0);
+    }
+    let scaled = (f64::from(scale) / f64::from(JOINT_GAIN_SCALE_MAX)) * 255.0;
+    Some(((scaled + 0.5) as u16).min(255) as u8)
+}
+
+/// Decodes a `u8` PD gain scale (`0..=255`) onto `[0.0, 2.0]`.
+#[inline]
+#[must_use]
+pub fn dequantize_gain_scale(raw: u8) -> f32 {
+    if raw == 0 {
+        return 0.0;
+    }
+    if raw == u8::MAX {
+        return JOINT_GAIN_SCALE_MAX;
+    }
+    ((f64::from(raw) / 255.0) * f64::from(JOINT_GAIN_SCALE_MAX)) as f32
+}
+
+impl LeggedJointTargets {
+    /// Quantizes physical 16-axis arrays into fixed-LE wire slabs, returning `None` if any element
+    /// is non-finite or out of range.
+    #[must_use]
+    pub fn from_physical(
+        active_mask: u16,
+        pos_rad: &[f32; MAX_JOINTS],
+        vel_rad_s: &[f32; MAX_JOINTS],
+        trq_nm: &[f32; MAX_JOINTS],
+        kp_scale: &[f32; MAX_JOINTS],
+        kd_scale: &[f32; MAX_JOINTS],
+    ) -> Option<Self> {
+        let mut pos_q = [0i16; MAX_JOINTS];
+        let mut vel_q = [0i16; MAX_JOINTS];
+        let mut trq_q = [0i16; MAX_JOINTS];
+        let mut kp_q = [0u8; MAX_JOINTS];
+        let mut kd_q = [0u8; MAX_JOINTS];
+        for i in 0..MAX_JOINTS {
+            pos_q[i] = quantize_joint_pos_rad(pos_rad[i])?;
+            vel_q[i] = quantize_joint_vel_rad_s(vel_rad_s[i])?;
+            trq_q[i] = quantize_joint_trq_nm(trq_nm[i])?;
+            kp_q[i] = quantize_gain_scale(kp_scale[i])?;
+            kd_q[i] = quantize_gain_scale(kd_scale[i])?;
+        }
+        Some(Self {
+            active_mask,
+            pos_le: pack_i16_slab_le(&pos_q),
+            vel_le: pack_i16_slab_le(&vel_q),
+            trq_le: pack_i16_slab_le(&trq_q),
+            kp_scale: kp_q,
+            kd_scale: kd_q,
+        })
+    }
+
+    #[must_use]
+    pub fn pos_rad(&self) -> [f32; MAX_JOINTS] {
+        unpack_i16_slab_le(&self.pos_le).map(dequantize_joint_pos_rad)
+    }
+
+    #[must_use]
+    pub fn vel_rad_s(&self) -> [f32; MAX_JOINTS] {
+        unpack_i16_slab_le(&self.vel_le).map(dequantize_joint_vel_rad_s)
+    }
+
+    #[must_use]
+    pub fn trq_nm(&self) -> [f32; MAX_JOINTS] {
+        unpack_i16_slab_le(&self.trq_le).map(dequantize_joint_trq_nm)
+    }
+
+    #[must_use]
+    pub fn kp_scale_f32(&self) -> [f32; MAX_JOINTS] {
+        self.kp_scale.map(dequantize_gain_scale)
+    }
+
+    #[must_use]
+    pub fn kd_scale_f32(&self) -> [f32; MAX_JOINTS] {
+        self.kd_scale.map(dequantize_gain_scale)
+    }
+}
+
+impl JointTelemetry {
+    /// Quantizes physical 16-axis telemetry arrays into fixed-LE wire slabs, returning `None` if
+    /// any element is non-finite or out of range.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_physical(
+        uptime_us: u64,
+        active_mask: u16,
+        pos_rad: &[f32; MAX_JOINTS],
+        vel_rad_s: &[f32; MAX_JOINTS],
+        trq_nm: &[f32; MAX_JOINTS],
+        kp_scale: &[f32; MAX_JOINTS],
+        kd_scale: &[f32; MAX_JOINTS],
+        vbus_mv: [u16; 2],
+        temp_c: [i8; MAX_JOINTS],
+        fault: [u8; MAX_JOINTS],
+    ) -> Option<Self> {
+        let mut pos_q = [0i16; MAX_JOINTS];
+        let mut vel_q = [0i16; MAX_JOINTS];
+        let mut trq_q = [0i16; MAX_JOINTS];
+        let mut kp_q = [0u8; MAX_JOINTS];
+        let mut kd_q = [0u8; MAX_JOINTS];
+        for i in 0..MAX_JOINTS {
+            pos_q[i] = quantize_joint_pos_rad(pos_rad[i])?;
+            vel_q[i] = quantize_joint_vel_rad_s(vel_rad_s[i])?;
+            trq_q[i] = quantize_joint_trq_nm(trq_nm[i])?;
+            kp_q[i] = quantize_gain_scale(kp_scale[i])?;
+            kd_q[i] = quantize_gain_scale(kd_scale[i])?;
+        }
+        Some(Self {
+            uptime_us,
+            active_mask,
+            pos_le: pack_i16_slab_le(&pos_q),
+            vel_le: pack_i16_slab_le(&vel_q),
+            trq_le: pack_i16_slab_le(&trq_q),
+            kp_scale: kp_q,
+            kd_scale: kd_q,
+            vbus_mv,
+            temp_c,
+            fault,
+        })
+    }
+
+    #[must_use]
+    pub fn pos_rad(&self) -> [f32; MAX_JOINTS] {
+        unpack_i16_slab_le(&self.pos_le).map(dequantize_joint_pos_rad)
+    }
+
+    #[must_use]
+    pub fn vel_rad_s(&self) -> [f32; MAX_JOINTS] {
+        unpack_i16_slab_le(&self.vel_le).map(dequantize_joint_vel_rad_s)
+    }
+
+    #[must_use]
+    pub fn trq_nm(&self) -> [f32; MAX_JOINTS] {
+        unpack_i16_slab_le(&self.trq_le).map(dequantize_joint_trq_nm)
+    }
+
+    #[must_use]
+    pub fn kp_scale_f32(&self) -> [f32; MAX_JOINTS] {
+        self.kp_scale.map(dequantize_gain_scale)
+    }
+
+    #[must_use]
+    pub fn kd_scale_f32(&self) -> [f32; MAX_JOINTS] {
+        self.kd_scale.map(dequantize_gain_scale)
+    }
+}
 
 impl ImuTelemetry {
     /// Returns `true` iff a sample is present and all 7 inertial and temperature `f32` values are finite.
@@ -433,12 +740,13 @@ mod tests {
         // mutating any enum variant or struct field fails both `WIRE_SCHEMA_HASH` and per-variant bytes!
         const CANONICAL_NORMALIZED_SCHEMA: &[u8] = concat!(
             "bbwire-schema-v2:",
-            "pubenumVehicleDomain{Quadcopter,Rover,SurfaceBoat,}",
+            "pubenumVehicleDomain{Quadcopter,Rover,SurfaceBoat,Biped,Quadruped,}",
+            "pubstructLeggedJointTargets{pubactive_mask:u16,pubpos_le:[u8;32],pubvel_le:[u8;32],pubtrq_le:[u8;32],pubkp_scale:[u8;16],pubkd_scale:[u8;16],}",
             "pubstructCompanionCommand{pubseq:u32,pubmcu_session_nonce:u32,pubproducer_mcu_us:u64,pubsource_age_us:u64,pubmode:CompanionMode,}",
             "pubenumCompanionMode{Disarmed,",
             "TeleopVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
             "AutonomousVelocity{vx_m_s:f32,vy_m_s:f32,vz_m_s:f32,yaw_rate_rad_s:f32,},",
-            "HoldPosition,}",
+            "HoldPosition,LeggedJointTargets(LeggedJointTargets),BellyFlopPerch,}",
             "pubenumControlAuthority{DirectCrsfOverride,CompanionTeleop,CompanionAutonomous,McuFailsafe,}",
             "pubenumImuTelemetry{Unavailable,",
             "Sample{sample_mcu_us:u64,latest_read_ok:bool,body_rates_rad_s:[f32;3],accel_body_m_s2:[f32;3],temp_c:f32,},}",
@@ -448,11 +756,12 @@ mod tests {
             "pubactive_authority:ControlAuthority,pubarmed:bool,pubquat_wxyz:[f32;4],",
             "pubimu:ImuTelemetry,pubimu_fault_count:u32,publoop_dt_us:u16,",
             "pubmax_loop_dt_us:u16,pubfailsafe_count:u32,pubcrc_error_count:u32,pubschema_mismatch_count:u32,}",
+            "pubstructJointTelemetry{pubuptime_us:u64,pubactive_mask:u16,pubpos_le:[u8;32],pubvel_le:[u8;32],pubtrq_le:[u8;32],pubkp_scale:[u8;16],pubkd_scale:[u8;16],pubvbus_mv:[u16;2],pubtemp_c:[i8;16],pubfault:[u8;16],}",
             "pubstructPingFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,}",
             "pubstructPongFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,pubt2_mcu_rx_us:u64,pubt3_mcu_tx_us:u64,}",
             "pubstructHelloFrame{pubwire_version:u8,pubschema_hash:u32,pubbuild_id:u64,pubsession_nonce:u32,}",
             "pubenumCompanionFrame{Command(CompanionCommand),Ping(PingFrame),Hello(HelloFrame),}",
-            "pubenumMcuFrame{Telemetry(McuTelemetry),Pong(PongFrame),Hello(HelloFrame),}"
+            "pubenumMcuFrame{Telemetry(McuTelemetry),Pong(PongFrame),Hello(HelloFrame),JointTelemetry(JointTelemetry),}"
         )
         .as_bytes();
         let expected_schema_hash = oracle_crc32c_bitwise(CANONICAL_NORMALIZED_SCHEMA);
@@ -584,11 +893,13 @@ mod tests {
         );
         assert_eq!(decode_companion_frame(whello), Ok(c_hello));
 
-        // 2. McuFrame variants + ALL 3 VehicleDomain variants (`0..=2`) + ALL 4 ControlAuthority variants (`0..=3`):
+        // 2. McuFrame variants + ALL 5 VehicleDomain variants (`0..=4`) + ALL 4 ControlAuthority variants (`0..=3`):
         let domain_cases = [
             (VehicleDomain::Quadcopter, 0x00u8),
             (VehicleDomain::Rover, 0x01u8),
             (VehicleDomain::SurfaceBoat, 0x02u8),
+            (VehicleDomain::Biped, 0x03u8),
+            (VehicleDomain::Quadruped, 0x04u8),
         ];
         let auth_cases = [
             (ControlAuthority::DirectCrsfOverride, 0x00u8),
@@ -894,18 +1205,19 @@ mod tests {
         );
         assert!(dir_err_comp.is_protocol_mismatch());
 
-        // 4. Legacy Wire v2 (`version = 2`), Wire v3 (`version = 3`), and Wire v4 (`version = 4`)
-        //    frames fail closed at byte 0 with `UnsupportedVersion(2|3|4)`
-        //    (`is_protocol_mismatch() == true`) in both directions, while upgraded Wire v5
-        //    (`WIRE_PROTOCOL_VERSION == 5`) peers interoperate cleanly.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 5);
+        // 4. Legacy Wire v2..=v5 frames fail closed at byte 0 with `UnsupportedVersion(2|3|4|5)`
+        //    (`is_protocol_mismatch() == true`) in both directions, while upgraded Wire v6
+        //    (`WIRE_PROTOCOL_VERSION == 6`) peers interoperate cleanly.
+        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
         assert_ne!(WIRE_SCHEMA_HASH, 0xa64a_ee57);
         assert_ne!(WIRE_SCHEMA_HASH, 0x0181_faa8);
         assert_ne!(WIRE_SCHEMA_HASH, 0x1895_2364);
+        assert_ne!(WIRE_SCHEMA_HASH, 0xc61c_8db9);
         for (legacy_ver, legacy_hash) in [
             (2u8, 0xa64a_ee57u32),
             (3u8, 0x0181_faa8u32),
             (4u8, 0x1895_2364u32),
+            (5u8, 0xc61c_8db9u32),
         ] {
             let legacy_comp_ping = encode_raw_payload_with_header(
                 legacy_ver,
@@ -1400,8 +1712,9 @@ mod tests {
     // spec: wire-link / Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
     #[test]
     fn param_load_status_and_unknown_domain_round_trip_and_v3_rejected() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 5);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
         assert_ne!(WIRE_SCHEMA_HASH, 0x1895_2364);
+        assert_ne!(WIRE_SCHEMA_HASH, 0xc61c_8db9);
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
 
         // Loaded states carry Some(domain) and discriminant 0x00 for ParamLoadStatus::Loaded.
@@ -1486,8 +1799,12 @@ mod tests {
             assert_eq!(decode_mcu_frame(wire), Ok(frame));
         }
 
-        // Wire v3 and Wire v4 frames (even with valid CRC-32C) fail pre-deserialize as UnsupportedVersion.
-        for (legacy_ver, legacy_hash) in [(3u8, 0x0181_faa8u32), (4u8, 0x1895_2364u32)] {
+        // Wire v3, v4, and v5 frames (even with valid CRC-32C) fail pre-deserialize as UnsupportedVersion.
+        for (legacy_ver, legacy_hash) in [
+            (3u8, 0x0181_faa8u32),
+            (4u8, 0x1895_2364u32),
+            (5u8, 0xc61c_8db9u32),
+        ] {
             let legacy_wire = encode_raw_payload_with_header(
                 legacy_ver,
                 WireDirection::McuToCompanion.as_byte(),
@@ -1607,5 +1924,358 @@ mod tests {
                 assert_eq!(seen, Some(Err(DecodeError::IntegrityOrDeserializeFailure)));
             }
         }
+    }
+
+    // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
+    #[test]
+    fn wire_v6_jointbus_worst_case_163b_180b_oracle_and_distinct_gains() {
+        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+        assert_eq!(MAX_JOINTS, 16);
+        assert_eq!(JOINT_SLAB_BYTES, 32);
+
+        // Alternating i16::MIN, i16::MAX, -32767, +32767, -1, 0, +1, 0x1234 across all 16 axes.
+        let pos_q: [i16; 16] = [
+            i16::MIN,
+            i16::MAX,
+            -32_767,
+            32_767,
+            -16_384,
+            16_384,
+            -1,
+            0,
+            1,
+            0x1234,
+            -0x1234,
+            25_000,
+            -25_000,
+            i16::MIN,
+            i16::MAX,
+            -100,
+        ];
+        let vel_q: [i16; 16] = [
+            i16::MAX,
+            i16::MIN,
+            12_345,
+            -12_345,
+            0,
+            -1,
+            1,
+            32_767,
+            -32_767,
+            i16::MIN,
+            i16::MAX,
+            4_096,
+            -4_096,
+            20_000,
+            -20_000,
+            777,
+        ];
+        let trq_q: [i16; 16] = [
+            -32_767,
+            32_767,
+            i16::MIN,
+            i16::MAX,
+            -5_555,
+            5_555,
+            0,
+            1,
+            -1,
+            30_000,
+            -30_000,
+            1_024,
+            -1_024,
+            i16::MAX,
+            i16::MIN,
+            -42,
+        ];
+        let kp_scale: [u8; 16] = [
+            0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255,
+        ];
+        let kd_scale: [u8; 16] = [
+            255, 240, 225, 210, 195, 180, 165, 150, 135, 120, 105, 90, 75, 60, 45, 0,
+        ];
+        let pos_le = pack_i16_slab_le(&pos_q);
+        let vel_le = pack_i16_slab_le(&vel_q);
+        let trq_le = pack_i16_slab_le(&trq_q);
+        assert_eq!(unpack_i16_slab_le(&pos_le), pos_q);
+        assert_eq!(unpack_i16_slab_le(&vel_le), vel_q);
+        assert_eq!(unpack_i16_slab_le(&trq_le), trq_q);
+        // Verify explicit little-endian byte order on axis 0 (i16::MIN = 0x8000 -> [0x00, 0x80])
+        // and axis 9 (0x1234 -> [0x34, 0x12]).
+        assert_eq!([pos_le[0], pos_le[1]], [0x00, 0x80]);
+        assert_eq!([pos_le[18], pos_le[19]], [0x34, 0x12]);
+
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Worst-case CompanionFrame::Command(LeggedJointTargets) = 163 B raw payload.
+        let targets = LeggedJointTargets {
+            active_mask: u16::MAX,
+            pos_le,
+            vel_le,
+            trq_le,
+            kp_scale,
+            kd_scale,
+        };
+        let cmd_targets = CompanionFrame::Command(CompanionCommand {
+            seq: u32::MAX,
+            mcu_session_nonce: u32::MAX,
+            producer_mcu_us: u64::MAX,
+            source_age_us: u64::MAX,
+            mode: CompanionMode::LeggedJointTargets(targets),
+        });
+        let mut expected_targets_payload = [0u8; 163];
+        let mut p = 0usize;
+        expected_targets_payload[p] = 0x00; // CompanionFrame::Command
+        p += 1;
+        // u32::MAX varint (5 B) x 2
+        let u32_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        expected_targets_payload[p..p + 5].copy_from_slice(&u32_max_v);
+        p += 5;
+        expected_targets_payload[p..p + 5].copy_from_slice(&u32_max_v);
+        p += 5;
+        // u64::MAX varint (10 B) x 2
+        let u64_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        expected_targets_payload[p..p + 10].copy_from_slice(&u64_max_v);
+        p += 10;
+        expected_targets_payload[p..p + 10].copy_from_slice(&u64_max_v);
+        p += 10;
+        expected_targets_payload[p] = 0x04; // CompanionMode::LeggedJointTargets
+        p += 1;
+        // u16::MAX varint (3 B)
+        let u16_max_v = [0xFF, 0xFF, 0x03];
+        expected_targets_payload[p..p + 3].copy_from_slice(&u16_max_v);
+        p += 3;
+        expected_targets_payload[p..p + 32].copy_from_slice(&pos_le);
+        p += 32;
+        expected_targets_payload[p..p + 32].copy_from_slice(&vel_le);
+        p += 32;
+        expected_targets_payload[p..p + 32].copy_from_slice(&trq_le);
+        p += 32;
+        expected_targets_payload[p..p + 16].copy_from_slice(&kp_scale);
+        p += 16;
+        expected_targets_payload[p..p + 16].copy_from_slice(&kd_scale);
+        p += 16;
+        assert_eq!(p, 163);
+        assert!(p <= MAX_RAW_PAYLOAD_LEN);
+
+        let w_targets = encode_companion_frame(&cmd_targets, &mut buf).unwrap();
+        assert!(w_targets.len() <= MAX_WIRE_FRAME_LEN);
+        assert_eq!(w_targets.last(), Some(&0x00));
+        assert!(!w_targets[..w_targets.len() - 1].contains(&0x00));
+        assert_matches_oracle_wire(
+            w_targets,
+            WireDirection::CompanionToMcu,
+            &expected_targets_payload,
+        );
+        assert_eq!(decode_companion_frame(w_targets), Ok(cmd_targets));
+
+        // 2. CompanionMode::BellyFlopPerch (discriminant 0x05)
+        let cmd_perch = CompanionFrame::Command(CompanionCommand {
+            seq: 9,
+            mcu_session_nonce: 5,
+            producer_mcu_us: 10,
+            source_age_us: 0,
+            mode: CompanionMode::BellyFlopPerch,
+        });
+        let w_perch = encode_companion_frame(&cmd_perch, &mut buf).unwrap();
+        assert_matches_oracle_wire(
+            w_perch,
+            WireDirection::CompanionToMcu,
+            &[0x00, 0x09, 0x05, 0x0A, 0x00, 0x05],
+        );
+        assert_eq!(decode_companion_frame(w_perch), Ok(cmd_perch));
+
+        // 3. Worst-case McuFrame::JointTelemetry = 180 B raw payload (including both 16-byte gain arrays).
+        let temp_c: [i8; 16] = [
+            -40, -10, 0, 15, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 85, 127,
+        ];
+        let fault: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255];
+        let jt = JointTelemetry {
+            uptime_us: u64::MAX,
+            active_mask: u16::MAX,
+            pos_le,
+            vel_le,
+            trq_le,
+            kp_scale,
+            kd_scale,
+            vbus_mv: [u16::MAX, u16::MAX],
+            temp_c,
+            fault,
+        };
+        let jt_frame = McuFrame::JointTelemetry(jt);
+        let mut expected_jt_payload = [0u8; 180];
+        let mut j = 0usize;
+        expected_jt_payload[j] = 0x03; // McuFrame::JointTelemetry
+        j += 1;
+        expected_jt_payload[j..j + 10].copy_from_slice(&u64_max_v);
+        j += 10;
+        expected_jt_payload[j..j + 3].copy_from_slice(&u16_max_v);
+        j += 3;
+        expected_jt_payload[j..j + 32].copy_from_slice(&pos_le);
+        j += 32;
+        expected_jt_payload[j..j + 32].copy_from_slice(&vel_le);
+        j += 32;
+        expected_jt_payload[j..j + 32].copy_from_slice(&trq_le);
+        j += 32;
+        expected_jt_payload[j..j + 16].copy_from_slice(&kp_scale);
+        j += 16;
+        expected_jt_payload[j..j + 16].copy_from_slice(&kd_scale);
+        j += 16;
+        expected_jt_payload[j..j + 3].copy_from_slice(&u16_max_v);
+        j += 3;
+        expected_jt_payload[j..j + 3].copy_from_slice(&u16_max_v);
+        j += 3;
+        for &tc in &temp_c {
+            expected_jt_payload[j] = tc as u8;
+            j += 1;
+        }
+        expected_jt_payload[j..j + 16].copy_from_slice(&fault);
+        j += 16;
+        assert_eq!(j, 180);
+        assert!(j <= MAX_RAW_PAYLOAD_LEN);
+
+        let w_jt = encode_mcu_frame(&jt_frame, &mut buf).unwrap();
+        assert!(w_jt.len() <= MAX_WIRE_FRAME_LEN);
+        assert_eq!(w_jt.last(), Some(&0x00));
+        assert!(!w_jt[..w_jt.len() - 1].contains(&0x00));
+        assert_matches_oracle_wire(w_jt, WireDirection::McuToCompanion, &expected_jt_payload);
+        assert_eq!(decode_mcu_frame(w_jt), Ok(jt_frame));
+    }
+
+    // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
+    #[test]
+    fn wire_v6_jointbus_quantizer_endpoints_min_clamp_and_out_of_range_rejection() {
+        // Position (±2π rad): endpoints encode as ±32767, 0 -> 0, -32768 decodes to -2π (never below).
+        assert_eq!(quantize_joint_pos_rad(0.0), Some(0));
+        assert_eq!(quantize_joint_pos_rad(-0.0), Some(0));
+        assert_eq!(quantize_joint_pos_rad(JOINT_POS_MAX_RAD), Some(32_767));
+        assert_eq!(quantize_joint_pos_rad(-JOINT_POS_MAX_RAD), Some(-32_767));
+        assert_eq!(dequantize_joint_pos_rad(0), 0.0);
+        assert_eq!(dequantize_joint_pos_rad(32_767), JOINT_POS_MAX_RAD);
+        assert_eq!(dequantize_joint_pos_rad(-32_767), -JOINT_POS_MAX_RAD);
+        assert_eq!(dequantize_joint_pos_rad(i16::MIN), -JOINT_POS_MAX_RAD);
+        assert!(dequantize_joint_pos_rad(i16::MIN) >= -JOINT_POS_MAX_RAD);
+        let half_pos = quantize_joint_pos_rad(core::f32::consts::PI).unwrap();
+        assert_eq!(half_pos, 16_384);
+        assert!((dequantize_joint_pos_rad(half_pos) - core::f32::consts::PI).abs() <= 0.000_2);
+        let neg_half_pos = quantize_joint_pos_rad(-core::f32::consts::PI).unwrap();
+        assert_eq!(neg_half_pos, -16_384);
+        assert!((dequantize_joint_pos_rad(neg_half_pos) + core::f32::consts::PI).abs() <= 0.000_2);
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            JOINT_POS_MAX_RAD + 1e-3,
+            -(JOINT_POS_MAX_RAD + 1e-3),
+        ] {
+            assert_eq!(quantize_joint_pos_rad(bad), None);
+        }
+
+        // Velocity (±60 rad/s)
+        assert_eq!(quantize_joint_vel_rad_s(0.0), Some(0));
+        assert_eq!(quantize_joint_vel_rad_s(60.0), Some(32_767));
+        assert_eq!(quantize_joint_vel_rad_s(-60.0), Some(-32_767));
+        assert_eq!(dequantize_joint_vel_rad_s(0), 0.0);
+        assert_eq!(dequantize_joint_vel_rad_s(32_767), 60.0);
+        assert_eq!(dequantize_joint_vel_rad_s(-32_767), -60.0);
+        assert_eq!(dequantize_joint_vel_rad_s(i16::MIN), -60.0);
+        assert!(dequantize_joint_vel_rad_s(i16::MIN) >= -60.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 60.001, -60.001] {
+            assert_eq!(quantize_joint_vel_rad_s(bad), None);
+        }
+
+        // Torque (±60 N·m)
+        assert_eq!(quantize_joint_trq_nm(0.0), Some(0));
+        assert_eq!(quantize_joint_trq_nm(60.0), Some(32_767));
+        assert_eq!(quantize_joint_trq_nm(-60.0), Some(-32_767));
+        assert_eq!(dequantize_joint_trq_nm(0), 0.0);
+        assert_eq!(dequantize_joint_trq_nm(32_767), 60.0);
+        assert_eq!(dequantize_joint_trq_nm(-32_767), -60.0);
+        assert_eq!(dequantize_joint_trq_nm(i16::MIN), -60.0);
+        assert!(dequantize_joint_trq_nm(i16::MIN) >= -60.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 60.001, -60.001] {
+            assert_eq!(quantize_joint_trq_nm(bad), None);
+        }
+
+        // Gain scale (0.0..=2.0 -> 0..=255)
+        assert_eq!(quantize_gain_scale(0.0), Some(0));
+        assert_eq!(quantize_gain_scale(-0.0), Some(0));
+        assert_eq!(quantize_gain_scale(1.0), Some(128));
+        assert_eq!(quantize_gain_scale(2.0), Some(255));
+        assert_eq!(dequantize_gain_scale(0), 0.0);
+        assert_eq!(dequantize_gain_scale(255), 2.0);
+        assert!((dequantize_gain_scale(128) - (128.0 * 2.0 / 255.0)).abs() <= 1e-6);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.001, 2.001] {
+            assert_eq!(quantize_gain_scale(bad), None);
+        }
+
+        // Struct physical constructors & decode accessors
+        let mut pos = [0.0f32; MAX_JOINTS];
+        let mut vel = [0.0f32; MAX_JOINTS];
+        let mut trq = [0.0f32; MAX_JOINTS];
+        let mut kp = [1.0f32; MAX_JOINTS];
+        let mut kd = [2.0f32; MAX_JOINTS];
+        pos[0] = JOINT_POS_MAX_RAD;
+        pos[1] = -JOINT_POS_MAX_RAD;
+        vel[0] = 60.0;
+        vel[1] = -60.0;
+        trq[0] = 60.0;
+        trq[1] = -60.0;
+        kp[0] = 0.0;
+        kd[1] = 0.0;
+        let t = LeggedJointTargets::from_physical(0x1FFF, &pos, &vel, &trq, &kp, &kd).unwrap();
+        assert_eq!(t.pos_rad()[0], JOINT_POS_MAX_RAD);
+        assert_eq!(t.pos_rad()[1], -JOINT_POS_MAX_RAD);
+        assert_eq!(t.vel_rad_s()[0], 60.0);
+        assert_eq!(t.vel_rad_s()[1], -60.0);
+        assert_eq!(t.trq_nm()[0], 60.0);
+        assert_eq!(t.trq_nm()[1], -60.0);
+        assert_eq!(t.kp_scale_f32()[0], 0.0);
+        assert!((t.kp_scale_f32()[1] - (128.0 * 2.0 / 255.0)).abs() <= 1e-6);
+        assert_eq!(t.kd_scale_f32()[0], 2.0);
+        assert_eq!(t.kd_scale_f32()[1], 0.0);
+
+        let jt = JointTelemetry::from_physical(
+            42_000,
+            0x0FFF,
+            &pos,
+            &vel,
+            &trq,
+            &kp,
+            &kd,
+            [19_200, 19_100],
+            [35; 16],
+            [0; 16],
+        )
+        .unwrap();
+        assert_eq!(jt.pos_rad()[0], JOINT_POS_MAX_RAD);
+        assert_eq!(jt.pos_rad()[1], -JOINT_POS_MAX_RAD);
+        assert_eq!(jt.vel_rad_s()[0], 60.0);
+        assert_eq!(jt.trq_nm()[0], 60.0);
+        assert_eq!(jt.kp_scale_f32()[0], 0.0);
+        assert!((jt.kp_scale_f32()[1] - (128.0 * 2.0 / 255.0)).abs() <= 1e-6);
+        assert_eq!(jt.kd_scale_f32()[0], 2.0);
+
+        // Out-of-range element on any axis rejects the whole struct.
+        pos[15] = JOINT_POS_MAX_RAD + 0.01;
+        assert_eq!(
+            LeggedJointTargets::from_physical(0xFFFF, &pos, &vel, &trq, &kp, &kd),
+            None
+        );
+        assert_eq!(
+            JointTelemetry::from_physical(
+                42_000,
+                0xFFFF,
+                &pos,
+                &vel,
+                &trq,
+                &kp,
+                &kd,
+                [19_200, 19_100],
+                [35; 16],
+                [0; 16],
+            ),
+            None
+        );
     }
 }

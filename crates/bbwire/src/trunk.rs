@@ -12,8 +12,8 @@ use crate::frame::{
     CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, encode_mcu_frame,
 };
 use crate::{
-    CompanionCommand, CompanionFrame, HelloFrame, McuFrame, McuTelemetry, PingFrame, PongFrame,
-    seq_is_newer,
+    CompanionCommand, CompanionFrame, HelloFrame, JointTelemetry, McuFrame, McuTelemetry,
+    PingFrame, PongFrame, seq_is_newer,
 };
 
 /// Default board-to-board trunk baud rate (`921,600` bps).
@@ -587,6 +587,15 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
             .schema_mismatch_count
             .max(self.schema_mismatch_count);
         encode_mcu_frame(&McuFrame::Telemetry(telemetry), out)
+    }
+
+    /// Encodes a `200 Hz` [`JointTelemetry`] frame into `out`.
+    pub fn encode_joint_telemetry<'a>(
+        &mut self,
+        telemetry: JointTelemetry,
+        out: &'a mut [u8],
+    ) -> Result<&'a [u8], EncodeError> {
+        encode_mcu_frame(&McuFrame::JointTelemetry(telemetry), out)
     }
 
     /// Encodes the next highest-priority outbound frame (`Pong` > due `Hello` > `Telemetry`)
@@ -1701,10 +1710,25 @@ mod tests {
         assert_eq!(ep.schema_mismatch_count(), 5);
         assert_eq!(ep.crc_error_count(), 0);
 
-        // Upgraded Wire v5 (`WIRE_PROTOCOL_VERSION == 5`) Command with matching `mcu_session_nonce`
+        // Legacy Wire v5 (`version = 5`, `schema_hash = 0xc61c_8db9`) fails closed too.
+        let v5_ping = encode_raw_payload_with_header(
+            5,
+            WireDirection::CompanionToMcu.as_byte(),
+            0xc61c_8db9,
+            &[0x01, 0x07, 0x0A],
+            &mut cbuf,
+        )
+        .unwrap();
+        let v5_rej = ep.ingest_rx_bytes(16_000, v5_ping);
+        assert_eq!(v5_rej.schema_mismatches, 1);
+        assert_eq!(v5_rej.valid_frames, 0);
+        assert_eq!(ep.schema_mismatch_count(), 6);
+        assert_eq!(ep.crc_error_count(), 0);
+
+        // Upgraded Wire v6 (`WIRE_PROTOCOL_VERSION == 6`) Command with matching `mcu_session_nonce`
         // and relative `source_age_us` succeeds.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 5);
-        let v5_cmd = CompanionCommand {
+        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+        let v6_cmd = CompanionCommand {
             seq: 1,
             mcu_session_nonce: ep.session_nonce(),
             producer_mcu_us: 20_000,
@@ -1716,11 +1740,11 @@ mod tests {
                 yaw_rate_rad_s: 0.0,
             },
         };
-        let v5_wire = encode_companion_frame(&CompanionFrame::Command(v5_cmd), &mut cbuf).unwrap();
-        let v5_step = ep.ingest_rx_bytes(20_000, v5_wire);
-        assert_eq!(v5_step.valid_frames, 1);
-        assert_eq!(v5_step.schema_mismatches, 0);
-        assert_eq!(v5_step.latest_command, Some((20_000, v5_cmd)));
+        let v6_wire = encode_companion_frame(&CompanionFrame::Command(v6_cmd), &mut cbuf).unwrap();
+        let v6_step = ep.ingest_rx_bytes(20_000, v6_wire);
+        assert_eq!(v6_step.valid_frames, 1);
+        assert_eq!(v6_step.schema_mismatches, 0);
+        assert_eq!(v6_step.latest_command, Some((20_000, v6_cmd)));
 
         // McuTrunkEndpoint::encode_telemetry must also reject inconsistent (domain, param_status).
         let mut bad_telem = sample_telemetry(25_000, 0, 0);
@@ -1842,5 +1866,27 @@ mod tests {
             encode_companion_frame(&CompanionFrame::Command(reseeded_cmd), &mut cbuf).unwrap(),
         );
         assert_eq!(reseeded_step.latest_command, Some((171_000, reseeded_cmd)));
+    }
+
+    // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
+    #[test]
+    fn mcu_trunk_endpoint_encodes_joint_telemetry_round_trip() {
+        let mut ep = McuTrunkEndpoint::<4>::new();
+        let jt = JointTelemetry {
+            uptime_us: 123_456,
+            active_mask: 0x0FFF,
+            pos_le: [0x11; 32],
+            vel_le: [0x22; 32],
+            trq_le: [0x33; 32],
+            kp_scale: [0x44; 16],
+            kd_scale: [0x55; 16],
+            vbus_mv: [19_400, 19_350],
+            temp_c: [32; 16],
+            fault: [0; 16],
+        };
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let wire = ep.encode_joint_telemetry(jt, &mut out).unwrap();
+        assert!(wire.len() <= MAX_WIRE_FRAME_LEN);
+        assert_eq!(decode_mcu_frame(wire), Ok(McuFrame::JointTelemetry(jt)));
     }
 }

@@ -198,6 +198,7 @@ fn spawn_mock_mcu(
                             throttle_norm: 0.0,
                             arm_switch_active: false,
                             override_switch_active: true,
+                            aux_posture_stand: false,
                         });
                     }
                     if let Some((lo, hi)) = faults.transient_override_ticks {
@@ -213,6 +214,7 @@ fn spawn_mock_mcu(
                                 throttle_norm: 0.0,
                                 arm_switch_active: false,
                                 override_switch_active: true,
+                                aux_posture_stand: false,
                             });
                         } else if tick > hi && tick <= hi.saturating_add(5) {
                             mux.update_crsf(CrsfInput {
@@ -226,6 +228,7 @@ fn spawn_mock_mcu(
                                 throttle_norm: 0.0,
                                 arm_switch_active: false,
                                 override_switch_active: false,
+                                aux_posture_stand: false,
                             });
                         }
                     }

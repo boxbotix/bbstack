@@ -55,6 +55,8 @@ pub enum DomainRecord {
     Quadcopter,
     Rover,
     SurfaceBoat,
+    Biped,
+    Quadruped,
 }
 
 impl From<VehicleDomain> for DomainRecord {
@@ -63,6 +65,8 @@ impl From<VehicleDomain> for DomainRecord {
             VehicleDomain::Quadcopter => Self::Quadcopter,
             VehicleDomain::Rover => Self::Rover,
             VehicleDomain::SurfaceBoat => Self::SurfaceBoat,
+            VehicleDomain::Biped => Self::Biped,
+            VehicleDomain::Quadruped => Self::Quadruped,
         }
     }
 }
@@ -193,6 +197,8 @@ pub enum CommandModeRecord {
     TeleopVelocity,
     AutonomousVelocity,
     HoldPosition,
+    LeggedJointTargets,
+    BellyFlopPerch,
 }
 
 /// One `/companion/command` message: a sent [`CompanionCommand`] with its velocity setpoint
@@ -216,6 +222,8 @@ impl CompanionCommandRecord {
         let (mode, vel) = match c.mode {
             CompanionMode::Disarmed => (CommandModeRecord::Disarmed, None),
             CompanionMode::HoldPosition => (CommandModeRecord::HoldPosition, None),
+            CompanionMode::LeggedJointTargets(_) => (CommandModeRecord::LeggedJointTargets, None),
+            CompanionMode::BellyFlopPerch => (CommandModeRecord::BellyFlopPerch, None),
             CompanionMode::TeleopVelocity {
                 vx_m_s,
                 vy_m_s,

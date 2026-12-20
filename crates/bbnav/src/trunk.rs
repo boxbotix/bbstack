@@ -21,9 +21,9 @@ use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
 use bbwire::{
     ClockSync, CompanionCommand, CompanionFrame, CompanionMode, DEFAULT_HELLO_INTERVAL_US,
     DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US, DEFAULT_TRUNK_BAUD,
-    DecodeError, EncodeError, HelloFrame, ImuTelemetry, MAX_COBS_BODY_LEN, MAX_TRUNK_BAUD,
-    MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry, ParamLoadStatus,
-    PingFrame, VehicleDomain, encode_companion_frame, is_valid_trunk_baud,
+    DecodeError, EncodeError, HelloFrame, ImuTelemetry, JointTelemetry, MAX_COBS_BODY_LEN,
+    MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame, McuFrameDecoder, McuTelemetry,
+    ParamLoadStatus, PingFrame, VehicleDomain, encode_companion_frame, is_valid_trunk_baud,
     scale_interval_upper_bound_us,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -466,6 +466,7 @@ pub struct CompanionTrunkCore {
     stream_closed: bool,
     latest_telemetry: Option<McuTelemetry>,
     latest_telemetry_rx_companion_us: Option<u64>,
+    latest_joint_telemetry: Option<JointTelemetry>,
     current_boot_loaded_confirmed_us: Option<u64>,
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
@@ -524,6 +525,7 @@ impl CompanionTrunkCore {
             stream_closed: false,
             latest_telemetry: None,
             latest_telemetry_rx_companion_us: None,
+            latest_joint_telemetry: None,
             current_boot_loaded_confirmed_us: None,
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
@@ -602,6 +604,13 @@ impl CompanionTrunkCore {
         self.peer_hello
     }
 
+    /// Most recently decoded [`JointTelemetry`] frame for the current MCU boot session, if any.
+    #[inline]
+    #[must_use]
+    pub const fn latest_joint_telemetry(&self) -> Option<JointTelemetry> {
+        self.latest_joint_telemetry
+    }
+
     #[inline]
     #[must_use]
     pub const fn is_hello_due(&self, now_companion_us: u64) -> bool {
@@ -635,6 +644,7 @@ impl CompanionTrunkCore {
         self.last_pong_mcu_t3_us = None;
         self.latest_telemetry = None;
         self.latest_telemetry_rx_companion_us = None;
+        self.latest_joint_telemetry = None;
         self.current_boot_loaded_confirmed_us = None;
         self.boot_session_epoch = self.boot_session_epoch.wrapping_add(1);
     }
@@ -865,6 +875,8 @@ impl CompanionTrunkCore {
             CompanionMode::Disarmed
                 | CompanionMode::HoldPosition
                 | CompanionMode::AutonomousVelocity { .. }
+                | CompanionMode::LeggedJointTargets(_)
+                | CompanionMode::BellyFlopPerch
         ) {
             let total_source_age_us =
                 scale_interval_upper_bound_us(now_companion_us.saturating_sub(source_companion_us));
@@ -1023,6 +1035,21 @@ impl CompanionTrunkCore {
                             }
                             self.peer_hello = Some(hello);
                             self.last_boot_hello = Some((hello.session_nonce, hello.build_id));
+                        }
+                        McuFrame::JointTelemetry(jt) => {
+                            let regressed = self
+                                .last_mcu_telem_uptime_us
+                                .is_some_and(|prev_up| jt.uptime_us < prev_up)
+                                || self.last_pong_mcu_t3_us.is_some_and(|prev_t3| {
+                                    jt.uptime_us.saturating_add(MCU_TASK_SKEW_TOLERANCE_US)
+                                        < prev_t3
+                                });
+                            if regressed {
+                                self.invalidate_boot_session();
+                                chunk_telemetry = None;
+                            }
+                            self.last_mcu_telem_uptime_us = Some(jt.uptime_us);
+                            self.latest_joint_telemetry = Some(jt);
                         }
                     }
                 }
@@ -1492,6 +1519,17 @@ impl CompanionTrunkHandle {
     #[must_use]
     pub fn latest_telemetry(&self) -> Option<McuTelemetry> {
         *self.telemetry_rx.borrow()
+    }
+
+    /// Returns the most recently decoded [`JointTelemetry`] frame for the current MCU boot
+    /// session, if any.
+    #[must_use]
+    pub fn latest_joint_telemetry(&self) -> Option<JointTelemetry> {
+        self.cmd
+            .core
+            .lock()
+            .expect("trunk core mutex")
+            .latest_joint_telemetry()
     }
 
     /// Returns the most recently published [`TrunkHealthSnapshot`].
@@ -5253,6 +5291,7 @@ mod tests {
                     link_quality: 100,
                     arm_switch_active: false,
                     override_switch_active: false,
+                    aux_posture_stand: false,
                     roll_norm: 0.0,
                     pitch_norm: 0.0,
                     yaw_norm: 0.0,
@@ -5265,6 +5304,7 @@ mod tests {
                     link_quality: 100,
                     arm_switch_active: true,
                     override_switch_active: false,
+                    aux_posture_stand: false,
                     roll_norm: 0.0,
                     pitch_norm: 0.0,
                     yaw_norm: 0.0,
@@ -8260,6 +8300,125 @@ mod tests {
         assert_eq!(handle.latest_telemetry(), None);
         assert_eq!(handle.latest_health().mcu_domain, None);
         assert_eq!(handle.latest_health().mcu_param_status, None);
+
+        // 7b. Coalesced and split [Telemetry(Loaded armed Rover @ 1_000_000 us), JointTelemetry(@ 1_000 us)]
+        //     must clear chunk_telemetry, watch, and health while preserving the new-boot JointTelemetry
+        //     and accepting a following new-boot Telemetry frame:
+        let mut armed_rover =
+            sample_mcu_telemetry(1_000_000, ControlAuthority::CompanionAutonomous, 0, 0);
+        armed_rover.armed = true;
+        armed_rover.domain = Some(VehicleDomain::Rover);
+        armed_rover.param_status = ParamLoadStatus::Loaded;
+        let jt_new = bbwire::JointTelemetry::from_physical(
+            1_000,
+            0x0FFF,
+            &[0.25; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[1.0; bbwire::MAX_JOINTS],
+            &[1.5; bbwire::MAX_JOINTS],
+            [16_400, 16_300],
+            [32; bbwire::MAX_JOINTS],
+            [0; bbwire::MAX_JOINTS],
+        )
+        .unwrap();
+        let mut new_boot_telem = sample_mcu_telemetry(2_000, ControlAuthority::McuFailsafe, 0, 0);
+        new_boot_telem.armed = false;
+        new_boot_telem.domain = Some(VehicleDomain::Quadruped);
+        new_boot_telem.param_status = ParamLoadStatus::Loaded;
+
+        // Direct CompanionTrunkCore coalesced read check:
+        let mut jt_core = CompanionTrunkCore::new(
+            TrunkConfig::default().stale_timeout_us,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut coal_jt = Vec::new();
+        coal_jt.extend_from_slice(
+            encode_mcu_frame(&McuFrame::Telemetry(armed_rover), &mut wire_buf).unwrap(),
+        );
+        coal_jt.extend_from_slice(
+            encode_mcu_frame(&McuFrame::JointTelemetry(jt_new), &mut wire_buf).unwrap(),
+        );
+        assert_eq!(jt_core.ingest_rx_bytes(10_000, &coal_jt), None);
+        assert_eq!(jt_core.observe_state(10_000).telemetry, None);
+        assert_eq!(jt_core.latest_joint_telemetry(), Some(jt_new));
+        let jt_snap = jt_core.snapshot(10_000);
+        assert_eq!(jt_snap.mcu_domain, None);
+        assert_eq!(jt_snap.mcu_param_status, None);
+
+        // Async handle: coalesced read + following new-boot telemetry + split read:
+        let (comp_jt, mut mcu_jt) = tokio::io::duplex(4096);
+        let (comp_jt_rx, comp_jt_tx) = tokio::io::split(comp_jt);
+        let jt_handle =
+            spawn_companion_trunk_io(comp_jt_rx, comp_jt_tx, TrunkConfig::default()).unwrap();
+
+        mcu_jt.write_all(&coal_jt).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), None);
+        assert_eq!(jt_handle.latest_health().mcu_domain, None);
+        assert_eq!(jt_handle.latest_health().mcu_param_status, None);
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        // Following new-boot Telemetry frame (uptime 2_000 >= 1_000) updates watch/health and keeps jt_new:
+        let w_new_telem =
+            encode_mcu_frame(&McuFrame::Telemetry(new_boot_telem), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_new_telem).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), Some(new_boot_telem));
+        assert_eq!(
+            jt_handle.latest_health().mcu_domain,
+            Some(VehicleDomain::Quadruped)
+        );
+        assert_eq!(
+            jt_handle.latest_health().mcu_param_status,
+            Some(ParamLoadStatus::Loaded)
+        );
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        // Split reads: Read 1 establishes armed Rover at 1_000_000 us, Read 2 regresses via JointTelemetry @ 1_000 us:
+        let w_armed = encode_mcu_frame(&McuFrame::Telemetry(armed_rover), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_armed).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), Some(armed_rover));
+        assert_eq!(
+            jt_handle.latest_health().mcu_domain,
+            Some(VehicleDomain::Rover)
+        );
+
+        let w_jt_only = encode_mcu_frame(&McuFrame::JointTelemetry(jt_new), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_jt_only).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), None);
+        assert_eq!(jt_handle.latest_health().mcu_domain, None);
+        assert_eq!(jt_handle.latest_health().mcu_param_status, None);
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        // New-boot telemetry after split regression also updates watch/health while keeping jt_new:
+        let w_new_telem2 =
+            encode_mcu_frame(&McuFrame::Telemetry(new_boot_telem), &mut wire_buf).unwrap();
+        mcu_jt.write_all(w_new_telem2).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        assert_eq!(jt_handle.latest_telemetry(), Some(new_boot_telem));
+        assert_eq!(jt_handle.latest_joint_telemetry(), Some(jt_new));
+
+        drop(mcu_jt);
+        let _ = jt_handle.shutdown().await;
 
         drop(mcu_side);
         let _ = handle.shutdown().await;
@@ -11604,5 +11763,153 @@ mod tests {
 
             let _ = handle.shutdown().await;
         }
+    }
+
+    // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
+    #[tokio::test]
+    async fn wire_v6_joint_telemetry_and_legged_modes_round_trip_over_duplex_after_clock_lock() {
+        use bbwire::{LeggedJointTargets, MAX_JOINTS, McuTrunkEndpoint, pack_i16_slab_le};
+
+        let (comp_side, mcu_side) = tokio::io::duplex(8192);
+        let (comp_rx, comp_tx) = tokio::io::split(comp_side);
+        let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
+
+        let cfg = TrunkConfig {
+            ping_interval_us: 10_000,
+            command_interval_us: 10_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, cfg).unwrap();
+
+        let injected_jt = JointTelemetry {
+            uptime_us: 250_000,
+            active_mask: 0x0FFF,
+            pos_le: pack_i16_slab_le(&[1_000; MAX_JOINTS]),
+            vel_le: pack_i16_slab_le(&[-500; MAX_JOINTS]),
+            trq_le: pack_i16_slab_le(&[250; MAX_JOINTS]),
+            kp_scale: [128; MAX_JOINTS],
+            kd_scale: [240; MAX_JOINTS],
+            vbus_mv: [19_450, 19_380],
+            temp_c: [34; MAX_JOINTS],
+            fault: [0; MAX_JOINTS],
+        };
+        let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(77);
+        let mut out_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rx_buf = [0u8; 2048];
+
+        // 1. Send MCU Hello + JointTelemetry, and reply to the companion's first Ping to lock ClockSync.
+        let hello_wire = ep.encode_hello(240_000, &mut out_buf).unwrap();
+        mcu_tx.write_all(hello_wire).await.unwrap();
+        let jt_wire = ep
+            .encode_joint_telemetry(injected_jt, &mut out_buf)
+            .unwrap();
+        mcu_tx.write_all(jt_wire).await.unwrap();
+
+        let mut locked = false;
+        for _ in 0..40 {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
+                && n > 0
+            {
+                let step = ep.ingest_rx_bytes(260_000, &rx_buf[..n]);
+                if step.pongs_queued > 0
+                    && let Ok(Some(pong_wire)) = ep.encode_next_pong(260_050, &mut out_buf)
+                {
+                    mcu_tx.write_all(pong_wire).await.unwrap();
+                }
+            }
+            if handle.latest_health().clock_locked
+                && handle.latest_joint_telemetry() == Some(injected_jt)
+            {
+                locked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            locked,
+            "trunk must lock ClockSync and decode JointTelemetry"
+        );
+        assert_eq!(handle.latest_joint_telemetry(), Some(injected_jt));
+
+        // 2. Stage LeggedJointTargets and verify the MCU endpoint receives it intact.
+        let targets = LeggedJointTargets {
+            active_mask: 0x1FFF,
+            pos_le: pack_i16_slab_le(&[-2_048; MAX_JOINTS]),
+            vel_le: pack_i16_slab_le(&[128; MAX_JOINTS]),
+            trq_le: pack_i16_slab_le(&[0; MAX_JOINTS]),
+            kp_scale: [120; MAX_JOINTS],
+            kd_scale: [220; MAX_JOINTS],
+        };
+        assert!(handle.set_command_mode(CompanionMode::LeggedJointTargets(targets)));
+        let mut got_targets = false;
+        for _ in 0..40 {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
+                && n > 0
+            {
+                let step = ep.ingest_rx_bytes(280_000, &rx_buf[..n]);
+                if let Some((_, delivered)) = step.latest_command
+                    && delivered.mode == CompanionMode::LeggedJointTargets(targets)
+                {
+                    got_targets = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_targets, "MCU endpoint must receive LeggedJointTargets");
+
+        // 3. Stage BellyFlopPerch and verify the MCU endpoint receives it intact.
+        assert!(handle.set_command_mode(CompanionMode::BellyFlopPerch));
+        let mut got_perch = false;
+        for _ in 0..40 {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
+                && n > 0
+            {
+                let step = ep.ingest_rx_bytes(300_000, &rx_buf[..n]);
+                if let Some((_, delivered)) = step.latest_command
+                    && delivered.mode == CompanionMode::BellyFlopPerch
+                {
+                    got_perch = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_perch, "MCU endpoint must receive BellyFlopPerch");
+
+        let _ = handle.shutdown().await;
+    }
+
+    // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
+    #[test]
+    fn existing_serial_builder_and_cli_support_ttyama3_and_ttyama2_at_3mbps_hardware_flow_control()
+    {
+        // Default CLI behavior preserved (`/dev/ttyAMA3` @ `921_600`).
+        let def = parse_trunk_args(&[]).unwrap();
+        assert_eq!(def.serial_port, "/dev/ttyAMA3");
+        assert_eq!(def.baud_rate, 921_600);
+
+        // Both named CM5 hardware-flow-controlled paths configure cleanly at 3_000_000 bps.
+        for port in ["/dev/ttyAMA3", "/dev/ttyAMA2"] {
+            let args = vec![
+                "--serial-port".to_string(),
+                port.to_string(),
+                "--baud".to_string(),
+                "3000000".to_string(),
+            ];
+            let cfg = parse_trunk_args(&args).unwrap();
+            assert_eq!(cfg.serial_port, port);
+            assert_eq!(cfg.baud_rate, 3_000_000);
+            let builder = build_serial_port_builder(&cfg).unwrap();
+            let debug_repr = format!("{builder:?}");
+            assert!(debug_repr.contains(port));
+            assert!(debug_repr.contains("3000000"));
+            assert!(debug_repr.contains("Hardware"));
+        }
+
+        // Out-of-range baud still fails closed.
+        let bad = parse_trunk_args(&["--baud".to_string(), "3000001".to_string()]);
+        assert!(bad.is_err());
     }
 }
