@@ -11,21 +11,11 @@ pub mod param;
 pub mod reflex;
 
 pub use actuator::{
-    ACTUATOR_CHANNELS, ActuatorConfig, CORTEX_M7_FPU_EXCEPTION_FRAME_BYTES, ChannelProfile,
-    DEFAULT_PERIOD_US, DEFAULT_PWM_HZ, FAULT_EMERGENCY_STACK_BYTES, RTT_MODE_BLOCK_IF_FULL,
-    RttPanicWriteOutcome, STACK_GUARD_SIZE_BYTES, STACK_USABLE_BYTES, SURFACE_PERIOD_US,
-    SURFACE_PWM_HZ, StackOverflowOutcome, channel_duty, evaluate_rtt_panic_write,
-    evaluate_stack_overflow_guard, pulse_us_to_duty, pulse_width_us,
+    ACTUATOR_CHANNELS, ActuatorConfig, ChannelProfile, DEFAULT_PERIOD_US, DEFAULT_PWM_HZ,
+    SURFACE_PERIOD_US, SURFACE_PWM_HZ, channel_duty, pulse_us_to_duty, pulse_width_us,
 };
 
-pub use imu::ImuTelemetryTracker;
-pub use imu::{
-    AccelFullScale, ArkImuCodec, BoardRotation, DrdyWaitOutcome, GyroFullScale, IMU_BURST14_LEN,
-    IMU_DMA_FRAME_LEN, IMU_PROBE_MAX_SPI_HZ, IMU_PROBE_SPI_HZ, IMU_RAIL_DISCHARGE_MS,
-    Iim42653Config, ImuBus, ImuError, ImuHealth, ImuSample, ImuSession, ImuVariant,
-    Lsm6dsv32xConfig, STANDARD_GRAVITY_M_S2, STM32H7_SPI1_KERNEL_HZ, stm32h7_spi_effective_hz,
-    validate_spi_clock_hz,
-};
+pub use imu::{BoardRotation, ImuSample, ImuTelemetryTracker, STANDARD_GRAVITY_M_S2};
 
 pub use mixer::{
     BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback,
@@ -49,21 +39,12 @@ pub use mux::{
 };
 
 pub use param::{
-    BANK_ERASE_CR_LOCK, BANK_ERASE_CR_PSIZE_64BIT, BANK_ERASE_CR_SER, BANK_ERASE_CR_STRT,
-    BANK_ERASE_SR_BSY, BANK_ERASE_SR_EOP, BANK_ERASE_SR_ERROR_MASK, BANK_ERASE_SR_QW,
-    BANK_ERASE_SR_WBNE, BankEraseOutcome, BankErasePoll, BankEraseStep, BankEraseTracker,
     BootParamState, BootParamStatus, DisarmedActuatorGuard, FLASHWORD_BYTES,
     MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP, PARAM_RECORD_SIZE, PARAM_SCHEMA_VERSION,
     PARAM_V1_PAYLOAD_BYTES, PARAM_V1_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError,
     ParamStore, ParamStoreError, PlainNorFlash, RcPolicy, RcReceiverMode, SlotReadFlash,
-    SplitEraseFlash, bank2_param_sector_number, bank2_param_sector_range, build_bank_erase_cr,
-    decode_v1_record, decode_vehicle_domain, encode_v1_record, ensure_disarmed_for_param_save,
-    evaluate_bank_erase_sr,
-};
-pub use param::{
-    Stm32h7FlashwordProbeDecision, Stm32h7FlashwordProbeSnapshot, Stm32h7FlashwordReadOutcome,
-    classify_stm32h7_flashword_probe, evaluate_stm32h7_flashword_probe,
-    stm32h7_can_start_flashword_probe,
+    SplitEraseFlash, decode_v1_record, decode_vehicle_domain, encode_v1_record,
+    ensure_disarmed_for_param_save,
 };
 
 #[cfg(test)]

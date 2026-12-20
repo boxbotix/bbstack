@@ -46,8 +46,8 @@ pub use parser::{
 };
 pub use rc_link::{
     CRSF_LINK_STATS_TIMEOUT_US, CRSF_MAX_LINK_QUALITY, CRSF_RC_TIMEOUT_US, CrsfLinkTracker,
-    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RC_USART6_DMA_RING_BYTES,
-    RcMuxSnapshot, RcPhysicalBus, RcRxStep, RcWireProtocol,
+    McuRcEndpoint, RC_AUTO_SCAN_DWELL_US, RC_AUTO_UNLOCK_SILENCE_US, RcChannelMap,
+    RcChannelMapError, RcMuxSnapshot, RcPhysicalBus, RcRxStep, RcWireProtocol,
 };
 pub use telemetry::{
     BatterySensor, EncodeError, FlightMode, GpsTelemetry, MAX_BATTERY_CAPACITY_MAH,
@@ -124,9 +124,9 @@ pub fn ticks_to_unipolar(ticks: u16) -> f32 {
     (0.5 * (ticks_to_bipolar(ticks) + 1.0)).clamp(0.0, 1.0)
 }
 
-/// Returns `true` when 11-bit CRSF switch ticks are in the active high position (`>= 1500`).
-pub const fn ticks_to_switch_active(ticks: u16) -> bool {
-    ticks >= CRSF_SWITCH_HIGH_TICKS
+/// Returns `true` when 11-bit RC switch ticks are at or above `threshold_ticks` (inclusive).
+pub const fn ticks_to_switch_active(ticks: u16, threshold_ticks: u16) -> bool {
+    ticks >= threshold_ticks
 }
 
 #[inline]
@@ -513,10 +513,14 @@ mod tests {
         assert_eq!(ticks_to_unipolar(0), 0.0);
         assert_eq!(ticks_to_unipolar(2047), 1.0);
 
-        assert!(!ticks_to_switch_active(992));
-        assert!(!ticks_to_switch_active(1499));
-        assert!(ticks_to_switch_active(1500));
-        assert!(ticks_to_switch_active(1811));
+        assert!(!ticks_to_switch_active(992, CRSF_SWITCH_HIGH_TICKS));
+        assert!(!ticks_to_switch_active(1499, CRSF_SWITCH_HIGH_TICKS));
+        assert!(ticks_to_switch_active(1500, CRSF_SWITCH_HIGH_TICKS));
+        assert!(ticks_to_switch_active(1811, CRSF_SWITCH_HIGH_TICKS));
+        assert!(!ticks_to_switch_active(1807, 1808));
+        assert!(ticks_to_switch_active(1808, 1808));
+        assert!(!ticks_to_switch_active(1808, 1811));
+        assert!(ticks_to_switch_active(1811, 1811));
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding

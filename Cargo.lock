@@ -103,6 +103,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbdrv"
+version = "0.1.0"
+dependencies = [
+ "bbcore",
+ "bbwire",
+]
+
+[[package]]
 name = "bblink"
 version = "0.1.0"
 dependencies = [

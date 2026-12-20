@@ -4,7 +4,8 @@ Multi-domain (Quad / Rover / USV Boat) deterministic autopilot and Reticulum mes
 Zero ROS 2. Hard split between bare-metal STM32 reflex (`firmware/bbpilot` + `bbcore`) and Linux companion (`bbnav` + `bblink`).
 
 ## Workspace Crate Boundaries
-- `crates/bbcore`: `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap (`alloc` banned). EKF (`nalgebra` + SymForce generated kernels), QUICKSILVER-derived DSP/rate PIDs, PX4-derived SO(3) attitude & Pure Pursuit surface controllers, control allocation, 4-state Command Mux.
+- `crates/bbcore`: `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap (`alloc` banned). Pure math & deterministic state machines: EKF (`nalgebra` + SymForce generated kernels), QUICKSILVER-derived DSP/rate PIDs, PX4-derived SO(3) attitude & Pure Pursuit surface controllers, control allocation, 4-state Command Mux, generic NOR-flash `ParamStore`, and pure IMU/actuator math.
+- `crates/bbdrv`: `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap (`alloc` banned). Host-testable sans-IO chip drivers (`IIM-42653` / `LSM6DSV32X` SPI IMU codecs & `ImuSession`) and `STM32H7` / Cortex-M7 hardware helpers (`PLL1` / `SPI1` clocks, Bank 2 erase & ECC flashword classifiers, stack-guard & RTT panic models).
 - `crates/bbwire`: `#![no_std]`, shared `postcard` + COBS wire frames + CRC/timestamps between Linux companion and STM32.
 - `crates/bbcrsf`: `#![no_std]`, zero-allocation 420k baud CRSF parser and telemetry packer.
 - `firmware/bbpilot`: `#![no_std]` Embassy MCU firmware (`embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for the 4 kHz rate loop per #50; RTIC not adopted; excluded from host workspace default build). Target: `bsp-ark-h7` (`stm32h743ii`, ARK FPV).

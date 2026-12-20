@@ -90,6 +90,11 @@ pub const BOAT_LAT_TRIM_KP: f32 = 1.25;
 /// Exact dyadic `2^-5 = 1/32 m/s` horizontal setpoint threshold above which [`VehicleDomain::Rover`] steers onto the commanded NED course.
 const ROVER_COURSE_MIN_SPEED_M_S: f64 = 0.031_25;
 
+/// Exact dyadic `2^-1 = 0.5 m/s` forward turn-in speed floor for active [`VehicleDomain::Rover`]
+/// velocity courses (`course_speed > ROVER_COURSE_MIN_SPEED_M_S`), capped by `course_speed` so a
+/// stopped Ackermann rover breaks `>= 90 deg` standstill deadlocks without exceeding requested speed.
+const ROVER_TURN_CREEP_SPEED_M_S: f64 = 0.5;
+
 /// Exact dyadic `2^-10 rad/s` explicit yaw-rate threshold below which [`VehicleDomain::SurfaceBoat`] applies lateral drift weathervaning.
 const BOAT_YAW_RATE_TRIM_GATE_RAD_S: f32 = 0.000_976_562_5;
 
@@ -753,11 +758,12 @@ fn mix_rover(
     let (throttle_cmd, steer_cmd) = match input {
         ActiveMixerInput::Manual(manual) => (manual.drive_norm, manual.steer_norm),
         ActiveMixerInput::Velocity(vel) => {
-            // Project NED velocity command onto body forward/lateral axes in `f64`. When a
+            // Project NED velocity command onto body forward/lateral axes in `f64`. When an active
             // translational course (`hypot(vx, vy) > 1/32 m/s`) is commanded, steer toward the
             // requested NED course heading (`atan2(v_lat_sp, v_fwd_sp)`) with `yaw_rate_rad_s`
-            // curvature feed-forward and ramp forward speed once aligned (`v_fwd_proj >= 0`);
-            // when stopped / in `HoldPosition`, brake `v_fwd_est` directly to `0.0`.
+            // additive feed-forward and floor forward speed at `min(course_speed, 0.5 m/s)` so an
+            // Ackermann rover turns out of `>= 90 deg` standstill instead of deadlocking; when
+            // stopped / in `HoldPosition` / `SurfaceBrake`, brake `v_fwd_est` directly to `0.0`.
             let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
             let vx_sp = f64::from(vel.vx_m_s);
             let vy_sp = f64::from(vel.vy_m_s);
@@ -768,9 +774,12 @@ fn mix_rover(
 
             let max_spd = f64::from(ROVER_MAX_SPEED_M_S);
             let max_yr = f64::from(ROVER_MAX_YAW_RATE_RAD_S);
-            let (v_fwd_sp, course_yr) = if vx_sp.hypot(vy_sp) > ROVER_COURSE_MIN_SPEED_M_S {
+            // shortcut: single Ackermann-safe forward turn-in floor applies to all velocity-mode rovers (losing stationary velocity-mode pivot on skid-steer), add a per-vehicle steering-type selector in ParamBlock reserved bytes when a skid-steer caller needs separate behavior
+            let course_speed = vx_sp.hypot(vy_sp);
+            let (v_fwd_sp, course_yr) = if course_speed > ROVER_COURSE_MIN_SPEED_M_S {
+                let v_creep = course_speed.min(ROVER_TURN_CREEP_SPEED_M_S);
                 (
-                    v_fwd_proj.clamp(0.0, max_spd),
+                    v_fwd_proj.clamp(v_creep, max_spd),
                     f64::from(ROVER_COURSE_KP) * v_lat_proj.atan2(v_fwd_proj),
                 )
             } else {
@@ -1278,7 +1287,7 @@ mod tests {
                             mcu_session_nonce: 1,
                             producer_mcu_us: 0,
                             source_age_us: 0,
-                            mode,
+                            mode: bbwire::CompanionMode::HoldPosition,
                         },
                     );
                     m.update_crsf(crate::mux::CrsfInput {
@@ -1294,6 +1303,29 @@ mod tests {
                         throttle_norm: 0.0,
                     });
                     let _ = m.step(0);
+                    m.update_crsf(crate::mux::CrsfInput {
+                        last_frame_us: 500,
+                        last_link_stats_us: 500,
+                        link_stats_timeout: crate::mux::RcLinkStatsTimeout::Standard150Ms,
+                        link_quality: 99,
+                        arm_switch_active: true,
+                        override_switch_active: false,
+                        roll_norm: 0.0,
+                        pitch_norm: 0.0,
+                        yaw_norm: 0.0,
+                        throttle_norm: 0.0,
+                    });
+                    assert!(m.step(500).armed);
+                    m.update_companion_command(
+                        1_000,
+                        bbwire::CompanionCommand {
+                            seq: 2,
+                            mcu_session_nonce: 1,
+                            producer_mcu_us: 1_000,
+                            source_age_us: 0,
+                            mode,
+                        },
+                    );
                     m.update_crsf(crate::mux::CrsfInput {
                         last_frame_us: 1_000,
                         last_link_stats_us: 1_000,
@@ -2055,23 +2087,25 @@ mod tests {
             assert_eq!(r_at_min.wrench.throttle_or_surge_norm, 0.0);
             assert_eq!(r_at_min.wrench.yaw_or_steer_norm, 0.0);
         }
-        // - Above `0.031_25` on pure East (`(0.0, 0.032)` and `(0.0, 2.0)`) when facing North steers right (`+1.0`):
-        for vy_east in [0.032_f32, 2.0] {
+        // - Above `0.031_25` on pure East (`(0.0, 0.032)` and `(0.0, 2.0)`) when facing North steers
+        //   right (`+1.0`) with bounded forward turn-in creep `min(course_speed, 0.5)`:
+        for (vy_east, exp_thr) in [(0.032_f32, 0.019_733_3_f32), (2.0, 0.308_333_3)] {
             let r_east = mix_safe_envelope(
                 VehicleDomain::Rover,
                 &armed_auto(0.0, vy_east, 0.0, 0.0),
                 BodyFeedback::level_at_rest(),
             );
             assert_eq!(r_east.wrench.yaw_or_steer_norm, 1.0);
-            assert_eq!(r_east.wrench.throttle_or_surge_norm, 0.0);
+            assert!((r_east.wrench.throttle_or_surge_norm - exp_thr).abs() <= 1.0e-5);
         }
-        // - Opposing rearward command (`vx = -2.0, vy = -0.5`) clamps `v_fwd_sp` at `0.0` while pivoting left (`-1.0`):
+        // - Opposing rearward command (`vx = -2.0, vy = -0.5`) floors `v_fwd_sp` at `0.5 m/s`
+        //   (`thr = 0.5/6 + 0.45*0.5 = 0.3083333`) while steering left (`-1.0`):
         let r_rear = mix_safe_envelope(
             VehicleDomain::Rover,
             &armed_auto(-2.0, -0.5, 0.0, 0.0),
             BodyFeedback::level_at_rest(),
         );
-        assert_eq!(r_rear.wrench.throttle_or_surge_norm, 0.0);
+        assert!((r_rear.wrench.throttle_or_surge_norm - 0.308_333_3).abs() <= 1.0e-5);
         assert_eq!(r_rear.wrench.yaw_or_steer_norm, -1.0);
         // - Forward command above `ROVER_MAX_SPEED_M_S` (`vx = 10.0` when `vel_x = 7.0`) clamps `v_fwd_sp` at `6.0` (`thr = 1.0 - 0.45 = 0.55`):
         let r_overspd = mix_safe_envelope(
@@ -2266,6 +2300,154 @@ mod tests {
         assert!(boat_match.armed);
         assert_eq!(boat_match.wrench.yaw_or_steer_norm, 0.0);
         assert_eq!(boat_match.wrench.throttle_or_surge_norm, -1.0);
+    }
+
+    // spec: sitl-physics / Rover velocity mixer breaks >=90-degree standstill deadlock with bounded forward turn-in creep
+    #[test]
+    fn rover_turn_in_creep_floor_threshold_shallow_turns_opposing_yaw_and_zero_creep_invariants() {
+        use crate::mux::{AutonomousAction, MuxCommand, MuxOutput};
+        use core::f32::consts::PI;
+
+        let rest = BodyFeedback::level_at_rest();
+
+        // 1. Both sides of the `0.5 m/s` projection floor (facing North, `v_fwd_proj = vx`):
+        //    - Below floor (`vx = 0.49, vy = 2.0`): lifted to `0.5` -> `thr = 0.5/6 + 0.45*0.5 = 0.3083333`
+        //    - At floor (`vx = 0.50, vy = 2.0`): `0.5` -> `thr = 0.3083333`
+        //    - Above floor (`vx = 0.60, vy = 2.0`): keeps projection `0.60` -> `thr = 0.6/6 + 0.45*0.6 = 0.37`
+        let below = mix_safe_envelope(VehicleDomain::Rover, &armed_auto(0.49, 2.0, 0.0, 0.0), rest);
+        let at = mix_safe_envelope(VehicleDomain::Rover, &armed_auto(0.50, 2.0, 0.0, 0.0), rest);
+        let above = mix_safe_envelope(VehicleDomain::Rover, &armed_auto(0.60, 2.0, 0.0, 0.0), rest);
+        assert!((below.wrench.throttle_or_surge_norm - 0.308_333_3).abs() <= 1.0e-5);
+        assert!((at.wrench.throttle_or_surge_norm - 0.308_333_3).abs() <= 1.0e-5);
+        assert!((above.wrench.throttle_or_surge_norm - 0.37).abs() <= 1.0e-5);
+
+        // 2. Low-speed shallow forward turns where `v_fwd_proj < min(course_speed, 0.5)`:
+        //    - `0.4 m/s` at `60 deg` (`vx = 0.2`, `vy = 0.4*sin(60 deg) = 0.34641016`):
+        //      floor is `min(0.4, 0.5) = 0.4`, raising `v_fwd_sp` from `0.2` to `0.4` -> `thr = 0.4/6 + 0.45*0.4 = 0.2466667`
+        //    - `1.0 m/s` at `70 deg` (`vx = 0.34202014`, `vy = 0.93969262`):
+        //      floor is `min(1.0, 0.5) = 0.5`, raising `v_fwd_sp` from `0.342` to `0.5` -> `thr = 0.3083333`
+        let slow_60 = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(0.2, 0.346_410_16, 0.0, 0.0),
+            rest,
+        );
+        assert!((slow_60.wrench.throttle_or_surge_norm - 0.246_666_7).abs() <= 1.0e-5);
+        assert_eq!(slow_60.wrench.yaw_or_steer_norm, 1.0);
+
+        let med_70 = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(0.342_020_14, 0.939_692_6, 0.0, 0.0),
+            rest,
+        );
+        assert!((med_70.wrench.throttle_or_surge_norm - 0.308_333_3).abs() <= 1.0e-5);
+        assert_eq!(med_70.wrench.yaw_or_steer_norm, 1.0);
+
+        // 3. Slow rearward cap (`course_speed < 0.5 m/s` at 180 deg never exceeds `course_speed`):
+        //    - `(-0.2, 0.0)`: `v_fwd_sp = 0.2` -> `thr = 0.2/6 + 0.45*0.2 = 0.1233333`, `steer = +1.0`
+        //    - `(-0.4, 0.0)`: `v_fwd_sp = 0.4` -> `thr = 0.4/6 + 0.45*0.4 = 0.2466667`, `steer = +1.0`
+        let rear_02 =
+            mix_safe_envelope(VehicleDomain::Rover, &armed_auto(-0.2, 0.0, 0.0, 0.0), rest);
+        let rear_04 =
+            mix_safe_envelope(VehicleDomain::Rover, &armed_auto(-0.4, 0.0, 0.0, 0.0), rest);
+        assert!((rear_02.wrench.throttle_or_surge_norm - 0.123_333_3).abs() <= 1.0e-5);
+        assert_eq!(rear_02.wrench.yaw_or_steer_norm, 1.0);
+        assert!((rear_04.wrench.throttle_or_surge_norm - 0.246_666_7).abs() <= 1.0e-5);
+        assert_eq!(rear_04.wrench.yaw_or_steer_norm, 1.0);
+
+        // 4. Simultaneous opposing `yaw_rate_rad_s` still adds to `course_yr`:
+        //    - Due East `(0.0, 2.0)` from North (`course_yr = 2.0 * pi/2 = +pi`) with `yaw_rate = -pi`:
+        //      cancels steering (`steer ≈ 0.0`) while forward floor still drives (`thr = 0.3083333`).
+        //    - Due East `(0.0, 2.0)` with `yaw_rate = -4.0` (`yr_sp = pi - 4.0 = -0.85840735`):
+        //      reverses steering (`steer = -0.85840735/2 + 0.35*(-0.85840735) = -0.7296463`) while driving forward.
+        let cancel_yaw =
+            mix_safe_envelope(VehicleDomain::Rover, &armed_auto(0.0, 2.0, 0.0, -PI), rest);
+        assert!((cancel_yaw.wrench.throttle_or_surge_norm - 0.308_333_3).abs() <= 1.0e-5);
+        assert!(cancel_yaw.wrench.yaw_or_steer_norm.abs() <= 1.0e-5);
+
+        let reverse_yaw =
+            mix_safe_envelope(VehicleDomain::Rover, &armed_auto(0.0, 2.0, 0.0, -4.0), rest);
+        assert!((reverse_yaw.wrench.throttle_or_surge_norm - 0.308_333_3).abs() <= 1.0e-5);
+        assert!((reverse_yaw.wrench.yaw_or_steer_norm - (-0.729_646_3)).abs() <= 1.0e-5);
+
+        // 5. Moving faster than the floor brakes toward the floor target while turning:
+        //    - Moving North at `1.0 m/s`, commanded South `(-2.0, 0.0)`: `thr = 0.5/6 + 0.45*(0.5 - 1.0) = -0.1416667`
+        //    - Moving North at `4.0 m/s`, commanded South `(-2.0, 0.0)`: `thr = -1.0`
+        let brake_1 = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(-2.0, 0.0, 0.0, 0.0),
+            BodyFeedback {
+                vel_ned_m_s: [1.0, 0.0, 0.0],
+                ..rest
+            },
+        );
+        assert!((brake_1.wrench.throttle_or_surge_norm - (-0.141_666_7)).abs() <= 1.0e-5);
+        assert_eq!(brake_1.wrench.yaw_or_steer_norm, 1.0);
+
+        let brake_4 = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(-2.0, 0.0, 0.0, 0.0),
+            BodyFeedback {
+                vel_ned_m_s: [4.0, 0.0, 0.0],
+                ..rest
+            },
+        );
+        assert_eq!(brake_4.wrench.throttle_or_surge_norm, -1.0);
+        assert_eq!(brake_4.wrench.yaw_or_steer_norm, 1.0);
+
+        // 6. Zero-creep invariants at rest across non-course, pre-launch, manual, and disarmed states:
+        let hold = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &SafeEnvelope::companion_autonomous(SafeAutonomousDemand::HoldPosition),
+            rest,
+        );
+        assert_eq!(hold.wrench.throttle_or_surge_norm, 0.0);
+        assert_eq!(hold.wrench.yaw_or_steer_norm, 0.0);
+
+        let surface_brake = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &SafeEnvelope::mcu_failsafe(FailsafeAction::SurfaceBrake),
+            rest,
+        );
+        assert_eq!(surface_brake.wrench.throttle_or_surge_norm, 0.0);
+        assert_eq!(surface_brake.wrench.yaw_or_steer_norm, 0.0);
+
+        let sub_thresh_rear = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &armed_auto(-0.031_25, 0.0, 0.0, 0.0),
+            rest,
+        );
+        assert_eq!(sub_thresh_rear.wrench.throttle_or_surge_norm, 0.0);
+        assert_eq!(sub_thresh_rear.wrench.yaw_or_steer_norm, 0.0);
+
+        let yaw_only =
+            mix_safe_envelope(VehicleDomain::Rover, &armed_auto(0.0, 0.0, 0.0, 0.5), rest);
+        assert_eq!(yaw_only.wrench.throttle_or_surge_norm, 0.0);
+        assert!(yaw_only.wrench.yaw_or_steer_norm > 0.3);
+
+        let prelaunch_sub = MuxOutput {
+            armed: true,
+            has_launched: false,
+            command: MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(vel_sp(
+                -0.04, 0.0, 0.0, 0.0,
+            ))),
+        }
+        .safe_envelope();
+        assert_eq!(
+            mix_safe_envelope(VehicleDomain::Rover, &prelaunch_sub, rest),
+            DomainMixOutput::armed_idle()
+        );
+
+        let rc_steer_only =
+            mix_safe_envelope(VehicleDomain::Rover, &armed_rc(1.0, 0.0, 0.0, 0.0), rest);
+        assert_eq!(rc_steer_only.wrench.throttle_or_surge_norm, 0.0);
+        assert_eq!(rc_steer_only.wrench.yaw_or_steer_norm, 1.0);
+
+        let disarmed = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &SafeEnvelope::disarmed(ControlAuthority::CompanionAutonomous),
+            rest,
+        );
+        assert_eq!(disarmed, DomainMixOutput::disarmed());
     }
 
     // spec: actuator-pwm / Pre-parameter universal zero-pulse configuration and per-domain PWM rate selection

@@ -3,7 +3,7 @@
 Track: `design` (modifies gate file `Taskfile.yml`, touches safety-path and boot-path files `firmware/bbpilot/src/bsp/{mod.rs,lucid_h7.rs}`, and updates `openspec/specs/firmware-bsp/spec.md`)
 Addresses: #54
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by: cglusky (2026-12-19) sha256:7f36fedb58fa
+Approved-by:
 
 ## Decisions you are making by approving
 
@@ -30,4 +30,4 @@ Out of scope: splitting generic STM32H743 code from `ark_h7.rs` (deferred per 20
 
 ## Impact
 
-- `firmware/bbpilot/{Cargo.toml,src/bsp/mod.rs,src/bsp/lucid_h7.rs}`, `Taskfile.yml` (**gate file**), `tools/check_firmware_elf.sh`, `AGENTS.md`, `.agents/rules-index.md`, `.agents/rules/fmu-embassy.md`, `docs/BOOTSTRAP.md`, `docs/architecture/control-mux-and-protocols.md`, `openspec/specs/firmware-bsp/spec.md`, plus 5 `// spec:` test citations in `crates/bbcore/src/{imu.rs,param.rs}` (or `crates/bbdrv/src/imu.rs` after `#44`).
+- `firmware/bbpilot/{Cargo.toml,src/bsp/mod.rs,src/bsp/lucid_h7.rs}`, `Taskfile.yml` (**gate file**), `tools/check_firmware_elf.sh`, `AGENTS.md`, `.agents/rules-index.md`, `.agents/rules/fmu-embassy.md`, `docs/BOOTSTRAP.md`, `docs/architecture/control-mux-and-protocols.md`, `openspec/specs/firmware-bsp/spec.md`, plus 7 `// spec:` test citations in `crates/bbdrv/src/{imu.rs,stm32h7.rs}` and `crates/bbcore/src/param.rs` (and 2 `Lucid H7` comments in `crates/bbdrv/src/stm32h7.rs`).

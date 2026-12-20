@@ -5,8 +5,8 @@
 **Migration**: Replaced by `Single-board ARK FPV H7 feature selection and verification gate` below; a second board feature will be added only when real second-board hardware exists.
 
 ### Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization
-**Reason**: Removes obsolete `bsp-lucid-h7` compile-parity requirement and scenario title per `#54` and the 2026-11-24 owner ruling.
-**Migration**: Replaced by `ARK FPV SPI1 DMA 1 kHz IMU auto-probe and Bank2Region Flash parameter boot initialization (bsp-ark-h7)` below; update the four `// spec:` citations in `crates/bbcore/src/imu.rs` (or `crates/bbdrv/src/imu.rs` after `#44`).
+**Reason**: Removes obsolete `bsp-lucid-h7` compile-parity requirement and scenario title per `#54` and the 2026-11-24 owner ruling while preserving `#44`'s `bbdrv::stm32h7` and `bbdrv::imu::ImuSession` requirements.
+**Migration**: Replaced by `ARK FPV SPI1 DMA 1 kHz IMU auto-probe and Bank2Region Flash parameter boot initialization (bsp-ark-h7)` below; update the five `// spec:` citations in `crates/bbdrv/src/imu.rs` (4) and `crates/bbdrv/src/stm32h7.rs` (1).
 
 ### Requirement: `ARK FPV` `UART7` `RTS`/`CTS` ring-buffered DMA companion trunk and non-blocking reflex bridge
 **Reason**: Removes obsolete `bsp-lucid-h7` compile-parity requirement and `Dual-BSP` scenario title per `#54` and the 2026-11-24 owner ruling.
@@ -14,7 +14,7 @@
 
 ### Requirement: `ARK FPV` `USART6` `420,000`-baud `GHST`/`CRSF` DMA RC link and modelled `< 2 ms` `1 kHz` `CommandMux` bridge
 **Reason**: Removes obsolete `bsp-lucid-h7` parity requirement and `Dual-BSP` scenario title per `#54` and the 2026-11-24 owner ruling.
-**Migration**: Replaced by `ARK FPV USART6 420,000-baud GHST/CRSF DMA RC link and modelled < 2 ms 1 kHz CommandMux bridge (bsp-ark-h7)` below; update the single `// spec:` citation in `crates/bbcore/src/param.rs:3666`.
+**Migration**: Replaced by `ARK FPV USART6 420,000-baud GHST/CRSF DMA RC link and modelled < 2 ms 1 kHz CommandMux bridge (bsp-ark-h7)` below; update the two `// spec:` citations in `crates/bbdrv/src/imu.rs` and `crates/bbcore/src/param.rs`.
 
 ## ADDED Requirements
 
@@ -30,11 +30,13 @@ The `firmware/bbpilot` crate SHALL default to `bsp-ark-h7` (`embassy-stm32/stm32
 - **THEN** compilation fails deterministically rather than silently selecting an ambiguous or stubbed MCU pinout
 
 ### Requirement: `ARK FPV` `SPI1` DMA `1 kHz` IMU auto-probe and `Bank2Region` Flash parameter boot initialization (`bsp-ark-h7`)
-On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `PLL1_Q = 160 MHz` (`SPI1` kernel clock), power `PI11` (`VDD_3V3_SENSORS1_EN`), probe `SPI1` Mode 3 `WHO_AM_I` at `<= 1 MHz` before stepping to `20 MHz` (`IIM-42653`) or `10 MHz` (`LSM6DSV32X`), run a `1 kHz` async DMA burst-read loop paced by `PF2` `DRDY` with timeout fallback, and load `ParamStore` from `Bank2Region` (`0x000C_0000`/`0x000E_0000`) while keeping `PE6` (`nARMED`) disarmed.
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL derive `PLL1_Q = 160 MHz` from shared `bbdrv::stm32h7` `PLL1` inputs (checking `ARK FPV` `HSE`/predivider/multiplier), assert `PI11`, probe `SPI1` Mode 3 via `bbdrv::imu::ImuSession` using derived `/256`, `/8`, `/16` targets (rejecting unsupported requests, keeping clock validation), pace `1 kHz` DMA by `PF2` `DRDY`, and load `ParamStore` on `Bank2Region` (`bbdrv::stm32h7` ECC/erase) while keeping `PE6` disarmed.
 
 #### Scenario: `bsp-ark-h7` links complete ELFs with DMA-reachable `SPI1` buffers and `Bank2Region` Flash store
 - **WHEN** `task verify` and `cargo build --manifest-path firmware/bbpilot/Cargo.toml --target thumbv7em-none-eabihf --features bsp-ark-h7` run
-- **THEN** the target compiles and links cleanly with zero warnings, `SPI1` (`PA5` `SCK`, `PG9` `MISO`, `PB5` `MOSI`, `PI9` `CS`, `PF2` `DRDY` `EXTI`) DMA buffers reside in DMA-accessible AXI SRAM (`0x2401_8000..0x2408_0000`), and `PE6` (`nARMED`) + all 9 PWM outputs remain locked in their disarmed safe state throughout sensor/Flash bring-up
+- **THEN** the target compiles and links cleanly with zero warnings, `SPI1` (`PA5` `SCK`, `PG9` `MISO`, `PB5` `MOSI`, `PI9` `CS`, `PF2` `DRDY` `EXTI`) DMA buffers reside in AXI SRAM (`0x2401_8000..0x2408_0000`), and `PE6` (`nARMED`) + all 9 PWM outputs remain locked disarmed through sensor/Flash bring-up
+- **AND** `PLL1_Q = 160 MHz` derives from shared `bbdrv::stm32h7` `PLL1` inputs verified against `ARK FPV` `HSE`/predivider/multiplier, and `ArkSpi1Bus` uses `PLL1_Q / 256` (`625 kHz`) at construction and rail reset, mapping the three supported chip ceilings (`1 MHz`, `24 MHz`, `10 MHz`) to `/256`, `/8` (`20 MHz`), `/16` (`10 MHz`) while rejecting unsupported requests and retaining actual-clock validation
+- **AND** `1 kHz` sampling retains bounded `DRDY` timeout fallback, and `ParamStore` uses `Bank2Region` (`0x000C_0000`/`0x000E_0000`) with `bbdrv::stm32h7` ECC-probe and non-masking erase helpers
 
 ### Requirement: `ARK FPV` `UART7` `RTS`/`CTS` ring-buffered DMA companion trunk and non-blocking reflex bridge (`bsp-ark-h7`)
 On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `UART7` (`PE8`/`PF6`/`PF8`/`PE10`, `921_600..=3_000_000` bps, default `921_600`) with `DMA1_CH2` async TX and `DMA1_CH3` `RingBufferedUartRx` in `D1 AXISRAM`, run decoupled async RX/TX `bbwire` COBS tasks (immediate `Ping`->`Pong`, `250 Hz` `McuTelemetry`, watch-buffered `CompanionCommand` into the `1 kHz` `CommandMux` without blocking on `CTS`), and keep `PE6` (`nARMED`) disarmed until valid RC pre-arm.

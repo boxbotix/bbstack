@@ -71,6 +71,7 @@ fn companion_teleop_moves_the_simulated_rover_and_a_command_blackout_brakes_it()
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
     let mut mcu_tx = Vec::new();
 
+    let mut saw_neutral_cmd_ms: Option<u64> = None;
     let mut first_cmd_ms: Option<u64> = None;
     let mut last_cmd_producer_mcu_us: Option<u64> = None;
     let mut start_pos: Option<[f64; 2]> = None;
@@ -97,26 +98,38 @@ fn companion_teleop_moves_the_simulated_rover_and_a_command_blackout_brakes_it()
             node.feed_companion_bytes(now_m, ping);
             core.note_ping_sent();
         }
-        if streaming
-            && ms.is_multiple_of(20)
-            && let Some(cmd_bytes) = core
-                .encode_command(now_c, NORTH_1_M_S, &mut wire_buf)
-                .unwrap()
-        {
-            for &b in cmd_bytes {
-                if let Some(Ok(CompanionFrame::Command(cmd))) = own_cmds.push_byte(b) {
-                    last_cmd_producer_mcu_us = Some(cmd.producer_mcu_us);
+        if streaming && ms.is_multiple_of(20) {
+            // Send neutral teleop until the RC switch arms the rover under companion authority (#85),
+            // then stream 1 m/s north for 2 s before the blackout.
+            let mode = if node.mux().is_armed() {
+                NORTH_1_M_S
+            } else {
+                CompanionMode::TeleopVelocity {
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                }
+            };
+            if let Some(cmd_bytes) = core.encode_command(now_c, mode, &mut wire_buf).unwrap() {
+                for &b in cmd_bytes {
+                    if let Some(Ok(CompanionFrame::Command(cmd))) = own_cmds.push_byte(b) {
+                        last_cmd_producer_mcu_us = Some(cmd.producer_mcu_us);
+                    }
+                }
+                node.feed_companion_bytes(now_m, cmd_bytes);
+                core.note_command_sent(now_c);
+                saw_neutral_cmd_ms.get_or_insert(ms);
+                if node.mux().is_armed() {
+                    first_cmd_ms.get_or_insert(ms);
                 }
             }
-            node.feed_companion_bytes(now_m, cmd_bytes);
-            core.note_command_sent(now_c);
-            first_cmd_ms.get_or_insert(ms);
         }
 
         // 50 Hz safety pilot, override off. The arm switch goes up on a burst after the first
-        // command: the tick's RC is applied before its command, and arming needs a fresh one.
+        // neutral command: the tick's RC is applied before its command, and arming needs a fresh one.
         if ms.is_multiple_of(20) {
-            let arm_high = first_cmd_ms.is_some_and(|first| ms > first);
+            let arm_high = saw_neutral_cmd_ms.is_some_and(|first| ms > first);
             node.feed_rc_bytes(now_m, &rc_burst(arm_high));
         }
 

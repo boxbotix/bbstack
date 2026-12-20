@@ -39,7 +39,6 @@
 
 use crate::{
     CRSF_CHANNEL_MAX_RAW, EncodeError, LinkState, SlidingFrameWindow, crsf_crc8, is_fresh_age,
-    ticks_to_bipolar, ticks_to_switch_active, ticks_to_unipolar,
 };
 
 pub const GHST_BAUDRATE: u32 = 420_000;
@@ -563,7 +562,7 @@ pub fn encode_ghst_gps_secondary<'a>(
 /// Zero-allocation 18-byte streaming Ghost (`GHST`) byte parser with single-byte sliding resynchronization.
 ///
 /// Recognizes both `0x82` (`GHST_ADDR_FC` uplink) and `0x89` (`GHST_ADDR_RX` downlink telemetry)
-/// so half-duplex TX echoes on single-wire `USART6` (`PC6`) are consumed cleanly as validated
+/// so half-duplex TX echoes on single-wire half-duplex UART are consumed cleanly as validated
 /// frames without interior false syncs, while corrupted candidates advance by 1 byte so adjacent
 /// `0x82` RC packets are never dropped.
 ///
@@ -628,10 +627,8 @@ impl GhstParser {
     }
 }
 
-/// Complete, pre-arm-safe Ghost RC + link snapshot ready to feed `bbcore::CommandMux::update_crsf`.
-///
-/// Uses the workspace-wide AETR + Aux1/Aux2 convention (`channels[0]` = Roll, `channels[1]` = Pitch,
-/// `channels[2]` = Throttle, `channels[3]` = Yaw, `channels[4]` = Arm `Ch 5`, `channels[5]` = Override `Ch 6`).
+/// Complete, pre-arm-safe Ghost raw RC + link snapshot ready to convert via
+/// [`crate::RcMuxSnapshot::from_ghst`] and project with [`crate::RcMuxSnapshot::to_crsf_input`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GhstMuxSnapshot {
     /// Real MCU receive timestamp of the required `0x10` (`Ch 5–8`) channel frame (or disconnect time).
@@ -642,32 +639,6 @@ pub struct GhstMuxSnapshot {
     pub stats: GhstLinkStatistics,
     pub seen_ch9_to_12: bool,
     pub seen_ch13_to_16: bool,
-}
-
-impl GhstMuxSnapshot {
-    pub fn roll_norm(&self) -> f32 {
-        ticks_to_bipolar(self.channels[0])
-    }
-
-    pub fn pitch_norm(&self) -> f32 {
-        ticks_to_bipolar(self.channels[1])
-    }
-
-    pub fn throttle_norm(&self) -> f32 {
-        ticks_to_unipolar(self.channels[2])
-    }
-
-    pub fn yaw_norm(&self) -> f32 {
-        ticks_to_bipolar(self.channels[3])
-    }
-
-    pub const fn arm_switch_active(&self) -> bool {
-        ticks_to_switch_active(self.channels[4])
-    }
-
-    pub const fn override_switch_active(&self) -> bool {
-        ticks_to_switch_active(self.channels[5])
-    }
 }
 
 /// Stateful Ghost multiplexed channel and link-readiness assembler protecting `CommandMux` pre-arm latching.
@@ -881,7 +852,7 @@ impl GhstLinkTracker {
 mod tests {
     use super::*;
     use crate::{CRSF_TICKS_MAX, CRSF_TICKS_MID, CRSF_TICKS_MIN};
-    use bbcore::{CommandMux, CrsfInput, RcLinkStatsTimeout};
+    use bbcore::{CommandMux, CrsfInput};
     use bbwire::ControlAuthority;
 
     // Hardware UART captures from Tier-1 BSD-3 PX4/PX4-Autopilot `test_data/ghst_rc_channels.txt`
@@ -903,18 +874,7 @@ mod tests {
     ];
 
     fn snap_to_crsf(snap: &GhstMuxSnapshot) -> CrsfInput {
-        CrsfInput {
-            last_frame_us: snap.last_frame_us,
-            last_link_stats_us: snap.last_link_stats_us,
-            link_stats_timeout: RcLinkStatsTimeout::Standard150Ms,
-            link_quality: snap.stats.link_quality,
-            arm_switch_active: snap.arm_switch_active(),
-            override_switch_active: snap.override_switch_active(),
-            roll_norm: snap.roll_norm(),
-            pitch_norm: snap.pitch_norm(),
-            yaw_norm: snap.yaw_norm(),
-            throttle_norm: snap.throttle_norm(),
-        }
+        crate::RcMuxSnapshot::from_ghst(snap).to_crsf_input(&crate::RcChannelMap::AETR_DEFAULT)
     }
 
     // spec: openspec/specs/crsf-mux/spec.md#Requirement: Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
@@ -1510,10 +1470,11 @@ mod tests {
         assert!(!boot_snap.seen_ch9_to_12);
         assert!(!boot_snap.seen_ch13_to_16);
         assert_eq!(boot_snap.channels[8..16], [GHST_TICKS_MID; 8]);
-        assert!(boot_snap.arm_switch_active());
-        assert!(boot_snap.override_switch_active());
+        let boot_input = snap_to_crsf(&boot_snap);
+        assert!(boot_input.arm_switch_active);
+        assert!(boot_input.override_switch_active);
 
-        mux.update_crsf(snap_to_crsf(&boot_snap));
+        mux.update_crsf(boot_input);
         let out_boot = mux.step(22_000);
         assert!(
             !out_boot.armed && !mux.seen_clean_disarm(),
@@ -1542,15 +1503,17 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!((pri_snap.roll_norm() - 1.0).abs() <= 1e-5);
-        assert!((pri_snap.pitch_norm() - (-1.0)).abs() <= 1e-5);
-        assert!((pri_snap.throttle_norm() - 0.0).abs() <= 1e-5);
-        assert!(pri_snap.yaw_norm() > 0.2);
+        let pri_input = snap_to_crsf(&pri_snap);
+        assert!((pri_input.roll_norm - 1.0).abs() <= 1e-5);
+        assert!((pri_input.pitch_norm - (-1.0)).abs() <= 1e-5);
+        assert!((pri_input.throttle_norm - 0.0).abs() <= 1e-5);
+        assert!(pri_input.yaw_norm > 0.2);
 
         // 2. Pilot cycles live post-health Ch 5 LOW at idle throttle -> clean disarm observed -> Ch 5 HIGH -> arms!
         let disarm_snap = tracker.push_packet(30_000, &pkt_arm_low).unwrap();
-        assert!(!disarm_snap.arm_switch_active());
-        mux.update_crsf(snap_to_crsf(&disarm_snap));
+        let disarm_input = snap_to_crsf(&disarm_snap);
+        assert!(!disarm_input.arm_switch_active);
+        mux.update_crsf(disarm_input);
         assert!(mux.seen_clean_disarm());
         assert!(!mux.is_armed());
 
@@ -1703,15 +1666,19 @@ mod tests {
         assert_eq!(rollback_snap.last_frame_us, 380_000);
         assert_eq!(rollback_snap.last_link_stats_us, 380_000);
         assert_eq!(rollback_snap.stats.link_quality, 0);
-        // Rollback resets all 16 raw channels to `GHST_TICKS_MID` (`992`): bipolar axes = `0.0`,
-        // switches = `false`, unipolar raw midpoint throttle = `0.5`, and `lq == 0` triggers RC loss:
+        // Rollback resets all 16 raw channels to `GHST_TICKS_MID` (`992`) and clears aux bank
+        // flags; projecting `link_quality == 0` fails closed with zeroed sticks and inactive switches:
         assert_eq!(rollback_snap.channels, [GHST_TICKS_MID; GHST_NUM_CHANNELS]);
-        assert!(!rollback_snap.arm_switch_active());
-        assert!(!rollback_snap.override_switch_active());
-        assert!((rollback_snap.roll_norm() - 0.0).abs() <= 1e-5);
-        assert!((rollback_snap.pitch_norm() - 0.0).abs() <= 1e-5);
-        assert!((rollback_snap.yaw_norm() - 0.0).abs() <= 1e-5);
-        assert!((rollback_snap.throttle_norm() - 0.5).abs() <= 1e-5);
+        assert!(!rollback_snap.seen_ch9_to_12);
+        assert!(!rollback_snap.seen_ch13_to_16);
+        let rollback_input = snap_to_crsf(&rollback_snap);
+        assert_eq!(rollback_input.link_quality, 0);
+        assert!(!rollback_input.arm_switch_active);
+        assert!(!rollback_input.override_switch_active);
+        assert!((rollback_input.roll_norm - 0.0).abs() <= 1e-5);
+        assert!((rollback_input.pitch_norm - 0.0).abs() <= 1e-5);
+        assert!((rollback_input.yaw_norm - 0.0).abs() <= 1e-5);
+        assert!((rollback_input.throttle_norm - 0.0).abs() <= 1e-5);
         assert!(!tracker.is_ready());
         assert_eq!(tracker.link_statistics(), None);
         assert_eq!(tracker.last_link_stats_us(), None);
@@ -2213,5 +2180,53 @@ mod tests {
             }
             assert_eq!(recovered, Some(expected), "round {round} failed recovery");
         }
+    }
+
+    // spec: crsf-mux / Zero-allocation single-wire GHST streaming decode, telemetry encoding, and pre-arm-safe multiplexed channel assembly
+    #[test]
+    fn ghst_link_tracker_overall_uplink_gap_handles_zero_origin_and_exact_150ms_boundary() {
+        let primary = [GHST_TICKS_MID; 4];
+        let pkt_ls = GhstPacket::LinkStatistics {
+            primary,
+            stats: GhstLinkStatistics {
+                link_quality: 99,
+                rssi_neg_dbm: 38,
+                rf_mode: 5,
+                tx_power_dbm: 20,
+            },
+        };
+        let pkt_ch5_8 = GhstPacket::RcChannels {
+            bank: GhstAuxBank::Ch5To8,
+            primary,
+            aux: [176, 176, GHST_TICKS_MID, GHST_TICKS_MID],
+        };
+
+        // First timestamp `0` followed by first `0x10` at exact `150_000 us` with no intervening
+        // uplink must not panic (guards against `now_us / prev_us`) and must yield Ready:
+        let mut zero_tracker = GhstLinkTracker::new();
+        assert_eq!(zero_tracker.push_packet(0, &pkt_ls), None);
+        let zero_snap = zero_tracker
+            .push_packet(GHST_TIMEOUT_US, &pkt_ch5_8)
+            .expect("0 -> 150_000 us exact boundary must yield ready snapshot");
+        assert_eq!(zero_snap.last_frame_us, GHST_TIMEOUT_US);
+        assert_eq!(zero_snap.last_link_stats_us, 0);
+
+        // Non-zero origin (`1_000`): exact `150_000 us` gap (`151_000`) succeeds while `150_001 us`
+        // (`151_001`) resets link stats and returns `None`:
+        let mut ok_tracker = GhstLinkTracker::new();
+        assert_eq!(ok_tracker.push_packet(1_000, &pkt_ls), None);
+        let ok_snap = ok_tracker
+            .push_packet(1_000 + GHST_TIMEOUT_US, &pkt_ch5_8)
+            .expect("1_000 -> 151_000 us exact boundary must yield ready snapshot");
+        assert_eq!(ok_snap.last_frame_us, 1_000 + GHST_TIMEOUT_US);
+        assert_eq!(ok_snap.last_link_stats_us, 1_000);
+
+        let mut exp_tracker = GhstLinkTracker::new();
+        assert_eq!(exp_tracker.push_packet(1_000, &pkt_ls), None);
+        assert_eq!(
+            exp_tracker.push_packet(1_000 + GHST_TIMEOUT_US + 1, &pkt_ch5_8),
+            None
+        );
+        assert_eq!(exp_tracker.last_link_stats_us(), None);
     }
 }
