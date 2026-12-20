@@ -668,7 +668,241 @@ fn config_and_model_load_validation_rejects_bad_configs_and_shapes() {
     ));
 
     // Wrong active joint count (3 joints vs 4-DoF model) rejected at load time
-    let mut wrong_mask = valid;
+    let mut wrong_mask = valid.clone();
     wrong_mask.active_mask = 0b0000_0000_0000_1101; // 3 active joints -> obs_dim = 18 != 21
     assert!(PolicyRunner::from_onnx_path(fixture_path("mlp_4dof.onnx"), wrong_mask).is_err());
+
+    // Declared ONNX input/output signatures MUST be checked BEFORE specialization/optimization:
+    // test symbolic batch "B", wrong input width (21->22), wrong batch (1->2), wrong output width
+    // (4->5), and DOUBLE (11) declared types on both input and output with the SAME valid 4-DoF config!
+    #[derive(Clone, Copy)]
+    enum DimSpec {
+        Val(u64),
+        Sym(&'static str),
+    }
+
+    fn pb_varint(mut n: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (n & 0x7F) as u8;
+            n >>= 7;
+            if n != 0 {
+                out.push(b | 0x80);
+            } else {
+                out.push(b);
+                break;
+            }
+        }
+    }
+    fn pb_field_varint(num: u64, val: u64, out: &mut Vec<u8>) {
+        pb_varint(num << 3, out);
+        pb_varint(val, out);
+    }
+    fn pb_field_bytes(num: u64, payload: &[u8], out: &mut Vec<u8>) {
+        pb_varint((num << 3) | 2, out);
+        pb_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    fn pb_value_info(name: &str, elem_type: u64, dims: &[DimSpec]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for &d in dims {
+            let mut dim_msg = Vec::new();
+            match d {
+                DimSpec::Val(v) => pb_field_varint(1, v, &mut dim_msg),
+                DimSpec::Sym(s) => pb_field_bytes(2, s.as_bytes(), &mut dim_msg),
+            }
+            pb_field_bytes(1, &dim_msg, &mut shape);
+        }
+        let mut tensor_type = Vec::new();
+        pb_field_varint(1, elem_type, &mut tensor_type);
+        pb_field_bytes(2, &shape, &mut tensor_type);
+        let mut type_proto = Vec::new();
+        pb_field_bytes(1, &tensor_type, &mut type_proto);
+        let mut vi = Vec::new();
+        pb_field_bytes(1, name.as_bytes(), &mut vi);
+        pb_field_bytes(2, &type_proto, &mut vi);
+        vi
+    }
+    fn pb_tensor(name: &str, dims: &[u64], vals: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            pb_field_varint(1, d, &mut t);
+        }
+        pb_field_varint(2, 1, &mut t); // FLOAT = 1
+        pb_field_bytes(8, name.as_bytes(), &mut t);
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        pb_field_bytes(9, &raw, &mut t);
+        t
+    }
+    fn pb_attr_int(name: &str, val: u64) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_field_bytes(1, name.as_bytes(), &mut a);
+        pb_field_varint(3, val, &mut a);
+        pb_field_varint(20, 2, &mut a); // INT = 2
+        a
+    }
+    fn pb_node(
+        op: &str,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attrs: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut n = Vec::new();
+        for &i in inputs {
+            pb_field_bytes(1, i.as_bytes(), &mut n);
+        }
+        for &o in outputs {
+            pb_field_bytes(2, o.as_bytes(), &mut n);
+        }
+        pb_field_bytes(3, name.as_bytes(), &mut n);
+        pb_field_bytes(4, op.as_bytes(), &mut n);
+        for a in attrs {
+            pb_field_bytes(5, a, &mut n);
+        }
+        n
+    }
+    fn build_declared_onnx(
+        in_elem: u64,
+        in_dims: &[DimSpec],
+        out_elem: u64,
+        out_dims: &[DimSpec],
+    ) -> Vec<u8> {
+        // Keep internal Gemm weights valid [6, 21] -> [4, 6] so tract would otherwise accept
+        // the graph if declarations were ignored or overwritten!
+        let w1 = vec![0.125f32; 6 * 21];
+        let b1 = vec![0.0f32; 6];
+        let w2 = vec![0.25f32; 4 * 6];
+        let b2 = vec![0.0f32; 4];
+
+        let mut graph = Vec::new();
+        let n1 = pb_node(
+            "Gemm",
+            "g1",
+            &["obs", "w1", "b1"],
+            &["h"],
+            &[pb_attr_int("transB", 1)],
+        );
+        let n2 = pb_node(
+            "Gemm",
+            "g2",
+            &["h", "w2", "b2"],
+            &["act"],
+            &[pb_attr_int("transB", 1)],
+        );
+        pb_field_bytes(1, &n1, &mut graph);
+        pb_field_bytes(1, &n2, &mut graph);
+        pb_field_bytes(2, b"decl_test", &mut graph);
+        pb_field_bytes(5, &pb_tensor("w1", &[6, 21], &w1), &mut graph);
+        pb_field_bytes(5, &pb_tensor("b1", &[6], &b1), &mut graph);
+        pb_field_bytes(5, &pb_tensor("w2", &[4, 6], &w2), &mut graph);
+        pb_field_bytes(5, &pb_tensor("b2", &[4], &b2), &mut graph);
+        pb_field_bytes(11, &pb_value_info("obs", in_elem, in_dims), &mut graph);
+        pb_field_bytes(12, &pb_value_info("act", out_elem, out_dims), &mut graph);
+
+        let mut opset = Vec::new();
+        pb_field_varint(2, 13, &mut opset);
+        let mut model = Vec::new();
+        pb_field_varint(1, 7, &mut model);
+        pb_field_bytes(7, &graph, &mut model);
+        pb_field_bytes(8, &opset, &mut model);
+        model
+    }
+
+    // Control: matching static f32 [1, 21] -> [1, 4] loads cleanly.
+    let good_decl = build_declared_onnx(
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(4)],
+    );
+    assert!(PolicyRunner::from_onnx_bytes(&good_decl, valid.clone()).is_ok());
+
+    // Symbolic batch "B" on input or output rejected.
+    let sym_in = build_declared_onnx(
+        1,
+        &[DimSpec::Sym("B"), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&sym_in, valid.clone()),
+        Err(PolicyLoadError::InputShapeMismatch { .. })
+    ));
+    let sym_out = build_declared_onnx(
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Sym("B"), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&sym_out, valid.clone()),
+        Err(PolicyLoadError::OutputShapeMismatch { .. })
+    ));
+
+    // Wrong static input width (21->22), input batch (1->2), output width (4->5), output batch (1->2).
+    let in_w22 = build_declared_onnx(
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(22)],
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&in_w22, valid.clone()),
+        Err(PolicyLoadError::InputShapeMismatch { .. })
+    ));
+    let in_b2 = build_declared_onnx(
+        1,
+        &[DimSpec::Val(2), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&in_b2, valid.clone()),
+        Err(PolicyLoadError::InputShapeMismatch { .. })
+    ));
+    let out_w5 = build_declared_onnx(
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(5)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&out_w5, valid.clone()),
+        Err(PolicyLoadError::OutputShapeMismatch { .. })
+    ));
+    let out_b2 = build_declared_onnx(
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Val(2), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&out_b2, valid.clone()),
+        Err(PolicyLoadError::OutputShapeMismatch { .. })
+    ));
+
+    // Declared DOUBLE (11) instead of FLOAT (1) on input or output rejected.
+    let in_f64 = build_declared_onnx(
+        11,
+        &[DimSpec::Val(1), DimSpec::Val(21)],
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&in_f64, valid.clone()),
+        Err(PolicyLoadError::InputDatumTypeMismatch { .. })
+    ));
+    let out_f64 = build_declared_onnx(
+        1,
+        &[DimSpec::Val(1), DimSpec::Val(21)],
+        11,
+        &[DimSpec::Val(1), DimSpec::Val(4)],
+    );
+    assert!(matches!(
+        PolicyRunner::from_onnx_bytes(&out_f64, valid),
+        Err(PolicyLoadError::OutputDatumTypeMismatch { .. })
+    ));
 }

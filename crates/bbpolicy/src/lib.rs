@@ -230,12 +230,19 @@ pub enum PolicyLoadError {
         expected: usize,
         actual: usize,
     },
+    InputDatumTypeMismatch {
+        actual: String,
+    },
+    InputShapeMismatch {
+        expected: Vec<usize>,
+        actual: String,
+    },
     OutputDatumTypeMismatch {
         actual: String,
     },
     OutputShapeMismatch {
         expected: Vec<usize>,
-        actual: Vec<usize>,
+        actual: String,
     },
 }
 
@@ -258,6 +265,18 @@ impl fmt::Display for PolicyLoadError {
                     "ONNX output count mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::InputDatumTypeMismatch { actual } => {
+                write!(
+                    f,
+                    "ONNX declared input datum type mismatch: expected f32, got {actual}"
+                )
+            }
+            Self::InputShapeMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "ONNX declared input shape mismatch: expected {expected:?}, got {actual}"
+                )
+            }
             Self::OutputDatumTypeMismatch { actual } => {
                 write!(
                     f,
@@ -267,7 +286,7 @@ impl fmt::Display for PolicyLoadError {
             Self::OutputShapeMismatch { expected, actual } => {
                 write!(
                     f,
-                    "ONNX output shape mismatch: expected {expected:?}, got {actual:?}"
+                    "ONNX output shape mismatch: expected {expected:?}, got {actual}"
                 )
             }
         }
@@ -424,6 +443,29 @@ pub struct PolicyObservation {
     pub flat: Vec<f32>,
 }
 
+/// Validates that `joint_telemetry` covers every configured active bit of `config.active_mask`
+/// and reports zero fault codes across all active joints.
+pub fn validate_joint_telemetry(
+    config: &PolicyConfig,
+    joint_telemetry: &JointTelemetry,
+) -> Result<(), PolicyError> {
+    if (joint_telemetry.active_mask & config.active_mask) != config.active_mask {
+        return Err(PolicyError::MissingActiveJoints {
+            expected: config.active_mask,
+            actual: joint_telemetry.active_mask,
+        });
+    }
+    for (i, &fault_code) in joint_telemetry.fault.iter().enumerate() {
+        if config.is_joint_active(i) && fault_code != 0 {
+            return Err(PolicyError::ActiveJointFault {
+                joint_index: i as u8,
+                fault_code,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Assembles and finite-checks one `[9 + 3*N]` MJX-facing FLU observation vector across ascending
 /// active bits of `config.active_mask`.
 pub fn assemble_observation(
@@ -444,20 +486,7 @@ pub fn assemble_observation(
     if !prev_action.iter().all(|v| v.is_finite()) {
         return Err(PolicyError::NonFinitePreviousAction);
     }
-    if (joint_telemetry.active_mask & config.active_mask) != config.active_mask {
-        return Err(PolicyError::MissingActiveJoints {
-            expected: config.active_mask,
-            actual: joint_telemetry.active_mask,
-        });
-    }
-    for (i, &fault_code) in joint_telemetry.fault.iter().enumerate() {
-        if config.is_joint_active(i) && fault_code != 0 {
-            return Err(PolicyError::ActiveJointFault {
-                joint_index: i as u8,
-                fault_code,
-            });
-        }
-    }
+    validate_joint_telemetry(config, joint_telemetry)?;
 
     let gravity_flu = project_gravity_flu(quat_wxyz)?;
     if !body_rates_frd.iter().all(|v| v.is_finite()) {
@@ -630,9 +659,99 @@ impl fmt::Debug for PolicyRunner {
     }
 }
 
+fn validate_declared_value_info(
+    vi: &tract_onnx::pb::ValueInfoProto,
+    expected_shape: &[usize],
+    is_input: bool,
+) -> Result<(), PolicyLoadError> {
+    use tract_onnx::pb::{
+        tensor_proto::DataType, tensor_shape_proto::dimension::Value as DimVal,
+        type_proto::Value as TypeVal,
+    };
+
+    let Some(TypeVal::TensorType(tensor_type)) = vi.r#type.as_ref().and_then(|t| t.value.as_ref())
+    else {
+        return Err(if is_input {
+            PolicyLoadError::InputDatumTypeMismatch {
+                actual: "missing_tensor_type".to_string(),
+            }
+        } else {
+            PolicyLoadError::OutputDatumTypeMismatch {
+                actual: "missing_tensor_type".to_string(),
+            }
+        });
+    };
+
+    if tensor_type.elem_type != i32::from(DataType::Float as u8) {
+        let actual = format!("elem_type({})", tensor_type.elem_type);
+        return Err(if is_input {
+            PolicyLoadError::InputDatumTypeMismatch { actual }
+        } else {
+            PolicyLoadError::OutputDatumTypeMismatch { actual }
+        });
+    }
+
+    let Some(shape) = tensor_type.shape.as_ref() else {
+        return Err(if is_input {
+            PolicyLoadError::InputShapeMismatch {
+                expected: expected_shape.to_vec(),
+                actual: "missing_shape".to_string(),
+            }
+        } else {
+            PolicyLoadError::OutputShapeMismatch {
+                expected: expected_shape.to_vec(),
+                actual: "missing_shape".to_string(),
+            }
+        });
+    };
+
+    let mut actual_dims = Vec::with_capacity(shape.dim.len());
+    let mut rendered_dims = Vec::with_capacity(shape.dim.len());
+    let mut all_static = true;
+    for dim in &shape.dim {
+        match dim.value.as_ref() {
+            Some(DimVal::DimValue(v)) => match usize::try_from(*v) {
+                Ok(u) => {
+                    actual_dims.push(u);
+                    rendered_dims.push(u.to_string());
+                }
+                Err(_) => {
+                    all_static = false;
+                    rendered_dims.push(v.to_string());
+                }
+            },
+            Some(DimVal::DimParam(sym)) => {
+                all_static = false;
+                rendered_dims.push(format!("sym({sym})"));
+            }
+            None => {
+                all_static = false;
+                rendered_dims.push("?".to_string());
+            }
+        }
+    }
+
+    if !all_static || actual_dims.as_slice() != expected_shape {
+        let actual = format!("[{}]", rendered_dims.join(", "));
+        return Err(if is_input {
+            PolicyLoadError::InputShapeMismatch {
+                expected: expected_shape.to_vec(),
+                actual,
+            }
+        } else {
+            PolicyLoadError::OutputShapeMismatch {
+                expected: expected_shape.to_vec(),
+                actual,
+            }
+        });
+    }
+
+    Ok(())
+}
+
 impl PolicyRunner {
-    /// Loads and optimizes an `.onnx` model from disk, validating `config` and static `[1, obs_dim]`
-    /// -> `[1, action_dim]` `f32` tensor shapes before returning.
+    /// Loads and optimizes an `.onnx` model from disk, validating `config` and declared + inferred
+    /// static `[1, obs_dim]` -> `[1, action_dim]` `f32` tensor shapes before returning.
     pub fn from_onnx_path(
         onnx_path: impl AsRef<Path>,
         config: PolicyConfig,
@@ -641,16 +760,50 @@ impl PolicyRunner {
         Self::from_onnx_bytes(&bytes, config)
     }
 
-    /// Loads and optimizes an `.onnx` model from memory, validating `config` and static `[1, obs_dim]`
-    /// -> `[1, action_dim]` `f32` tensor shapes before returning.
+    /// Loads and optimizes an `.onnx` model from memory, validating `config` and declared + inferred
+    /// static `[1, obs_dim]` -> `[1, action_dim]` `f32` tensor shapes before returning.
     pub fn from_onnx_bytes(bytes: &[u8], config: PolicyConfig) -> Result<Self, PolicyLoadError> {
         config.validate().map_err(PolicyLoadError::ConfigInvalid)?;
         let obs_dim = config.obs_dim();
         let action_dim = config.active_joint_count();
+        let expected_input_shape = [1usize, obs_dim];
+        let expected_output_shape = [1usize, action_dim];
 
-        let mut cursor = Cursor::new(bytes);
+        // Inspect raw ONNX ValueInfo declarations BEFORE specialization/optimization so
+        // symbolic dims, mismatched widths/batches, or non-f32 declared types are never
+        // silently overwritten or ignored.
+        let mut proto_cursor = Cursor::new(bytes);
+        let proto = tract_onnx::onnx()
+            .proto_model_for_read(&mut proto_cursor)
+            .map_err(|e| PolicyLoadError::OnnxParse(e.to_string()))?;
+        let graph = proto
+            .graph
+            .as_ref()
+            .ok_or_else(|| PolicyLoadError::OnnxParse("ONNX model missing graph".to_string()))?;
+        let init_names: std::collections::HashSet<&str> =
+            graph.initializer.iter().map(|t| t.name.as_str()).collect();
+        let declared_inputs: Vec<&tract_onnx::pb::ValueInfoProto> = graph
+            .input
+            .iter()
+            .filter(|vi| !init_names.contains(vi.name.as_str()))
+            .collect();
+        if declared_inputs.len() != 1 {
+            return Err(PolicyLoadError::InputCountMismatch {
+                expected: 1,
+                actual: declared_inputs.len(),
+            });
+        }
+        if graph.output.len() != 1 {
+            return Err(PolicyLoadError::OutputCountMismatch {
+                expected: 1,
+                actual: graph.output.len(),
+            });
+        }
+        validate_declared_value_info(declared_inputs[0], &expected_input_shape, true)?;
+        validate_declared_value_info(&graph.output[0], &expected_output_shape, false)?;
+
         let model = tract_onnx::onnx()
-            .model_for_read(&mut cursor)
+            .model_for_proto_model(&proto)
             .map_err(|e| PolicyLoadError::OnnxParse(e.to_string()))?;
 
         if model.inputs.len() != 1 {
@@ -688,11 +841,10 @@ impl PolicyRunner {
             .as_concrete()
             .map(<[usize]>::to_vec)
             .unwrap_or_default();
-        let expected_shape = vec![1usize, action_dim];
-        if actual_shape != expected_shape {
+        if actual_shape.as_slice() != expected_output_shape {
             return Err(PolicyLoadError::OutputShapeMismatch {
-                expected: expected_shape,
-                actual: actual_shape,
+                expected: expected_output_shape.to_vec(),
+                actual: format!("{actual_shape:?}"),
             });
         }
 

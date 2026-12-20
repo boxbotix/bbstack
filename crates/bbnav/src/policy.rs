@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bbcore::TELEOP_DEADMAN_US;
 use bbpolicy::{
     CommandedTwist, PolicyConfig, PolicyError, PolicyLoadError, PolicyObservation, PolicyRunner,
-    PolicyStepOutput,
+    PolicyStepOutput, project_gravity_flu, validate_joint_telemetry,
 };
 use bbwire::{
     CompanionMode, ImuTelemetry, JointTelemetry, MAX_JOINTS, McuTelemetry, ParamLoadStatus,
@@ -132,14 +132,26 @@ pub fn resolve_twist(
     Ok(stamped.twist)
 }
 
+/// Maps an MCU monotonic microsecond timestamp onto the companion monotonic clock using the
+/// locked `ClockSync` offset (`offset_us = mcu_us - companion_us` => `companion_us = mcu_us - offset_us`).
+/// Returns `None` when the mapped timestamp precedes the companion epoch (`< 0`) or exceeds `u64::MAX`.
+#[inline]
+fn mcu_to_companion_us(mcu_us: u64, clock_offset_us: i64) -> Option<u64> {
+    let mapped = i128::from(mcu_us) - i128::from(clock_offset_us);
+    u64::try_from(mapped).ok()
+}
+
 /// Validates domain, IMU readiness (`latest_read_ok` + `McuTelemetry::fresh_body_rates`), and the
-/// fixed `50 ms` combined feedback budget (MCU sample age + elapsed time since receipt + joint
-/// sample time against the same clock) at `now_companion_us`.
+/// fixed `50 ms` combined feedback budget at `now_companion_us` against the locked `ClockSync`
+/// offset (`clock_offset_us = mcu_us - companion_us`).
 ///
-/// Returns `(source_companion_us, body_rates_frd)` where `source_companion_us` anchors staging to
-/// the oldest sensor observation's companion-domain time.
+/// Derives each original sample's conservative companion-clock source time from the locked clock
+/// mapping and causal receipt/cross-frame bounds without double counting overlapping intervals,
+/// rejecting unrepresentable (pre-epoch) sources rather than saturating them younger. Uses the
+/// oldest source across IMU and joint feedback for both the `50 ms` budget and staging.
 pub fn validate_feedback_at(
     now_companion_us: u64,
+    clock_offset_us: i64,
     telem: &McuTelemetry,
     telem_rx_us: u64,
     jt: &JointTelemetry,
@@ -161,40 +173,51 @@ pub fn validate_feedback_at(
     else {
         return Err(PolicyTickReject::StaleOrInvalidImu);
     };
-    let Some(telem_rx_elapsed_us) = now_companion_us.checked_sub(telem_rx_us) else {
-        return Err(PolicyTickReject::StaleOrInvalidImu);
-    };
-    let Some(jt_rx_elapsed_us) = now_companion_us.checked_sub(jt_rx_us) else {
-        return Err(PolicyTickReject::StaleJointTelemetry);
-    };
-    let Some(imu_combined_age_us) = imu_mcu_age_us.checked_add(telem_rx_elapsed_us) else {
-        return Err(PolicyTickReject::StaleOrInvalidImu);
-    };
-    if imu_combined_age_us > POLICY_FEEDBACK_BUDGET_US {
+    if telem_rx_us > now_companion_us {
         return Err(PolicyTickReject::StaleOrInvalidImu);
     }
-    if jt_rx_elapsed_us > POLICY_FEEDBACK_BUDGET_US {
+    if jt_rx_us > now_companion_us {
         return Err(PolicyTickReject::StaleJointTelemetry);
-    }
-    let jt_combined_age_us = telem
-        .uptime_us
-        .saturating_sub(jt.uptime_us)
-        .saturating_add(telem_rx_elapsed_us);
-    if jt_combined_age_us > POLICY_FEEDBACK_BUDGET_US {
-        return Err(PolicyTickReject::StaleJointTelemetry);
-    }
-    let imu_vs_jt_age_us = jt
-        .uptime_us
-        .saturating_sub(telem.uptime_us)
-        .saturating_add(imu_mcu_age_us)
-        .saturating_add(jt_rx_elapsed_us);
-    if imu_vs_jt_age_us > POLICY_FEEDBACK_BUDGET_US {
-        return Err(PolicyTickReject::StaleOrInvalidImu);
     }
 
-    let imu_source_us = telem_rx_us.saturating_sub(imu_mcu_age_us);
-    let jt_source_us =
-        jt_rx_us.min(telem_rx_us.saturating_sub(telem.uptime_us.saturating_sub(jt.uptime_us)));
+    let imu_sample_mcu_us = telem.uptime_us - imu_mcu_age_us;
+    let Some(imu_mapped_us) = mcu_to_companion_us(imu_sample_mcu_us, clock_offset_us) else {
+        return Err(PolicyTickReject::StaleOrInvalidImu);
+    };
+    let Some(jt_mapped_us) = mcu_to_companion_us(jt.uptime_us, clock_offset_us) else {
+        return Err(PolicyTickReject::StaleJointTelemetry);
+    };
+
+    // Causal receipt upper bounds: a sample cannot be younger than its own delivery receipt or
+    // the MCU-clock lead of a newer peer frame's delivery receipt. Reject pre-epoch underflow.
+    let Some(imu_receipt_bound_us) = telem_rx_us.checked_sub(imu_mcu_age_us) else {
+        return Err(PolicyTickReject::StaleOrInvalidImu);
+    };
+    let mut imu_source_us = imu_mapped_us.min(imu_receipt_bound_us);
+    if jt.uptime_us >= imu_sample_mcu_us {
+        let imu_lag_behind_jt_us = jt.uptime_us - imu_sample_mcu_us;
+        let Some(imu_from_jt_bound_us) = jt_rx_us.checked_sub(imu_lag_behind_jt_us) else {
+            return Err(PolicyTickReject::StaleOrInvalidImu);
+        };
+        imu_source_us = imu_source_us.min(imu_from_jt_bound_us);
+    }
+
+    let mut jt_source_us = jt_mapped_us.min(jt_rx_us);
+    if telem.uptime_us >= jt.uptime_us {
+        let jt_lag_behind_telem_us = telem.uptime_us - jt.uptime_us;
+        let Some(jt_from_telem_bound_us) = telem_rx_us.checked_sub(jt_lag_behind_telem_us) else {
+            return Err(PolicyTickReject::StaleJointTelemetry);
+        };
+        jt_source_us = jt_source_us.min(jt_from_telem_bound_us);
+    }
+
+    if now_companion_us - imu_source_us > POLICY_FEEDBACK_BUDGET_US {
+        return Err(PolicyTickReject::StaleOrInvalidImu);
+    }
+    if now_companion_us - jt_source_us > POLICY_FEEDBACK_BUDGET_US {
+        return Err(PolicyTickReject::StaleJointTelemetry);
+    }
+
     let source_companion_us = imu_source_us.min(jt_source_us);
     Ok((source_companion_us, body_rates_frd))
 }
@@ -247,8 +270,19 @@ impl PolicySupervisor {
         let mcu_uptime_us = obs.telemetry.map(|(t, _)| t.uptime_us);
         let jt_uptime_us = obs.joint_telemetry.map(|(jt, _)| jt.uptime_us);
 
+        let Some(orig_offset_us) = obs.health.offset_us else {
+            return self.fail_closed(
+                PolicyTickReject::LinkNotHealthy,
+                mcu_uptime_us,
+                jt_uptime_us,
+                None,
+                None,
+                0,
+            );
+        };
         if obs.health.state != LinkHealthState::Healthy
             || !obs.health.clock_locked
+            || obs.health.peer_build_id.is_none()
             || obs.health.transport_closed
         {
             return self.fail_closed(
@@ -281,13 +315,19 @@ impl PolicySupervisor {
             );
         };
 
-        let (source_companion_us, body_rates_frd) =
-            match validate_feedback_at(entry_us, &telem, telem_rx_us, &jt, jt_rx_us) {
-                Ok(v) => v,
-                Err(reject) => {
-                    return self.fail_closed(reject, mcu_uptime_us, jt_uptime_us, None, None, 0);
-                }
-            };
+        let (_entry_source_us, body_rates_frd) = match validate_feedback_at(
+            entry_us,
+            orig_offset_us,
+            &telem,
+            telem_rx_us,
+            &jt,
+            jt_rx_us,
+        ) {
+            Ok(v) => v,
+            Err(reject) => {
+                return self.fail_closed(reject, mcu_uptime_us, jt_uptime_us, None, None, 0);
+            }
+        };
 
         let resolved_twist = match resolve_twist(entry_us, twist) {
             Ok(t) => t,
@@ -320,7 +360,8 @@ impl PolicySupervisor {
 
         // Re-check boot epoch, link health, and the fixed 50 ms combined feedback budget on the
         // ORIGINAL inputs at staging time (newer frames arriving during inference cannot rescue
-        // stale inference inputs).
+        // stale inference inputs), AND veto staging if newer current feedback already exhibits a
+        // fault (IMU read fail/staleness, invalid attitude, lost joint mask, or active joint fault).
         let stage_obs = self.cmd.observe_state();
         let stage_us = self.cmd.now_companion_us();
         if stage_obs.boot_session_epoch != obs.boot_session_epoch {
@@ -334,8 +375,19 @@ impl PolicySupervisor {
                 inference_us,
             );
         }
+        let Some(stage_offset_us) = stage_obs.health.offset_us else {
+            return self.fail_closed(
+                PolicyTickReject::LinkNotHealthy,
+                mcu_uptime_us,
+                jt_uptime_us,
+                Some(&step_out.observation),
+                Some(&step_out.raw_action),
+                inference_us,
+            );
+        };
         if stage_obs.health.state != LinkHealthState::Healthy
             || !stage_obs.health.clock_locked
+            || stage_obs.health.peer_build_id.is_none()
             || stage_obs.health.transport_closed
         {
             return self.fail_closed(
@@ -347,12 +399,82 @@ impl PolicySupervisor {
                 inference_us,
             );
         }
-        if let Some((latest_telem, _)) = stage_obs.telemetry
-            && (latest_telem.param_status != ParamLoadStatus::Loaded
-                || !is_legged_domain(latest_telem.domain))
-        {
+
+        // Original inputs must remain within the 50 ms budget at staging under both entry and
+        // staging clock offsets; bind wire staging to the conservative oldest source timestamp.
+        let (orig_source_us, _) = match validate_feedback_at(
+            stage_us,
+            orig_offset_us,
+            &telem,
+            telem_rx_us,
+            &jt,
+            jt_rx_us,
+        ) {
+            Ok(v) => v,
+            Err(reject) => {
+                return self.fail_closed(
+                    reject,
+                    mcu_uptime_us,
+                    jt_uptime_us,
+                    Some(&step_out.observation),
+                    Some(&step_out.raw_action),
+                    inference_us,
+                );
+            }
+        };
+        let (stage_clock_orig_source_us, _) = match validate_feedback_at(
+            stage_us,
+            stage_offset_us,
+            &telem,
+            telem_rx_us,
+            &jt,
+            jt_rx_us,
+        ) {
+            Ok(v) => v,
+            Err(reject) => {
+                return self.fail_closed(
+                    reject,
+                    mcu_uptime_us,
+                    jt_uptime_us,
+                    Some(&step_out.observation),
+                    Some(&step_out.raw_action),
+                    inference_us,
+                );
+            }
+        };
+        let source_companion_us = orig_source_us.min(stage_clock_orig_source_us);
+
+        // Veto staging if newer feedback already visible in `stage_obs` fails entry checks.
+        let Some((cur_telem, cur_telem_rx_us)) = stage_obs.telemetry else {
             return self.fail_closed(
-                PolicyTickReject::NonLeggedOrUnloadedDomain,
+                PolicyTickReject::MissingTelemetry,
+                mcu_uptime_us,
+                jt_uptime_us,
+                Some(&step_out.observation),
+                Some(&step_out.raw_action),
+                inference_us,
+            );
+        };
+        let Some((cur_jt, cur_jt_rx_us)) = stage_obs.joint_telemetry else {
+            return self.fail_closed(
+                PolicyTickReject::MissingJointTelemetry,
+                mcu_uptime_us,
+                jt_uptime_us,
+                Some(&step_out.observation),
+                Some(&step_out.raw_action),
+                inference_us,
+            );
+        };
+        if let Err(reject) = validate_feedback_at(
+            stage_us,
+            stage_offset_us,
+            &cur_telem,
+            cur_telem_rx_us,
+            &cur_jt,
+            cur_jt_rx_us,
+        ) {
+            return self.fail_closed(
+                reject,
                 mcu_uptime_us,
                 jt_uptime_us,
                 Some(&step_out.observation),
@@ -360,9 +482,11 @@ impl PolicySupervisor {
                 inference_us,
             );
         }
-        if let Err(reject) = validate_feedback_at(stage_us, &telem, telem_rx_us, &jt, jt_rx_us) {
+        if let Err(err) = project_gravity_flu(cur_telem.quat_wxyz)
+            .and_then(|_| validate_joint_telemetry(self.runner.config(), &cur_jt))
+        {
             return self.fail_closed(
-                reject,
+                PolicyTickReject::Policy(err),
                 mcu_uptime_us,
                 jt_uptime_us,
                 Some(&step_out.observation),

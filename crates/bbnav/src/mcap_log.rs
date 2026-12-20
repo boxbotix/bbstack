@@ -20,8 +20,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, LeggedJointTargets,
-    MAX_JOINTS, McuTelemetry, ParamLoadStatus, VehicleDomain, WIRE_SCHEMA_HASH,
+    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, MAX_JOINTS, McuTelemetry,
+    ParamLoadStatus, VehicleDomain, WIRE_SCHEMA_HASH,
 };
 use foxglove::{
     Context, FoxgloveError, PartialMetadata, RawChannel, Schema, WebSocketServer,
@@ -207,34 +207,8 @@ pub enum CommandModeRecord {
     BellyFlopPerch,
 }
 
-/// Per-axis decoded true-joint targets carried inside `/companion/command` for
-/// [`CompanionMode::LeggedJointTargets`].
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct LeggedJointTargetsRecord {
-    pub active_mask: u16,
-    pub pos_rad: [f32; MAX_JOINTS],
-    pub vel_rad_s: [f32; MAX_JOINTS],
-    pub trq_nm: [f32; MAX_JOINTS],
-    pub kp_scale: [f32; MAX_JOINTS],
-    pub kd_scale: [f32; MAX_JOINTS],
-}
-
-impl From<&LeggedJointTargets> for LeggedJointTargetsRecord {
-    fn from(t: &LeggedJointTargets) -> Self {
-        Self {
-            active_mask: t.active_mask,
-            pos_rad: t.pos_rad(),
-            vel_rad_s: t.vel_rad_s(),
-            trq_nm: t.trq_nm(),
-            kp_scale: t.kp_scale_f32(),
-            kd_scale: t.kd_scale_f32(),
-        }
-    }
-}
-
 /// One `/companion/command` message: a sent [`CompanionCommand`] with its velocity setpoint
-/// flattened (null for modes without one, or for a non-finite value) and decoded per-axis
-/// [`LeggedJointTargetsRecord`] when `mode` is `LeggedJointTargets`.
+/// flattened (null for modes without one, or for a non-finite value).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CompanionCommandRecord {
     pub seq: u32,
@@ -245,22 +219,17 @@ pub struct CompanionCommandRecord {
     pub vy_m_s: Option<f32>,
     pub vz_m_s: Option<f32>,
     pub yaw_rate_rad_s: Option<f32>,
-    pub legged_targets: Option<LeggedJointTargetsRecord>,
     pub clock_offset_us: Option<i64>,
 }
 
 impl CompanionCommandRecord {
     #[must_use]
     pub fn new(c: &CompanionCommand, clock_offset_us: Option<i64>) -> Self {
-        let (mode, vel, legged_targets) = match c.mode {
-            CompanionMode::Disarmed => (CommandModeRecord::Disarmed, None, None),
-            CompanionMode::HoldPosition => (CommandModeRecord::HoldPosition, None, None),
-            CompanionMode::LeggedJointTargets(ref targets) => (
-                CommandModeRecord::LeggedJointTargets,
-                None,
-                Some(LeggedJointTargetsRecord::from(targets)),
-            ),
-            CompanionMode::BellyFlopPerch => (CommandModeRecord::BellyFlopPerch, None, None),
+        let (mode, vel) = match c.mode {
+            CompanionMode::Disarmed => (CommandModeRecord::Disarmed, None),
+            CompanionMode::HoldPosition => (CommandModeRecord::HoldPosition, None),
+            CompanionMode::LeggedJointTargets(_) => (CommandModeRecord::LeggedJointTargets, None),
+            CompanionMode::BellyFlopPerch => (CommandModeRecord::BellyFlopPerch, None),
             CompanionMode::TeleopVelocity {
                 vx_m_s,
                 vy_m_s,
@@ -269,7 +238,6 @@ impl CompanionCommandRecord {
             } => (
                 CommandModeRecord::TeleopVelocity,
                 Some([vx_m_s, vy_m_s, vz_m_s, yaw_rate_rad_s]),
-                None,
             ),
             CompanionMode::AutonomousVelocity {
                 vx_m_s,
@@ -279,7 +247,6 @@ impl CompanionCommandRecord {
             } => (
                 CommandModeRecord::AutonomousVelocity,
                 Some([vx_m_s, vy_m_s, vz_m_s, yaw_rate_rad_s]),
-                None,
             ),
         };
         Self {
@@ -291,7 +258,6 @@ impl CompanionCommandRecord {
             vy_m_s: vel.and_then(|v| finite(v[1])),
             vz_m_s: vel.and_then(|v| finite(v[2])),
             yaw_rate_rad_s: vel.and_then(|v| finite(v[3])),
-            legged_targets,
             clock_offset_us,
         }
     }
