@@ -14,5 +14,5 @@
 - [x] 4. Run full verification (`task verify`) with the spec delta in `openspec/changes/rover-velocity-deadlock-98/specs/sitl-physics/spec.md` and confirm no gate files are touched.
   - Premise: `openspec/changes/rover-velocity-deadlock-98/specs/sitl-physics/spec.md`, `.agents/protocol.md:23,49`, `Taskfile.yml`. Acceptance: `task verify` exits `0` and the rename-inclusive gate-files check prints `gate-files at <sha>: none`.
 
-- [ ] 5. Mark PR ready once pushed and CI runs exist, confirm required checks pass, obtain cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/rover-velocity-deadlock-98/` (applying `specs/sitl-physics/spec.md` into `openspec/specs/sitl-physics/spec.md` and ticking all tasks) in one docs-only commit, and hold for coordinator merge release.
+- [x] 5. Mark PR ready once pushed and CI runs exist, confirm required checks pass, obtain cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/rover-velocity-deadlock-98/` (applying `specs/sitl-physics/spec.md` into `openspec/specs/sitl-physics/spec.md` and ticking all tasks) in one docs-only commit, and hold for coordinator merge release.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `ateam review gate` passes, archived change passes `ateam state spec-check` and `ateam test-spec`, and handoff reports `holding`.
