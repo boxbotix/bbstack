@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::param::{BootParamState, BootParamStatus, RcPolicy, decode_vehicle_domain};
-use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, LeggedJointTargets, VehicleDomain,
-};
+use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, VehicleDomain};
+
+#[inline]
+const fn is_legged_domain(domain: VehicleDomain) -> bool {
+    matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped)
+}
 
 pub const CRSF_TIMEOUT_US: u64 = 150_000;
 /// Maximum age (`300 ms` = `3x` standard `10 Hz` `0x14` cadence) for `CRSF` `LINK_STATISTICS`
@@ -281,12 +284,65 @@ pub struct BoatManualControl {
     pub yaw_norm: f32,
 }
 
-/// Clamped manual RC stick trim axes for legged domains ([`VehicleDomain::Biped`] / [`VehicleDomain::Quadruped`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LeggedManualControl {
-    pub roll_norm: f32,
-    pub pitch_norm: f32,
-    pub yaw_norm: f32,
+#[derive(Debug, Clone, Copy)]
+enum RawDomainManualAxes {
+    Quadcopter(RawQuadManualAxes),
+    Rover(RawRoverManualAxes),
+    SurfaceBoat(RawBoatManualAxes),
+    Unsupported,
+}
+
+impl RawDomainManualAxes {
+    #[inline]
+    const fn select(
+        domain: VehicleDomain,
+        roll_norm: f32,
+        pitch_norm: f32,
+        yaw_norm: f32,
+        throttle_norm: f32,
+    ) -> Self {
+        match domain {
+            VehicleDomain::Quadcopter => Self::Quadcopter(RawQuadManualAxes::select(
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            )),
+            VehicleDomain::Rover => Self::Rover(RawRoverManualAxes::select(
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            )),
+            VehicleDomain::SurfaceBoat => Self::SurfaceBoat(RawBoatManualAxes::select(
+                roll_norm,
+                pitch_norm,
+                yaw_norm,
+                throttle_norm,
+            )),
+            VehicleDomain::Biped | VehicleDomain::Quadruped => Self::Unsupported,
+        }
+    }
+
+    #[inline]
+    fn is_propulsion_idle(self) -> bool {
+        match self {
+            Self::Quadcopter(raw) => raw.is_propulsion_idle(),
+            Self::Rover(raw) => raw.is_propulsion_idle(),
+            Self::SurfaceBoat(raw) => raw.is_propulsion_idle(),
+            Self::Unsupported => false,
+        }
+    }
+
+    #[inline]
+    fn into_clamped(self) -> DomainManualControl {
+        match self {
+            Self::Quadcopter(raw) => DomainManualControl::Quadcopter(raw.into_clamped()),
+            Self::Rover(raw) => DomainManualControl::Rover(raw.into_clamped()),
+            Self::SurfaceBoat(raw) => DomainManualControl::SurfaceBoat(raw.into_clamped()),
+            Self::Unsupported => DomainManualControl::Unsupported,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -398,105 +454,6 @@ impl RawBoatManualAxes {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RawLeggedManualAxes {
-    roll_raw: f32,
-    pitch_raw: f32,
-    yaw_raw: f32,
-}
-
-impl RawLeggedManualAxes {
-    #[inline]
-    const fn select(roll_norm: f32, pitch_norm: f32, yaw_norm: f32, _throttle_norm: f32) -> Self {
-        Self {
-            roll_raw: roll_norm,
-            pitch_raw: pitch_norm,
-            yaw_raw: yaw_norm,
-        }
-    }
-
-    /// Legged pre-arm idle checks centered bipolar sticks (`|roll|,|pitch|,|yaw| <= 0.05`),
-    /// permitting spring-centered `0.5` throttle radios to arm cleanly.
-    #[inline]
-    fn is_propulsion_idle(self) -> bool {
-        self.roll_raw.abs() <= IDLE_THROTTLE_MAX_NORM
-            && self.pitch_raw.abs() <= IDLE_THROTTLE_MAX_NORM
-            && self.yaw_raw.abs() <= IDLE_THROTTLE_MAX_NORM
-    }
-
-    #[inline]
-    fn into_clamped(self) -> LeggedManualControl {
-        LeggedManualControl {
-            roll_norm: canonical_zero(self.roll_raw.clamp(-1.0, 1.0)),
-            pitch_norm: canonical_zero(self.pitch_raw.clamp(-1.0, 1.0)),
-            yaw_norm: canonical_zero(self.yaw_raw.clamp(-1.0, 1.0)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum RawDomainManualAxes {
-    Quadcopter(RawQuadManualAxes),
-    Rover(RawRoverManualAxes),
-    SurfaceBoat(RawBoatManualAxes),
-    Legged(RawLeggedManualAxes),
-}
-
-impl RawDomainManualAxes {
-    #[inline]
-    const fn select(
-        domain: VehicleDomain,
-        roll_norm: f32,
-        pitch_norm: f32,
-        yaw_norm: f32,
-        throttle_norm: f32,
-    ) -> Self {
-        match domain {
-            VehicleDomain::Quadcopter => Self::Quadcopter(RawQuadManualAxes::select(
-                roll_norm,
-                pitch_norm,
-                yaw_norm,
-                throttle_norm,
-            )),
-            VehicleDomain::Rover => Self::Rover(RawRoverManualAxes::select(
-                roll_norm,
-                pitch_norm,
-                yaw_norm,
-                throttle_norm,
-            )),
-            VehicleDomain::SurfaceBoat => Self::SurfaceBoat(RawBoatManualAxes::select(
-                roll_norm,
-                pitch_norm,
-                yaw_norm,
-                throttle_norm,
-            )),
-            VehicleDomain::Biped | VehicleDomain::Quadruped => Self::Legged(
-                RawLeggedManualAxes::select(roll_norm, pitch_norm, yaw_norm, throttle_norm),
-            ),
-        }
-    }
-
-    #[inline]
-    fn is_propulsion_idle(self) -> bool {
-        match self {
-            Self::Quadcopter(raw) => raw.is_propulsion_idle(),
-            Self::Rover(raw) => raw.is_propulsion_idle(),
-            Self::SurfaceBoat(raw) => raw.is_propulsion_idle(),
-            Self::Legged(raw) => raw.is_propulsion_idle(),
-        }
-    }
-
-    #[inline]
-    fn into_clamped(self) -> DomainManualControl {
-        match self {
-            Self::Quadcopter(raw) => DomainManualControl::Quadcopter(raw.into_clamped()),
-            Self::Rover(raw) => DomainManualControl::Rover(raw.into_clamped()),
-            Self::SurfaceBoat(raw) => DomainManualControl::SurfaceBoat(raw.into_clamped()),
-            Self::Legged(raw) => DomainManualControl::Legged(raw.into_clamped()),
-        }
-    }
-}
-
 /// Single authoritative per-[`VehicleDomain`] manual RC stick-to-propulsion mapping shared between
 /// [`CommandMux::update_crsf`] pre-arm idle gating and [`crate::mixer::mix_safe_envelope`]:
 /// - [`VehicleDomain::Quadcopter`]: collective propulsion on `throttle_norm` (`[0.0, 1.0]`),
@@ -514,7 +471,7 @@ pub enum DomainManualControl {
     Quadcopter(QuadManualControl),
     Rover(RoverManualControl),
     SurfaceBoat(BoatManualControl),
-    Legged(LeggedManualControl),
+    Unsupported,
 }
 
 impl DomainManualControl {
@@ -558,7 +515,7 @@ impl DomainManualControl {
                 manual.surge_norm.abs() > IDLE_THROTTLE_MAX_NORM
                     || manual.yaw_norm.abs() > IDLE_THROTTLE_MAX_NORM
             }
-            Self::Legged(_) => false,
+            Self::Unsupported => false,
         }
     }
 }
@@ -575,9 +532,6 @@ pub enum FailsafeAction {
     SurfaceBrake,
     /// Neutral zero-thrust coasting on [`VehicleDomain::SurfaceBoat`].
     ZeroThrust,
-    /// Legged `P1_CROUCH_SAFE` request forwarded to [`crate::legged::LeggedPostureSupervisor`],
-    /// which owns the single `700 ms` damped cosine descent to `Q_BELLY_REST` -> `0 W` `TorqueOff`.
-    CrouchSafe,
 }
 
 impl FailsafeAction {
@@ -589,13 +543,11 @@ impl FailsafeAction {
             VehicleDomain::Quadcopter => Self::LevelDescent,
             VehicleDomain::Rover => Self::SurfaceBrake,
             VehicleDomain::SurfaceBoat => Self::ZeroThrust,
-            VehicleDomain::Biped | VehicleDomain::Quadruped => Self::CrouchSafe,
+            VehicleDomain::Biped | VehicleDomain::Quadruped => Self::Disarm,
         }
     }
 
-    /// Bounded post-launch `P4` timeout (`us`) before automatic disarm for rigid-body domains.
-    /// Legged domains delegate `700 ms` crouch ramp timing solely to
-    /// [`crate::legged::LeggedPostureSupervisor`].
+    /// Bounded post-launch `P4` timeout (`us`) before automatic disarm.
     #[inline]
     #[must_use]
     pub const fn timeout_us_for_domain(domain: VehicleDomain) -> u64 {
@@ -603,9 +555,7 @@ impl FailsafeAction {
             VehicleDomain::Quadcopter => QUAD_FAILSAFE_DESCENT_TIMEOUT_US,
             VehicleDomain::Rover => ROVER_FAILSAFE_BRAKE_TIMEOUT_US,
             VehicleDomain::SurfaceBoat => BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US,
-            VehicleDomain::Biped | VehicleDomain::Quadruped => {
-                crate::legged::LEGGED_CROUCH_DURATION_US
-            }
+            VehicleDomain::Biped | VehicleDomain::Quadruped => 0,
         }
     }
 }
@@ -623,6 +573,7 @@ pub struct NetworkArmRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkArmReject {
     ParamsNotLoaded,
+    UnsupportedDomain,
     RcPolicyRequired,
     AlreadyArmed,
     RcSwitchVeto,
@@ -639,8 +590,6 @@ pub enum AutonomousAction {
     Disarm,
     HoldPosition,
     Velocity(VelocitySetpoint),
-    LeggedJointTargets(LeggedJointTargets),
-    BellyFlopPerch,
 }
 
 /// Armed `P3` ([`ControlAuthority::CompanionAutonomous`]) demand carried inside [`SafeEnvelope`].
@@ -650,8 +599,6 @@ pub enum SafeAutonomousDemand {
     GroundIdle,
     HoldPosition,
     Velocity(VelocitySetpoint),
-    LeggedJointTargets(LeggedJointTargets),
-    BellyFlopPerch,
 }
 
 /// Compile-checked authority-indexed command emitted by [`CommandMux::step`].
@@ -793,10 +740,7 @@ impl SafeEnvelope {
         match self.demand {
             SafeDemand::Disarmed
             | SafeDemand::CompanionAutonomous(
-                SafeAutonomousDemand::GroundIdle
-                | SafeAutonomousDemand::HoldPosition
-                | SafeAutonomousDemand::LeggedJointTargets(_)
-                | SafeAutonomousDemand::BellyFlopPerch,
+                SafeAutonomousDemand::GroundIdle | SafeAutonomousDemand::HoldPosition,
             )
             | SafeDemand::McuFailsafe(_) => true,
             SafeDemand::DirectCrsf(sticks) => sticks.is_all_finite(),
@@ -812,14 +756,9 @@ impl SafeEnvelope {
         match self.demand {
             SafeDemand::Disarmed
             | SafeDemand::CompanionAutonomous(
-                SafeAutonomousDemand::GroundIdle
-                | SafeAutonomousDemand::HoldPosition
-                | SafeAutonomousDemand::BellyFlopPerch,
+                SafeAutonomousDemand::GroundIdle | SafeAutonomousDemand::HoldPosition,
             )
             | SafeDemand::McuFailsafe(_) => true,
-            SafeDemand::CompanionAutonomous(SafeAutonomousDemand::LeggedJointTargets(t)) => {
-                t.active_mask == 0
-            }
             SafeDemand::DirectCrsf(sticks) => sticks.is_zero(),
             SafeDemand::CompanionTeleop(vel)
             | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => vel.is_zero(),
@@ -901,16 +840,6 @@ impl MuxOutput {
                     }
                     None => SafeEnvelope::disarmed(ControlAuthority::McuFailsafe),
                 },
-                AutonomousAction::LeggedJointTargets(targets) => {
-                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::LeggedJointTargets(
-                        targets,
-                    ))
-                    .with_launch_state(self.has_launched)
-                }
-                AutonomousAction::BellyFlopPerch => {
-                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::BellyFlopPerch)
-                        .with_launch_state(self.has_launched)
-                }
             },
             MuxCommand::McuFailsafe(FailsafeAction::Disarm) => {
                 SafeEnvelope::disarmed(ControlAuthority::McuFailsafe)
@@ -931,25 +860,13 @@ enum CompanionIntent {
 
 impl CompanionIntent {
     #[inline]
-    fn from_wire_for_domain(domain: VehicleDomain, mode: CompanionMode) -> Self {
-        let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
+    fn from_wire(mode: CompanionMode) -> Self {
         match mode {
             CompanionMode::Disarmed => Self::Autonomous(AutonomousAction::Disarm),
             CompanionMode::HoldPosition => Self::Autonomous(AutonomousAction::HoldPosition),
-            CompanionMode::LeggedJointTargets(targets) => {
-                if is_legged {
-                    Self::Autonomous(AutonomousAction::LeggedJointTargets(targets))
-                } else {
-                    Self::Invalid
-                }
-            }
-            CompanionMode::BellyFlopPerch => {
-                if is_legged {
-                    Self::Autonomous(AutonomousAction::BellyFlopPerch)
-                } else {
-                    Self::Invalid
-                }
-            }
+            // Option R1 (#163): legged modes are rejected as invalid on every domain until #164
+            // introduces the JointBus trait and state-table posture supervisor.
+            CompanionMode::LeggedJointTargets(_) | CompanionMode::BellyFlopPerch => Self::Invalid,
             CompanionMode::TeleopVelocity {
                 vx_m_s,
                 vy_m_s,
@@ -1070,8 +987,6 @@ pub struct CommandMux {
     launch_interrupted_at_us: Option<u64>,
     pending_ground_rc_loss_p4: bool,
     pending_rc_companion_arm_check: bool,
-    pending_rc_arm_low_veto: bool,
-    last_step_rc_arm_low_veto: bool,
     has_launched: bool,
     failsafe_started_us: Option<u64>,
     active_authority: ControlAuthority,
@@ -1136,8 +1051,6 @@ impl CommandMux {
             launch_interrupted_at_us: None,
             pending_ground_rc_loss_p4: false,
             pending_rc_companion_arm_check: false,
-            pending_rc_arm_low_veto: false,
-            last_step_rc_arm_low_veto: false,
             has_launched: false,
             failsafe_started_us: None,
             active_authority: ControlAuthority::McuFailsafe,
@@ -1217,15 +1130,6 @@ impl CommandMux {
         self.transitions
     }
 
-    /// Returns `true` when physical RC `arm_switch_active == false` was observed on or since the
-    /// previous [`Self::step`], signalling an immediate hard veto (`0 W`) to
-    /// [`crate::legged::LeggedPostureSupervisor`].
-    #[inline]
-    #[must_use]
-    pub const fn rc_arm_low_veto(&self) -> bool {
-        self.last_step_rc_arm_low_veto
-    }
-
     /// Reports ground/surface touchdown to [`CommandMux`].
     ///
     /// When executing a post-launch `P4` failsafe action, touchdown disarms immediately; under
@@ -1275,10 +1179,6 @@ impl CommandMux {
                     CompanionIntent::Teleop(_) => cmd.is_source_fresh(now_us, TELEOP_DEADMAN_US),
                     CompanionIntent::Autonomous(AutonomousAction::Velocity(_)) => {
                         cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US)
-                    }
-                    CompanionIntent::Autonomous(AutonomousAction::LeggedJointTargets(targets)) => {
-                        targets.active_mask != 0
-                            && cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US)
                     }
                     _ => false,
                 },
@@ -1358,14 +1258,10 @@ impl CommandMux {
     fn has_fresh_neutral_companion_cmd(&self, now_us: u64) -> bool {
         match self.last_companion_cmd {
             Some(cmd) if cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US) => match cmd.intent {
-                CompanionIntent::Autonomous(
-                    AutonomousAction::HoldPosition | AutonomousAction::BellyFlopPerch,
-                ) => true,
+                CompanionIntent::Autonomous(AutonomousAction::HoldPosition) => true,
                 CompanionIntent::Teleop(vel)
                 | CompanionIntent::Autonomous(AutonomousAction::Velocity(vel)) => vel.is_zero(),
-                CompanionIntent::Autonomous(
-                    AutonomousAction::LeggedJointTargets(_) | AutonomousAction::Disarm,
-                )
+                CompanionIntent::Autonomous(AutonomousAction::Disarm)
                 | CompanionIntent::Invalid => false,
             },
             _ => false,
@@ -1377,9 +1273,6 @@ impl CommandMux {
     }
 
     fn rc_has_launch_demand(domain: VehicleDomain, rc: &CrsfInput) -> bool {
-        if domain == VehicleDomain::Quadruped {
-            return rc.aux_posture_stand;
-        }
         RawDomainManualAxes::select(
             domain,
             rc.roll_norm,
@@ -1410,6 +1303,9 @@ impl CommandMux {
         let Some((domain, rc_policy)) = self.config else {
             return Err(NetworkArmReject::ParamsNotLoaded);
         };
+        if is_legged_domain(domain) {
+            return Err(NetworkArmReject::UnsupportedDomain);
+        }
         if rc_policy != RcPolicy::Optional {
             return Err(NetworkArmReject::RcPolicyRequired);
         }
@@ -1491,13 +1387,17 @@ impl CommandMux {
             self.seen_clean_disarm = false;
             return;
         };
+        if is_legged_domain(domain) {
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+            return;
+        }
         let rc_latest_us = rc.latest_timestamp_us();
         let eval_now_us = self.last_step_us.unwrap_or(rc_latest_us).max(rc_latest_us);
         self.expire_stale_launch_sources(eval_now_us);
-        let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
         let already_stale = !rc.is_fresh_at(eval_now_us);
         if rc.link_quality == 0 || !rc.has_finite_axes() || already_stale {
-            if rc_policy == RcPolicy::Required && !self.has_launched && !is_legged {
+            if rc_policy == RcPolicy::Required && !self.has_launched {
                 let latch_p4 = self.armed || self.pending_ground_rc_loss_p4;
                 self.disarm_now();
                 self.pending_ground_rc_loss_p4 = latch_p4;
@@ -1529,7 +1429,7 @@ impl CommandMux {
                         && !Self::rc_has_launch_demand(domain, &prev)
             );
         if !connected_without_gap {
-            if rc_policy == RcPolicy::Required && !self.has_launched && !is_legged {
+            if rc_policy == RcPolicy::Required && !self.has_launched {
                 let latch_p4 = self.armed || self.pending_ground_rc_loss_p4;
                 self.disarm_now();
                 self.pending_ground_rc_loss_p4 = latch_p4;
@@ -1542,7 +1442,6 @@ impl CommandMux {
             let latch_p4 = self.pending_ground_rc_loss_p4;
             self.disarm_now();
             self.pending_ground_rc_loss_p4 = latch_p4;
-            self.pending_rc_arm_low_veto = true;
             self.seen_clean_disarm = idle_propulsion;
         } else if !self.armed {
             let can_command_at_arm =
@@ -1616,6 +1515,11 @@ impl CommandMux {
             self.seen_clean_disarm = false;
             return;
         };
+        if is_legged_domain(domain) {
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+            return;
+        }
         let eval_now_us = self.last_step_us.unwrap_or(rx_us).max(rx_us);
         self.expire_stale_launch_sources(eval_now_us);
         if cmd.producer_mcu_us > rx_us.saturating_add(COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US) {
@@ -1623,7 +1527,7 @@ impl CommandMux {
             return;
         }
         let producer_ts = cmd.producer_mcu_us.min(rx_us);
-        let intent = CompanionIntent::from_wire_for_domain(domain, cmd.mode);
+        let intent = CompanionIntent::from_wire(cmd.mode);
         let stored_cmd = StampedCompanionCmd {
             producer_ts_us: producer_ts,
             source_age_us: cmd.source_age_us,
@@ -1651,15 +1555,8 @@ impl CommandMux {
                     stored_cmd.is_source_fresh(rx_us, COMPANION_TIMEOUT_US)
                         && Self::velocity_has_launch_demand(domain, &vel)
                 }
-                CompanionIntent::Autonomous(AutonomousAction::LeggedJointTargets(targets)) => {
-                    matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped)
-                        && targets.active_mask != 0
-                        && stored_cmd.is_source_fresh(rx_us, COMPANION_TIMEOUT_US)
-                }
                 CompanionIntent::Autonomous(
-                    AutonomousAction::HoldPosition
-                    | AutonomousAction::Disarm
-                    | AutonomousAction::BellyFlopPerch,
+                    AutonomousAction::HoldPosition | AutonomousAction::Disarm,
                 )
                 | CompanionIntent::Invalid => false,
             };
@@ -1687,6 +1584,17 @@ impl CommandMux {
                 command: MuxCommand::McuFailsafe(FailsafeAction::Disarm),
             };
         };
+        if is_legged_domain(domain) {
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+            self.active_authority = ControlAuthority::McuFailsafe;
+            self.teleop_deadman_active = false;
+            return MuxOutput {
+                armed: false,
+                has_launched: false,
+                command: MuxCommand::McuFailsafe(FailsafeAction::Disarm),
+            };
+        }
         self.expire_stale_launch_sources(now_us);
         self.launch_interrupted_at_us = None;
 
@@ -1701,10 +1609,6 @@ impl CommandMux {
             self.seen_clean_disarm = false;
             self.last_valid_crsf = None;
         }
-        self.last_step_rc_arm_low_veto = core::mem::take(&mut self.pending_rc_arm_low_veto)
-            || fresh_crsf.is_some_and(|rc| !rc.arm_switch_active);
-
-        let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
 
         let forced_ground_rc_p4 = core::mem::take(&mut self.pending_ground_rc_loss_p4);
         let check_rc_companion_arm = core::mem::take(&mut self.pending_rc_companion_arm_check);
@@ -1744,7 +1648,7 @@ impl CommandMux {
                     CompanionIntent::Autonomous(AutonomousAction::Disarm)
                         if cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US) =>
                     {
-                        if self.armed && self.has_launched && !is_legged {
+                        if self.armed && self.has_launched {
                             CandidateCmd::McuFailsafe {
                                 from_companion_disarm: true,
                             }
@@ -1811,11 +1715,6 @@ impl CommandMux {
             } => {
                 if !self.armed {
                     MuxCommand::McuFailsafe(FailsafeAction::Disarm)
-                } else if is_legged {
-                    // Legged domains delegate the single 700 ms crouch ramp timer exclusively to
-                    // `LeggedPostureSupervisor`; the mux simply requests `CrouchSafe`.
-                    let _ = from_companion_disarm;
-                    MuxCommand::McuFailsafe(FailsafeAction::CrouchSafe)
                 } else if !self.has_launched {
                     self.disarm_now();
                     self.seen_clean_disarm = false;
@@ -1841,21 +1740,17 @@ impl CommandMux {
             && !self.has_launched
             && let Some(armed_since_us) = self.armed_since_us
         {
-            let source_launch_since_us =
-                match command {
-                    MuxCommand::DirectCrsfOverride(_) => self.rc_launch_since_us,
-                    MuxCommand::CompanionTeleop {
-                        deadman_active: false,
-                        ..
-                    }
-                    | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(_)) => {
-                        self.companion_launch_since_us
-                    }
-                    MuxCommand::CompanionAutonomous(AutonomousAction::LeggedJointTargets(
-                        targets,
-                    )) if targets.active_mask != 0 => self.companion_launch_since_us,
-                    _ => None,
-                };
+            let source_launch_since_us = match command {
+                MuxCommand::DirectCrsfOverride(_) => self.rc_launch_since_us,
+                MuxCommand::CompanionTeleop {
+                    deadman_active: false,
+                    ..
+                }
+                | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(_)) => {
+                    self.companion_launch_since_us
+                }
+                _ => None,
+            };
             let active_launch_since_us = match source_launch_since_us {
                 Some(src_since_us) => {
                     let eff_src = src_since_us.max(armed_since_us);
@@ -8546,5 +8441,189 @@ mod tests {
             net_mux.request_network_arm(320_000, req(3, 320_000)),
             Err(NetworkArmReject::SetpointNotNeutral)
         );
+    }
+
+    // spec: crsf-mux / Fail-closed legged domain disarm and legged-mode rejection in `CommandMux`
+    #[test]
+    fn legged_domains_stay_strictly_disarmed_and_all_domains_reject_legged_modes() {
+        use crate::mixer::{BodyFeedback, DomainMixOutput, mix_safe_envelope};
+        use bbwire::LeggedJointTargets;
+
+        let make_rc = |t_us: u64, arm: bool, ovr: bool, stand: bool| CrsfInput {
+            last_frame_us: t_us,
+            last_link_stats_us: t_us,
+            link_stats_timeout: RcLinkStatsTimeout::Crsf300Ms,
+            link_quality: 100,
+            arm_switch_active: arm,
+            override_switch_active: ovr,
+            aux_posture_stand: stand,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            yaw_norm: 0.0,
+            throttle_norm: 0.0,
+        };
+        let make_cmd = |seq: u32, t_us: u64, mode: CompanionMode| CompanionCommand {
+            seq,
+            mcu_session_nonce: 1,
+            producer_mcu_us: t_us,
+            source_age_us: 0,
+            mode,
+        };
+        let targets = LeggedJointTargets::from_physical(
+            0x000F,
+            &[0.4; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[1.0; bbwire::MAX_JOINTS],
+            &[1.0; bbwire::MAX_JOINTS],
+        )
+        .unwrap();
+        let legged_modes = [
+            CompanionMode::BellyFlopPerch,
+            CompanionMode::LeggedJointTargets(targets),
+        ];
+
+        // 1. Rigid domains reject BOTH legged modes on override-off RC arming, optional network
+        //    arming, and post-launch flight/motion (entering domain P4 failsafe without disarming).
+        for (domain, expected_p4) in [
+            (VehicleDomain::Quadcopter, FailsafeAction::LevelDescent),
+            (VehicleDomain::Rover, FailsafeAction::SurfaceBrake),
+            (VehicleDomain::SurfaceBoat, FailsafeAction::ZeroThrust),
+        ] {
+            for mode in legged_modes {
+                let mut rc_mux = CommandMux::for_domain(domain);
+                rc_mux.update_companion_command(10_000, make_cmd(1, 10_000, mode));
+                rc_mux.update_crsf(make_rc(10_000, false, false, false));
+                assert!(rc_mux.seen_clean_disarm());
+                rc_mux.update_crsf(make_rc(20_000, true, false, false));
+                let rc_out = rc_mux.step(20_000);
+                assert!(!rc_out.armed);
+                assert!(!rc_mux.seen_clean_disarm());
+
+                let mut net_mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+                net_mux
+                    .update_companion_command(10_000, make_cmd(1, 10_000, CompanionMode::Disarmed));
+                let _ = net_mux.step(10_000);
+                net_mux.update_companion_command(20_000, make_cmd(2, 20_000, mode));
+                let _ = net_mux.step(20_000);
+                assert_eq!(
+                    net_mux.request_network_arm(
+                        25_000,
+                        NetworkArmRequest {
+                            seq: 1,
+                            timestamp_us: 25_000,
+                            clock_locked: true,
+                            vehicle_stationary: true,
+                        },
+                    ),
+                    Err(NetworkArmReject::SetpointNotNeutral)
+                );
+                assert!(!net_mux.is_armed());
+
+                let mut air_mux = CommandMux::for_domain(domain);
+                air_mux.update_companion_command(
+                    10_000,
+                    make_cmd(1, 10_000, CompanionMode::HoldPosition),
+                );
+                air_mux.update_crsf(make_rc(10_000, false, false, false));
+                let _ = air_mux.step(10_000);
+                air_mux.update_crsf(make_rc(20_000, true, false, false));
+                assert!(air_mux.step(20_000).armed);
+                let mut seq = 2u32;
+                let mut t = 100_000u64;
+                for _ in 0..7 {
+                    let launch_mode = if domain == VehicleDomain::Quadcopter {
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: 0.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: -1.0,
+                            yaw_rate_rad_s: 0.0,
+                        }
+                    } else {
+                        CompanionMode::AutonomousVelocity {
+                            vx_m_s: 1.0,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        }
+                    };
+                    air_mux.update_companion_command(t, make_cmd(seq, t, launch_mode));
+                    air_mux.update_crsf(make_rc(t, true, false, false));
+                    let _ = air_mux.step(t);
+                    seq += 1;
+                    t += 100_000;
+                }
+                assert!(air_mux.has_launched());
+
+                air_mux.update_companion_command(t, make_cmd(seq, t, mode));
+                air_mux.update_crsf(make_rc(t, true, false, false));
+                let out = air_mux.step(t);
+                assert!(out.armed && out.has_launched);
+                assert_eq!(out.command, MuxCommand::McuFailsafe(expected_p4));
+                if domain == VehicleDomain::Quadcopter {
+                    let mixed =
+                        mix_safe_envelope(domain, &out.safe_envelope(), BodyFeedback::default());
+                    assert!(mixed.armed);
+                    assert!(mixed.actuators[0] > 0.0);
+                }
+            }
+        }
+
+        // 2. Biped and Quadruped stay strictly disarmed across RC (with or without override)
+        //    and RcPolicy::Optional network arming, emitting Disarm + DomainMixOutput::disarmed().
+        for domain in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            assert_eq!(
+                DomainManualControl::is_raw_propulsion_idle(
+                    domain,
+                    &make_rc(10_000, false, true, true)
+                ),
+                false
+            );
+            assert_eq!(
+                FailsafeAction::post_launch_for_domain(domain),
+                FailsafeAction::Disarm
+            );
+            assert_eq!(FailsafeAction::timeout_us_for_domain(domain), 0);
+
+            for ovr in [false, true] {
+                let mut mux = CommandMux::for_domain(domain);
+                mux.update_companion_command(
+                    10_000,
+                    make_cmd(1, 10_000, CompanionMode::HoldPosition),
+                );
+                mux.update_crsf(make_rc(10_000, false, ovr, false));
+                assert!(!mux.seen_clean_disarm());
+                mux.update_crsf(make_rc(20_000, true, ovr, true));
+                let out = mux.step(20_000);
+                assert!(!out.armed && !out.has_launched);
+                assert_eq!(out.command, MuxCommand::McuFailsafe(FailsafeAction::Disarm));
+                assert_eq!(
+                    mix_safe_envelope(domain, &out.safe_envelope(), BodyFeedback::default()),
+                    DomainMixOutput::disarmed()
+                );
+            }
+
+            let mut net_mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+            net_mux.update_companion_command(10_000, make_cmd(1, 10_000, CompanionMode::Disarmed));
+            let _ = net_mux.step(10_000);
+            net_mux
+                .update_companion_command(20_000, make_cmd(2, 20_000, CompanionMode::HoldPosition));
+            let _ = net_mux.step(20_000);
+            assert_eq!(
+                net_mux.request_network_arm(
+                    25_000,
+                    NetworkArmRequest {
+                        seq: 1,
+                        timestamp_us: 25_000,
+                        clock_locked: true,
+                        vehicle_stationary: true,
+                    },
+                ),
+                Err(NetworkArmReject::UnsupportedDomain)
+            );
+            let out = net_mux.step(30_000);
+            assert!(!out.armed && !out.has_launched);
+            assert_eq!(out.command, MuxCommand::McuFailsafe(FailsafeAction::Disarm));
+        }
     }
 }

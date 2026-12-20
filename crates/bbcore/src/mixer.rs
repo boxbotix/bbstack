@@ -491,7 +491,7 @@ pub fn mix_safe_envelope(
                         DomainManualControl::SurfaceBoat(manual) => {
                             mix_surface_boat(ActiveMixerInput::Manual(manual), feedback)
                         }
-                        DomainManualControl::Legged(_) => DomainMixOutput::disarmed(),
+                        DomainManualControl::Unsupported => DomainMixOutput::disarmed(),
                     }
                 }
                 SafeDemand::CompanionTeleop(vel)
@@ -512,10 +512,6 @@ pub fn mix_safe_envelope(
                 SafeDemand::CompanionAutonomous(SafeAutonomousDemand::HoldPosition) => {
                     mix_velocity(domain, VelocitySetpoint::ZERO, feedback)
                 }
-                SafeDemand::CompanionAutonomous(
-                    SafeAutonomousDemand::LeggedJointTargets(_)
-                    | SafeAutonomousDemand::BellyFlopPerch,
-                ) => DomainMixOutput::disarmed(),
                 SafeDemand::McuFailsafe(FailsafeAction::SurfaceBrake)
                     if domain == VehicleDomain::Rover =>
                 {

@@ -2943,15 +2943,9 @@ fn decode_set_mode_param2(
         return None;
     }
     match cm.companion_mode {
-        CompanionModeKind::Disarmed | CompanionModeKind::LeggedJointTargets => None,
-        CompanionModeKind::BellyFlopPerch
-            if !matches!(
-                expected_domain,
-                VehicleDomain::Biped | VehicleDomain::Quadruped
-            ) =>
-        {
-            None
-        }
+        CompanionModeKind::Disarmed
+        | CompanionModeKind::LeggedJointTargets
+        | CompanionModeKind::BellyFlopPerch => None,
         kind => Some(kind),
     }
 }
@@ -4681,13 +4675,14 @@ mod tests {
             );
         }
 
-        // Cross-check all 5 domains for DO_SET_MODE BellyFlopPerch (5) and LeggedJointTargets (4):
-        for (domain, dom_nibble, perch_allowed) in [
-            (VehicleDomain::Quadcopter, 0u32, false),
-            (VehicleDomain::Rover, 1, false),
-            (VehicleDomain::SurfaceBoat, 2, false),
-            (VehicleDomain::Biped, 3, true),
-            (VehicleDomain::Quadruped, 4, true),
+        // Cross-check all 5 domains: DO_SET_MODE denies BOTH BellyFlopPerch (5) and
+        // LeggedJointTargets (4) on every domain (Option R1) without mutating staged HoldPosition:
+        for (domain, dom_nibble) in [
+            (VehicleDomain::Quadcopter, 0u32),
+            (VehicleDomain::Rover, 1),
+            (VehicleDomain::SurfaceBoat, 2),
+            (VehicleDomain::Biped, 3),
+            (VehicleDomain::Quadruped, 4),
         ] {
             let mut dom_adapter = MavlinkEdgeAdapter::new(
                 1,
@@ -4707,33 +4702,15 @@ mod tests {
             );
             assert_eq!(hold_res.command.unwrap().mode, CompanionMode::HoldPosition);
 
-            let perch_res = dom_adapter.handle_inbound_frame(
-                2_010_000,
-                &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, perch_word as f32, 0.0, 0.0),
-            );
-            if perch_allowed {
-                assert_eq!(
-                    perch_res.command.unwrap().mode,
-                    CompanionMode::BellyFlopPerch
+            for (step, word) in [perch_word, joint_word].into_iter().enumerate() {
+                let ts = 2_010_000 + (step as u64) * 10_000;
+                let res = dom_adapter.handle_inbound_frame(
+                    ts,
+                    &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, word as f32, 0.0, 0.0),
                 );
+                assert!(res.command.is_none());
                 assert!(matches!(
-                    perch_res.outbound_frames.as_slice(),
-                    [MavlinkFrame {
-                        message: MavlinkMessage::CommandAck(CommandAckMsg {
-                            result: MAV_RESULT_ACCEPTED,
-                            ..
-                        }),
-                        ..
-                    }]
-                ));
-                assert_eq!(
-                    dom_adapter.current_companion_mode(2_010_000),
-                    Some(CompanionMode::BellyFlopPerch)
-                );
-            } else {
-                assert!(perch_res.command.is_none());
-                assert!(matches!(
-                    perch_res.outbound_frames.as_slice(),
+                    res.outbound_frames.as_slice(),
                     [MavlinkFrame {
                         message: MavlinkMessage::CommandAck(CommandAckMsg {
                             result: MAV_RESULT_DENIED,
@@ -4743,35 +4720,10 @@ mod tests {
                     }]
                 ));
                 assert_eq!(
-                    dom_adapter.current_companion_mode(2_010_000),
+                    dom_adapter.current_companion_mode(ts),
                     Some(CompanionMode::HoldPosition)
                 );
             }
-
-            let joint_res = dom_adapter.handle_inbound_frame(
-                2_020_000,
-                &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, joint_word as f32, 0.0, 0.0),
-            );
-            assert!(joint_res.command.is_none());
-            assert!(matches!(
-                joint_res.outbound_frames.as_slice(),
-                [MavlinkFrame {
-                    message: MavlinkMessage::CommandAck(CommandAckMsg {
-                        result: MAV_RESULT_DENIED,
-                        ..
-                    }),
-                    ..
-                }]
-            ));
-            let expected_after = if perch_allowed {
-                CompanionMode::BellyFlopPerch
-            } else {
-                CompanionMode::HoldPosition
-            };
-            assert_eq!(
-                dom_adapter.current_companion_mode(2_020_000),
-                Some(expected_after)
-            );
         }
 
         // NAV_LOITER_UNLIM (17) -> HoldPosition; NaN param -> DENIED; unsupported MAV_CMD (e.g. MAV_CMD_DO_PARACHUTE = 208) -> UNSUPPORTED; unaddressed COMMAND_LONG -> ignored:
