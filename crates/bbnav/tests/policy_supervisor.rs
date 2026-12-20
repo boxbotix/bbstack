@@ -14,18 +14,19 @@ use bbnav::mcap_log::{
     start_foxglove_live,
 };
 use bbnav::{
-    CompanionTrunkCore, LinkHealthState, POLICY_FEEDBACK_BUDGET_US, PolicyActionTap,
-    PolicyObservationTap, PolicySupervisor, PolicyTickOutcome, PolicyTickReject, StampedTwist,
-    TrunkConfig, TrunkTapEvent, parse_trunk_args, resolve_twist, spawn_companion_trunk_io,
-    start_trunk_policy, validate_feedback_at,
+    ClockSyncBounds, CompanionTrunkCore, LinkHealthState, POLICY_FEEDBACK_BUDGET_US,
+    PolicyActionTap, PolicyObservationTap, PolicySupervisor, PolicyTickOutcome, PolicyTickReject,
+    StampedTwist, TrunkConfig, TrunkTapEvent, parse_trunk_args, resolve_twist,
+    spawn_companion_trunk_io, start_trunk_policy, validate_feedback_at,
 };
 use bbpolicy::{CommandedTwist, PolicyConfig, PolicyError, PolicyRunner};
 use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, HelloFrame, ImuTelemetry, JointTelemetry,
-    MAX_JOINTS, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry, McuTrunkEndpoint, ParamLoadStatus,
-    VehicleDomain, encode_mcu_frame,
+    CLOCK_DRIFT_GUARD_US, CompanionCommand, CompanionFrame, CompanionMode, ControlAuthority,
+    HelloFrame, ImuTelemetry, JointTelemetry, MAX_JOINTS, MAX_WIRE_FRAME_LEN, McuFrame,
+    McuTelemetry, McuTrunkEndpoint, ParamLoadStatus, PongFrame, VehicleDomain,
+    decode_companion_frame, encode_mcu_frame,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -401,6 +402,14 @@ fn joint_telemetry_timestamp_clears_on_boot_invalidation_and_tap_is_monotonic_wi
 // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
 #[test]
 fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
+    fn exact_bounds(offset_us: i64, anchor_t4_us: u64) -> ClockSyncBounds {
+        ClockSyncBounds {
+            offset_us,
+            sample_offset_bounds_us: (offset_us, offset_us),
+            last_accepted_t4_us: anchor_t4_us,
+        }
+    }
+
     let offset = 900_000i64; // mcu_us = companion_us + 900_000
     let jt = make_jt(1_000_000, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
 
@@ -414,20 +423,159 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         ParamLoadStatus::Loaded,
     );
     assert_eq!(
-        validate_feedback_at(175_000, offset, &telem_aligned, 172_000, &jt, 172_000),
+        validate_feedback_at(
+            175_000,
+            exact_bounds(offset, 100_000),
+            &telem_aligned,
+            172_000,
+            &jt,
+            172_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
-    // Exact 50 ms boundary with common transit delay: IMU at MCU 999_000 (companion 99_000),
-    // delivered at 148_000, evaluated at 149_000 -> age 50_000 exact -> Ok; 149_001 -> Err.
-    let (src_transit, _) =
-        validate_feedback_at(149_000, offset, &telem_aligned, 148_000, &jt, 148_000).unwrap();
-    assert_eq!(src_transit, 99_000);
+    // Conservative transit boundary with exact offset + CLOCK_DRIFT_GUARD_US (25) + skew_bound_us:
+    // IMU at MCU 999_000, anchor t4 = 148_965, now = 148_965:
+    //   prelim_c = 99_000, span = 49_965 -> skew = 5, drift_guard = 30 -> mapped = 98_970.
+    //   age = 148_965 - 98_970 = 49_995 -> scale_interval_upper_bound_us(49_995) = 50_000 -> Ok!
+    //   At now = 148_966: age = 49_996 -> scaled = 50_001 -> Err!
+    let (src_transit, _) = validate_feedback_at(
+        148_965,
+        exact_bounds(offset, 148_965),
+        &telem_aligned,
+        148_000,
+        &jt,
+        148_000,
+    )
+    .unwrap();
+    assert_eq!(src_transit, 98_970);
     assert_eq!(
-        validate_feedback_at(149_001, offset, &telem_aligned, 148_000, &jt, 148_000),
+        validate_feedback_at(
+            148_966,
+            exact_bounds(offset, 148_966),
+            &telem_aligned,
+            148_000,
+            &jt,
+            148_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
 
-    // 2. Split age boundary: 40 ms MCU sample age + 10 ms receipt elapsed = 50 ms exact -> OK; +1 us -> REJECT.
+    // 1b. Asymmetric Ping/Pong bounds (200 us forward / 4_000 us return, true offset 2_000_000):
+    //     sample_min = 1_996_000, sample_max = 2_000_200, filtered midpoint = 1_998_100.
+    //     With true sample at companion 6_200 (MCU 2_006_200), delivered at 11_200, evaluated at
+    //     57_200 (true age 51_000 us), midpoint alone would map to 8_100 (49_100 us, false accept),
+    //     while causal upper bound (2_000_200 + 25 + 5 = 2_000_230) maps to 5_970 -> REJECT!
+    let asym_200_4000 = ClockSyncBounds {
+        offset_us: 1_998_100,
+        sample_offset_bounds_us: (1_996_000, 2_000_200),
+        last_accepted_t4_us: 10_000,
+    };
+    let telem_asym = make_telem(
+        2_006_200,
+        2_006_200,
+        true,
+        Some(VehicleDomain::Biped),
+        ParamLoadStatus::Loaded,
+    );
+    let jt_asym = make_jt(2_006_200, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
+    assert_eq!(
+        validate_feedback_at(57_200, asym_200_4000, &telem_asym, 11_200, &jt_asym, 11_200),
+        Err(PolicyTickReject::StaleOrInvalidImu)
+    );
+    // Fresh control under the exact same asymmetric 200/4000 lock (true age 15_000 us -> Ok):
+    let (src_asym_fresh, _) =
+        validate_feedback_at(21_200, asym_200_4000, &telem_asym, 11_200, &jt_asym, 11_200).unwrap();
+    // prelim_c = 6_000, span = max(11_200, 4_000) = 11_200 -> skew = 2, drift_guard = 27
+    // mapped = 2_006_200 - (2_000_200 + 27) = 5_973.
+    assert_eq!(src_asym_fresh, 5_973);
+
+    // 1c. Post-slew case where filtered `offset_us > sample_max_offset_us`:
+    //     offset_us = 2_000_500, sample_bounds = (1_999_800, 2_000_000), anchor = 10_000.
+    //     At now = 55_900 (true age 49_700), sample_max alone would map to 6_170 (49_730 <= 50_000),
+    //     whereas max(offset_us, sample_max) = 2_000_500 maps to 5_670 (age 50_230 -> REJECT!).
+    let slew_high_offset = ClockSyncBounds {
+        offset_us: 2_000_500,
+        sample_offset_bounds_us: (1_999_800, 2_000_000),
+        last_accepted_t4_us: 10_000,
+    };
+    assert_eq!(
+        validate_feedback_at(
+            55_900,
+            slew_high_offset,
+            &telem_asym,
+            11_200,
+            &jt_asym,
+            11_200,
+        ),
+        Err(PolicyTickReject::StaleOrInvalidImu)
+    );
+
+    // 1d. Sync-anchor drift/skew allowance: when `last_accepted_t4_us` is 900 ms behind `now`,
+    //     `skew_bound_us(900_000) = 90 us` (total guard = 25 + 90 = 115 us) rejects a sample that
+    //     would pass with only `CLOCK_DRIFT_GUARD_US = 25 us`.
+    //     MCU sample at 2_950_100, offset 2_000_000 -> prelim_c = 950_100, now = 1_000_000:
+    //     - With fresh anchor t4 = 1_000_000: span = 49_900 -> skew = 5, guard = 30 -> mapped = 950_070,
+    //       age = 49_930 -> scaled = 49_935 <= 50_000 -> Ok!
+    //     - With 900 ms old anchor t4 = 100_000: span = 900_000 -> skew = 90, guard = 115 -> mapped = 949_985,
+    //       age = 50_015 > 50_000 -> Err!
+    let telem_skew = make_telem(
+        2_950_100,
+        2_950_100,
+        true,
+        Some(VehicleDomain::Biped),
+        ParamLoadStatus::Loaded,
+    );
+    let jt_skew = make_jt(2_950_100, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
+    let (src_fresh_anchor, _) = validate_feedback_at(
+        1_000_000,
+        exact_bounds(2_000_000, 1_000_000),
+        &telem_skew,
+        960_000,
+        &jt_skew,
+        960_000,
+    )
+    .unwrap();
+    assert_eq!(src_fresh_anchor, 950_070);
+    assert_eq!(
+        validate_feedback_at(
+            1_000_000,
+            exact_bounds(2_000_000, 100_000),
+            &telem_skew,
+            960_000,
+            &jt_skew,
+            960_000,
+        ),
+        Err(PolicyTickReject::StaleOrInvalidImu)
+    );
+    // Also verify `sample_span_us` matters when `now == t4` (now.abs_diff(t4) == 0):
+    // prelim_c = 950_033, now = t4 = 1_000_000 -> sample_span = 49_967 -> skew = 5, guard = 30
+    // -> mapped = 950_003 -> age = 49_997 -> scaled = 50_002 -> Err (whereas without sample_span,
+    // guard would be 25 -> mapped = 950_008 -> age = 49_992 -> scaled = 49_997 -> false Ok!).
+    let telem_sample_span = make_telem(
+        2_950_033,
+        2_950_033,
+        true,
+        Some(VehicleDomain::Biped),
+        ParamLoadStatus::Loaded,
+    );
+    let jt_sample_span = make_jt(2_950_033, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
+    assert_eq!(
+        validate_feedback_at(
+            1_000_000,
+            exact_bounds(2_000_000, 1_000_000),
+            &telem_sample_span,
+            960_000,
+            &jt_sample_span,
+            960_000,
+        ),
+        Err(PolicyTickReject::StaleOrInvalidImu)
+    );
+    assert_eq!(CLOCK_DRIFT_GUARD_US, 25);
+
+    // 2. Split age boundary: 40 ms MCU sample age + 10 ms receipt elapsed.
+    //    With receipt bound controlling (mapped = 59_970 if offset=900_000, so use offset=890_000
+    //    to isolate the receipt bound at 60_000): 49_995 us companion elapsed -> scaled 50_000 -> Ok;
+    //    49_996 us -> scaled 50_001 -> Err.
     let telem_40ms = make_telem(
         1_000_000,
         960_000,
@@ -435,22 +583,44 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         Some(VehicleDomain::Quadruped),
         ParamLoadStatus::Loaded,
     );
-    let (src_split, _) =
-        validate_feedback_at(110_000, offset, &telem_40ms, 100_000, &jt, 100_000).unwrap();
+    let (src_split, _) = validate_feedback_at(
+        109_995,
+        exact_bounds(890_000, 109_995),
+        &telem_40ms,
+        100_000,
+        &jt,
+        100_000,
+    )
+    .unwrap();
     assert_eq!(src_split, 60_000);
     assert_eq!(
-        validate_feedback_at(110_001, offset, &telem_40ms, 100_000, &jt, 100_000),
+        validate_feedback_at(
+            109_996,
+            exact_bounds(890_000, 109_996),
+            &telem_40ms,
+            100_000,
+            &jt,
+            100_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
     assert_eq!(
-        validate_feedback_at(140_000, offset, &telem_40ms, 100_000, &jt, 100_000),
+        validate_feedback_at(
+            140_000,
+            exact_bounds(offset, 140_000),
+            &telem_40ms,
+            100_000,
+            &jt,
+            100_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
 
     // 3. Ordering A (joint newer than telemetry, coalesced receipt):
     //    IMU at MCU 990_000, telem at 1_000_000, jt at 1_030_000, both arrive at companion 100_000.
-    //    Even with offset = 900_000 (mapping IMU to 90_000), the cross-frame causal bound proves
-    //    IMU is 40 ms older than jt => source <= 60_000! Exact 50 ms at 110_000 passes; 110_001 fails.
+    //    Even with offset = 900_000 (mapping IMU to ~89_970), the cross-frame causal bound proves
+    //    IMU is 40 ms older than jt => source <= 60_000! Exact skew-bounded 50 ms at 109_995 passes;
+    //    109_996 fails.
     let jt_newer_30ms = make_jt(1_030_000, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
     let telem_10ms_imu = make_telem(
         1_000_000,
@@ -459,20 +629,9 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         Some(VehicleDomain::Biped),
         ParamLoadStatus::Loaded,
     );
-    let (src_order_a, _) = validate_feedback_at(
-        110_000,
-        930_000,
-        &telem_10ms_imu,
-        100_000,
-        &jt_newer_30ms,
-        100_000,
-    )
-    .unwrap();
-    assert_eq!(src_order_a, 60_000);
-    // Also verify causal receipt bound pulls source to 60_000 even if offset were 900_000:
     let (src_order_a_causal, _) = validate_feedback_at(
-        110_000,
-        offset,
+        109_995,
+        exact_bounds(offset, 109_995),
         &telem_10ms_imu,
         100_000,
         &jt_newer_30ms,
@@ -482,8 +641,8 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
     assert_eq!(src_order_a_causal, 60_000);
     assert_eq!(
         validate_feedback_at(
-            110_001,
-            930_000,
+            109_996,
+            exact_bounds(offset, 109_996),
             &telem_10ms_imu,
             100_000,
             &jt_newer_30ms,
@@ -493,7 +652,7 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
     );
 
     // 4. Ordering B (no double counting of overlapping intervals!):
-    //    IMU sample and joint sample BOTH at MCU 970_000 (companion 70_000), joint received at 70_000,
+    //    IMU sample and joint sample BOTH at MCU 970_000, joint received at 70_000,
     //    telemetry with MCU uptime 1_000_000 received at 100_000. At companion 100_000 both are 30 ms old!
     let telem_imu_970 = make_telem(
         1_000_000,
@@ -503,19 +662,40 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         ParamLoadStatus::Loaded,
     );
     let jt_970 = make_jt(970_000, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let (src_order_b, _) =
-        validate_feedback_at(100_000, offset, &telem_imu_970, 100_000, &jt_970, 70_000).unwrap();
+    let (src_order_b, _) = validate_feedback_at(
+        100_000,
+        exact_bounds(890_000, 100_000),
+        &telem_imu_970,
+        100_000,
+        &jt_970,
+        70_000,
+    )
+    .unwrap();
     assert_eq!(src_order_b, 70_000);
-    // Exact 50 ms boundary at 120_000 passes; 120_001 fails.
-    let (src_order_b_edge, _) =
-        validate_feedback_at(120_000, offset, &telem_imu_970, 100_000, &jt_970, 70_000).unwrap();
+    // Exact skew-bounded 50 ms boundary at 119_995 passes; 119_996 fails.
+    let (src_order_b_edge, _) = validate_feedback_at(
+        119_995,
+        exact_bounds(890_000, 119_995),
+        &telem_imu_970,
+        100_000,
+        &jt_970,
+        70_000,
+    )
+    .unwrap();
     assert_eq!(src_order_b_edge, 70_000);
     assert_eq!(
-        validate_feedback_at(120_001, offset, &telem_imu_970, 100_000, &jt_970, 70_000),
+        validate_feedback_at(
+            119_996,
+            exact_bounds(890_000, 119_996),
+            &telem_imu_970,
+            100_000,
+            &jt_970,
+            70_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
 
-    // 5. Joint sample older than telemetry on MCU clock (coalesced at 100_000): 30 ms lag + 20 ms -> exact 50 ms.
+    // 5. Joint sample older than telemetry on MCU clock (coalesced at 100_000): 30 ms lag + 20 ms -> exact boundary.
     let telem_zero_lag = make_telem(
         1_000_000,
         1_000_000,
@@ -523,19 +703,29 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         Some(VehicleDomain::Biped),
         ParamLoadStatus::Loaded,
     );
-    let (src_old_jt, _) =
-        validate_feedback_at(120_000, offset, &telem_zero_lag, 100_000, &jt_970, 100_000).unwrap();
-    assert_eq!(src_old_jt, 70_000);
-    // Also verify causal receipt bound pulls jt source to 70_000 even if offset maps jt younger (90_000):
-    let (src_old_jt_causal, _) =
-        validate_feedback_at(120_000, 880_000, &telem_zero_lag, 100_000, &jt_970, 100_000).unwrap();
+    let (src_old_jt_causal, _) = validate_feedback_at(
+        119_995,
+        exact_bounds(880_000, 119_995),
+        &telem_zero_lag,
+        100_000,
+        &jt_970,
+        100_000,
+    )
+    .unwrap();
     assert_eq!(src_old_jt_causal, 70_000);
     assert_eq!(
-        validate_feedback_at(120_001, offset, &telem_zero_lag, 100_000, &jt_970, 100_000),
+        validate_feedback_at(
+            119_996,
+            exact_bounds(880_000, 119_996),
+            &telem_zero_lag,
+            100_000,
+            &jt_970,
+            100_000,
+        ),
         Err(PolicyTickReject::StaleJointTelemetry)
     );
 
-    // 6. Exact jt_rx_elapsed_us == 50 ms passes, 50.001 ms fails (with aligned MCU clocks).
+    // 6. Exact jt_rx_elapsed_us boundary (with aligned MCU clocks): 49_995 -> Ok; 49_996 -> Err.
     let jt_1000 = make_jt(1_000_000, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
     let telem_1045 = make_telem(
         1_045_000,
@@ -544,32 +734,74 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         Some(VehicleDomain::Biped),
         ParamLoadStatus::Loaded,
     );
-    let (src_jt_edge, _) =
-        validate_feedback_at(150_000, offset, &telem_1045, 145_000, &jt_1000, 100_000).unwrap();
+    let (src_jt_edge, _) = validate_feedback_at(
+        149_995,
+        exact_bounds(890_000, 149_995),
+        &telem_1045,
+        145_000,
+        &jt_1000,
+        100_000,
+    )
+    .unwrap();
     assert_eq!(src_jt_edge, 100_000);
     assert_eq!(
-        validate_feedback_at(150_001, offset, &telem_1045, 145_000, &jt_1000, 100_000),
+        validate_feedback_at(
+            149_996,
+            exact_bounds(890_000, 149_996),
+            &telem_1045,
+            145_000,
+            &jt_1000,
+            100_000,
+        ),
         Err(PolicyTickReject::StaleJointTelemetry)
     );
 
     // 7. Equal MCU timestamp causal tightening: jt == imu_sample_mcu_us arrives earlier at 60_000
-    //    while telem arrives at 100_000 -> imu_source_us <= 60_000 -> fails StaleOrInvalidImu at 110_001.
+    //    while telem arrives at 100_000 -> imu_source_us <= 60_000 -> fails StaleOrInvalidImu at 109_996.
     assert_eq!(
-        validate_feedback_at(110_001, offset, &telem_imu_970, 100_000, &jt_970, 60_000),
+        validate_feedback_at(
+            109_996,
+            exact_bounds(890_000, 109_996),
+            &telem_imu_970,
+            100_000,
+            &jt_970,
+            60_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
 
     // 8. Unrepresentable pre-epoch source (negative companion time) is REJECTED, never saturated to 0.
     assert_eq!(
-        validate_feedback_at(20_000, 1_100_000, &telem_zero_lag, 20_000, &jt_1000, 20_000),
+        validate_feedback_at(
+            20_000,
+            exact_bounds(1_100_000, 20_000),
+            &telem_zero_lag,
+            20_000,
+            &jt_1000,
+            20_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
     assert_eq!(
-        validate_feedback_at(20_000, 990_000, &telem_40ms, 20_000, &jt_1000, 20_000),
+        validate_feedback_at(
+            20_000,
+            exact_bounds(990_000, 20_000),
+            &telem_40ms,
+            20_000,
+            &jt_1000,
+            20_000,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
     assert_eq!(
-        validate_feedback_at(20_000, 980_000, &telem_zero_lag, 20_000, &jt_970, 20_000),
+        validate_feedback_at(
+            20_000,
+            exact_bounds(980_000, 20_000),
+            &telem_zero_lag,
+            20_000,
+            &jt_970,
+            20_000,
+        ),
         Err(PolicyTickReject::StaleJointTelemetry)
     );
     // Pre-epoch jt_mapped_us while imu_mapped_us is valid:
@@ -577,11 +809,11 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
     assert_eq!(
         validate_feedback_at(
             30_000,
-            980_000,
+            exact_bounds(980_000, 30_000),
             &telem_zero_lag,
             25_000,
             &jt_pre_epoch,
-            25_000
+            25_000,
         ),
         Err(PolicyTickReject::StaleJointTelemetry)
     );
@@ -589,22 +821,36 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
     assert_eq!(
         validate_feedback_at(
             30_000,
-            980_000,
+            exact_bounds(980_000, 30_000),
             &telem_10ms_imu,
             25_000,
             &jt_newer_30ms,
-            25_000
+            25_000,
         ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
 
     // 9. Future receipt timestamps rejected.
     assert_eq!(
-        validate_feedback_at(99_999, offset, &telem_zero_lag, 100_000, &jt_1000, 99_999),
+        validate_feedback_at(
+            99_999,
+            exact_bounds(offset, 99_999),
+            &telem_zero_lag,
+            100_000,
+            &jt_1000,
+            99_999,
+        ),
         Err(PolicyTickReject::StaleOrInvalidImu)
     );
     assert_eq!(
-        validate_feedback_at(99_999, offset, &telem_zero_lag, 99_999, &jt_1000, 100_000),
+        validate_feedback_at(
+            99_999,
+            exact_bounds(offset, 99_999),
+            &telem_zero_lag,
+            99_999,
+            &jt_1000,
+            100_000,
+        ),
         Err(PolicyTickReject::StaleJointTelemetry)
     );
 
@@ -617,7 +863,14 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         ParamLoadStatus::Loaded,
     );
     assert_eq!(
-        validate_feedback_at(101_000, offset, &telem_cached, 100_000, &jt, 100_000),
+        validate_feedback_at(
+            101_000,
+            exact_bounds(offset, 101_000),
+            &telem_cached,
+            100_000,
+            &jt,
+            100_000,
+        ),
         Err(PolicyTickReject::ImuUnavailableOrReadFailed)
     );
     let telem_rover = make_telem(
@@ -628,7 +881,14 @@ fn feedback_budget_and_twist_deadman_boundaries_are_exact() {
         ParamLoadStatus::Loaded,
     );
     assert_eq!(
-        validate_feedback_at(101_000, offset, &telem_rover, 100_000, &jt, 100_000),
+        validate_feedback_at(
+            101_000,
+            exact_bounds(offset, 101_000),
+            &telem_rover,
+            100_000,
+            &jt,
+            100_000,
+        ),
         Err(PolicyTickReject::NonLeggedOrUnloadedDomain)
     );
 
@@ -1433,6 +1693,825 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
         }
         let _ = handle.shutdown().await;
     }
+}
+
+async fn yield_tasks(rounds: usize) {
+    for _ in 0..rounds {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Non-blocking duplex drain for `start_paused = true` tests: reads all currently buffered
+/// companion frames without ever advancing paused Tokio time.
+fn drain_companion_frames_nonblocking(
+    mcu: &mut tokio::io::DuplexStream,
+    rx_accum: &mut Vec<u8>,
+) -> Vec<CompanionFrame> {
+    let mut tmp = [0u8; 1024];
+    while let Some(Ok(n)) = mcu.read(&mut tmp).now_or_never() {
+        if n == 0 {
+            break;
+        }
+        rx_accum.extend_from_slice(&tmp[..n]);
+    }
+    let mut frames = Vec::new();
+    while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
+        let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
+        if let Ok(frame) = decode_companion_frame(&raw) {
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+// spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+#[tokio::test(start_paused = true)]
+async fn asymmetric_clock_sync_rejects_over_budget_feedback_under_paused_time() {
+    #[derive(Clone, Copy, Debug)]
+    enum OldestSensor {
+        ImuOldest,
+        JointOldest,
+        BothEqual,
+    }
+
+    const TRUE_OFFSET_US: u64 = 2_000_000;
+
+    async fn run_case(
+        fwd_us: u64,
+        rev_us: u64,
+        true_age_us: u64,
+        oldest: OldestSensor,
+        expect_applied: bool,
+    ) {
+        let (comp, mut mcu) = tokio::io::duplex(32_768);
+        let (rx, tx) = tokio::io::split(comp);
+        let cfg = TrunkConfig {
+            // 150 ms Ping interval: capture one clean post-Hello Ping at t = 150 ms (within the
+            // 200 ms stale timeout), then the entire ~60 ms feedback test completes before the
+            // next Ping at t = 300 ms.
+            ping_interval_us: 150_000,
+            command_interval_us: 20_000,
+            tap_capacity: None,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(rx, tx, cfg).unwrap();
+        let runner =
+            PolicyRunner::from_onnx_path(bbpolicy_fixture("mlp_4dof.onnx"), sample_policy_config())
+                .unwrap();
+        let mut supervisor = PolicySupervisor::new(runner, handle.command_handle());
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rx_accum = Vec::new();
+
+        // 1. Send MCU Hello at t = 0 and wait until `peer_build_id` is recorded (so the initial
+        //    pre-Hello `invalidate_boot_session` is already complete before we answer a Ping).
+        let hello = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame::current(0xA5A5_0001)),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(hello).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(40).await;
+        assert!(handle.observe_state().health.peer_build_id.is_some());
+        let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+
+        // 2. Advance one Ping interval (150 ms), capture the clean post-Hello Ping, and deliver
+        //    the asymmetric Pong at t4 = t1 + fwd_us + rev_us with t2 = t3 = TRUE_OFFSET + t1 + fwd_us.
+        tokio::time::advance(Duration::from_micros(150_000)).await;
+        yield_tasks(40).await;
+        let ping_frames = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+        let ping = ping_frames
+            .iter()
+            .rev()
+            .find_map(|f| match f {
+                CompanionFrame::Ping(p) => Some(*p),
+                _ => None,
+            })
+            .expect("trunk must emit post-Hello Ping at t = 150 ms");
+        tokio::time::advance(Duration::from_micros(fwd_us + rev_us)).await;
+        yield_tasks(10).await;
+        let pong = PongFrame {
+            ping_seq: ping.ping_seq,
+            t1_companion_tx_us: ping.t1_companion_tx_us,
+            t2_mcu_rx_us: TRUE_OFFSET_US + ping.t1_companion_tx_us + fwd_us,
+            t3_mcu_tx_us: TRUE_OFFSET_US + ping.t1_companion_tx_us + fwd_us,
+        };
+        let pong_wire = encode_mcu_frame(&McuFrame::Pong(pong), &mut wire).unwrap();
+        mcu.write_all(pong_wire).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(30).await;
+
+        let lock_obs = handle.observe_state();
+        assert!(lock_obs.health.clock_locked);
+        assert_eq!(lock_obs.health.state, LinkHealthState::Healthy);
+        let bounds = lock_obs
+            .clock_sync_bounds
+            .expect("locked trunk must expose atomic ClockSyncBounds");
+        assert_eq!(
+            bounds.sample_offset_bounds_us,
+            (
+                (TRUE_OFFSET_US - rev_us) as i64,
+                (TRUE_OFFSET_US + fwd_us) as i64,
+            )
+        );
+
+        // 3. Seed non-zero prev_action with one fresh healthy tick, then drain the wire.
+        let seed_comp_us = handle.now_companion_us();
+        let seed_mcu_us = TRUE_OFFSET_US + seed_comp_us;
+        let seed_t = encode_mcu_frame(
+            &McuFrame::Telemetry(make_telem(
+                seed_mcu_us,
+                seed_mcu_us,
+                true,
+                Some(VehicleDomain::Biped),
+                ParamLoadStatus::Loaded,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(seed_t).await.unwrap();
+        let seed_j = encode_mcu_frame(
+            &McuFrame::JointTelemetry(make_jt(seed_mcu_us, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            &mut wire,
+        )
+        .unwrap();
+        mcu.write_all(seed_j).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(30).await;
+        assert!(matches!(
+            supervisor.step_tick(None),
+            PolicyTickOutcome::Applied { .. }
+        ));
+        assert!(
+            supervisor
+                .runner()
+                .prev_action()
+                .iter()
+                .any(|&v| v.abs() > 1e-6)
+        );
+        yield_tasks(30).await;
+        let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+        handle.command_handle().clear_command_mode();
+        yield_tasks(20).await;
+        let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+
+        // 4. Construct target feedback whose oldest sensor sample occurs at `sample_origin_comp_us`,
+        //    deliver both frames 5 ms later, then tick at `sample_origin_comp_us + true_age_us`
+        //    without any intervening Pong.
+        tokio::time::advance(Duration::from_micros(2_000)).await;
+        yield_tasks(10).await;
+        let sample_origin_comp_us = handle.now_companion_us();
+        let oldest_mcu_us = TRUE_OFFSET_US + sample_origin_comp_us;
+        let (telem, jt) = match oldest {
+            OldestSensor::ImuOldest => (
+                make_telem(
+                    oldest_mcu_us + 2_000,
+                    oldest_mcu_us,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                make_jt(oldest_mcu_us + 2_000, SPARSE_MASK_4DOF, [0; MAX_JOINTS]),
+            ),
+            OldestSensor::JointOldest => (
+                make_telem(
+                    oldest_mcu_us + 2_000,
+                    oldest_mcu_us + 2_000,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                make_jt(oldest_mcu_us, SPARSE_MASK_4DOF, [0; MAX_JOINTS]),
+            ),
+            OldestSensor::BothEqual => (
+                make_telem(
+                    oldest_mcu_us,
+                    oldest_mcu_us,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                make_jt(oldest_mcu_us, SPARSE_MASK_4DOF, [0; MAX_JOINTS]),
+            ),
+        };
+        tokio::time::advance(Duration::from_micros(5_000)).await;
+        yield_tasks(10).await;
+        // Send the older MCU uptime frame first so MCU uptime stays monotonic on the wire
+        // (avoids triggering `CompanionTrunkCore`'s uptime-regression boot invalidation).
+        if matches!(oldest, OldestSensor::JointOldest) {
+            let jw = encode_mcu_frame(&McuFrame::JointTelemetry(jt), &mut wire).unwrap();
+            mcu.write_all(jw).await.unwrap();
+            let tw = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire).unwrap();
+            mcu.write_all(tw).await.unwrap();
+        } else {
+            let tw = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire).unwrap();
+            mcu.write_all(tw).await.unwrap();
+            let jw = encode_mcu_frame(&McuFrame::JointTelemetry(jt), &mut wire).unwrap();
+            mcu.write_all(jw).await.unwrap();
+        }
+        mcu.flush().await.unwrap();
+        yield_tasks(30).await;
+
+        assert!(true_age_us >= 5_000);
+        tokio::time::advance(Duration::from_micros(true_age_us - 5_000)).await;
+        yield_tasks(10).await;
+
+        let outcome = supervisor.step_tick(None);
+        yield_tasks(30).await;
+        let wire_cmds: Vec<CompanionCommand> =
+            drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+                .into_iter()
+                .filter_map(|f| match f {
+                    CompanionFrame::Command(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+
+        if expect_applied {
+            assert!(
+                matches!(outcome, PolicyTickOutcome::Applied { .. }),
+                "fresh control ({fwd_us}/{rev_us}, age={true_age_us}, {oldest:?}) must apply, got {outcome:?}"
+            );
+            assert!(
+                supervisor
+                    .runner()
+                    .prev_action()
+                    .iter()
+                    .any(|&v| v.abs() > 1e-6),
+                "fresh control must retain non-zero prev_action"
+            );
+            assert_eq!(
+                wire_cmds.len(),
+                1,
+                "fresh control must emit exactly one wire LeggedJointTargets"
+            );
+            assert!(matches!(
+                wire_cmds[0].mode,
+                CompanionMode::LeggedJointTargets(_)
+            ));
+            assert!(
+                wire_cmds[0].source_age_us <= POLICY_FEEDBACK_BUDGET_US,
+                "fresh control wire source_age_us {} exceeded 50 ms budget",
+                wire_cmds[0].source_age_us
+            );
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    PolicyTickOutcome::Rejected(
+                        PolicyTickReject::StaleOrInvalidImu | PolicyTickReject::StaleJointTelemetry
+                    )
+                ),
+                "asymmetric over-budget case ({fwd_us}/{rev_us}, age={true_age_us}, {oldest:?}) must reject, got {outcome:?}"
+            );
+            assert_eq!(
+                supervisor.runner().prev_action(),
+                &[0.0; 4],
+                "rejected asymmetric tick must zero prev_action"
+            );
+            assert!(
+                wire_cmds.is_empty(),
+                "rejected asymmetric tick ({fwd_us}/{rev_us}, age={true_age_us}, {oldest:?}) must emit zero wire targets, got {wire_cmds:?}"
+            );
+        }
+        let _ = handle.shutdown().await;
+    }
+
+    // All four rows from the Round-2 asymmetric clock-sync table must reject:
+    run_case(200, 200, 50_001, OldestSensor::BothEqual, false).await;
+    run_case(200, 300, 50_001, OldestSensor::BothEqual, false).await;
+    run_case(200, 300, 50_051, OldestSensor::BothEqual, false).await;
+    // Repeat the worst asymmetric case (200 / 4,000, true age 51,000 us) across all three oldest
+    // sensor orderings:
+    run_case(200, 4_000, 51_000, OldestSensor::ImuOldest, false).await;
+    run_case(200, 4_000, 51_000, OldestSensor::JointOldest, false).await;
+    run_case(200, 4_000, 51_000, OldestSensor::BothEqual, false).await;
+    // Fresh control under the exact same asymmetric 200 / 4,000 lock must succeed cleanly:
+    run_case(200, 4_000, 15_000, OldestSensor::BothEqual, true).await;
+}
+
+// spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_inference_clock_sync_update_vetoes_staging_under_conservative_bound() {
+    const TRUE_OFFSET_US: u64 = 2_000_000;
+
+    let (comp, mut mcu) = tokio::io::duplex(32_768);
+    let (rx, tx) = tokio::io::split(comp);
+    let cfg = TrunkConfig {
+        ping_interval_us: 15_000,
+        command_interval_us: 20_000,
+        tap_capacity: None,
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(rx, tx, cfg).unwrap();
+    let runner =
+        PolicyRunner::from_onnx_path(bbpolicy_fixture("mlp_4dof.onnx"), sample_policy_config())
+            .unwrap();
+    let mut supervisor = PolicySupervisor::new(runner, handle.command_handle());
+
+    let (stop_peer_tx, mut stop_peer_rx) = watch::channel(false);
+    let peer_cmd = handle.command_handle();
+
+    // 1. Lock ClockSync symmetrically (200 us forward / 200 us return) after Hello.
+    let peer_task = tokio::spawn(async move {
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rx_accum = Vec::new();
+        let mut locked = false;
+
+        let hello = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame::current(0xA5A5_0002)),
+            &mut wire,
+        )
+        .unwrap();
+        let _ = mcu.write_all(hello).await;
+        let _ = mcu.flush().await;
+
+        let mut tmp = [0u8; 512];
+        loop {
+            if *stop_peer_rx.borrow_and_update() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = stop_peer_rx.changed() => {
+                    if res.is_err() || *stop_peer_rx.borrow_and_update() {
+                        break;
+                    }
+                }
+                read_res = tokio::time::timeout(Duration::from_millis(2), mcu.read(&mut tmp)) => {
+                    if let Ok(Ok(n)) = read_res && n > 0 {
+                        rx_accum.extend_from_slice(&tmp[..n]);
+                        while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
+                            let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
+                            if let Ok(CompanionFrame::Ping(p)) = decode_companion_frame(&raw)
+                                && !locked
+                                && peer_cmd.observe_state().health.peer_build_id.is_some()
+                            {
+                                let pong = PongFrame {
+                                    ping_seq: p.ping_seq,
+                                    t1_companion_tx_us: p.t1_companion_tx_us,
+                                    t2_mcu_rx_us: TRUE_OFFSET_US + p.t1_companion_tx_us + 200,
+                                    t3_mcu_tx_us: TRUE_OFFSET_US + p.t1_companion_tx_us + 200,
+                                };
+                                let target_t4 = p.t1_companion_tx_us + 400;
+                                while peer_cmd.now_companion_us() < target_t4 {
+                                    tokio::time::sleep(Duration::from_micros(100)).await;
+                                }
+                                let pw = encode_mcu_frame(&McuFrame::Pong(pong), &mut wire).unwrap();
+                                let _ = mcu.write_all(pw).await;
+                                let _ = mcu.flush().await;
+                                locked = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mcu
+    });
+
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        let obs = handle.observe_state();
+        if obs.health.clock_locked && obs.health.peer_build_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(handle.observe_state().health.clock_locked);
+    let _ = stop_peer_tx.send(true);
+    let mut mcu = peer_task.await.unwrap();
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut rx_accum = Vec::new();
+
+    // 2. Seed non-zero prev_action with one fresh tick and clear staged command.
+    let seed_mcu = TRUE_OFFSET_US + handle.now_companion_us();
+    let tw = encode_mcu_frame(
+        &McuFrame::Telemetry(make_telem(
+            seed_mcu,
+            seed_mcu,
+            true,
+            Some(VehicleDomain::Biped),
+            ParamLoadStatus::Loaded,
+        )),
+        &mut wire,
+    )
+    .unwrap();
+    mcu.write_all(tw).await.unwrap();
+    let jw = encode_mcu_frame(
+        &McuFrame::JointTelemetry(make_jt(seed_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+        &mut wire,
+    )
+    .unwrap();
+    mcu.write_all(jw).await.unwrap();
+    mcu.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(matches!(
+        supervisor.step_tick(None),
+        PolicyTickOutcome::Applied { .. }
+    ));
+    assert!(
+        supervisor
+            .runner()
+            .prev_action()
+            .iter()
+            .any(|&v| v.abs() > 1e-6)
+    );
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+    handle.command_handle().clear_command_mode();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+
+    // 3. Deliver fresh monotonic feedback at `sample_mcu > seed_mcu` and age it ~44 ms before
+    //    entry: under the symmetric 200/200 lock (sample_max = TRUE_OFFSET + 200) entry passes,
+    //    and even at staging (~46 ms) BOTH orig_clock_bounds AND the slew-limited midpoint
+    //    (+500 us) would pass; ONLY the newly accepted `sample_offset_bounds_us.1` (+4,000 us)
+    //    pushes conservative age past 50 ms and vetoes staging!
+    let sample_mcu = TRUE_OFFSET_US + handle.now_companion_us();
+    assert!(sample_mcu > seed_mcu);
+    let tw2 = encode_mcu_frame(
+        &McuFrame::Telemetry(make_telem(
+            sample_mcu,
+            sample_mcu,
+            true,
+            Some(VehicleDomain::Biped),
+            ParamLoadStatus::Loaded,
+        )),
+        &mut wire,
+    )
+    .unwrap();
+    mcu.write_all(tw2).await.unwrap();
+    let jw2 = encode_mcu_frame(
+        &McuFrame::JointTelemetry(make_jt(sample_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+        &mut wire,
+    )
+    .unwrap();
+    mcu.write_all(jw2).await.unwrap();
+    mcu.flush().await.unwrap();
+    // Spawn the injector BEFORE aging 44 ms so it already holds a fresh in-flight Ping ready to
+    // answer instantaneously inside `post_infer_hook` (keeping hook elapsed time < 2 ms).
+    let (hook_go_tx, hook_go_rx) = std::sync::mpsc::channel::<()>();
+    let (hook_done_tx, hook_done_rx) = std::sync::mpsc::channel::<()>();
+    let inj_cmd = handle.command_handle();
+    let injector = tokio::spawn(async move {
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rx_accum = Vec::new();
+        let mut tmp = [0u8; 512];
+        let mut latest_ping: Option<bbwire::PingFrame> = None;
+        let mut commands = Vec::new();
+        while hook_go_rx.try_recv().is_err() {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(1), mcu.read(&mut tmp)).await
+                && n > 0
+            {
+                rx_accum.extend_from_slice(&tmp[..n]);
+                while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
+                    let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
+                    if let Ok(frame) = decode_companion_frame(&raw) {
+                        match frame {
+                            CompanionFrame::Ping(p) => latest_ping = Some(p),
+                            CompanionFrame::Command(c) => commands.push(c),
+                            CompanionFrame::Hello(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let ping = loop {
+            if let Some(p) = latest_ping.take()
+                && inj_cmd
+                    .now_companion_us()
+                    .saturating_sub(p.t1_companion_tx_us)
+                    <= 2_500
+            {
+                break p;
+            }
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(30), mcu.read(&mut tmp)).await
+                && n > 0
+            {
+                rx_accum.extend_from_slice(&tmp[..n]);
+                while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
+                    let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
+                    if let Ok(frame) = decode_companion_frame(&raw) {
+                        match frame {
+                            CompanionFrame::Ping(p) => latest_ping = Some(p),
+                            CompanionFrame::Command(c) => commands.push(c),
+                            CompanionFrame::Hello(_) => {}
+                        }
+                    }
+                }
+            }
+        };
+        let pong = PongFrame {
+            ping_seq: ping.ping_seq,
+            t1_companion_tx_us: ping.t1_companion_tx_us,
+            t2_mcu_rx_us: TRUE_OFFSET_US + ping.t1_companion_tx_us + 4_000,
+            t3_mcu_tx_us: TRUE_OFFSET_US + ping.t1_companion_tx_us + 4_000,
+        };
+        let pw = encode_mcu_frame(&McuFrame::Pong(pong), &mut wire).unwrap();
+        let _ = mcu.write_all(pw).await;
+        let _ = mcu.flush().await;
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(1) {
+            if inj_cmd
+                .observe_state()
+                .clock_sync_bounds
+                .is_some_and(|b| b.sample_offset_bounds_us.1 >= (TRUE_OFFSET_US + 3_500) as i64)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let _ = hook_done_tx.send(());
+        let drain_until = Instant::now() + Duration::from_millis(45);
+        while Instant::now() < drain_until {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(5), mcu.read(&mut tmp)).await
+                && n > 0
+            {
+                rx_accum.extend_from_slice(&tmp[..n]);
+                while let Some(delim) = rx_accum.iter().position(|&b| b == 0x00) {
+                    let raw: Vec<u8> = rx_accum.drain(..=delim).collect();
+                    if let Ok(CompanionFrame::Command(c)) = decode_companion_frame(&raw) {
+                        commands.push(c);
+                    }
+                }
+            }
+        }
+        commands
+    });
+
+    // Wait until sample is ~44 ms old (passing entry under 200/200, then failing staging once
+    // mid-inference Pong widens sample_offset_bounds_us.1 by +4,000 us).
+    tokio::time::sleep(Duration::from_millis(44)).await;
+    assert_eq!(
+        handle.observe_state().joint_telemetry.unwrap().0.uptime_us,
+        sample_mcu
+    );
+
+    let outcome = supervisor.step_tick_with_post_infer_hook(None, || {
+        hook_go_tx.send(()).unwrap();
+        hook_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+    let new_bounds = handle
+        .observe_state()
+        .clock_sync_bounds
+        .expect("updated clock bounds present");
+    assert!(
+        new_bounds.sample_offset_bounds_us.1 >= (TRUE_OFFSET_US + 3_500) as i64,
+        "mid-inference Pong must have updated sample_offset_bounds_us.1, got {new_bounds:?}"
+    );
+    assert!(
+        matches!(
+            outcome,
+            PolicyTickOutcome::Rejected(
+                PolicyTickReject::StaleOrInvalidImu | PolicyTickReject::StaleJointTelemetry
+            )
+        ),
+        "mid-inference widening of causal upper clock bound must veto staging, got {outcome:?}"
+    );
+    assert_eq!(
+        supervisor.runner().prev_action(),
+        &[0.0; 4],
+        "mid-inference clock-bound veto must zero prev_action"
+    );
+
+    let wire_cmds = injector.await.unwrap();
+    assert!(
+        wire_cmds.is_empty(),
+        "mid-inference clock-bound veto must emit zero wire targets, got {wire_cmds:?}"
+    );
+    let _ = handle.shutdown().await;
+}
+
+// spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+#[tokio::test(start_paused = true)]
+async fn production_50hz_policy_task_cadence_is_exact_under_paused_time() {
+    const BASE_OFFSET_US: u64 = 5_000_000;
+
+    let dir = std::env::temp_dir().join(format!("bbnav-prod-policy-paused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("policy_4dof.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string(&sample_policy_config()).unwrap(),
+    )
+    .unwrap();
+
+    let (comp, mut mcu) = tokio::io::duplex(32_768);
+    let (rx, tx) = tokio::io::split(comp);
+    // Set `command_interval_us` to 1 s so ONLY `start_trunk_policy`'s 50 Hz `set_command_mode_for_boot`
+    // triggers `writer_mode_rx.changed()` wire transmissions during the 150 ms cadence window.
+    let trunk_cfg = TrunkConfig {
+        ping_interval_us: 25_000,
+        command_interval_us: 1_000_000,
+        tap_capacity: None,
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(rx, tx, trunk_cfg).unwrap();
+    let policy_task =
+        start_trunk_policy(&bbpolicy_fixture("mlp_4dof.onnx"), &cfg_path, &handle).unwrap();
+
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut rx_accum = Vec::new();
+
+    // 1. Send MCU Hello at t = 0 and confirm `peer_build_id` is installed before locking ClockSync
+    //    on the clean post-Hello Ping at t = 25_000 us.
+    let hello = encode_mcu_frame(
+        &McuFrame::Hello(HelloFrame::current(0x7788_0002)),
+        &mut wire,
+    )
+    .unwrap();
+    mcu.write_all(hello).await.unwrap();
+    mcu.flush().await.unwrap();
+    yield_tasks(40).await;
+    assert!(handle.observe_state().health.peer_build_id.is_some());
+    let _ = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+
+    // Advance to t = 25_000 us (next Ping after Hello; note policy_task ticks are at 0, 20, 40, 60, 80, 100 ms).
+    tokio::time::advance(Duration::from_micros(25_000)).await;
+    yield_tasks(40).await;
+    let boot_frames = drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum);
+    let ping0 = boot_frames
+        .iter()
+        .rev()
+        .find_map(|f| match f {
+            CompanionFrame::Ping(p) => Some(*p),
+            _ => None,
+        })
+        .expect("trunk must emit post-Hello Ping at t = 25 ms");
+    tokio::time::advance(Duration::from_micros(400)).await; // t = 25_400 us
+    yield_tasks(10).await;
+    let pong0 = PongFrame {
+        ping_seq: ping0.ping_seq,
+        t1_companion_tx_us: ping0.t1_companion_tx_us,
+        t2_mcu_rx_us: BASE_OFFSET_US + ping0.t1_companion_tx_us + 200,
+        t3_mcu_tx_us: BASE_OFFSET_US + ping0.t1_companion_tx_us + 200,
+    };
+    let pw0 = encode_mcu_frame(&McuFrame::Pong(pong0), &mut wire).unwrap();
+    mcu.write_all(pw0).await.unwrap();
+    mcu.flush().await.unwrap();
+    yield_tasks(40).await;
+    assert!(handle.observe_state().health.clock_locked);
+
+    // Helper: push fresh legged McuTelemetry + JointTelemetry stamped at current paused time.
+    async fn push_fresh_feedback(
+        mcu: &mut tokio::io::DuplexStream,
+        handle: &bbnav::CompanionTrunkHandle,
+        wire: &mut [u8; MAX_WIRE_FRAME_LEN],
+    ) {
+        let now_mcu = BASE_OFFSET_US + handle.now_companion_us();
+        let tw = encode_mcu_frame(
+            &McuFrame::Telemetry(make_telem(
+                now_mcu,
+                now_mcu - 500,
+                true,
+                Some(VehicleDomain::Biped),
+                ParamLoadStatus::Loaded,
+            )),
+            wire,
+        )
+        .unwrap();
+        mcu.write_all(tw).await.unwrap();
+        let jw = encode_mcu_frame(
+            &McuFrame::JointTelemetry(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            wire,
+        )
+        .unwrap();
+        mcu.write_all(jw).await.unwrap();
+        mcu.flush().await.unwrap();
+        yield_tasks(30).await;
+    }
+
+    // 2. Feed fresh feedback at t = 35_000 us and verify NO command fires before t = 40_000 us.
+    tokio::time::advance(Duration::from_micros(9_600)).await; // t = 35_000 us
+    push_fresh_feedback(&mut mcu, &handle, &mut wire).await;
+    tokio::time::advance(Duration::from_micros(4_000)).await; // t = 39_000 us
+    yield_tasks(30).await;
+    let early_cmds: Vec<CompanionCommand> =
+        drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+            .into_iter()
+            .filter_map(|f| match f {
+                CompanionFrame::Command(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+    assert!(
+        early_cmds.is_empty(),
+        "no policy command may fire before the 40 ms tick (t=39 ms), got {early_cmds:?}"
+    );
+
+    // 3. Advance exact 1 ms to t = 40_000 us -> first healthy 50 Hz LeggedJointTargets MUST arrive!
+    tokio::time::advance(Duration::from_micros(1_000)).await; // t = 40_000 us
+    yield_tasks(40).await;
+    let tick1_cmds: Vec<CompanionCommand> =
+        drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+            .into_iter()
+            .filter_map(|f| match f {
+                CompanionFrame::Command(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        tick1_cmds.len(),
+        1,
+        "expected exactly 1 command at t = 20 ms (first 50 Hz tick), got {tick1_cmds:?}"
+    );
+    assert!(matches!(
+        tick1_cmds[0].mode,
+        CompanionMode::LeggedJointTargets(_)
+    ));
+    assert!(tick1_cmds[0].source_age_us <= POLICY_FEEDBACK_BUDGET_US);
+    let mut prev_cmd = tick1_cmds[0];
+
+    // 4. Verify 3 consecutive 20 ms periods (40 ms, 60 ms, 80 ms):
+    //    - Zero commands at +10 ms and +19 ms (catches faster-than-50 Hz regressions)
+    //    - Exactly 1 command at exact +20 ms (catches 40 ms / half-rate or slower regressions!)
+    for cycle in 1..=3u32 {
+        tokio::time::advance(Duration::from_micros(10_000)).await;
+        push_fresh_feedback(&mut mcu, &handle, &mut wire).await;
+        let mid_cmds: Vec<CompanionCommand> =
+            drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+                .into_iter()
+                .filter_map(|f| match f {
+                    CompanionFrame::Command(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+        assert!(
+            mid_cmds.is_empty(),
+            "cycle {cycle}: unexpected command at +10 ms: {mid_cmds:?}"
+        );
+
+        tokio::time::advance(Duration::from_micros(9_000)).await;
+        push_fresh_feedback(&mut mcu, &handle, &mut wire).await;
+        let pre_cmds: Vec<CompanionCommand> =
+            drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+                .into_iter()
+                .filter_map(|f| match f {
+                    CompanionFrame::Command(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+        assert!(
+            pre_cmds.is_empty(),
+            "cycle {cycle}: unexpected command at +19 ms (before 20 ms boundary): {pre_cmds:?}"
+        );
+
+        tokio::time::advance(Duration::from_micros(1_000)).await;
+        yield_tasks(40).await;
+        let tick_cmds: Vec<CompanionCommand> =
+            drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+                .into_iter()
+                .filter_map(|f| match f {
+                    CompanionFrame::Command(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            tick_cmds.len(),
+            1,
+            "cycle {cycle}: expected exactly 1 LeggedJointTargets at exact +20 ms boundary, got {tick_cmds:?}"
+        );
+        assert!(matches!(
+            tick_cmds[0].mode,
+            CompanionMode::LeggedJointTargets(_)
+        ));
+        assert!(tick_cmds[0].source_age_us <= POLICY_FEEDBACK_BUDGET_US);
+        assert_eq!(tick_cmds[0].seq, prev_cmd.seq + 1);
+        if cycle == 1 {
+            // Second policy step uses non-zero prev_action from step 1, producing distinct targets.
+            assert_ne!(
+                tick_cmds[0].mode, prev_cmd.mode,
+                "second 50 Hz tick must reflect updated prev_action"
+            );
+        }
+        prev_cmd = tick_cmds[0];
+    }
+
+    // 5. Stopping the policy task ceases all further LeggedJointTargets emission across 100 ms.
+    policy_task.stop().await;
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_micros(20_000)).await;
+        push_fresh_feedback(&mut mcu, &handle, &mut wire).await;
+        let post_stop_cmds: Vec<CompanionCommand> =
+            drain_companion_frames_nonblocking(&mut mcu, &mut rx_accum)
+                .into_iter()
+                .filter_map(|f| match f {
+                    CompanionFrame::Command(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+        assert!(
+            post_stop_cmds.is_empty(),
+            "zero commands may emit after policy_task.stop(), got {post_stop_cmds:?}"
+        );
+    }
+
+    let _ = handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist

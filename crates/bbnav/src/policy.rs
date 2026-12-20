@@ -14,15 +14,15 @@ use bbpolicy::{
     PolicyStepOutput, project_gravity_flu, validate_joint_telemetry,
 };
 use bbwire::{
-    CompanionMode, ImuTelemetry, JointTelemetry, MAX_JOINTS, McuTelemetry, ParamLoadStatus,
-    VehicleDomain,
+    CLOCK_DRIFT_GUARD_US, CompanionMode, ImuTelemetry, JointTelemetry, MAX_JOINTS, McuTelemetry,
+    ParamLoadStatus, VehicleDomain, scale_interval_upper_bound_us, skew_bound_us,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::trunk::{
-    CompanionTrunkHandle, LinkHealthState, PolicyActionTap, PolicyObservationTap,
+    ClockSyncBounds, CompanionTrunkHandle, LinkHealthState, PolicyActionTap, PolicyObservationTap,
     TrunkCommandHandle,
 };
 
@@ -132,26 +132,49 @@ pub fn resolve_twist(
     Ok(stamped.twist)
 }
 
-/// Maps an MCU monotonic microsecond timestamp onto the companion monotonic clock using the
-/// locked `ClockSync` offset (`offset_us = mcu_us - companion_us` => `companion_us = mcu_us - offset_us`).
-/// Returns `None` when the mapped timestamp precedes the companion epoch (`< 0`) or exceeds `u64::MAX`.
+/// Maps an MCU monotonic microsecond timestamp onto a conservative lower bound in the companion
+/// monotonic clock domain using the causal **upper** MCU-minus-companion offset bound:
+/// `max(offset_us, sample_max_offset_us) + CLOCK_DRIFT_GUARD_US + skew_bound_us(span_from_t4_us)`.
+///
+/// Subtracting this upper offset bound guarantees asymmetric `Ping`/`Pong` delays (such as a slow
+/// `Pong` return trip biasing the filtered midpoint low) and bounded differential crystal skew can
+/// never make an MCU sensor sample appear younger than physical time. Returns `None` when the
+/// conservative mapped timestamp precedes the companion epoch (`< 0`) or exceeds `u64::MAX`.
 #[inline]
-fn mcu_to_companion_us(mcu_us: u64, clock_offset_us: i64) -> Option<u64> {
-    let mapped = i128::from(mcu_us) - i128::from(clock_offset_us);
+fn mcu_to_companion_lower_bound_us(
+    mcu_us: u64,
+    now_companion_us: u64,
+    clock_bounds: ClockSyncBounds,
+) -> Option<u64> {
+    let base_upper_offset = clock_bounds
+        .offset_us
+        .max(clock_bounds.sample_offset_bounds_us.1);
+    let prelim_companion = i128::from(mcu_us) - i128::from(base_upper_offset);
+    let sample_span_us =
+        u64::try_from(prelim_companion.abs_diff(i128::from(clock_bounds.last_accepted_t4_us)))
+            .unwrap_or(u64::MAX);
+    let span_from_t4_us = now_companion_us
+        .abs_diff(clock_bounds.last_accepted_t4_us)
+        .max(sample_span_us);
+    let drift_guard_us = CLOCK_DRIFT_GUARD_US.saturating_add(skew_bound_us(span_from_t4_us));
+    let upper_offset = i128::from(base_upper_offset) + i128::from(drift_guard_us);
+    let mapped = i128::from(mcu_us) - upper_offset;
     u64::try_from(mapped).ok()
 }
 
 /// Validates domain, IMU readiness (`latest_read_ok` + `McuTelemetry::fresh_body_rates`), and the
-/// fixed `50 ms` combined feedback budget at `now_companion_us` against the locked `ClockSync`
-/// offset (`clock_offset_us = mcu_us - companion_us`).
+/// fixed `50 ms` combined feedback budget at `now_companion_us` against the atomic locked
+/// [`ClockSyncBounds`].
 ///
-/// Derives each original sample's conservative companion-clock source time from the locked clock
-/// mapping and causal receipt/cross-frame bounds without double counting overlapping intervals,
-/// rejecting unrepresentable (pre-epoch) sources rather than saturating them younger. Uses the
-/// oldest source across IMU and joint feedback for both the `50 ms` budget and staging.
+/// Derives each original sample's conservative companion-clock lower bound from the causal upper
+/// MCU-minus-companion offset bound (with drift/skew guard from `last_accepted_t4_us`) combined
+/// with causal receipt and cross-frame bounds without double counting overlapping intervals,
+/// rejecting unrepresentable (pre-epoch) sources rather than saturating them younger. Enforces
+/// skew-bounded elapsed age against `POLICY_FEEDBACK_BUDGET_US` and returns the oldest source
+/// across IMU and joint feedback for wire staging.
 pub fn validate_feedback_at(
     now_companion_us: u64,
-    clock_offset_us: i64,
+    clock_bounds: ClockSyncBounds,
     telem: &McuTelemetry,
     telem_rx_us: u64,
     jt: &JointTelemetry,
@@ -181,10 +204,14 @@ pub fn validate_feedback_at(
     }
 
     let imu_sample_mcu_us = telem.uptime_us - imu_mcu_age_us;
-    let Some(imu_mapped_us) = mcu_to_companion_us(imu_sample_mcu_us, clock_offset_us) else {
+    let Some(imu_mapped_us) =
+        mcu_to_companion_lower_bound_us(imu_sample_mcu_us, now_companion_us, clock_bounds)
+    else {
         return Err(PolicyTickReject::StaleOrInvalidImu);
     };
-    let Some(jt_mapped_us) = mcu_to_companion_us(jt.uptime_us, clock_offset_us) else {
+    let Some(jt_mapped_us) =
+        mcu_to_companion_lower_bound_us(jt.uptime_us, now_companion_us, clock_bounds)
+    else {
         return Err(PolicyTickReject::StaleJointTelemetry);
     };
 
@@ -211,10 +238,10 @@ pub fn validate_feedback_at(
         jt_source_us = jt_source_us.min(jt_from_telem_bound_us);
     }
 
-    if now_companion_us - imu_source_us > POLICY_FEEDBACK_BUDGET_US {
+    if scale_interval_upper_bound_us(now_companion_us - imu_source_us) > POLICY_FEEDBACK_BUDGET_US {
         return Err(PolicyTickReject::StaleOrInvalidImu);
     }
-    if now_companion_us - jt_source_us > POLICY_FEEDBACK_BUDGET_US {
+    if scale_interval_upper_bound_us(now_companion_us - jt_source_us) > POLICY_FEEDBACK_BUDGET_US {
         return Err(PolicyTickReject::StaleJointTelemetry);
     }
 
@@ -270,7 +297,7 @@ impl PolicySupervisor {
         let mcu_uptime_us = obs.telemetry.map(|(t, _)| t.uptime_us);
         let jt_uptime_us = obs.joint_telemetry.map(|(jt, _)| jt.uptime_us);
 
-        let Some(orig_offset_us) = obs.health.offset_us else {
+        let Some(orig_clock_bounds) = obs.clock_sync_bounds else {
             return self.fail_closed(
                 PolicyTickReject::LinkNotHealthy,
                 mcu_uptime_us,
@@ -317,7 +344,7 @@ impl PolicySupervisor {
 
         let (_entry_source_us, body_rates_frd) = match validate_feedback_at(
             entry_us,
-            orig_offset_us,
+            orig_clock_bounds,
             &telem,
             telem_rx_us,
             &jt,
@@ -375,7 +402,7 @@ impl PolicySupervisor {
                 inference_us,
             );
         }
-        let Some(stage_offset_us) = stage_obs.health.offset_us else {
+        let Some(stage_clock_bounds) = stage_obs.clock_sync_bounds else {
             return self.fail_closed(
                 PolicyTickReject::LinkNotHealthy,
                 mcu_uptime_us,
@@ -401,10 +428,10 @@ impl PolicySupervisor {
         }
 
         // Original inputs must remain within the 50 ms budget at staging under both entry and
-        // staging clock offsets; bind wire staging to the conservative oldest source timestamp.
+        // staging conservative clock bounds; bind wire staging to the oldest source timestamp.
         let (orig_source_us, _) = match validate_feedback_at(
             stage_us,
-            orig_offset_us,
+            orig_clock_bounds,
             &telem,
             telem_rx_us,
             &jt,
@@ -424,7 +451,7 @@ impl PolicySupervisor {
         };
         let (stage_clock_orig_source_us, _) = match validate_feedback_at(
             stage_us,
-            stage_offset_us,
+            stage_clock_bounds,
             &telem,
             telem_rx_us,
             &jt,
@@ -467,7 +494,7 @@ impl PolicySupervisor {
         };
         if let Err(reject) = validate_feedback_at(
             stage_us,
-            stage_offset_us,
+            stage_clock_bounds,
             &cur_telem,
             cur_telem_rx_us,
             &cur_jt,

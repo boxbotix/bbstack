@@ -432,15 +432,31 @@ struct StagedCommand {
     mode: CompanionMode,
 }
 
+/// Atomic snapshot of the locked `ClockSync` offset, causal sample offset bounds, and sync anchor
+/// exposed on [`TrunkStateObservation`] for conservative MCU-to-companion sample-time bounding
+/// while keeping [`TrunkHealthSnapshot::offset_us`] as the filtered midpoint offset for reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSyncBounds {
+    /// Filtered MCU-minus-companion offset (`mcu_us - companion_us`).
+    pub offset_us: i64,
+    /// Latest accepted `Pong` causal offset interval `(t3 - t4, t2 - t1)` where
+    /// `sample_min_offset_us <= true_offset_us <= sample_max_offset_us`.
+    pub sample_offset_bounds_us: (i64, i64),
+    /// Companion monotonic RX timestamp (`t4`) of the latest accepted `Pong`.
+    pub last_accepted_t4_us: u64,
+}
+
 /// Atomic point-in-time observation of the trunk's current MCU boot session, first `Loaded`
 /// known-domain confirmation timestamp for that boot, newest `McuTelemetry` and `JointTelemetry`
-/// samples (each paired with its companion monotonic receive timestamp), and link health snapshot.
+/// samples (each paired with its companion monotonic receive timestamp), locked `ClockSync`
+/// causal bounds, and link health snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrunkStateObservation {
     pub boot_session_epoch: u64,
     pub boot_loaded_confirmed_us: Option<u64>,
     pub telemetry: Option<(McuTelemetry, u64)>,
     pub joint_telemetry: Option<(JointTelemetry, u64)>,
+    pub clock_sync_bounds: Option<ClockSyncBounds>,
     pub health: TrunkHealthSnapshot,
 }
 
@@ -1343,10 +1359,30 @@ impl CompanionTrunkCore {
     }
 
     /// Synthesizes an atomic [`TrunkStateObservation`] pairing the current `boot_session_epoch`,
-    /// first `Loaded` known-domain confirmation timestamp for that boot, newest telemetry frame
-    /// with its companion receive timestamp, and [`TrunkHealthSnapshot`].
+    /// first `Loaded` known-domain confirmation timestamp for that boot, newest telemetry and
+    /// joint-telemetry frames with companion receive timestamps, locked `ClockSync` causal bounds,
+    /// and [`TrunkHealthSnapshot`].
     #[must_use]
     pub fn observe_state(&self, now_companion_us: u64) -> TrunkStateObservation {
+        let health = self.snapshot(now_companion_us);
+        let clock_sync_bounds = if health.clock_locked {
+            match (
+                self.clock_sync.offset_us(),
+                self.clock_sync.sample_offset_bounds_us(),
+                self.clock_sync.last_accepted_t4_us(),
+            ) {
+                (Some(offset_us), Some(sample_offset_bounds_us), Some(last_accepted_t4_us)) => {
+                    Some(ClockSyncBounds {
+                        offset_us,
+                        sample_offset_bounds_us,
+                        last_accepted_t4_us,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         TrunkStateObservation {
             boot_session_epoch: self.boot_session_epoch,
             boot_loaded_confirmed_us: self.current_boot_loaded_confirmed_us,
@@ -1356,7 +1392,8 @@ impl CompanionTrunkCore {
             joint_telemetry: self
                 .latest_joint_telemetry
                 .zip(self.latest_joint_telemetry_rx_companion_us),
-            health: self.snapshot(now_companion_us),
+            clock_sync_bounds,
+            health,
         }
     }
 

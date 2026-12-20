@@ -41,7 +41,7 @@ pub use soak::{
     run_fault_campaign, run_hitl_soak, run_soak, validate_blackout_bracket,
 };
 pub use trunk::{
-    CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
+    ClockSyncBounds, CompanionTrunkCore, CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US,
     DEFAULT_PING_INTERVAL_US, DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY,
     DEFAULT_WRITE_TIMEOUT_US, LinkHealthState, MAX_INFLIGHT_PINGS, PolicyActionTap,
     PolicyObservationTap, TrunkCommandHandle, TrunkConfig, TrunkError, TrunkHealthSnapshot,
