@@ -35,5 +35,5 @@
 
 ## Verification & OpenSpec archive
 
-- [ ] 10. Run full workspace, firmware, boundary, spec, and scoped `cargo mutants` checks plus the rename-inclusive gate-files check, obtain cross-provider review `Verdict: APPROVE`, then archive `openspec/changes/bbpolicy-runner-165/` into `openspec/changes/archive/<date>-bbpolicy-runner-165/` (promoting `specs/policy-runner/spec.md` and updating `wire-link` and `telemetry-mcap`) in one docs-only commit before holding for coordinator merge release.
+- [x] 10. Run full workspace, firmware, boundary, spec, and scoped `cargo mutants` checks plus the rename-inclusive gate-files check, obtain cross-provider review `Verdict: APPROVE`, then archive `openspec/changes/bbpolicy-runner-165/` into `openspec/changes/archive/<date>-bbpolicy-runner-165/` (promoting `specs/policy-runner/spec.md` and updating `wire-link` and `telemetry-mcap`) in one docs-only commit before holding for coordinator merge release.
   - Premise: `.agents/protocol.md:23-24,49`, `AGENTS.md:19-24`. Acceptance: all verification gates exit `0`, rename-inclusive gate-files check prints `gate-files at <sha>: none`, archived change passes `ateam state spec-check` and `ateam test-spec`.
