@@ -196,11 +196,17 @@ async fn arm_on_hold(gcs: &mut Gcs, runner: &SitlRunner, index: usize) {
 const STOP_LIMIT_US: u64 = 304_000;
 const FAILSAFE_LIMIT_US: u64 = 204_000;
 const OVERRIDE_LIMIT_US: u64 = 6_000;
+/// `bbcore::COMPANION_TIMEOUT_US`: a failsafe at or before this age after the mux-clamped
+/// liveness stamp would be early.
+const COMPANION_TIMEOUT_US: u64 = 200_000;
 /// `bbcore::TELEOP_DEADMAN_US`: a stop well before this would be early.
 const TELEOP_DEADMAN_US: u64 = 300_000;
 /// The companion clamps teleop to zero after its own 300 ms on the companion clock, and the
 /// anchor is that receipt mapped onto the MCU clock by `ClockSync`, so the zero command can
 /// land a clock-sync error (measured up to ~240 us under load) before the MCU's deadman.
+/// `CommandMux::update_companion_command` also accepts positive future-timestamp skew up to
+/// `2_000 us` (`COMPANION_FUTURE_TIMESTAMP_TOLERANCE_US`) and clamps the stored liveness stamp
+/// to `producer_mcu_us.min(rx_us)`.
 const CLOCK_SYNC_TOLERANCE_US: u64 = 2_000;
 
 /// `event` happened at or after `anchor_us` and no more than `limit_us` after it, judged on
@@ -219,6 +225,21 @@ fn teleop_stop_ok(stop: &Transition, setpoint_rx_us: u64) -> bool {
 /// Telemetry reports `McuFailsafe` no later than 204 ms after the last delivered command.
 fn failsafe_report_ok(report: &Transition, last_command_rx_us: u64) -> bool {
     within(last_command_rx_us, report, FAILSAFE_LIMIT_US)
+}
+
+/// Failsafe authority transition is not early: `CommandMux::update_companion_command` accepts
+/// positive `ClockSync` skew up to `CLOCK_SYNC_TOLERANCE_US` (`2_000 us`), clamps the stored
+/// liveness timestamp to `producer_us.min(last_command_rx_us)`, and keeps the command fresh
+/// inclusively through `COMPANION_TIMEOUT_US` (`200_000 us`).
+fn failsafe_liveness_ok(failsafe: &Transition, producer_us: u64, last_command_rx_us: u64) -> bool {
+    if producer_us > last_command_rx_us.saturating_add(CLOCK_SYNC_TOLERANCE_US) {
+        return false;
+    }
+    let clamped_us = producer_us.min(last_command_rx_us);
+    failsafe
+        .at_mcu_us
+        .checked_sub(clamped_us)
+        .is_some_and(|age_us| age_us > COMPANION_TIMEOUT_US)
 }
 
 /// Telemetry reports `DirectCrsfOverride` no later than 6 ms after the switch was applied.
@@ -268,6 +289,82 @@ fn failsafe_report_limit_is_inclusive_and_judged_on_the_report_itself() {
     assert!(
         !failsafe_report_ok(&at(rx - 2_000, rx - 1_000), rx),
         "before the command"
+    );
+}
+
+// spec: sitl-runner / SitlLocal fault lab directives applied to the simulated vehicles
+#[test]
+fn failsafe_liveness_lower_bound_anchors_to_mux_clamped_timestamp() {
+    // CI run 50534453197 failure timestamps: +326 us positive ClockSync skew clamps
+    // 3_456_911 us to last_cmd_us = 3_456_585 us; 3_656_586 - 3_456_585 = 200_001 us (> 200_000).
+    assert!(
+        failsafe_liveness_ok(&at(3_655_586, 3_656_586), 3_456_911, 3_456_585),
+        "exact run 50534453197 boundary at clamped + 200_001 us"
+    );
+    // Larger positive skew (+911 us) still within +2_000 us tolerance: clamped to 3_456_000 us,
+    // age = 3_656_586 - 3_456_000 = 200_586 us (> 200_000).
+    assert!(
+        failsafe_liveness_ok(&at(3_655_586, 3_656_586), 3_456_911, 3_456_000),
+        "positive skew within tolerance clamps to last_cmd_us"
+    );
+    // Exact inclusive 200_000 us boundary under positive skew is rejected (still fresh).
+    assert!(
+        !failsafe_liveness_ok(&at(3_655_585, 3_656_585), 3_456_911, 3_456_585),
+        "clamped + 200_000 us is still fresh under positive skew"
+    );
+    // Exact +2_000 us future skew boundary accepted when strictly past 200_000 us, rejected at
+    // exact 200_000 us; +2_001 us skew rejected even well past 200_000 us.
+    assert!(
+        failsafe_liveness_ok(&at(3_655_586, 3_656_586), 3_458_585, 3_456_585),
+        "exact +2_000 us future skew accepted at clamped + 200_001 us"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(3_655_585, 3_656_585), 3_458_585, 3_456_585),
+        "exact +2_000 us future skew rejected at clamped + 200_000 us"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(3_658_000, 3_659_000), 3_458_586, 3_456_585),
+        "+2_001 us future skew exceeds CommandMux tolerance"
+    );
+
+    // Zero skew (producer_us == last_cmd_us == 1_000_000): exact 200_000 rejected, 200_001 accepted.
+    assert!(
+        failsafe_liveness_ok(&at(1_199_001, 1_200_001), 1_000_000, 1_000_000),
+        "zero skew accepted at +200_001 us"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(1_199_000, 1_200_000), 1_000_000, 1_000_000),
+        "zero skew rejected at exact +200_000 us"
+    );
+
+    // Negative skew (producer_us = 999_500 < last_cmd_us = 1_000_000): clamped to producer_us,
+    // so 1_199_501 us (200_001 us after producer_us, 199_501 us after last_cmd_us) is accepted
+    // and 1_199_500 us (200_000 us after producer_us) is rejected.
+    assert!(
+        failsafe_liveness_ok(&at(1_198_501, 1_199_501), 999_500, 1_000_000),
+        "negative skew anchors to producer_us at +200_001 us"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(1_198_500, 1_199_500), 999_500, 1_000_000),
+        "negative skew rejected at exact producer_us + 200_000 us"
+    );
+
+    // Genuinely early failsafe and pre-command timestamps rejected without underflow/overflow.
+    assert!(
+        !failsafe_liveness_ok(&at(3_655_584, 3_656_584), 3_456_911, 3_456_585),
+        "early failsafe at clamped + 199_999 us rejected"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(3_599_000, 3_600_000), 3_456_911, 3_456_585),
+        "genuinely early failsafe rejected"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(3_455_000, 3_456_000), 3_456_911, 3_456_585),
+        "failsafe before clamped command timestamp rejected"
+    );
+    assert!(
+        !failsafe_liveness_ok(&at(u64::MAX - 1, u64::MAX), u64::MAX, u64::MAX - 1_000),
+        "u64::MAX near-saturation does not overflow"
     );
 }
 
@@ -444,11 +541,12 @@ async fn three_vehicle_swarm_discovery_teleop_deadman_blackout_and_override_over
         failsafe.reported_authority_since,
         failsafe.reported_authority_since.at_mcu_us - last_cmd_us
     );
-    // Not early either: the mux times out 200 ms after the command's producer stamp.
+    // Not early either: the mux clamps up to 2 ms of positive ClockSync skew to rx_us and times
+    // out strictly past 200 ms after that clamped liveness stamp.
     let producer_us = failsafe.last_command_producer_mcu_us.unwrap();
     assert!(
-        failsafe.authority_since.at_mcu_us > producer_us + 200_000,
-        "failsafe at {:?}, producer {producer_us} us",
+        failsafe_liveness_ok(&failsafe.authority_since, producer_us, last_cmd_us),
+        "failsafe at {:?}, producer {producer_us} us, last_cmd_rx {last_cmd_us} us",
         failsafe.authority_since
     );
     assert!(!failsafe.has_launched);
