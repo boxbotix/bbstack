@@ -444,6 +444,7 @@ impl SitlVehicle {
             VehicleDomain::Quadcopter => self.step_quadcopter(dt_s, dt_f64, &mix),
             VehicleDomain::Rover => self.step_rover(dt_s, dt_f64, &mix),
             VehicleDomain::SurfaceBoat => self.step_surface_boat(dt_s, dt_f64, &mix),
+            VehicleDomain::Biped | VehicleDomain::Quadruped => {}
         }
         mix
     }

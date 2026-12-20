@@ -152,6 +152,52 @@ impl RcPolicy {
     }
 }
 
+/// Provisioning-only companion serial trunk baud profile stored at [`ParamBlock`] `BBPM` `v2`
+/// payload byte `128` (`0x00` = `921_600` bps legacy default; `0x01` = `3_000_000` bps legged
+/// high-speed profile).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrunkBaudProfile {
+    /// Standard `921_600` bps trunk profile (`0x00`, binary-compatible with existing `BBPM` v1/v2
+    /// Flash records whose byte `128` is zeroed).
+    #[default]
+    Standard921k6,
+    /// High-speed `3_000_000` bps legged trunk profile (`0x01`).
+    HighSpeed3M,
+}
+
+impl TrunkBaudProfile {
+    /// Wire byte representation in [`ParamBlock`] `BBPM` `v2` payload byte `128` (`0..=1`).
+    #[inline]
+    #[must_use]
+    pub const fn to_raw(self) -> u8 {
+        match self {
+            Self::Standard921k6 => 0,
+            Self::HighSpeed3M => 1,
+        }
+    }
+
+    /// Decodes [`TrunkBaudProfile`] from [`ParamBlock`] `BBPM` `v2` payload byte `128`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Standard921k6),
+            1 => Some(Self::HighSpeed3M),
+            _ => None,
+        }
+    }
+
+    /// Returns the concrete baud rate in bits per second (`921_600` or `3_000_000`).
+    #[inline]
+    #[must_use]
+    pub const fn as_bps(self) -> u32 {
+        match self {
+            Self::Standard921k6 => bbwire::DEFAULT_TRUNK_BAUD,
+            Self::HighSpeed3M => bbwire::MAX_TRUNK_BAUD,
+        }
+    }
+}
+
 /// Non-volatile flight-controller calibration, policy, and domain controller parameters (`240`-byte `v2` payload).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParamBlock {
@@ -165,7 +211,7 @@ pub struct ParamBlock {
     pub imu_rotation: BoardRotation,
     /// Configured actuator PWM update frequency in `Hz` (`400` default).
     pub actuator_pwm_hz: u16,
-    /// Configured vehicle airframe / domain ID (`0` = Quad, `1` = Rover, `2` = USV Boat).
+    /// Configured vehicle airframe / domain ID (`0` = Quad, `1` = Rover, `2` = USV Boat, `3` = Biped, `4` = Quadruped).
     pub vehicle_domain: u8,
     /// Configured RC receiver wiring topology (`GhstHalfDuplex` = `1` factory default; `Auto` = `0` preserved for v1 compatibility).
     pub rc_receiver_mode: RcReceiverMode,
@@ -173,6 +219,8 @@ pub struct ParamBlock {
     pub rc_policy: RcPolicy,
     /// Multi-domain outer-loop and allocation gains (`80` bytes in `BBPM` `v2`, seeded from `mixer` defaults on `v1` upgrade).
     pub gains: DomainGains,
+    /// Provisioning-only companion trunk baud profile (`Standard921k6` = `0x00` default, `BBPM` `v2` byte `128`).
+    pub trunk_baud: TrunkBaudProfile,
 }
 
 impl Default for ParamBlock {
@@ -182,7 +230,7 @@ impl Default for ParamBlock {
 }
 
 impl ParamBlock {
-    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplex` RC, seed gains).
+    /// Clean factory defaults (`0.0` biases, `1.0` accel scale, `Roll180Yaw270`, `400 Hz`, fixed `GhstHalfDuplex` RC, seed gains, `921_600` bps trunk).
     #[must_use]
     pub const fn ark_fpv_default() -> Self {
         Self {
@@ -195,6 +243,7 @@ impl ParamBlock {
             rc_receiver_mode: RcReceiverMode::GhstHalfDuplex,
             rc_policy: RcPolicy::Required,
             gains: DomainGains::SEED_DEFAULTS,
+            trunk_baud: TrunkBaudProfile::Standard921k6,
         }
     }
 
@@ -205,7 +254,7 @@ impl ParamBlock {
             && self.accel_bias_m_s2.iter().all(|v| v.is_finite())
             && self.accel_scale.iter().all(|v| v.is_finite() && *v > 0.0)
             && self.actuator_pwm_hz >= 50
-            && self.vehicle_domain <= 2
+            && self.vehicle_domain <= 4
             && self.gains.is_valid()
     }
 
@@ -247,7 +296,8 @@ impl ParamBlock {
         let mut buf = [0u8; PAYLOAD_BYTES];
         buf[0..PARAM_V1_PAYLOAD_BYTES].copy_from_slice(&self.encode_v1_prefix());
         buf[PARAM_V1_PAYLOAD_BYTES..V2_GAINS_END].copy_from_slice(&self.gains.encode_le());
-        // Remaining `112` bytes (`buf[128..240]`) stay deterministic `0x00` reserved padding.
+        buf[V2_GAINS_END] = self.trunk_baud.to_raw();
+        // Remaining `111` bytes (`buf[129..240]`) stay deterministic `0x00` reserved padding.
         buf
     }
 
@@ -289,6 +339,7 @@ impl ParamBlock {
             rc_receiver_mode,
             rc_policy,
             gains: DomainGains::SEED_DEFAULTS,
+            trunk_baud: TrunkBaudProfile::Standard921k6,
         };
         block.is_valid().then_some(block)
     }
@@ -301,9 +352,10 @@ impl ParamBlock {
         let mut gains_bytes = [0u8; DOMAIN_GAINS_BYTES];
         gains_bytes.copy_from_slice(&buf[PARAM_V1_PAYLOAD_BYTES..V2_GAINS_END]);
         block.gains = DomainGains::decode_le(&gains_bytes)?;
+        block.trunk_baud = TrunkBaudProfile::from_raw(buf[V2_GAINS_END])?;
 
-        // Reserved v2 tail bytes (`buf[128..240]`, `112` bytes) must remain zeroed.
-        if buf[V2_GAINS_END..PAYLOAD_BYTES].iter().any(|&b| b != 0) {
+        // Reserved v2 tail bytes (`buf[129..240]`, `111` bytes) must remain zeroed.
+        if buf[V2_GAINS_END + 1..PAYLOAD_BYTES].iter().any(|&b| b != 0) {
             return None;
         }
 
@@ -1675,6 +1727,8 @@ pub const fn decode_vehicle_domain(raw: u8) -> bbwire::VehicleDomain {
     match raw {
         1 => bbwire::VehicleDomain::Rover,
         2 => bbwire::VehicleDomain::SurfaceBoat,
+        3 => bbwire::VehicleDomain::Biped,
+        4 => bbwire::VehicleDomain::Quadruped,
         _ => bbwire::VehicleDomain::Quadcopter,
     }
 }
@@ -2777,7 +2831,7 @@ mod tests {
                 ..params_v1
             },
             ParamBlock {
-                vehicle_domain: 3,
+                vehicle_domain: 5,
                 ..params_v1
             },
         ] {
@@ -3893,6 +3947,7 @@ mod tests {
             rc_receiver_mode: RcReceiverMode::CrsfFullDuplex,
             rc_policy: RcPolicy::Optional,
             gains: DomainGains::SEED_DEFAULTS,
+            trunk_baud: TrunkBaudProfile::Standard921k6,
         };
         let raw_v1_gen1 = encode_v1_record(1, &defaults);
         let raw_v1_gen2 = encode_v1_record(2, &v1_calibrated);
@@ -4074,7 +4129,7 @@ mod tests {
         }
 
         let clean_v2 = encode_record(4, &v2_tuned);
-        for res_byte_off in [128usize, 180, 239] {
+        for res_byte_off in [129usize, 180, 239] {
             let mut dirty_res = clean_v2;
             dirty_res[PAYLOAD_OFFSET + res_byte_off] = 0x01;
             let crc = CRC32C.checksum(&dirty_res[..CRC_OFFSET]);
@@ -6025,6 +6080,103 @@ mod tests {
         );
         assert_eq!(clean_spy.current_cfg, expected_rover_cfg);
         assert_eq!(clean_spy.reconfig_calls, 1);
+    }
+
+    // spec: param-store / Provisioned trunk baud profile and legged vehicle domain IDs in `BBPM` v2 `ParamBlock`
+    #[test]
+    fn trunk_baud_profile_and_legged_domains_preserve_v2_compat_and_fail_closed() {
+        assert_eq!(TrunkBaudProfile::default(), TrunkBaudProfile::Standard921k6);
+        assert_eq!(TrunkBaudProfile::Standard921k6.to_raw(), 0);
+        assert_eq!(TrunkBaudProfile::HighSpeed3M.to_raw(), 1);
+        assert_eq!(
+            TrunkBaudProfile::from_raw(0),
+            Some(TrunkBaudProfile::Standard921k6)
+        );
+        assert_eq!(
+            TrunkBaudProfile::from_raw(1),
+            Some(TrunkBaudProfile::HighSpeed3M)
+        );
+        assert_eq!(TrunkBaudProfile::from_raw(2), None);
+        assert_eq!(TrunkBaudProfile::from_raw(u8::MAX), None);
+        assert_eq!(TrunkBaudProfile::Standard921k6.as_bps(), 921_600);
+        assert_eq!(TrunkBaudProfile::HighSpeed3M.as_bps(), 3_000_000);
+
+        assert_eq!(decode_vehicle_domain(0), bbwire::VehicleDomain::Quadcopter);
+        assert_eq!(decode_vehicle_domain(1), bbwire::VehicleDomain::Rover);
+        assert_eq!(decode_vehicle_domain(2), bbwire::VehicleDomain::SurfaceBoat);
+        assert_eq!(decode_vehicle_domain(3), bbwire::VehicleDomain::Biped);
+        assert_eq!(decode_vehicle_domain(4), bbwire::VehicleDomain::Quadruped);
+        assert_eq!(decode_vehicle_domain(5), bbwire::VehicleDomain::Quadcopter);
+
+        // 1. Legacy BBPM v1 record upgrades with zero boot writes to Standard921k6 (921_600 bps).
+        let mut v1_flash = StrictH7SimFlash::new(2048);
+        let legacy_params = ParamBlock {
+            vehicle_domain: 1,
+            ..ParamBlock::default()
+        };
+        v1_flash.bytes[0..PARAM_V1_RECORD_SIZE]
+            .copy_from_slice(&encode_v1_record(1, &legacy_params));
+        let mut v1_store = ParamStore::new(&mut v1_flash, 0, 1024, 1024).unwrap();
+        let v1_boot = BootParamState::load_ecc(&mut v1_store, &ParamBlock::default());
+        assert_eq!(
+            v1_boot.active_params.trunk_baud,
+            TrunkBaudProfile::Standard921k6
+        );
+        assert_eq!(v1_store.flash.write_calls, 0);
+
+        // 2. Legacy BBPM v2 record with zeroed bytes 128..240 loads as Standard921k6.
+        let legacy_v2_rec = encode_record(2, &legacy_params);
+        assert_eq!(legacy_v2_rec[PAYLOAD_OFFSET + 128], 0x00);
+        let (gen2, decoded_v2) = decode_record(&legacy_v2_rec).unwrap();
+        assert_eq!(gen2, 2);
+        assert_eq!(decoded_v2.trunk_baud, TrunkBaudProfile::Standard921k6);
+
+        // 3. Round-trip HighSpeed3M (3_000_000 bps) with Biped (3) and Quadruped (4) -> all_zero_safe PWM.
+        for (raw_dom, expected_dom) in [
+            (3u8, bbwire::VehicleDomain::Biped),
+            (4u8, bbwire::VehicleDomain::Quadruped),
+        ] {
+            let mut flash = StrictH7SimFlash::new(2048);
+            let legged = ParamBlock {
+                vehicle_domain: raw_dom,
+                trunk_baud: TrunkBaudProfile::HighSpeed3M,
+                ..ParamBlock::default()
+            };
+            assert!(legged.is_valid());
+            let mut store = ParamStore::new(&mut flash, 0, 1024, 1024).unwrap();
+            store.load_or_init_ecc(&legged).unwrap();
+            drop(store);
+
+            let mut reload_store = ParamStore::new(&mut flash, 0, 1024, 1024).unwrap();
+            let boot = BootParamState::load_ecc(&mut reload_store, &ParamBlock::default());
+            assert_eq!(
+                decode_vehicle_domain(boot.active_params.vehicle_domain),
+                expected_dom
+            );
+            assert_eq!(boot.active_params.trunk_baud, TrunkBaudProfile::HighSpeed3M);
+            assert_eq!(boot.active_params.trunk_baud.as_bps(), 3_000_000);
+            assert_eq!(
+                boot.actuator_config,
+                crate::actuator::ActuatorConfig::all_zero_safe()
+            );
+        }
+
+        // 4. Invalid trunk_baud byte (>= 2) or invalid vehicle_domain (>= 5) fails closed.
+        for bad_baud in [2u8, 3, 128, 255] {
+            let mut rec = encode_record(3, &ParamBlock::default());
+            rec[PAYLOAD_OFFSET + 128] = bad_baud;
+            let crc = CRC32C.checksum(&rec[..CRC_OFFSET]);
+            rec[CRC_OFFSET..PARAM_RECORD_SIZE].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(decode_record(&rec), Err(ParamRecordError::InvalidPayload));
+        }
+        let mut bad_dom_rec = encode_record(3, &ParamBlock::default());
+        bad_dom_rec[PAYLOAD_OFFSET + 37] = 5;
+        let crc = CRC32C.checksum(&bad_dom_rec[..CRC_OFFSET]);
+        bad_dom_rec[CRC_OFFSET..PARAM_RECORD_SIZE].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_record(&bad_dom_rec),
+            Err(ParamRecordError::InvalidPayload)
+        );
     }
 
     impl BootParamState {

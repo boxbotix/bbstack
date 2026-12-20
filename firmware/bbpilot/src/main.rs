@@ -12,7 +12,7 @@ use bbcore::{CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
 use bbcrsf::CRSF_BAUDRATE;
 use bbdrv::imu::ImuVariant;
 use bbdrv::stm32h7::FAULT_EMERGENCY_STACK_BYTES;
-use bbwire::{DEFAULT_TRUNK_BAUD, McuTelemetry, VehicleDomain};
+use bbwire::{McuTelemetry, VehicleDomain};
 use cortex_m::peripheral::SCB;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
@@ -145,6 +145,7 @@ async fn main(spawner: Spawner) {
     let boot_params = board.boot_param_state();
     let param_status = boot_params.status.to_wire();
     let rc_mode = boot_params.active_params.rc_receiver_mode;
+    let trunk_baud_bps = boot_params.active_params.trunk_baud.as_bps();
     rc::install_command_mux(CommandMux::from_boot_params(boot_params));
     publish_board_arm_inhibit(&board, Instant::now().as_micros());
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
@@ -152,7 +153,7 @@ async fn main(spawner: Spawner) {
     let (trunk_online, trunk_nonce) = match board.boot_session_entropy() {
         Ok(entropy_words) => {
             let nonce = trunk::init_trunk_session_nonce(&entropy_words);
-            let online = board.spawn_companion_trunk(spawner, DEFAULT_TRUNK_BAUD);
+            let online = board.spawn_companion_trunk(spawner, trunk_baud_bps);
             (online, nonce)
         }
         Err(rng_err) => {
@@ -192,7 +193,7 @@ async fn main(spawner: Spawner) {
         rc_online,
         CRSF_BAUDRATE,
         trunk_online,
-        DEFAULT_TRUNK_BAUD,
+        trunk_baud_bps,
         trunk_nonce,
         bsp::param_load_status_label(param_status),
         board.param_generation(),

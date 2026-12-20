@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::param::{BootParamState, BootParamStatus, RcPolicy, decode_vehicle_domain};
-use bbwire::{CompanionCommand, CompanionMode, ControlAuthority, VehicleDomain};
+use bbwire::{
+    CompanionCommand, CompanionMode, ControlAuthority, LeggedJointTargets, VehicleDomain,
+};
 
 pub const CRSF_TIMEOUT_US: u64 = 150_000;
 /// Maximum age (`300 ms` = `3x` standard `10 Hz` `0x14` cadence) for `CRSF` `LINK_STATISTICS`
@@ -76,6 +78,7 @@ pub struct CrsfInput {
     pub link_quality: u8,
     pub arm_switch_active: bool,
     pub override_switch_active: bool,
+    pub aux_posture_stand: bool,
     pub roll_norm: f32,
     pub pitch_norm: f32,
     pub yaw_norm: f32,
@@ -122,7 +125,10 @@ impl CrsfInput {
 #[inline]
 pub const fn mode_is_finite(mode: &CompanionMode) -> bool {
     match *mode {
-        CompanionMode::Disarmed | CompanionMode::HoldPosition => true,
+        CompanionMode::Disarmed
+        | CompanionMode::HoldPosition
+        | CompanionMode::LeggedJointTargets(_)
+        | CompanionMode::BellyFlopPerch => true,
         CompanionMode::TeleopVelocity {
             vx_m_s,
             vy_m_s,
@@ -275,6 +281,14 @@ pub struct BoatManualControl {
     pub yaw_norm: f32,
 }
 
+/// Clamped manual RC stick trim axes for legged domains ([`VehicleDomain::Biped`] / [`VehicleDomain::Quadruped`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LeggedManualControl {
+    pub roll_norm: f32,
+    pub pitch_norm: f32,
+    pub yaw_norm: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawQuadManualAxes {
     /// Unclamped signed collective throttle (`throttle_norm`), preserved before `[0.0, 1.0]`
@@ -385,10 +399,47 @@ impl RawBoatManualAxes {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct RawLeggedManualAxes {
+    roll_raw: f32,
+    pitch_raw: f32,
+    yaw_raw: f32,
+}
+
+impl RawLeggedManualAxes {
+    #[inline]
+    const fn select(roll_norm: f32, pitch_norm: f32, yaw_norm: f32, _throttle_norm: f32) -> Self {
+        Self {
+            roll_raw: roll_norm,
+            pitch_raw: pitch_norm,
+            yaw_raw: yaw_norm,
+        }
+    }
+
+    /// Legged pre-arm idle checks centered bipolar sticks (`|roll|,|pitch|,|yaw| <= 0.05`),
+    /// permitting spring-centered `0.5` throttle radios to arm cleanly.
+    #[inline]
+    fn is_propulsion_idle(self) -> bool {
+        self.roll_raw.abs() <= IDLE_THROTTLE_MAX_NORM
+            && self.pitch_raw.abs() <= IDLE_THROTTLE_MAX_NORM
+            && self.yaw_raw.abs() <= IDLE_THROTTLE_MAX_NORM
+    }
+
+    #[inline]
+    fn into_clamped(self) -> LeggedManualControl {
+        LeggedManualControl {
+            roll_norm: canonical_zero(self.roll_raw.clamp(-1.0, 1.0)),
+            pitch_norm: canonical_zero(self.pitch_raw.clamp(-1.0, 1.0)),
+            yaw_norm: canonical_zero(self.yaw_raw.clamp(-1.0, 1.0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 enum RawDomainManualAxes {
     Quadcopter(RawQuadManualAxes),
     Rover(RawRoverManualAxes),
     SurfaceBoat(RawBoatManualAxes),
+    Legged(RawLeggedManualAxes),
 }
 
 impl RawDomainManualAxes {
@@ -419,6 +470,9 @@ impl RawDomainManualAxes {
                 yaw_norm,
                 throttle_norm,
             )),
+            VehicleDomain::Biped | VehicleDomain::Quadruped => Self::Legged(
+                RawLeggedManualAxes::select(roll_norm, pitch_norm, yaw_norm, throttle_norm),
+            ),
         }
     }
 
@@ -428,6 +482,7 @@ impl RawDomainManualAxes {
             Self::Quadcopter(raw) => raw.is_propulsion_idle(),
             Self::Rover(raw) => raw.is_propulsion_idle(),
             Self::SurfaceBoat(raw) => raw.is_propulsion_idle(),
+            Self::Legged(raw) => raw.is_propulsion_idle(),
         }
     }
 
@@ -437,6 +492,7 @@ impl RawDomainManualAxes {
             Self::Quadcopter(raw) => DomainManualControl::Quadcopter(raw.into_clamped()),
             Self::Rover(raw) => DomainManualControl::Rover(raw.into_clamped()),
             Self::SurfaceBoat(raw) => DomainManualControl::SurfaceBoat(raw.into_clamped()),
+            Self::Legged(raw) => DomainManualControl::Legged(raw.into_clamped()),
         }
     }
 }
@@ -458,6 +514,7 @@ pub enum DomainManualControl {
     Quadcopter(QuadManualControl),
     Rover(RoverManualControl),
     SurfaceBoat(BoatManualControl),
+    Legged(LeggedManualControl),
 }
 
 impl DomainManualControl {
@@ -501,6 +558,7 @@ impl DomainManualControl {
                 manual.surge_norm.abs() > IDLE_THROTTLE_MAX_NORM
                     || manual.yaw_norm.abs() > IDLE_THROTTLE_MAX_NORM
             }
+            Self::Legged(_) => false,
         }
     }
 }
@@ -517,6 +575,9 @@ pub enum FailsafeAction {
     SurfaceBrake,
     /// Neutral zero-thrust coasting on [`VehicleDomain::SurfaceBoat`].
     ZeroThrust,
+    /// Legged `P1_CROUCH_SAFE` request forwarded to [`crate::legged::LeggedPostureSupervisor`],
+    /// which owns the single `700 ms` damped cosine descent to `Q_BELLY_REST` -> `0 W` `TorqueOff`.
+    CrouchSafe,
 }
 
 impl FailsafeAction {
@@ -528,10 +589,13 @@ impl FailsafeAction {
             VehicleDomain::Quadcopter => Self::LevelDescent,
             VehicleDomain::Rover => Self::SurfaceBrake,
             VehicleDomain::SurfaceBoat => Self::ZeroThrust,
+            VehicleDomain::Biped | VehicleDomain::Quadruped => Self::CrouchSafe,
         }
     }
 
-    /// Bounded post-launch `P4` timeout (`us`) before automatic disarm for `domain`.
+    /// Bounded post-launch `P4` timeout (`us`) before automatic disarm for rigid-body domains.
+    /// Legged domains delegate `700 ms` crouch ramp timing solely to
+    /// [`crate::legged::LeggedPostureSupervisor`].
     #[inline]
     #[must_use]
     pub const fn timeout_us_for_domain(domain: VehicleDomain) -> u64 {
@@ -539,6 +603,9 @@ impl FailsafeAction {
             VehicleDomain::Quadcopter => QUAD_FAILSAFE_DESCENT_TIMEOUT_US,
             VehicleDomain::Rover => ROVER_FAILSAFE_BRAKE_TIMEOUT_US,
             VehicleDomain::SurfaceBoat => BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US,
+            VehicleDomain::Biped | VehicleDomain::Quadruped => {
+                crate::legged::LEGGED_CROUCH_DURATION_US
+            }
         }
     }
 }
@@ -572,6 +639,8 @@ pub enum AutonomousAction {
     Disarm,
     HoldPosition,
     Velocity(VelocitySetpoint),
+    LeggedJointTargets(LeggedJointTargets),
+    BellyFlopPerch,
 }
 
 /// Armed `P3` ([`ControlAuthority::CompanionAutonomous`]) demand carried inside [`SafeEnvelope`].
@@ -581,6 +650,8 @@ pub enum SafeAutonomousDemand {
     GroundIdle,
     HoldPosition,
     Velocity(VelocitySetpoint),
+    LeggedJointTargets(LeggedJointTargets),
+    BellyFlopPerch,
 }
 
 /// Compile-checked authority-indexed command emitted by [`CommandMux::step`].
@@ -722,7 +793,10 @@ impl SafeEnvelope {
         match self.demand {
             SafeDemand::Disarmed
             | SafeDemand::CompanionAutonomous(
-                SafeAutonomousDemand::GroundIdle | SafeAutonomousDemand::HoldPosition,
+                SafeAutonomousDemand::GroundIdle
+                | SafeAutonomousDemand::HoldPosition
+                | SafeAutonomousDemand::LeggedJointTargets(_)
+                | SafeAutonomousDemand::BellyFlopPerch,
             )
             | SafeDemand::McuFailsafe(_) => true,
             SafeDemand::DirectCrsf(sticks) => sticks.is_all_finite(),
@@ -738,9 +812,14 @@ impl SafeEnvelope {
         match self.demand {
             SafeDemand::Disarmed
             | SafeDemand::CompanionAutonomous(
-                SafeAutonomousDemand::GroundIdle | SafeAutonomousDemand::HoldPosition,
+                SafeAutonomousDemand::GroundIdle
+                | SafeAutonomousDemand::HoldPosition
+                | SafeAutonomousDemand::BellyFlopPerch,
             )
             | SafeDemand::McuFailsafe(_) => true,
+            SafeDemand::CompanionAutonomous(SafeAutonomousDemand::LeggedJointTargets(t)) => {
+                t.active_mask == 0
+            }
             SafeDemand::DirectCrsf(sticks) => sticks.is_zero(),
             SafeDemand::CompanionTeleop(vel)
             | SafeDemand::CompanionAutonomous(SafeAutonomousDemand::Velocity(vel)) => vel.is_zero(),
@@ -822,6 +901,16 @@ impl MuxOutput {
                     }
                     None => SafeEnvelope::disarmed(ControlAuthority::McuFailsafe),
                 },
+                AutonomousAction::LeggedJointTargets(targets) => {
+                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::LeggedJointTargets(
+                        targets,
+                    ))
+                    .with_launch_state(self.has_launched)
+                }
+                AutonomousAction::BellyFlopPerch => {
+                    SafeEnvelope::companion_autonomous(SafeAutonomousDemand::BellyFlopPerch)
+                        .with_launch_state(self.has_launched)
+                }
             },
             MuxCommand::McuFailsafe(FailsafeAction::Disarm) => {
                 SafeEnvelope::disarmed(ControlAuthority::McuFailsafe)
@@ -846,6 +935,10 @@ impl CompanionIntent {
         match mode {
             CompanionMode::Disarmed => Self::Autonomous(AutonomousAction::Disarm),
             CompanionMode::HoldPosition => Self::Autonomous(AutonomousAction::HoldPosition),
+            CompanionMode::LeggedJointTargets(targets) => {
+                Self::Autonomous(AutonomousAction::LeggedJointTargets(targets))
+            }
+            CompanionMode::BellyFlopPerch => Self::Autonomous(AutonomousAction::BellyFlopPerch),
             CompanionMode::TeleopVelocity {
                 vx_m_s,
                 vy_m_s,
@@ -966,6 +1059,8 @@ pub struct CommandMux {
     launch_interrupted_at_us: Option<u64>,
     pending_ground_rc_loss_p4: bool,
     pending_rc_companion_arm_check: bool,
+    pending_rc_arm_low_veto: bool,
+    last_step_rc_arm_low_veto: bool,
     has_launched: bool,
     failsafe_started_us: Option<u64>,
     active_authority: ControlAuthority,
@@ -1030,6 +1125,8 @@ impl CommandMux {
             launch_interrupted_at_us: None,
             pending_ground_rc_loss_p4: false,
             pending_rc_companion_arm_check: false,
+            pending_rc_arm_low_veto: false,
+            last_step_rc_arm_low_veto: false,
             has_launched: false,
             failsafe_started_us: None,
             active_authority: ControlAuthority::McuFailsafe,
@@ -1108,6 +1205,15 @@ impl CommandMux {
         self.transitions
     }
 
+    /// Returns `true` when physical RC `arm_switch_active == false` was observed on or since the
+    /// previous [`Self::step`], signalling an immediate hard veto (`0 W`) to
+    /// [`crate::legged::LeggedPostureSupervisor`].
+    #[inline]
+    #[must_use]
+    pub const fn rc_arm_low_veto(&self) -> bool {
+        self.last_step_rc_arm_low_veto
+    }
+
     /// Reports ground/surface touchdown to [`CommandMux`].
     ///
     /// When executing a post-launch `P4` failsafe action, touchdown disarms immediately; under
@@ -1155,9 +1261,11 @@ impl CommandMux {
             && match self.last_companion_cmd {
                 Some(cmd) => match cmd.intent {
                     CompanionIntent::Teleop(_) => cmd.is_source_fresh(now_us, TELEOP_DEADMAN_US),
-                    CompanionIntent::Autonomous(AutonomousAction::Velocity(_)) => {
-                        cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US)
-                    }
+                    CompanionIntent::Autonomous(
+                        AutonomousAction::Velocity(_)
+                        | AutonomousAction::LeggedJointTargets(_)
+                        | AutonomousAction::BellyFlopPerch,
+                    ) => cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US),
                     _ => false,
                 },
                 None => false,
@@ -1236,10 +1344,14 @@ impl CommandMux {
     fn has_fresh_neutral_companion_cmd(&self, now_us: u64) -> bool {
         match self.last_companion_cmd {
             Some(cmd) if cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US) => match cmd.intent {
-                CompanionIntent::Autonomous(AutonomousAction::HoldPosition) => true,
+                CompanionIntent::Autonomous(
+                    AutonomousAction::HoldPosition | AutonomousAction::BellyFlopPerch,
+                ) => true,
                 CompanionIntent::Teleop(vel)
                 | CompanionIntent::Autonomous(AutonomousAction::Velocity(vel)) => vel.is_zero(),
-                CompanionIntent::Autonomous(AutonomousAction::Disarm)
+                CompanionIntent::Autonomous(
+                    AutonomousAction::LeggedJointTargets(_) | AutonomousAction::Disarm,
+                )
                 | CompanionIntent::InvalidNonFinite => false,
             },
             _ => false,
@@ -1251,6 +1363,9 @@ impl CommandMux {
     }
 
     fn rc_has_launch_demand(domain: VehicleDomain, rc: &CrsfInput) -> bool {
+        if domain == VehicleDomain::Quadruped {
+            return rc.aux_posture_stand;
+        }
         RawDomainManualAxes::select(
             domain,
             rc.roll_norm,
@@ -1268,6 +1383,7 @@ impl CommandMux {
             VehicleDomain::Rover | VehicleDomain::SurfaceBoat => {
                 velocity.is_surface_launch_demand()
             }
+            VehicleDomain::Biped | VehicleDomain::Quadruped => false,
         }
     }
 
@@ -1364,9 +1480,10 @@ impl CommandMux {
         let rc_latest_us = rc.latest_timestamp_us();
         let eval_now_us = self.last_step_us.unwrap_or(rc_latest_us).max(rc_latest_us);
         self.expire_stale_launch_sources(eval_now_us);
+        let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
         let already_stale = !rc.is_fresh_at(eval_now_us);
         if rc.link_quality == 0 || !rc.has_finite_axes() || already_stale {
-            if rc_policy == RcPolicy::Required && !self.has_launched {
+            if rc_policy == RcPolicy::Required && !self.has_launched && !is_legged {
                 let latch_p4 = self.armed || self.pending_ground_rc_loss_p4;
                 self.disarm_now();
                 self.pending_ground_rc_loss_p4 = latch_p4;
@@ -1398,7 +1515,7 @@ impl CommandMux {
                         && !Self::rc_has_launch_demand(domain, &prev)
             );
         if !connected_without_gap {
-            if rc_policy == RcPolicy::Required && !self.has_launched {
+            if rc_policy == RcPolicy::Required && !self.has_launched && !is_legged {
                 let latch_p4 = self.armed || self.pending_ground_rc_loss_p4;
                 self.disarm_now();
                 self.pending_ground_rc_loss_p4 = latch_p4;
@@ -1411,6 +1528,7 @@ impl CommandMux {
             let latch_p4 = self.pending_ground_rc_loss_p4;
             self.disarm_now();
             self.pending_ground_rc_loss_p4 = latch_p4;
+            self.pending_rc_arm_low_veto = true;
             self.seen_clean_disarm = idle_propulsion;
         } else if !self.armed {
             let can_command_at_arm =
@@ -1520,6 +1638,12 @@ impl CommandMux {
                         && Self::velocity_has_launch_demand(domain, &vel)
                 }
                 CompanionIntent::Autonomous(
+                    AutonomousAction::LeggedJointTargets(_) | AutonomousAction::BellyFlopPerch,
+                ) => {
+                    matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped)
+                        && stored_cmd.is_source_fresh(rx_us, COMPANION_TIMEOUT_US)
+                }
+                CompanionIntent::Autonomous(
                     AutonomousAction::HoldPosition | AutonomousAction::Disarm,
                 )
                 | CompanionIntent::InvalidNonFinite => false,
@@ -1562,6 +1686,10 @@ impl CommandMux {
             self.seen_clean_disarm = false;
             self.last_valid_crsf = None;
         }
+        self.last_step_rc_arm_low_veto = core::mem::take(&mut self.pending_rc_arm_low_veto)
+            || fresh_crsf.is_some_and(|rc| !rc.arm_switch_active);
+
+        let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
 
         let forced_ground_rc_p4 = core::mem::take(&mut self.pending_ground_rc_loss_p4);
         let check_rc_companion_arm = core::mem::take(&mut self.pending_rc_companion_arm_check);
@@ -1601,7 +1729,7 @@ impl CommandMux {
                     CompanionIntent::Autonomous(AutonomousAction::Disarm)
                         if cmd.is_source_fresh(now_us, COMPANION_TIMEOUT_US) =>
                     {
-                        if self.armed && self.has_launched {
+                        if self.armed && self.has_launched && !is_legged {
                             CandidateCmd::McuFailsafe {
                                 from_companion_disarm: true,
                             }
@@ -1668,6 +1796,11 @@ impl CommandMux {
             } => {
                 if !self.armed {
                     MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+                } else if is_legged {
+                    // Legged domains delegate the single 700 ms crouch ramp timer exclusively to
+                    // `LeggedPostureSupervisor`; the mux simply requests `CrouchSafe`.
+                    let _ = from_companion_disarm;
+                    MuxCommand::McuFailsafe(FailsafeAction::CrouchSafe)
                 } else if !self.has_launched {
                     self.disarm_now();
                     self.seen_clean_disarm = false;
@@ -1699,9 +1832,11 @@ impl CommandMux {
                     deadman_active: false,
                     ..
                 }
-                | MuxCommand::CompanionAutonomous(AutonomousAction::Velocity(_)) => {
-                    self.companion_launch_since_us
-                }
+                | MuxCommand::CompanionAutonomous(
+                    AutonomousAction::Velocity(_)
+                    | AutonomousAction::LeggedJointTargets(_)
+                    | AutonomousAction::BellyFlopPerch,
+                ) => self.companion_launch_since_us,
                 _ => None,
             };
             let active_launch_since_us = match source_launch_since_us {
@@ -1824,6 +1959,7 @@ mod tests {
             link_quality,
             arm_switch_active,
             override_switch_active,
+            aux_posture_stand: false,
             roll_norm: 0.25,
             pitch_norm: -0.25,
             yaw_norm: 0.1,
@@ -2474,6 +2610,7 @@ mod tests {
                 link_quality: lq,
                 arm_switch_active: arm,
                 override_switch_active: ovr,
+                aux_posture_stand: false,
                 roll_norm: 0.25,
                 pitch_norm: -0.25,
                 yaw_norm: 0.1,
@@ -3055,6 +3192,7 @@ mod tests {
                     link_quality: 99,
                     arm_switch_active: arm,
                     override_switch_active: ovr,
+                    aux_posture_stand: false,
                     roll_norm: roll,
                     pitch_norm: pitch,
                     yaw_norm: yaw,
@@ -3233,6 +3371,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: -0.0,
             pitch_norm: -0.0,
             yaw_norm: -0.0,
@@ -3286,6 +3425,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 2.5,
             pitch_norm: -2.5,
             yaw_norm: 1.75,
@@ -3599,6 +3739,7 @@ mod tests {
                 link_quality: 100,
                 arm_switch_active: false,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm,
                 pitch_norm,
                 yaw_norm,
@@ -3612,6 +3753,7 @@ mod tests {
                 link_quality: 100,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm,
                 pitch_norm,
                 yaw_norm,
@@ -3728,6 +3870,7 @@ mod tests {
                     VehicleDomain::SurfaceBoat => hypothetical_mix.actuators[0]
                         .abs()
                         .max(hypothetical_mix.actuators[1].abs()),
+                    VehicleDomain::Biped | VehicleDomain::Quadruped => 0.0,
                 };
                 if armed {
                     assert!(
@@ -5098,6 +5241,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active,
                 override_switch_active: false,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,
@@ -5261,6 +5405,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5273,6 +5418,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5287,6 +5433,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.05,
                 yaw_norm: 0.0,
@@ -5302,6 +5449,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.06,
                 yaw_norm: 0.0,
@@ -5316,6 +5464,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.06,
             yaw_norm: 0.0,
@@ -5331,6 +5480,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5343,6 +5493,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5357,6 +5508,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.8,
                 pitch_norm: -0.05,
                 yaw_norm: 0.8,
@@ -5372,6 +5524,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: -0.06,
                 yaw_norm: 0.0,
@@ -5386,6 +5539,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: -0.06,
             yaw_norm: 0.0,
@@ -5403,6 +5557,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5416,6 +5571,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.5,
             pitch_norm: 0.0,
             yaw_norm: -0.5,
@@ -5434,6 +5590,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5447,6 +5604,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5462,6 +5620,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.5,
                 pitch_norm: 0.0,
                 yaw_norm: -0.5,
@@ -5485,6 +5644,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: -0.05,
                 yaw_norm: -0.05,
@@ -5503,6 +5663,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,
@@ -5517,6 +5678,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5530,6 +5692,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: true,
             override_switch_active: false,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -5549,6 +5712,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: false,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,
@@ -5562,6 +5726,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,
@@ -5576,6 +5741,7 @@ mod tests {
                     link_quality: 99,
                     arm_switch_active: true,
                     override_switch_active: true,
+                    aux_posture_stand: false,
                     roll_norm: r_b,
                     pitch_norm: p_b,
                     yaw_norm: y_b,
@@ -5597,6 +5763,7 @@ mod tests {
                 link_quality: 99,
                 arm_switch_active: true,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: r_b,
                 pitch_norm: p_b,
                 yaw_norm: y_b,
@@ -7055,6 +7222,7 @@ mod tests {
                 link_quality: 100,
                 arm_switch_active: false,
                 override_switch_active: true,
+                aux_posture_stand: false,
                 roll_norm: 0.0,
                 pitch_norm: 0.0,
                 yaw_norm: 0.0,
@@ -7130,6 +7298,7 @@ mod tests {
                     link_quality: 100,
                     arm_switch_active: true,
                     override_switch_active: true,
+                    aux_posture_stand: false,
                     roll_norm: 0.0,
                     pitch_norm: 0.8,
                     yaw_norm: 0.0,
@@ -7195,6 +7364,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7211,6 +7381,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7224,6 +7395,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: true,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7292,6 +7464,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: arm,
             override_switch_active: ovr,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7651,6 +7824,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: arm,
             override_switch_active: ovr,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7871,6 +8045,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: arm,
             override_switch_active: false,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7934,6 +8109,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: arm,
             override_switch_active: false,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -7996,6 +8172,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: arm,
             override_switch_active: false,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
@@ -8058,6 +8235,7 @@ mod tests {
             link_quality: 100,
             arm_switch_active: arm,
             override_switch_active: ovr,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,

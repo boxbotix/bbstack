@@ -5,6 +5,7 @@
 pub mod actuator;
 pub mod ekf;
 pub mod imu;
+pub mod legged;
 pub mod mixer;
 pub mod mux;
 pub mod param;
@@ -16,6 +17,13 @@ pub use actuator::{
 };
 
 pub use imu::{BoardRotation, ImuSample, ImuTelemetryTracker, STANDARD_GRAVITY_M_S2};
+
+pub use legged::{
+    DEFAULT_CROUCH_KD_SCALE, DEFAULT_CROUCH_KP_SCALE, DEFAULT_SPLIT_RAIL_VBUS_CUTOFF_MV,
+    JointAxisState, JointAxisTarget, JointBus, JointBusCommand, JointBusTelemetry, JointOutputMode,
+    LEGGED_CROUCH_DURATION_US, LeggedConfigError, LeggedPostureConfig, LeggedPostureSupervisor,
+    PosturePhase, cosine_ramp_fraction,
+};
 
 pub use mixer::{
     BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback,
@@ -30,8 +38,8 @@ pub use mux::{
     AutonomousAction, BOAT_FAILSAFE_ZERO_THRUST_TIMEOUT_US, BoatManualControl,
     COMPANION_LAUNCH_MIN_M_S, COMPANION_TIMEOUT_US, CRSF_LINK_STATS_TIMEOUT_US, CRSF_TIMEOUT_US,
     CommandMux, CrsfInput, DomainManualControl, FailsafeAction, GROUND_IDLE_DISARM_US,
-    IDLE_THROTTLE_MAX_NORM, LAUNCH_DWELL_US, MuxCommand, MuxOutput, MuxTransitions,
-    NetworkArmReject, NetworkArmRequest, QUAD_FAILSAFE_DESCENT_TIMEOUT_US,
+    IDLE_THROTTLE_MAX_NORM, LAUNCH_DWELL_US, LeggedManualControl, MuxCommand, MuxOutput,
+    MuxTransitions, NetworkArmReject, NetworkArmRequest, QUAD_FAILSAFE_DESCENT_TIMEOUT_US,
     QUAD_LAUNCH_THROTTLE_MIN_NORM, QuadManualControl, ROVER_FAILSAFE_BRAKE_TIMEOUT_US,
     RcLinkStatsTimeout, RoverManualControl, SafeAutonomousDemand, SafeDemand, SafeEnvelope,
     SanitizedRcSticks, TELEOP_DEADMAN_US, VelocitySetpoint, await_step_servicing_rc,
@@ -43,7 +51,7 @@ pub use param::{
     MAX_WATCHDOG_SCAN_FLASHWORDS_PER_STEP, PARAM_RECORD_SIZE, PARAM_SCHEMA_VERSION,
     PARAM_V1_PAYLOAD_BYTES, PARAM_V1_RECORD_SIZE, ParamBlock, ParamLoadOutcome, ParamRecordError,
     ParamStore, ParamStoreError, PlainNorFlash, RcPolicy, RcReceiverMode, SlotReadFlash,
-    SplitEraseFlash, decode_v1_record, decode_vehicle_domain, encode_v1_record,
+    SplitEraseFlash, TrunkBaudProfile, decode_v1_record, decode_vehicle_domain, encode_v1_record,
     ensure_disarmed_for_param_save,
 };
 
@@ -63,6 +71,7 @@ mod tests {
             link_quality: 99,
             arm_switch_active: false,
             override_switch_active: true,
+            aux_posture_stand: false,
             roll_norm: 0.0,
             pitch_norm: 0.0,
             yaw_norm: 0.0,
