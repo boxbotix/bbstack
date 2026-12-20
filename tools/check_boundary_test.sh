@@ -8,7 +8,7 @@ fail() { echo "check_boundary_test: $1" >&2; exit 1; }
 
 fresh() {
     rm -rf "$tmp/crates" "$tmp/tools"
-    mkdir -p "$tmp/crates/bbcore/src" "$tmp/crates/bbcrsf/src" "$tmp/crates/bbwire/src" "$tmp/tools"
+    mkdir -p "$tmp/crates/bbcore/src" "$tmp/crates/bbcrsf/src" "$tmp/crates/bbwire/src" "$tmp/crates/bbdxl/src" "$tmp/tools"
     echo 'let tilt = roll.cos() * pitch.cos();' > "$tmp/crates/bbcore/src/math.rs"
     : > "$tmp/tools/boundary-baseline.txt"
 }
@@ -22,6 +22,11 @@ for line in '// Lucid H7 (bsp-lucid-h7)' '// embassy_stm32::gpio' 'const X: u8 =
     echo "$line" > "$tmp/crates/bbwire/src/new.rs"
     if run; then fail "must reject: $line"; fi
 done
+
+# bbdxl is also covered by the pure no_std crate boundary ratchet.
+fresh
+echo '// USART1 PB6' > "$tmp/crates/bbdxl/src/new.rs"
+if run; then fail "must reject board/pin strings in bbdxl"; fi
 
 # A line already counted in the baseline passes; one more in the same file fails.
 fresh

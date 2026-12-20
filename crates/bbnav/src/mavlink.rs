@@ -2718,10 +2718,10 @@ impl MavlinkEdgeAdapter {
             MavlinkMessage::CommandLong(cmd) => match cmd.command {
                 MAV_CMD_NAV_LOITER_UNLIM => true,
                 MAV_CMD_COMPONENT_ARM_DISARM => cmd.param1 == 0.0,
-                MAV_CMD_DO_SET_MODE => {
-                    decode_set_mode_param2(cmd.param2, self.domain)
-                        == Some(CompanionModeKind::HoldPosition)
-                }
+                MAV_CMD_DO_SET_MODE => matches!(
+                    decode_set_mode_param2(cmd.param2, self.domain),
+                    Some(CompanionModeKind::HoldPosition | CompanionModeKind::BellyFlopPerch)
+                ),
                 _ => false,
             },
             _ => false,
@@ -2942,11 +2942,17 @@ fn decode_set_mode_param2(
     if cm.domain != expected_domain {
         return None;
     }
+    let is_legged = matches!(
+        expected_domain,
+        VehicleDomain::Biped | VehicleDomain::Quadruped
+    );
     match cm.companion_mode {
-        CompanionModeKind::Disarmed
-        | CompanionModeKind::LeggedJointTargets
-        | CompanionModeKind::BellyFlopPerch => None,
-        kind => Some(kind),
+        CompanionModeKind::Disarmed | CompanionModeKind::LeggedJointTargets => None,
+        CompanionModeKind::BellyFlopPerch => is_legged.then_some(CompanionModeKind::BellyFlopPerch),
+        CompanionModeKind::TeleopVelocity | CompanionModeKind::AutonomousVelocity => {
+            (!is_legged).then_some(cm.companion_mode)
+        }
+        CompanionModeKind::HoldPosition => Some(CompanionModeKind::HoldPosition),
     }
 }
 
@@ -4675,14 +4681,16 @@ mod tests {
             );
         }
 
-        // Cross-check all 5 domains: DO_SET_MODE denies BOTH BellyFlopPerch (5) and
-        // LeggedJointTargets (4) on every domain (Option R1) without mutating staged HoldPosition:
-        for (domain, dom_nibble) in [
-            (VehicleDomain::Quadcopter, 0u32),
-            (VehicleDomain::Rover, 1),
-            (VehicleDomain::SurfaceBoat, 2),
-            (VehicleDomain::Biped, 3),
-            (VehicleDomain::Quadruped, 4),
+        // Cross-check all 5 domains: rigid domains deny BOTH BellyFlopPerch (5) and
+        // LeggedJointTargets (4) without mutating staged HoldPosition, while legged domains
+        // (Biped, Quadruped) accept BellyFlopPerch (5) and HoldPosition (3) and deny
+        // LeggedJointTargets (4) and rigid velocity modes (1, 2) without mutating staged mode:
+        for (domain, dom_nibble, is_legged) in [
+            (VehicleDomain::Quadcopter, 0u32, false),
+            (VehicleDomain::Rover, 1, false),
+            (VehicleDomain::SurfaceBoat, 2, false),
+            (VehicleDomain::Biped, 3, true),
+            (VehicleDomain::Quadruped, 4, true),
         ] {
             let mut dom_adapter = MavlinkEdgeAdapter::new(
                 1,
@@ -4695,6 +4703,8 @@ mod tests {
             let hold_word = 0xB100_0300u32 | (dom_nibble << 12);
             let perch_word = 0xB100_0500u32 | (dom_nibble << 12);
             let joint_word = 0xB100_0400u32 | (dom_nibble << 12);
+            let teleop_word = 0xB100_0100u32 | (dom_nibble << 12);
+            let auto_word = 0xB100_0200u32 | (dom_nibble << 12);
 
             let hold_res = dom_adapter.handle_inbound_frame(
                 2_000_000,
@@ -4702,7 +4712,13 @@ mod tests {
             );
             assert_eq!(hold_res.command.unwrap().mode, CompanionMode::HoldPosition);
 
-            for (step, word) in [perch_word, joint_word].into_iter().enumerate() {
+            // JointTargets (4) is denied on all 5 domains; rigid velocity modes (1, 2) are denied on legged.
+            let denied_words: &[u32] = if is_legged {
+                &[joint_word, teleop_word, auto_word]
+            } else {
+                &[perch_word, joint_word]
+            };
+            for (step, &word) in denied_words.iter().enumerate() {
                 let ts = 2_010_000 + (step as u64) * 10_000;
                 let res = dom_adapter.handle_inbound_frame(
                     ts,
@@ -4722,6 +4738,20 @@ mod tests {
                 assert_eq!(
                     dom_adapter.current_companion_mode(ts),
                     Some(CompanionMode::HoldPosition)
+                );
+            }
+            if is_legged {
+                let perch_res = dom_adapter.handle_inbound_frame(
+                    2_050_000,
+                    &make_cmd(MAV_CMD_DO_SET_MODE, 1.0, perch_word as f32, 0.0, 0.0),
+                );
+                assert_eq!(
+                    perch_res.command.unwrap().mode,
+                    CompanionMode::BellyFlopPerch
+                );
+                assert_eq!(
+                    dom_adapter.current_companion_mode(2_050_000),
+                    Some(CompanionMode::BellyFlopPerch)
                 );
             }
         }
@@ -8709,6 +8739,38 @@ mod tests {
                 !frames_repeat
                     .iter()
                     .any(|f| matches!(f.message, MavlinkMessage::StatusText(_)))
+            );
+        }
+    }
+
+    // spec: mavlink-edge / Wire v6 legged `HEARTBEAT` nibbles and legged `BellyFlopPerch` `DO_SET_MODE` on the MAVLink edge
+    #[test]
+    fn legged_belly_flop_perch_is_stop_exempt_under_network_signed_clock_offset() {
+        let six_s = 600_000u64;
+        for (domain, dom_nibble) in [(VehicleDomain::Biped, 3u32), (VehicleDomain::Quadruped, 4)] {
+            let key = test_key();
+            let mut adapter = MavlinkEdgeAdapter::new_signed(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                domain,
+                LinkTier::DirectBench,
+                test_key(),
+                7,
+            )
+            .unwrap();
+            let perch_word = 0xB100_0500u32 | (dom_nibble << 12);
+            let perch_cmd = gcs_cmd(MAV_CMD_DO_SET_MODE, 1.0, perch_word as f32);
+            // Signed BellyFlopPerch at a 6 s clock offset is honoured immediately as a stop command.
+            let out = adapter.handle_inbound_received(
+                1_000_000,
+                NOW_TS,
+                &signed_rx(&perch_cmd, &key, 1, NOW_TS + six_s),
+            );
+            assert_eq!(only_ack(&out), MAV_RESULT_ACCEPTED);
+            assert_eq!(out.command.unwrap().mode, CompanionMode::BellyFlopPerch);
+            assert_eq!(
+                adapter.current_companion_mode(1_000_000),
+                Some(CompanionMode::BellyFlopPerch)
             );
         }
     }

@@ -8,7 +8,10 @@ pub mod trunk;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bbcore::{CommandMux, ImuTelemetryTracker, await_step_servicing_rc};
+use bbcore::{
+    BootParamStatus, CommandMux, ImuTelemetryTracker, JointBus, LeggedPostureSupervisor,
+    LeggedSupervisorConfig, await_step_servicing_rc, decode_vehicle_domain,
+};
 use bbcrsf::CRSF_BAUDRATE;
 use bbdrv::imu::ImuVariant;
 use bbdrv::stm32h7::FAULT_EMERGENCY_STACK_BYTES;
@@ -146,9 +149,20 @@ async fn main(spawner: Spawner) {
     let param_status = boot_params.status.to_wire();
     let rc_mode = boot_params.active_params.rc_receiver_mode;
     let trunk_baud_bps = boot_params.active_params.trunk_baud.as_bps();
+    let configured_domain = matches!(boot_params.status, BootParamStatus::Loaded { .. })
+        .then(|| decode_vehicle_domain(boot_params.active_params.vehicle_domain));
     rc::install_command_mux(CommandMux::from_boot_params(boot_params));
     publish_board_arm_inhibit(&board, Instant::now().as_micros());
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
+    let mut biped_dxl =
+        if configured_domain == Some(VehicleDomain::Biped) && board.spawn_dxl_joint_bus(spawner) {
+            Some((
+                bsp::ArkDxlJointBusHandle::new(),
+                LeggedPostureSupervisor::new(LeggedSupervisorConfig::phonebot_biped_default()),
+            ))
+        } else {
+            None
+        };
 
     let (trunk_online, trunk_nonce) = match board.boot_session_entropy() {
         Ok(entropy_words) => {
@@ -251,6 +265,12 @@ async fn main(spawner: Spawner) {
         let safe = mux_out.safe_envelope();
         // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM channels stay at disarmed pulse widths, wire bbcore::mix_safe_envelope and a tested physical arming path once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
+        if let Some((dxl_bus, supervisor)) = biped_dxl.as_mut() {
+            let Ok(dxl_telem) = dxl_bus.read_telemetry();
+            // Keep physical DXL torque disabled (`rc_arm_low = true`) while `board.enforce_disarmed()` holds `PE6` disarmed.
+            let sup_out = supervisor.step(&mux_out, !board.is_armed(), &dxl_telem, now_mcu_us);
+            let _ = dxl_bus.write_command(&sup_out.command);
+        }
         publish_board_arm_inhibit(&board, now_mcu_us);
         board.pet_watchdog();
 

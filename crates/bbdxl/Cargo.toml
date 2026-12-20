@@ -1,0 +1,10 @@
+[package]
+name = "bbdxl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-allocation no_std ROBOTIS DYNAMIXEL Protocol 2.0 codec for XL430-W250-T joint buses"
+
+[dependencies]
