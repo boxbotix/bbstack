@@ -6,6 +6,7 @@ use bbnav::{
     CompanionTrunkHandle, HitlSoakConfig, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or,
     format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args, parse_trunk_args,
     run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_mavlink_udp,
+    start_trunk_policy,
 };
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
@@ -112,12 +113,34 @@ where
     } else {
         None
     };
+    let policy_task = match (&cfg.policy_onnx, &cfg.policy_config) {
+        (Some(onnx_path), Some(config_path)) => {
+            match start_trunk_policy(onnx_path, config_path, &handle) {
+                Ok(task) => Some(task),
+                Err(err) => {
+                    eprintln!("bbnav trunk --policy-onnx error: {err}");
+                    drop(handle);
+                    if let Some(edge) = mavlink_edge {
+                        edge.stop().await;
+                    }
+                    if let Some(live) = live {
+                        let _ = live.stop().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => None,
+    };
     let recorder_task = match (&cfg.mcap_out, recorder_rx) {
         (Some(path), Some(rx)) => {
             let file = match create_recording(path) {
                 Ok(f) => BufWriter::new(f),
                 Err(err) => {
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
+                    if let Some(policy) = policy_task {
+                        policy.stop().await;
+                    }
                     if let Some(edge) = mavlink_edge {
                         edge.stop().await;
                     }
@@ -141,6 +164,9 @@ where
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
                     // This run created the file; remove it so the path can be retried.
                     let _ = std::fs::remove_file(path);
+                    if let Some(policy) = policy_task {
+                        policy.stop().await;
+                    }
                     if let Some(edge) = mavlink_edge {
                         edge.stop().await;
                     }
@@ -158,6 +184,9 @@ where
     };
 
     let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, stop).await;
+    if let Some(policy) = policy_task {
+        policy.stop().await;
+    }
     if let Some(edge) = mavlink_edge {
         edge.stop().await;
     }
@@ -535,6 +564,35 @@ mod tests {
         assert!(bytes.ends_with(b"\x89MCAP0\r\n"), "recording not finalized");
 
         drop(occupied);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_policy_files_fail_before_recording_and_leave_no_partial_mcap() {
+        let dir = std::env::temp_dir().join(format!("bbnav-policy-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flight.mcap");
+        let _ = std::fs::remove_file(&path);
+
+        let cfg = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            policy_onnx: Some(dir.join("missing.onnx")),
+            policy_config: Some(dir.join("missing.json")),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        assert_eq!(
+            run_trunk_session(&cfg, handle, std::future::pending()).await,
+            ExitCode::FAILURE
+        );
+        assert!(
+            !path.exists(),
+            "failed policy start left {}",
+            path.display()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

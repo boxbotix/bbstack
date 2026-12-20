@@ -9,6 +9,7 @@ homepage.workspace = true
 [dependencies]
 bbcore = { path = "../bbcore" }
 bbcrsf = { path = "../bbcrsf" }
+bbpolicy = { path = "../bbpolicy" }
 bbsim = { path = "../bbsim" }
 bbwire = { path = "../bbwire" }
 foxglove = { version = "0.31", default-features = false, features = ["websocket"] }
