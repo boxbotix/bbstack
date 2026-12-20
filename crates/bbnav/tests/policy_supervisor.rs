@@ -16,15 +16,16 @@ use bbnav::mcap_log::{
 use bbnav::{
     ClockSyncBounds, CompanionTrunkCore, LinkHealthState, POLICY_FEEDBACK_BUDGET_US,
     PolicyActionTap, PolicyObservationTap, PolicySupervisor, PolicyTickOutcome, PolicyTickReject,
-    StampedTwist, TrunkConfig, TrunkTapEvent, parse_trunk_args, resolve_twist,
-    spawn_companion_trunk_io, start_trunk_policy, validate_feedback_at,
+    StampedTwist, TrunkConfig, TrunkHealthSnapshot, TrunkStateObservation, TrunkTapEvent,
+    parse_trunk_args, resolve_twist, spawn_companion_trunk_io, start_trunk_policy,
+    validate_feedback_at,
 };
 use bbpolicy::{CommandedTwist, PolicyConfig, PolicyError, PolicyRunner};
 use bbwire::{
     CLOCK_DRIFT_GUARD_US, CompanionCommand, CompanionFrame, CompanionMode, ControlAuthority,
     HelloFrame, ImuTelemetry, JointTelemetry, MAX_JOINTS, MAX_WIRE_FRAME_LEN, McuFrame,
     McuTelemetry, McuTrunkEndpoint, ParamLoadStatus, PongFrame, VehicleDomain,
-    decode_companion_frame, encode_mcu_frame,
+    decode_companion_frame, encode_companion_frame, encode_mcu_frame,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -129,43 +130,261 @@ fn mcu_now(base_offset_us: u64, handle: &bbnav::CompanionTrunkHandle) -> u64 {
     base_offset_us.saturating_add(handle.now_companion_us())
 }
 
-async fn pump_mcu_exchange(
+/// Returns `true` iff `obs` satisfies every peer-health and clock-lock precondition required by
+/// [`PolicySupervisor`] (`clock_sync_bounds`, `Healthy`, `clock_locked`, `peer_build_id`, open transport).
+fn is_healthy_locked_peer(obs: &TrunkStateObservation) -> bool {
+    obs.clock_sync_bounds.is_some()
+        && obs.health.state == LinkHealthState::Healthy
+        && obs.health.clock_locked
+        && obs.health.peer_build_id.is_some()
+        && !obs.health.transport_closed
+}
+
+/// Returns `true` iff `obs` reflects the exact stamped `McuTelemetry` uptime and, when requested,
+/// the exact stamped `JointTelemetry` uptime.
+fn observed_exact_feedback(
+    obs: &TrunkStateObservation,
+    expected_telem_uptime_us: u64,
+    expected_jt_uptime_us: Option<u64>,
+) -> bool {
+    let telem_ok = obs
+        .telemetry
+        .is_some_and(|(t, _)| t.uptime_us == expected_telem_uptime_us);
+    let jt_ok = expected_jt_uptime_us.is_none_or(|jt_up| {
+        obs.joint_telemetry
+            .is_some_and(|(j, _)| j.uptime_us == jt_up)
+    });
+    telem_ok && jt_ok
+}
+
+/// Advances `raw_mcu_us` strictly past any telemetry/joint-telemetry uptime already observed in
+/// `obs` so newly stamped frames never regress MCU uptime or alias a prior observation in the same
+/// microsecond.
+fn next_monotonic_mcu_us(raw_mcu_us: u64, obs: &TrunkStateObservation) -> u64 {
+    let prev_max = obs
+        .telemetry
+        .map(|(t, _)| t.uptime_us)
+        .into_iter()
+        .chain(obs.joint_telemetry.map(|(j, _)| j.uptime_us))
+        .max();
+    match prev_max {
+        Some(prev) => raw_mcu_us.max(prev.saturating_add(1)),
+        None => raw_mcu_us,
+    }
+}
+
+/// Feeds `bytes` into `endpoint` one COBS-delimited frame at a time so multiple coalesced
+/// `CompanionCommand` frames in a single duplex read are all preserved in wire order.
+fn ingest_endpoint_rx_bytes(
+    endpoint: &mut McuTrunkEndpoint,
+    now_mcu_us: u64,
+    bytes: &[u8],
+) -> Vec<CompanionCommand> {
+    let mut cmds = Vec::new();
+    for chunk in bytes.split_inclusive(|&b| b == 0x00) {
+        let step = endpoint.ingest_rx_bytes(now_mcu_us, chunk);
+        if let Some((_, cmd)) = step.latest_command {
+            cmds.push(cmd);
+        }
+    }
+    cmds
+}
+
+/// Non-blockingly drains all bytes currently buffered on `mcu_stream`, returning any buffered
+/// `CompanionCommand`s and discarding queued stale `Pong` replies so aged buffered `Ping`s never
+/// inflate `ClockSync` bounds or race ahead of freshly stamped feedback.
+fn drain_buffered_mcu_rx(
     mcu_stream: &mut tokio::io::DuplexStream,
     endpoint: &mut McuTrunkEndpoint,
     base_offset_us: u64,
     handle: &bbnav::CompanionTrunkHandle,
-    telem: McuTelemetry,
-    jt: Option<JointTelemetry>,
-    send_hello: bool,
 ) -> Vec<CompanionCommand> {
     let mut cmds = Vec::new();
     let mut rx_buf = [0u8; 512];
     let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
-
-    while let Ok(Ok(n)) =
-        tokio::time::timeout(Duration::from_millis(5), mcu_stream.read(&mut rx_buf)).await
-    {
+    while let Some(Ok(n)) = mcu_stream.read(&mut rx_buf).now_or_never() {
         if n == 0 {
             break;
         }
         let now_mcu = mcu_now(base_offset_us, handle);
-        let step = endpoint.ingest_rx_bytes(now_mcu, &rx_buf[..n]);
-        if let Some((_, cmd)) = step.latest_command {
-            cmds.push(cmd);
-        }
-        while let Ok(Some(pong_wire)) =
-            endpoint.encode_next_pong(mcu_now(base_offset_us, handle), &mut wire)
-        {
-            mcu_stream.write_all(pong_wire).await.unwrap();
-        }
+        cmds.extend(ingest_endpoint_rx_bytes(endpoint, now_mcu, &rx_buf[..n]));
+        while let Ok(Some(_)) = endpoint.encode_next_pong(now_mcu, &mut wire) {}
     }
+    cmds
+}
 
-    if send_hello {
+async fn write_pending_pongs(
+    mcu_stream: &mut tokio::io::DuplexStream,
+    endpoint: &mut McuTrunkEndpoint,
+    base_offset_us: u64,
+    handle: &bbnav::CompanionTrunkHandle,
+) {
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut wrote = false;
+    while let Ok(Some(pong_wire)) =
+        endpoint.encode_next_pong(mcu_now(base_offset_us, handle), &mut wire)
+    {
+        mcu_stream.write_all(pong_wire).await.unwrap();
+        wrote = true;
+    }
+    if wrote {
+        mcu_stream.flush().await.unwrap();
+    }
+}
+
+/// Ensures the companion trunk has recorded the MCU `Hello` (`peer_build_id`) and holds a fresh,
+/// healthy `ClockSync` lock by actively replying to live `Ping`s with no timed silence drains.
+async fn ensure_healthy_locked_peer(
+    mcu_stream: &mut tokio::io::DuplexStream,
+    endpoint: &mut McuTrunkEndpoint,
+    base_offset_us: u64,
+    handle: &bbnav::CompanionTrunkHandle,
+    cmds: &mut Vec<CompanionCommand>,
+) {
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut rx_buf = [0u8; 512];
+
+    // Send Hello first and wait until `peer_build_id` is installed so the first-Hello boot
+    // invalidation completes before answering live Pings.
+    if handle.observe_state().health.peer_build_id.is_none() {
         let hello_wire = endpoint
             .encode_hello(mcu_now(base_offset_us, handle), &mut wire)
             .unwrap();
         mcu_stream.write_all(hello_wire).await.unwrap();
+        mcu_stream.flush().await.unwrap();
+
+        let hello_deadline = Instant::now() + Duration::from_secs(2);
+        while handle.observe_state().health.peer_build_id.is_none() {
+            assert!(
+                Instant::now() < hello_deadline,
+                "trunk failed to record MCU Hello peer_build_id: {:?}",
+                handle.observe_state().health
+            );
+            cmds.extend(drain_buffered_mcu_rx(
+                mcu_stream,
+                endpoint,
+                base_offset_us,
+                handle,
+            ));
+            tokio::time::sleep(Duration::from_micros(500)).await;
+        }
     }
+
+    // Discard any pre-existing buffered Pings so we only answer live Pings with sub-ms RTT.
+    cmds.extend(drain_buffered_mcu_rx(
+        mcu_stream,
+        endpoint,
+        base_offset_us,
+        handle,
+    ));
+
+    let lock_start = Instant::now();
+    let deadline = lock_start + Duration::from_secs(5);
+    loop {
+        let obs = handle.observe_state();
+        let sync_fresh = obs.clock_sync_bounds.is_some_and(|b| {
+            handle
+                .now_companion_us()
+                .saturating_sub(b.last_accepted_t4_us)
+                <= 500_000
+        });
+        let tight_rtt = obs.health.last_rtt_us.is_some_and(|rtt| rtt <= 5_000)
+            || lock_start.elapsed() >= Duration::from_millis(300);
+        if is_healthy_locked_peer(&obs) && sync_fresh && tight_rtt {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "trunk failed to achieve healthy locked peer: health={:?}, bounds={:?}",
+            obs.health,
+            obs.clock_sync_bounds
+        );
+
+        if obs.health.peer_build_id.is_none() {
+            let hello_wire = endpoint
+                .encode_hello(mcu_now(base_offset_us, handle), &mut wire)
+                .unwrap();
+            mcu_stream.write_all(hello_wire).await.unwrap();
+            mcu_stream.flush().await.unwrap();
+        }
+
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(20), mcu_stream.read(&mut rx_buf)).await
+            && n > 0
+        {
+            let now_mcu = mcu_now(base_offset_us, handle);
+            cmds.extend(ingest_endpoint_rx_bytes(endpoint, now_mcu, &rx_buf[..n]));
+            write_pending_pongs(mcu_stream, endpoint, base_offset_us, handle).await;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+async fn wait_for_observed_feedback(
+    handle: &bbnav::CompanionTrunkHandle,
+    expected_telem_uptime_us: u64,
+    expected_jt_uptime_us: Option<u64>,
+    require_healthy_locked: bool,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let obs = handle.observe_state();
+        if observed_exact_feedback(&obs, expected_telem_uptime_us, expected_jt_uptime_us)
+            && (!require_healthy_locked || is_healthy_locked_peer(&obs))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for exact feedback (telem={expected_telem_uptime_us}, jt={expected_jt_uptime_us:?}, require_healthy_locked={require_healthy_locked}): obs_telem={:?}, obs_jt={:?}, health={:?}, bounds={:?}",
+            obs.telemetry.map(|(t, rx)| (t.uptime_us, rx)),
+            obs.joint_telemetry.map(|(j, rx)| (j.uptime_us, rx)),
+            obs.health,
+            obs.clock_sync_bounds
+        );
+        tokio::time::sleep(Duration::from_micros(500)).await;
+    }
+}
+
+/// Drains buffered companion bytes first, ensures a healthy fresh-locked peer, stamps fresh
+/// feedback strictly after any prior `Pong`/telemetry timestamp, sends the pair, and waits
+/// deterministically for the exact stamped pair and healthy locked peer with zero timed drains.
+async fn send_fresh_feedback_and_wait<F>(
+    mcu_stream: &mut tokio::io::DuplexStream,
+    endpoint: &mut McuTrunkEndpoint,
+    base_offset_us: u64,
+    handle: &bbnav::CompanionTrunkHandle,
+    build_feedback: F,
+) -> (u64, Vec<CompanionCommand>)
+where
+    F: FnOnce(u64) -> (McuTelemetry, Option<JointTelemetry>),
+{
+    let mut cmds = drain_buffered_mcu_rx(mcu_stream, endpoint, base_offset_us, handle);
+    let obs = handle.observe_state();
+    let sync_needs_refresh = !is_healthy_locked_peer(&obs)
+        || obs.clock_sync_bounds.is_some_and(|b| {
+            handle
+                .now_companion_us()
+                .saturating_sub(b.last_accepted_t4_us)
+                > 500_000
+        });
+    if sync_needs_refresh {
+        ensure_healthy_locked_peer(mcu_stream, endpoint, base_offset_us, handle, &mut cmds).await;
+        cmds.extend(drain_buffered_mcu_rx(
+            mcu_stream,
+            endpoint,
+            base_offset_us,
+            handle,
+        ));
+    }
+
+    let now_mcu = next_monotonic_mcu_us(mcu_now(base_offset_us, handle), &handle.observe_state());
+    let (telem, jt) = build_feedback(now_mcu);
+    let expected_telem_uptime = telem.uptime_us;
+    let expected_jt_uptime = jt.map(|j| j.uptime_us);
+
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
     let telem_wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire).unwrap();
     mcu_stream.write_all(telem_wire).await.unwrap();
     if let Some(jt) = jt {
@@ -174,24 +393,57 @@ async fn pump_mcu_exchange(
     }
     mcu_stream.flush().await.unwrap();
 
-    while let Ok(Ok(n)) =
-        tokio::time::timeout(Duration::from_millis(5), mcu_stream.read(&mut rx_buf)).await
-    {
-        if n == 0 {
-            break;
-        }
-        let now_mcu = mcu_now(base_offset_us, handle);
-        let step = endpoint.ingest_rx_bytes(now_mcu, &rx_buf[..n]);
-        if let Some((_, cmd)) = step.latest_command {
-            cmds.push(cmd);
-        }
-        while let Ok(Some(pong_wire)) =
-            endpoint.encode_next_pong(mcu_now(base_offset_us, handle), &mut wire)
+    wait_for_observed_feedback(
+        handle,
+        expected_telem_uptime,
+        expected_jt_uptime,
+        true,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    (now_mcu, cmds)
+}
+
+/// Actively reads `mcu_stream` (answering live `Ping`s) until a `CompanionCommand` matching
+/// `predicate` arrives on the wire, returning immediately without waiting out a fixed window.
+async fn wait_for_mcu_command<F>(
+    mcu_stream: &mut tokio::io::DuplexStream,
+    endpoint: &mut McuTrunkEndpoint,
+    base_offset_us: u64,
+    handle: &bbnav::CompanionTrunkHandle,
+    timeout: Duration,
+    mut predicate: F,
+) -> CompanionCommand
+where
+    F: FnMut(&CompanionCommand) -> bool,
+{
+    let mut seen = Vec::new();
+    let mut rx_buf = [0u8; 512];
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Ok(n)) = tokio::time::timeout(
+            rem.min(Duration::from_millis(20)),
+            mcu_stream.read(&mut rx_buf),
+        )
+        .await
+            && n > 0
         {
-            mcu_stream.write_all(pong_wire).await.unwrap();
+            let now_mcu = mcu_now(base_offset_us, handle);
+            let batch = ingest_endpoint_rx_bytes(endpoint, now_mcu, &rx_buf[..n]);
+            write_pending_pongs(mcu_stream, endpoint, base_offset_us, handle).await;
+            for cmd in batch {
+                if predicate(&cmd) {
+                    return cmd;
+                }
+                seen.push(cmd);
+            }
         }
     }
-    cmds
+    panic!(
+        "timed out after {timeout:?} waiting for matching CompanionCommand on duplex wire; saw {seen:?}"
+    );
 }
 
 async fn drain_mcu_commands(
@@ -203,29 +455,19 @@ async fn drain_mcu_commands(
 ) -> Vec<CompanionCommand> {
     let mut cmds = Vec::new();
     let mut rx_buf = [0u8; 512];
-    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
     let deadline = Instant::now() + window;
     while Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(
+        if let Ok(Ok(n)) = tokio::time::timeout(
             rem.min(Duration::from_millis(10)),
             mcu_stream.read(&mut rx_buf),
         )
         .await
+            && n > 0
         {
-            Ok(Ok(n)) if n > 0 => {
-                let now_mcu = mcu_now(base_offset_us, handle);
-                let step = endpoint.ingest_rx_bytes(now_mcu, &rx_buf[..n]);
-                if let Some((_, cmd)) = step.latest_command {
-                    cmds.push(cmd);
-                }
-                while let Ok(Some(pong_wire)) =
-                    endpoint.encode_next_pong(mcu_now(base_offset_us, handle), &mut wire)
-                {
-                    mcu_stream.write_all(pong_wire).await.unwrap();
-                }
-            }
-            _ => {}
+            let now_mcu = mcu_now(base_offset_us, handle);
+            cmds.extend(ingest_endpoint_rx_bytes(endpoint, now_mcu, &rx_buf[..n]));
+            write_pending_pongs(mcu_stream, endpoint, base_offset_us, handle).await;
         }
     }
     cmds
@@ -237,38 +479,192 @@ async fn wait_for_locked_legged_trunk(
     base_offset_us: u64,
     handle: &bbnav::CompanionTrunkHandle,
     domain: VehicleDomain,
-) {
-    for i in 0..16 {
-        let now_mcu = mcu_now(base_offset_us, handle);
-        let telem = make_telem(
-            now_mcu,
-            now_mcu - 500,
-            true,
-            Some(domain),
-            ParamLoadStatus::Loaded,
-        );
-        let jt = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-        let _ = pump_mcu_exchange(
-            mcu,
-            endpoint,
-            base_offset_us,
-            handle,
-            telem,
-            Some(jt),
-            i == 0,
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(8)).await;
-        let obs = handle.observe_state();
-        if obs.health.state == LinkHealthState::Healthy
-            && obs.health.clock_locked
-            && obs.telemetry.is_some()
-            && obs.joint_telemetry.is_some()
-        {
-            return;
-        }
+) -> u64 {
+    let mut cmds = Vec::new();
+    ensure_healthy_locked_peer(mcu, endpoint, base_offset_us, handle, &mut cmds).await;
+    // Keep companion uptime above the 500 us IMU sample age + RTT/drift guard even when the
+    // initial Ping locks at t ~= 0 so conservative sample-time mapping never underflows epoch 0.
+    let rem_us = 8_000u64.saturating_sub(handle.now_companion_us());
+    if rem_us > 0 {
+        tokio::time::sleep(Duration::from_micros(rem_us)).await;
     }
-    panic!("trunk failed to lock ClockSync and receive legged telemetry");
+    let (now_mcu, _) =
+        send_fresh_feedback_and_wait(mcu, endpoint, base_offset_us, handle, |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 500,
+                    true,
+                    Some(domain),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        })
+        .await;
+    now_mcu
+}
+
+// spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+#[test]
+fn duplex_readiness_monotonic_stamp_and_coalesced_rx_helpers_match_literal_oracles() {
+    let healthy_snapshot = TrunkHealthSnapshot {
+        state: LinkHealthState::Healthy,
+        transport_closed: false,
+        clock_locked: true,
+        offset_us: Some(2_000_000),
+        last_rtt_us: Some(400),
+        valid_clock_samples: 1,
+        rejected_clock_samples: 0,
+        rx_frames_ok: 3,
+        rx_telemetry_frames: 1,
+        rx_pong_frames: 1,
+        rx_hello_frames: 1,
+        rx_decode_errors: 0,
+        rx_schema_mismatches: 0,
+        rx_wrong_direction: 0,
+        unmatched_pongs: 0,
+        tx_pings_sent: 1,
+        tx_hellos_sent: 1,
+        tx_commands_sent: 0,
+        tx_write_timeouts: 0,
+        last_rx_age_us: Some(100),
+        peer_build_id: Some(0x1234_5678),
+        mcu_domain: Some(VehicleDomain::Quadruped),
+        mcu_param_status: Some(ParamLoadStatus::Loaded),
+        mcu_crc_error_count: 0,
+        mcu_schema_mismatch_count: 0,
+        mcu_failsafe_count: 0,
+        mcu_max_loop_dt_us: 1_000,
+        mcu_imu_available: true,
+        mcu_imu_latest_ok: true,
+        mcu_imu_sample_age_us: Some(500),
+        mcu_imu_fault_count: 0,
+    };
+    let bounds = ClockSyncBounds {
+        offset_us: 2_000_000,
+        sample_offset_bounds_us: (1_999_800, 2_000_200),
+        last_accepted_t4_us: 100_000,
+    };
+    let telem = make_telem(
+        2_100_000,
+        2_099_500,
+        true,
+        Some(VehicleDomain::Quadruped),
+        ParamLoadStatus::Loaded,
+    );
+    let jt = make_jt(2_100_500, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
+    let base_obs = TrunkStateObservation {
+        boot_session_epoch: 1,
+        boot_loaded_confirmed_us: Some(90_000),
+        telemetry: Some((telem, 100_000)),
+        joint_telemetry: Some((jt, 100_500)),
+        clock_sync_bounds: Some(bounds),
+        health: healthy_snapshot,
+    };
+
+    // 1. `is_healthy_locked_peer` requires all 5 preconditions (1 positive + 5 single-field negatives).
+    assert!(is_healthy_locked_peer(&base_obs));
+    let mut no_bounds = base_obs;
+    no_bounds.clock_sync_bounds = None;
+    assert!(!is_healthy_locked_peer(&no_bounds));
+    let mut not_healthy = base_obs;
+    not_healthy.health.state = LinkHealthState::Syncing;
+    assert!(!is_healthy_locked_peer(&not_healthy));
+    let mut unlocked = base_obs;
+    unlocked.health.clock_locked = false;
+    assert!(!is_healthy_locked_peer(&unlocked));
+    let mut no_peer_build = base_obs;
+    no_peer_build.health.peer_build_id = None;
+    assert!(!is_healthy_locked_peer(&no_peer_build));
+    let mut closed = base_obs;
+    closed.health.transport_closed = true;
+    assert!(!is_healthy_locked_peer(&closed));
+
+    // 2. `observed_exact_feedback` requires exact telem uptime and exact optional jt uptime.
+    assert!(observed_exact_feedback(
+        &base_obs,
+        2_100_000,
+        Some(2_100_500)
+    ));
+    assert!(observed_exact_feedback(&base_obs, 2_100_000, None));
+    assert!(!observed_exact_feedback(
+        &base_obs,
+        2_100_001,
+        Some(2_100_500)
+    ));
+    assert!(!observed_exact_feedback(
+        &base_obs,
+        2_100_000,
+        Some(2_100_501)
+    ));
+    let mut missing_telem = base_obs;
+    missing_telem.telemetry = None;
+    assert!(!observed_exact_feedback(
+        &missing_telem,
+        2_100_000,
+        Some(2_100_500)
+    ));
+    let mut missing_jt = base_obs;
+    missing_jt.joint_telemetry = None;
+    assert!(observed_exact_feedback(&missing_jt, 2_100_000, None));
+    assert!(!observed_exact_feedback(
+        &missing_jt,
+        2_100_000,
+        Some(2_100_500)
+    ));
+
+    // 3. `next_monotonic_mcu_us` clamps strictly above max(telem, jt) uptime without regressing.
+    assert_eq!(next_monotonic_mcu_us(2_200_000, &base_obs), 2_200_000);
+    assert_eq!(next_monotonic_mcu_us(2_100_500, &base_obs), 2_100_501);
+    assert_eq!(next_monotonic_mcu_us(2_099_000, &base_obs), 2_100_501);
+    assert_eq!(next_monotonic_mcu_us(2_100_000, &missing_jt), 2_100_001);
+    let mut empty_obs = base_obs;
+    empty_obs.telemetry = None;
+    empty_obs.joint_telemetry = None;
+    assert_eq!(next_monotonic_mcu_us(123_456, &empty_obs), 123_456);
+
+    // 4. `ingest_endpoint_rx_bytes` preserves every coalesced and split CompanionCommand frame.
+    let mut ep = McuTrunkEndpoint::with_session_nonce(0xABCD_0001);
+    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+    let cmd1 = CompanionCommand {
+        seq: 1,
+        producer_mcu_us: 2_000_000,
+        source_age_us: 1_000,
+        mcu_session_nonce: ep.session_nonce(),
+        mode: CompanionMode::HoldPosition,
+    };
+    let cmd2 = CompanionCommand {
+        seq: 2,
+        producer_mcu_us: 2_020_000,
+        source_age_us: 2_000,
+        mcu_session_nonce: ep.session_nonce(),
+        mode: CompanionMode::HoldPosition,
+    };
+    let cmd3 = CompanionCommand {
+        seq: 3,
+        producer_mcu_us: 2_040_000,
+        source_age_us: 3_000,
+        mcu_session_nonce: ep.session_nonce(),
+        mode: CompanionMode::HoldPosition,
+    };
+    let mut coalesced = Vec::new();
+    coalesced.extend_from_slice(
+        encode_companion_frame(&CompanionFrame::Command(cmd1), &mut wire).unwrap(),
+    );
+    coalesced.extend_from_slice(
+        encode_companion_frame(&CompanionFrame::Command(cmd2), &mut wire).unwrap(),
+    );
+    let cmd3_bytes = encode_companion_frame(&CompanionFrame::Command(cmd3), &mut wire)
+        .unwrap()
+        .to_vec();
+    let split_at = cmd3_bytes.len() / 2;
+    coalesced.extend_from_slice(&cmd3_bytes[..split_at]);
+
+    let first_batch = ingest_endpoint_rx_bytes(&mut ep, 2_050_000, &coalesced);
+    assert_eq!(first_batch, vec![cmd1, cmd2]);
+    let second_batch = ingest_endpoint_rx_bytes(&mut ep, 2_050_500, &cmd3_bytes[split_at..]);
+    assert_eq!(second_batch, vec![cmd3]);
 }
 
 // spec: wire-link / Atomic joint telemetry timestamp observation and non-blocking policy tap publication
@@ -992,7 +1388,7 @@ fn policy_cli_flags_enforce_pairing_and_mutual_exclusion() {
 }
 
 // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_delay_split_age_delayed_inference_and_faults()
  {
     let (comp, mut mcu) = tokio::io::duplex(16_384);
@@ -1023,23 +1419,29 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
     .await;
 
     // 1. Healthy tick with explicit 15 ms MCU IMU age: wire `source_age_us` must reflect >= 15 ms!
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-    let telem_15ms = make_telem(
-        now_mcu,
-        now_mcu - 15_000,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let jt_now = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let _ = pump_mcu_exchange(
+    // Ensure companion uptime exceeds 15 ms + RTT/drift guard so conservative sample-time mapping
+    // stays post-epoch (`>= 0`) even when initial ClockSync locks in <= 10 ms.
+    let rem_us = 25_000u64.saturating_sub(handle.now_companion_us());
+    if rem_us > 0 {
+        tokio::time::sleep(Duration::from_micros(rem_us)).await;
+    }
+    let _ = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        telem_15ms,
-        Some(jt_now),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 15_000,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        },
     )
     .await;
     let outcome = supervisor.step_tick(None);
@@ -1050,18 +1452,15 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         }
         other => panic!("expected Applied, got {other:?}"),
     };
-    let wire_cmds = drain_mcu_commands(
+    let matched_cmd = wait_for_mcu_command(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        Duration::from_millis(60),
+        Duration::from_millis(250),
+        |c| c.mode == CompanionMode::LeggedJointTargets(expected_targets),
     )
     .await;
-    let matched_cmd = wire_cmds
-        .iter()
-        .find(|c| c.mode == CompanionMode::LeggedJointTargets(expected_targets))
-        .expect("expected LeggedJointTargets frame on duplex wire");
     assert!(
         matched_cmd.source_age_us >= 15_000,
         "wire source_age_us ({}) must reflect >= 15 ms original sample age",
@@ -1073,8 +1472,12 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
     //    capture both frames at t0, hold them 72 ms WITHOUT advancing MCU Pong t3 past t0 (so
     //    boot_session_epoch stays unchanged and ClockSync stays locked), then deliver both
     //    together -> MUST reject via locked-clock age, reset prev_action, and emit ZERO targets!
+    handle.clear_command_mode();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let _ = drain_buffered_mcu_rx(&mut mcu, &mut endpoint, BASE_OFFSET_US, &handle);
     let epoch_before_hold = handle.observe_state().boot_session_epoch;
-    let stale_mcu_ts = mcu_now(BASE_OFFSET_US, &handle);
+    let stale_mcu_ts =
+        next_monotonic_mcu_us(mcu_now(BASE_OFFSET_US, &handle), &handle.observe_state());
     let held_telem = make_telem(
         stale_mcu_ts,
         stale_mcu_ts - 1_000,
@@ -1083,9 +1486,10 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         ParamLoadStatus::Loaded,
     );
     let held_jt = make_jt(stale_mcu_ts, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    handle.clear_command_mode();
     tokio::time::sleep(Duration::from_millis(72)).await;
-    // Deliver held frames directly without replying to Pongs first so boot_session_epoch is unchanged.
+    // Drain buffered bytes without replying to Pongs so boot_session_epoch stays unchanged and
+    // no prior command can leak into the absence check below.
+    let _ = drain_buffered_mcu_rx(&mut mcu, &mut endpoint, BASE_OFFSET_US, &handle);
     {
         let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
         let t_wire = encode_mcu_frame(&McuFrame::Telemetry(held_telem), &mut wire)
@@ -1099,21 +1503,14 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         mcu.write_all(&j_wire).await.unwrap();
         mcu.flush().await.unwrap();
     }
-    let wait_hold = Instant::now();
-    while wait_hold.elapsed() < Duration::from_millis(50) {
-        if handle
-            .observe_state()
-            .telemetry
-            .is_some_and(|(t, _)| t.uptime_us == stale_mcu_ts)
-            && handle
-                .observe_state()
-                .joint_telemetry
-                .is_some_and(|(j, _)| j.uptime_us == stale_mcu_ts)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    wait_for_observed_feedback(
+        &handle,
+        stale_mcu_ts,
+        Some(stale_mcu_ts),
+        false,
+        Duration::from_secs(1),
+    )
+    .await;
     assert_eq!(
         handle.observe_state().boot_session_epoch,
         epoch_before_hold,
@@ -1138,47 +1535,50 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         "72 ms common transit delay must emit zero targets on wire, got {transit_cmds:?}"
     );
 
-    // 3. Unconditional expired twist (> 300 ms old): advance past 310 ms companion uptime while
+    // 3. Unconditional expired twist (> 300 ms old): advance past 320 ms companion uptime while
     //    keeping link/telemetry fresh, then ALWAYS assert zero twist AND wire LeggedJointTargets!
     while handle.now_companion_us() < 320_000 {
-        let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-        let t = make_telem(
-            now_mcu,
-            now_mcu - 500,
-            true,
-            Some(VehicleDomain::Biped),
-            ParamLoadStatus::Loaded,
-        );
-        let j = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-        let _ = pump_mcu_exchange(
+        let _ = send_fresh_feedback_and_wait(
             &mut mcu,
             &mut endpoint,
             BASE_OFFSET_US,
             &handle,
-            t,
-            Some(j),
-            false,
+            |now_mcu| {
+                (
+                    make_telem(
+                        now_mcu,
+                        now_mcu - 500,
+                        true,
+                        Some(VehicleDomain::Biped),
+                        ParamLoadStatus::Loaded,
+                    ),
+                    Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+                )
+            },
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rem_us = 320_000u64.saturating_sub(handle.now_companion_us());
+        if rem_us > 0 {
+            tokio::time::sleep(Duration::from_micros(rem_us.min(20_000))).await;
+        }
     }
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-    let t_exp = make_telem(
-        now_mcu,
-        now_mcu - 500,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let j_exp = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let _ = pump_mcu_exchange(
+    let _ = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        t_exp,
-        Some(j_exp),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 500,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        },
     )
     .await;
     let now_comp = handle.now_companion_us();
@@ -1201,39 +1601,35 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         }
         other => panic!("expired twist must zero twist and keep policy active, got {other:?}"),
     };
-    let exp_cmds = drain_mcu_commands(
+    let _ = wait_for_mcu_command(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        Duration::from_millis(45),
+        Duration::from_millis(250),
+        |c| c.mode == CompanionMode::LeggedJointTargets(exp_targets),
     )
     .await;
-    assert!(
-        exp_cmds
-            .iter()
-            .any(|c| c.mode == CompanionMode::LeggedJointTargets(exp_targets)),
-        "expected LeggedJointTargets on wire for expired twist"
-    );
+    handle.clear_command_mode();
 
     // 4. Invalid supplied twist (NaN) fails closed and zeroes prev_action.
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-    let t_bad_tw = make_telem(
-        now_mcu,
-        now_mcu - 500,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let j_bad_tw = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let _ = pump_mcu_exchange(
+    let _ = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        t_bad_tw,
-        Some(j_bad_tw),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 500,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        },
     )
     .await;
     let bad_twist = StampedTwist {
@@ -1249,36 +1645,29 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         PolicyTickOutcome::Rejected(PolicyTickReject::InvalidTwist)
     );
     assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
-    let _ = drain_mcu_commands(
-        &mut mcu,
-        &mut endpoint,
-        BASE_OFFSET_US,
-        &handle,
-        Duration::from_millis(30),
-    )
-    .await;
 
     // 5. Split age failure (40 ms MCU sample age + 40 ms elapsed receipt time = 80 ms > 50 ms).
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-    let telem_40ms = make_telem(
-        now_mcu,
-        now_mcu - 40_000,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let jt_40 = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let _ = pump_mcu_exchange(
+    let _ = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        telem_40ms,
-        Some(jt_40),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 40_000,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        },
     )
     .await;
     tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = drain_buffered_mcu_rx(&mut mcu, &mut endpoint, BASE_OFFSET_US, &handle);
     assert_eq!(
         supervisor.step_tick(None),
         PolicyTickOutcome::Rejected(PolicyTickReject::StaleOrInvalidImu)
@@ -1298,66 +1687,91 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
     );
 
     // 6. Delayed inference pushing original feedback past 50 ms EVEN WHILE NEWER FRESH FRAMES ARRIVE!
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-    let telem_20ms = make_telem(
-        now_mcu,
-        now_mcu - 20_000,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let jt_20ms = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let _ = pump_mcu_exchange(
+    let (entry_mcu_20ms, _) = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        telem_20ms,
-        Some(jt_20ms),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 20_000,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        },
     )
     .await;
-    let _ = drain_mcu_commands(
-        &mut mcu,
-        &mut endpoint,
-        BASE_OFFSET_US,
-        &handle,
-        Duration::from_millis(10),
-    )
-    .await;
-
-    let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
-    let newer_mcu_us = now_mcu + 35_000;
-    let newer_telem = make_telem(
-        newer_mcu_us,
-        newer_mcu_us - 500,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let newer_jt = make_jt(newer_mcu_us, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let newer_t_bytes = encode_mcu_frame(&McuFrame::Telemetry(newer_telem), &mut wire)
-        .unwrap()
-        .to_vec();
-    let newer_jt_bytes = encode_mcu_frame(&McuFrame::JointTelemetry(newer_jt), &mut wire)
-        .unwrap()
-        .to_vec();
 
     let (mcu_rx, mut mcu_tx) = tokio::io::split(mcu);
+    let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+    let (injected_tx, injected_rx) = tokio::sync::oneshot::channel::<u64>();
+    let inj_cmd = handle.command_handle();
     let injector = tokio::spawn(async move {
+        let _ = trigger_rx.await;
         tokio::time::sleep(Duration::from_millis(15)).await;
+        let newer_mcu_us = next_monotonic_mcu_us(
+            BASE_OFFSET_US.saturating_add(inj_cmd.now_companion_us()),
+            &inj_cmd.observe_state(),
+        )
+        .max(entry_mcu_20ms.saturating_add(1_000));
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let newer_telem = make_telem(
+            newer_mcu_us,
+            newer_mcu_us - 500,
+            true,
+            Some(VehicleDomain::Biped),
+            ParamLoadStatus::Loaded,
+        );
+        let newer_jt = make_jt(newer_mcu_us, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
+        let newer_t_bytes = encode_mcu_frame(&McuFrame::Telemetry(newer_telem), &mut wire)
+            .unwrap()
+            .to_vec();
+        let newer_jt_bytes = encode_mcu_frame(&McuFrame::JointTelemetry(newer_jt), &mut wire)
+            .unwrap()
+            .to_vec();
         mcu_tx.write_all(&newer_t_bytes).await.unwrap();
         mcu_tx.write_all(&newer_jt_bytes).await.unwrap();
         mcu_tx.flush().await.unwrap();
-        mcu_tx
+        let _ = injected_tx.send(newer_mcu_us);
+        (mcu_tx, newer_mcu_us)
     });
 
+    let hook_cmd_obs = handle.command_handle();
+    let mut hook_ran = false;
+    let mut injected_rx = injected_rx;
     let delayed_outcome = supervisor.step_tick_with_post_infer_hook(None, || {
-        std::thread::sleep(Duration::from_millis(40));
+        hook_ran = true;
+        let _ = trigger_tx.send(());
+        let hook_start = Instant::now();
+        let mut target_newer: Option<u64> = None;
+        let wait_deadline = hook_start + Duration::from_millis(500);
+        while Instant::now() < wait_deadline {
+            if target_newer.is_none()
+                && let Ok(ts) = injected_rx.try_recv()
+            {
+                target_newer = Some(ts);
+            }
+            let newer_seen = target_newer.is_some_and(|ts| {
+                observed_exact_feedback(&hook_cmd_obs.observe_state(), ts, Some(ts))
+            });
+            if newer_seen && hook_start.elapsed() >= Duration::from_millis(40) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     });
-    let mcu_tx = injector.await.unwrap();
+    let (mcu_tx, newer_mcu_us) = injector.await.unwrap();
     let mut mcu = mcu_rx.unsplit(mcu_tx);
 
+    assert!(
+        hook_ran,
+        "20 ms original feedback must pass entry validation and invoke post_infer_hook"
+    );
     assert_eq!(
         handle.observe_state().telemetry.map(|(t, _)| t.uptime_us),
         Some(newer_mcu_us),
@@ -1382,25 +1796,25 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
     );
 
     // 7. Active joint fault fails closed.
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
     let mut fault = [0u8; MAX_JOINTS];
     fault[2] = 0x05;
-    let telem_ok = make_telem(
-        now_mcu,
-        now_mcu - 500,
-        true,
-        Some(VehicleDomain::Biped),
-        ParamLoadStatus::Loaded,
-    );
-    let jt_fault = make_jt(now_mcu, SPARSE_MASK_4DOF, fault);
-    let _ = pump_mcu_exchange(
+    let _ = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        telem_ok,
-        Some(jt_fault),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 500,
+                    true,
+                    Some(VehicleDomain::Biped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, fault)),
+            )
+        },
     )
     .await;
     assert_eq!(
@@ -1412,7 +1826,8 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
     );
 
     // 8. MCU reboot invalidates boot session and fails closed.
-    let mut rebooted_ep = McuTrunkEndpoint::with_session_nonce(0xCAFE_0002);
+    let epoch_before_reboot = handle.observe_state().boot_session_epoch;
+    let mut rebooted_ep: McuTrunkEndpoint = McuTrunkEndpoint::with_session_nonce(0xCAFE_0002);
     let telem_reboot = make_telem(
         10_000,
         9_500,
@@ -1420,17 +1835,28 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
         Some(VehicleDomain::Biped),
         ParamLoadStatus::Loaded,
     );
-    let _ = pump_mcu_exchange(
-        &mut mcu,
-        &mut rebooted_ep,
-        0,
-        &handle,
-        telem_reboot,
-        None,
-        true,
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    {
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let hello_wire = rebooted_ep.encode_hello(10_000, &mut wire).unwrap();
+        mcu.write_all(hello_wire).await.unwrap();
+        let telem_wire = encode_mcu_frame(&McuFrame::Telemetry(telem_reboot), &mut wire).unwrap();
+        mcu.write_all(telem_wire).await.unwrap();
+        mcu.flush().await.unwrap();
+    }
+    let reboot_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < reboot_deadline {
+        let obs = handle.observe_state();
+        if obs.boot_session_epoch > epoch_before_reboot
+            && observed_exact_feedback(&obs, 10_000, None)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_micros(500)).await;
+    }
+    assert!(
+        handle.observe_state().boot_session_epoch > epoch_before_reboot,
+        "MCU reboot Hello must advance boot_session_epoch"
+    );
     assert!(matches!(
         supervisor.step_tick(None),
         PolicyTickOutcome::Rejected(_)
@@ -1441,9 +1867,9 @@ async fn duplex_policy_supervisor_stages_targets_and_fails_closed_on_transit_del
 }
 
 // spec: policy-runner / 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum MidInferFault {
         HealthyControl,
         ActiveJointFault,
@@ -1486,41 +1912,35 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
         )
         .await;
 
-        // Establish fresh entry feedback (< 5 ms old).
-        let entry_mcu = mcu_now(BASE_OFFSET_US, &handle);
-        let entry_telem = make_telem(
-            entry_mcu,
-            entry_mcu - 500,
-            true,
-            Some(VehicleDomain::Quadruped),
-            ParamLoadStatus::Loaded,
-        );
-        let entry_jt = make_jt(entry_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-        let _ = pump_mcu_exchange(
-            &mut mcu,
-            &mut endpoint,
-            BASE_OFFSET_US,
-            &handle,
-            entry_telem,
-            Some(entry_jt),
-            false,
-        )
-        .await;
+        // Clear any staged command and stamp a fresh entry pair strictly after draining pending
+        // frames, waiting deterministically for that exact pair + healthy locked peer (zero extra
+        // timed drain before invoking the post-inference hook).
         handle.clear_command_mode();
-        let _ = drain_mcu_commands(
+        let (entry_mcu, _) = send_fresh_feedback_and_wait(
             &mut mcu,
             &mut endpoint,
             BASE_OFFSET_US,
             &handle,
-            Duration::from_millis(10),
+            |now_mcu| {
+                (
+                    make_telem(
+                        now_mcu,
+                        now_mcu - 500,
+                        true,
+                        Some(VehicleDomain::Quadruped),
+                        ParamLoadStatus::Loaded,
+                    ),
+                    Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+                )
+            },
         )
         .await;
 
-        // Build the newer frame to inject during the post-inference hook while original inputs stay < 20 ms old!
-        let next_mcu = mcu_now(BASE_OFFSET_US, &handle) + 2_000;
+        // Build the newer frame to inject during the post-inference hook while original inputs stay fresh!
+        let next_mcu = mcu_now(BASE_OFFSET_US, &handle).max(entry_mcu.saturating_add(500));
         let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
         let mut inject_bytes = Vec::new();
-        match case {
+        let (expect_telem, expect_jt) = match case {
             MidInferFault::HealthyControl => {
                 let t = make_telem(
                     next_mcu,
@@ -1536,6 +1956,7 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
                 inject_bytes.extend_from_slice(
                     encode_mcu_frame(&McuFrame::JointTelemetry(j), &mut wire).unwrap(),
                 );
+                (true, true)
             }
             MidInferFault::ActiveJointFault => {
                 let mut fault = [0u8; MAX_JOINTS];
@@ -1544,12 +1965,14 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
                 inject_bytes.extend_from_slice(
                     encode_mcu_frame(&McuFrame::JointTelemetry(j), &mut wire).unwrap(),
                 );
+                (false, true)
             }
             MidInferFault::LostActiveMask => {
                 let j = make_jt(next_mcu, SPARSE_MASK_4DOF & !(1 << 3), [0; MAX_JOINTS]);
                 inject_bytes.extend_from_slice(
                     encode_mcu_frame(&McuFrame::JointTelemetry(j), &mut wire).unwrap(),
                 );
+                (false, true)
             }
             MidInferFault::ImuReadFailed => {
                 let t = make_telem(
@@ -1562,6 +1985,7 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
                 inject_bytes.extend_from_slice(
                     encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire).unwrap(),
                 );
+                (true, false)
             }
             MidInferFault::DegenerateQuat => {
                 let mut t = make_telem(
@@ -1575,6 +1999,7 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
                 inject_bytes.extend_from_slice(
                     encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire).unwrap(),
                 );
+                (true, false)
             }
             MidInferFault::NonLeggedDomain => {
                 let t = make_telem(
@@ -1587,8 +2012,9 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
                 inject_bytes.extend_from_slice(
                     encode_mcu_frame(&McuFrame::Telemetry(t), &mut wire).unwrap(),
                 );
+                (true, false)
             }
-        }
+        };
 
         let (mcu_rx, mut mcu_tx) = tokio::io::split(mcu);
         let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1600,96 +2026,79 @@ async fn post_inference_faults_veto_staging_with_fresh_original_inputs() {
         });
 
         let cmd_obs = handle.command_handle();
-        let outcome = supervisor.step_tick_with_post_infer_hook(None, move || {
+        let mut observed_injected = false;
+        let outcome = supervisor.step_tick_with_post_infer_hook(None, || {
             let _ = trigger_tx.send(());
             let wait_start = Instant::now();
-            while wait_start.elapsed() < Duration::from_millis(25) {
+            while wait_start.elapsed() < Duration::from_millis(250) {
                 let o = cmd_obs.observe_state();
-                let seen_t = o.telemetry.is_some_and(|(t, _)| t.uptime_us == next_mcu);
-                let seen_j = o
-                    .joint_telemetry
-                    .is_some_and(|(j, _)| j.uptime_us == next_mcu);
-                if seen_t || seen_j {
+                let seen_t =
+                    !expect_telem || o.telemetry.is_some_and(|(t, _)| t.uptime_us == next_mcu);
+                let seen_j = !expect_jt
+                    || o.joint_telemetry
+                        .is_some_and(|(j, _)| j.uptime_us == next_mcu);
+                if seen_t && seen_j {
+                    observed_injected = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                if wait_start.elapsed() < Duration::from_millis(2) {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
             }
         });
         let mcu_tx = injector.await.unwrap();
         let mut mcu = mcu_rx.unsplit(mcu_tx);
+        assert!(
+            observed_injected,
+            "case {case:?}: post-inference hook must observe injected frame(s) at uptime {next_mcu}"
+        );
 
-        let wire_cmds = drain_mcu_commands(
-            &mut mcu,
-            &mut endpoint,
-            BASE_OFFSET_US,
-            &handle,
-            Duration::from_millis(45),
-        )
-        .await;
-
-        match case {
-            MidInferFault::HealthyControl => {
-                assert!(matches!(outcome, PolicyTickOutcome::Applied { .. }));
-                assert!(supervisor.runner().prev_action().iter().any(|&v| v != 0.0));
-                assert!(
-                    wire_cmds
-                        .iter()
-                        .any(|c| matches!(c.mode, CompanionMode::LeggedJointTargets(_))),
-                    "healthy control must transmit LeggedJointTargets"
-                );
-            }
-            MidInferFault::ActiveJointFault => {
-                assert_eq!(
-                    outcome,
-                    PolicyTickOutcome::Rejected(PolicyTickReject::Policy(
-                        PolicyError::ActiveJointFault {
-                            joint_index: 2,
-                            fault_code: 5,
-                        }
-                    ))
-                );
-                assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
-                assert!(wire_cmds.is_empty());
-            }
-            MidInferFault::LostActiveMask => {
-                assert_eq!(
-                    outcome,
-                    PolicyTickOutcome::Rejected(PolicyTickReject::Policy(
-                        PolicyError::MissingActiveJoints {
-                            expected: SPARSE_MASK_4DOF,
-                            actual: SPARSE_MASK_4DOF & !(1 << 3),
-                        }
-                    ))
-                );
-                assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
-                assert!(wire_cmds.is_empty());
-            }
-            MidInferFault::ImuReadFailed => {
-                assert_eq!(
-                    outcome,
-                    PolicyTickOutcome::Rejected(PolicyTickReject::ImuUnavailableOrReadFailed)
-                );
-                assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
-                assert!(wire_cmds.is_empty());
-            }
-            MidInferFault::DegenerateQuat => {
-                assert_eq!(
-                    outcome,
-                    PolicyTickOutcome::Rejected(PolicyTickReject::Policy(
-                        PolicyError::DegenerateQuaternion
-                    ))
-                );
-                assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
-                assert!(wire_cmds.is_empty());
-            }
-            MidInferFault::NonLeggedDomain => {
-                assert_eq!(
-                    outcome,
-                    PolicyTickOutcome::Rejected(PolicyTickReject::NonLeggedOrUnloadedDomain)
-                );
-                assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
-                assert!(wire_cmds.is_empty());
-            }
+        if matches!(case, MidInferFault::HealthyControl) {
+            assert!(matches!(outcome, PolicyTickOutcome::Applied { .. }));
+            assert!(supervisor.runner().prev_action().iter().any(|&v| v != 0.0));
+            let _ = wait_for_mcu_command(
+                &mut mcu,
+                &mut endpoint,
+                BASE_OFFSET_US,
+                &handle,
+                Duration::from_millis(250),
+                |c| matches!(c.mode, CompanionMode::LeggedJointTargets(_)),
+            )
+            .await;
+        } else {
+            let expected_reject = match case {
+                MidInferFault::HealthyControl => unreachable!(),
+                MidInferFault::ActiveJointFault => {
+                    PolicyTickReject::Policy(PolicyError::ActiveJointFault {
+                        joint_index: 2,
+                        fault_code: 5,
+                    })
+                }
+                MidInferFault::LostActiveMask => {
+                    PolicyTickReject::Policy(PolicyError::MissingActiveJoints {
+                        expected: SPARSE_MASK_4DOF,
+                        actual: SPARSE_MASK_4DOF & !(1 << 3),
+                    })
+                }
+                MidInferFault::ImuReadFailed => PolicyTickReject::ImuUnavailableOrReadFailed,
+                MidInferFault::DegenerateQuat => {
+                    PolicyTickReject::Policy(PolicyError::DegenerateQuaternion)
+                }
+                MidInferFault::NonLeggedDomain => PolicyTickReject::NonLeggedOrUnloadedDomain,
+            };
+            assert_eq!(outcome, PolicyTickOutcome::Rejected(expected_reject));
+            assert_eq!(supervisor.runner().prev_action(), &[0.0; 4]);
+            let wire_cmds = drain_mcu_commands(
+                &mut mcu,
+                &mut endpoint,
+                BASE_OFFSET_US,
+                &handle,
+                Duration::from_millis(45),
+            )
+            .await;
+            assert!(wire_cmds.is_empty());
         }
         let _ = handle.shutdown().await;
     }
@@ -2491,9 +2900,13 @@ async fn production_50hz_policy_task_emits_cadence_handles_wire_faults_and_stops
                     let Ok(n) = read_res else { break };
                     if n == 0 { break; }
                     let now_mcu = BASE_OFFSET_US.saturating_add(peer_cmd_handle.now_companion_us());
-                    let step = ep.ingest_rx_bytes(now_mcu, &rx_buf[..n]);
-                    if let Some((_, cmd)) = step.latest_command {
-                        received_cmds_bg.lock().unwrap().push((Instant::now(), cmd));
+                    let rx_cmds = ingest_endpoint_rx_bytes(&mut ep, now_mcu, &rx_buf[..n]);
+                    if !rx_cmds.is_empty() {
+                        let rx_at = Instant::now();
+                        let mut guard = received_cmds_bg.lock().unwrap();
+                        for cmd in rx_cmds {
+                            guard.push((rx_at, cmd));
+                        }
                     }
                     while let Ok(Some(pong)) = ep.encode_next_pong(
                         BASE_OFFSET_US.saturating_add(peer_cmd_handle.now_companion_us()),
@@ -2568,7 +2981,15 @@ async fn production_50hz_policy_task_emits_cadence_handles_wire_faults_and_stops
 
     // 2. Wire case A: failed IMU read (`latest_read_ok == false`) halts new commands!
     peer_mode.lock().unwrap().latest_read_ok = false;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let fault_a_deadline = Instant::now() + Duration::from_secs(1);
+    while handle.observe_state().health.mcu_imu_latest_ok {
+        assert!(
+            Instant::now() < fault_a_deadline,
+            "trunk failed to observe latest_read_ok == false"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let count_after_settle = received_cmds.lock().unwrap().len();
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert_eq!(
@@ -2579,7 +3000,12 @@ async fn production_50hz_policy_task_emits_cadence_handles_wire_faults_and_stops
 
     // Recover and confirm commands resume.
     peer_mode.lock().unwrap().latest_read_ok = true;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let recover_a_deadline = Instant::now() + Duration::from_millis(500);
+    while received_cmds.lock().unwrap().len() <= count_after_settle
+        && Instant::now() < recover_a_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         received_cmds.lock().unwrap().len() > count_after_settle,
         "commands must resume after IMU read recovers"
@@ -2598,7 +3024,12 @@ async fn production_50hz_policy_task_emits_cadence_handles_wire_faults_and_stops
 
     // Recover and confirm commands resume.
     peer_mode.lock().unwrap().emit_joint = true;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let recover_b_deadline = Instant::now() + Duration::from_millis(500);
+    while received_cmds.lock().unwrap().len() <= count_after_stale_jt
+        && Instant::now() < recover_b_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         received_cmds.lock().unwrap().len() > count_after_stale_jt,
         "commands must resume after JointTelemetry recovers"
@@ -2606,7 +3037,15 @@ async fn production_50hz_policy_task_emits_cadence_handles_wire_faults_and_stops
 
     // 4. Wire case C: non-legged domain (Rover) halts new commands!
     peer_mode.lock().unwrap().domain = VehicleDomain::Rover;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let fault_c_deadline = Instant::now() + Duration::from_secs(1);
+    while handle.observe_state().health.mcu_domain != Some(VehicleDomain::Rover) {
+        assert!(
+            Instant::now() < fault_c_deadline,
+            "trunk failed to observe VehicleDomain::Rover"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let count_after_rover = received_cmds.lock().unwrap().len();
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert_eq!(
@@ -2617,7 +3056,12 @@ async fn production_50hz_policy_task_emits_cadence_handles_wire_faults_and_stops
 
     // Recover to Biped and confirm commands resume.
     peer_mode.lock().unwrap().domain = VehicleDomain::Biped;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let recover_c_deadline = Instant::now() + Duration::from_millis(500);
+    while received_cmds.lock().unwrap().len() <= count_after_rover
+        && Instant::now() < recover_c_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         received_cmds.lock().unwrap().len() > count_after_rover,
         "commands must resume after returning to Biped"
@@ -2767,6 +3211,17 @@ async fn policy_observations_actions_and_fail_closed_ticks_record_to_mcap_and_st
     .await
     .unwrap();
 
+    // Load both ONNX models before locking the duplex trunk so tract optimization never ages
+    // fresh feedback between delivery and `step_tick`.
+    let good_runner =
+        PolicyRunner::from_onnx_path(bbpolicy_fixture("mlp_4dof.onnx"), sample_policy_config())
+            .unwrap();
+    let nan_runner = PolicyRunner::from_onnx_path(
+        bbpolicy_fixture("nan_out_4dof.onnx"),
+        sample_policy_config(),
+    )
+    .unwrap();
+
     const BASE_OFFSET_US: u64 = 3_000_000;
     let mut endpoint = McuTrunkEndpoint::with_session_nonce(0x1122_3344);
     wait_for_locked_legged_trunk(
@@ -2778,47 +3233,41 @@ async fn policy_observations_actions_and_fail_closed_ticks_record_to_mcap_and_st
     )
     .await;
 
-    let good_runner =
-        PolicyRunner::from_onnx_path(bbpolicy_fixture("mlp_4dof.onnx"), sample_policy_config())
-            .unwrap();
     let mut good_sup = PolicySupervisor::new(good_runner, handle.command_handle());
     assert!(matches!(
         good_sup.step_tick(None),
         PolicyTickOutcome::Applied { .. }
     ));
-    let _ = drain_mcu_commands(
+    let _ = wait_for_mcu_command(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        Duration::from_millis(50),
+        Duration::from_millis(250),
+        |c| matches!(c.mode, CompanionMode::LeggedJointTargets(_)),
     )
     .await;
+    handle.clear_command_mode();
 
-    let now_mcu = mcu_now(BASE_OFFSET_US, &handle);
-    let telem2 = make_telem(
-        now_mcu,
-        now_mcu - 500,
-        true,
-        Some(VehicleDomain::Quadruped),
-        ParamLoadStatus::Loaded,
-    );
-    let jt2 = make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
-    let _ = pump_mcu_exchange(
+    let _ = send_fresh_feedback_and_wait(
         &mut mcu,
         &mut endpoint,
         BASE_OFFSET_US,
         &handle,
-        telem2,
-        Some(jt2),
-        false,
+        |now_mcu| {
+            (
+                make_telem(
+                    now_mcu,
+                    now_mcu - 500,
+                    true,
+                    Some(VehicleDomain::Quadruped),
+                    ParamLoadStatus::Loaded,
+                ),
+                Some(make_jt(now_mcu, SPARSE_MASK_4DOF, [0; MAX_JOINTS])),
+            )
+        },
     )
     .await;
-    let nan_runner = PolicyRunner::from_onnx_path(
-        bbpolicy_fixture("nan_out_4dof.onnx"),
-        sample_policy_config(),
-    )
-    .unwrap();
     let mut nan_sup = PolicySupervisor::new(nan_runner, handle.command_handle());
     assert_eq!(
         nan_sup.step_tick(None),
