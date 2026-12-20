@@ -20,8 +20,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, McuTelemetry, ParamLoadStatus,
-    VehicleDomain, WIRE_SCHEMA_HASH,
+    CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, MAX_JOINTS, McuTelemetry,
+    ParamLoadStatus, VehicleDomain, WIRE_SCHEMA_HASH,
 };
 use foxglove::{
     Context, FoxgloveError, PartialMetadata, RawChannel, Schema, WebSocketServer,
@@ -33,7 +33,9 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::trunk::{LinkHealthState, TrunkHealthSnapshot, TrunkTapEvent};
+use crate::trunk::{
+    LinkHealthState, PolicyActionTap, PolicyObservationTap, TrunkHealthSnapshot, TrunkTapEvent,
+};
 
 /// Decoded MCU telemetry frames.
 pub const TOPIC_TELEMETRY: &str = "/mcu/telemetry";
@@ -43,6 +45,10 @@ pub const TOPIC_COMMAND: &str = "/companion/command";
 pub const TOPIC_HEALTH: &str = "/trunk/health";
 /// Items a lagging consumer lost from the tap, counted exactly.
 pub const TOPIC_DROPS: &str = "/bbnav/recorder_drops";
+/// Policy tick proprioceptive observations (and fail-closed input rejections).
+pub const TOPIC_POLICY_OBSERVATION: &str = "/policy/observation";
+/// Policy tick raw/clamped actions, joint targets, inference latency, and fail-closed status.
+pub const TOPIC_POLICY_ACTION: &str = "/policy/action";
 
 /// Uncompressed bytes buffered per MCAP chunk before it is compressed and written.
 pub const RECORDER_CHUNK_BYTES: u64 = 64 * 1024;
@@ -375,9 +381,97 @@ fn json_schema<T: JsonSchema>() -> Vec<u8> {
     serde_json::to_vec(&schemars::schema_for!(T)).expect("derived JSON Schema serializes")
 }
 
-/// The four recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
+/// One `/policy/observation` message: MJX-facing FLU observation components and fail-closed
+/// rejection reason. Non-finite floats serialize as JSON `null`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PolicyObservationRecord {
+    pub tick_companion_us: u64,
+    pub clock_offset_us: Option<i64>,
+    pub mcu_telemetry_uptime_us: Option<u64>,
+    pub joint_telemetry_uptime_us: Option<u64>,
+    pub active_mask: u16,
+    pub gravity_flu: Option<[Option<f32>; 3]>,
+    pub body_rates_flu: Option<[Option<f32>; 3]>,
+    pub twist_flu: Option<[Option<f32>; 3]>,
+    pub q_delta_rad: Option<Vec<Option<f32>>>,
+    pub dq_rad_s: Option<Vec<Option<f32>>>,
+    pub prev_action: Option<Vec<Option<f32>>>,
+    pub flat: Option<Vec<Option<f32>>>,
+    pub reject_reason: Option<String>,
+}
+
+impl From<&PolicyObservationTap> for PolicyObservationRecord {
+    fn from(obs: &PolicyObservationTap) -> Self {
+        Self {
+            tick_companion_us: obs.tick_companion_us,
+            clock_offset_us: obs.clock_offset_us,
+            mcu_telemetry_uptime_us: obs.mcu_telemetry_uptime_us,
+            joint_telemetry_uptime_us: obs.joint_telemetry_uptime_us,
+            active_mask: obs.active_mask,
+            gravity_flu: obs.gravity_flu.map(|a| a.map(|v| v.and_then(finite))),
+            body_rates_flu: obs.body_rates_flu.map(|a| a.map(|v| v.and_then(finite))),
+            twist_flu: obs.twist_flu.map(|a| a.map(|v| v.and_then(finite))),
+            q_delta_rad: obs
+                .q_delta_rad
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x.and_then(finite)).collect()),
+            dq_rad_s: obs
+                .dq_rad_s
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x.and_then(finite)).collect()),
+            prev_action: obs
+                .prev_action
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x.and_then(finite)).collect()),
+            flat: obs
+                .flat
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x.and_then(finite)).collect()),
+            reject_reason: obs.reject_reason.clone(),
+        }
+    }
+}
+
+/// One `/policy/action` message: raw/clamped actions, joint position targets, inference duration,
+/// and applied/fail-closed status. Non-finite floats serialize as JSON `null`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PolicyActionRecord {
+    pub tick_companion_us: u64,
+    pub clock_offset_us: Option<i64>,
+    pub active_mask: u16,
+    pub raw_action: Option<Vec<Option<f32>>>,
+    pub clamped_action: Option<Vec<Option<f32>>>,
+    pub q_target_rad: Option<[Option<f32>; MAX_JOINTS]>,
+    pub inference_us: u32,
+    pub applied: bool,
+    pub reject_reason: Option<String>,
+}
+
+impl From<&PolicyActionTap> for PolicyActionRecord {
+    fn from(act: &PolicyActionTap) -> Self {
+        Self {
+            tick_companion_us: act.tick_companion_us,
+            clock_offset_us: act.clock_offset_us,
+            active_mask: act.active_mask,
+            raw_action: act
+                .raw_action
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x.and_then(finite)).collect()),
+            clamped_action: act
+                .clamped_action
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x.and_then(finite)).collect()),
+            q_target_rad: act.q_target_rad.map(|a| a.map(|v| v.and_then(finite))),
+            inference_us: act.inference_us,
+            applied: act.applied,
+            reject_reason: act.reject_reason.clone(),
+        }
+    }
+}
+
+/// The six recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
 #[must_use]
-pub fn channel_specs() -> [ChannelSpec; 4] {
+pub fn channel_specs() -> [ChannelSpec; 6] {
     [
         ChannelSpec {
             topic: TOPIC_TELEMETRY,
@@ -399,6 +493,16 @@ pub fn channel_specs() -> [ChannelSpec; 4] {
             schema_name: "bbnav.RecorderDropsRecord",
             schema_json: json_schema::<RecorderDropsRecord>(),
         },
+        ChannelSpec {
+            topic: TOPIC_POLICY_OBSERVATION,
+            schema_name: "bbnav.PolicyObservationRecord",
+            schema_json: json_schema::<PolicyObservationRecord>(),
+        },
+        ChannelSpec {
+            topic: TOPIC_POLICY_ACTION,
+            schema_name: "bbnav.PolicyActionRecord",
+            schema_json: json_schema::<PolicyActionRecord>(),
+        },
     ]
 }
 
@@ -406,6 +510,8 @@ const CH_TELEMETRY: usize = 0;
 const CH_COMMAND: usize = 1;
 const CH_HEALTH: usize = 2;
 const CH_DROPS: usize = 3;
+const CH_POLICY_OBSERVATION: usize = 4;
+const CH_POLICY_ACTION: usize = 5;
 
 /// A tap item serialized for one channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +595,24 @@ pub fn encode_tap_event(event: &TrunkTapEvent) -> EncodedMessage {
                 data: to_json(&TrunkHealthRecord::from(health)),
             }
         }
+        TrunkTapEvent::PolicyObservation(obs) => {
+            let log_time_ns = us_to_ns(obs.tick_companion_us);
+            EncodedMessage {
+                channel: CH_POLICY_OBSERVATION,
+                log_time_ns,
+                publish_time_ns: log_time_ns,
+                data: to_json(&PolicyObservationRecord::from(obs.as_ref())),
+            }
+        }
+        TrunkTapEvent::PolicyAction(act) => {
+            let log_time_ns = us_to_ns(act.tick_companion_us);
+            EncodedMessage {
+                channel: CH_POLICY_ACTION,
+                log_time_ns,
+                publish_time_ns: log_time_ns,
+                data: to_json(&PolicyActionRecord::from(act.as_ref())),
+            }
+        }
     }
 }
 
@@ -521,7 +645,7 @@ pub struct RecorderSummary {
 /// ([`run_mcap_recorder`]), never on a trunk task.
 pub struct McapRecorder<W: Write + Seek> {
     writer: Writer<W>,
-    channel_ids: [u16; 4],
+    channel_ids: [u16; 6],
     sequence: u32,
     summary: RecorderSummary,
     last_log_time_ns: u64,
@@ -551,7 +675,7 @@ impl<W: Write + Seek> McapRecorder<W> {
             .profile("")
             .library(concat!("bbnav/", env!("CARGO_PKG_VERSION")))
             .create(w)?;
-        let mut channel_ids = [0u16; 4];
+        let mut channel_ids = [0u16; 6];
         for (slot, spec) in channel_ids.iter_mut().zip(channel_specs()) {
             let schema_id = writer.add_schema(spec.schema_name, "jsonschema", &spec.schema_json)?;
             *slot = writer.add_channel(schema_id, spec.topic, "json", &BTreeMap::new())?;
@@ -623,7 +747,9 @@ impl<W: Write + Seek> McapRecorder<W> {
                     self.peer_build_id.get_or_insert(id);
                 }
             }
-            TrunkTapEvent::CommandSent { .. } => {}
+            TrunkTapEvent::CommandSent { .. }
+            | TrunkTapEvent::PolicyObservation(_)
+            | TrunkTapEvent::PolicyAction(_) => {}
         }
         self.write_encoded(&encode_tap_event(event))
     }
@@ -776,7 +902,7 @@ pub fn spawn_live_forwarder(
     ctx: &Arc<Context>,
     mut rx: broadcast::Receiver<TrunkTapEvent>,
 ) -> Result<std::thread::JoinHandle<RecorderSummary>, FoxgloveError> {
-    let mut channels: Vec<Arc<RawChannel>> = Vec::with_capacity(4);
+    let mut channels: Vec<Arc<RawChannel>> = Vec::with_capacity(6);
     for spec in channel_specs() {
         channels.push(
             ctx.channel_builder(spec.topic)

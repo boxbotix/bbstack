@@ -1,0 +1,28 @@
+# policy-runner Specification
+
+## Purpose
+Defines the pure-Rust `50 Hz` deterministic `tract-onnx` true-joint-space locomotion policy runner (`bbpolicy`) and its companion `bbnav` policy supervisor enforcing a fixed `50 ms` combined feedback freshness budget, single MJX-facing FLU observation convention, per-tick twist deadman, and fail-closed `CompanionMode::LeggedJointTargets` staging.
+
+## Requirements
+### Requirement: Deterministic `bbpolicy` MJX-facing FLU observation assembly and `tract-onnx` inference
+`crates/bbpolicy` (`std`, `#![forbid(unsafe_code)]`, `tract-onnx`) SHALL validate `PolicyConfig` and static `.onnx` shapes (`[1, 9 + 3*N]` -> `[1, N]`, `1 <= N <= 16`) at load, convert normalized FRD gravity, gyro, and twist once with `(+x, -y, -z)` into one MJX-facing FLU tensor keeping true joints unchanged, reject non-finite observations/outputs/scaled targets before clipping, clamp finite targets, and retain clipped `prev_action` only on success.
+
+#### Scenario: Golden-tensor ONNX forward pass matches independent reference oracle across poses, signed twist, and saturation
+- **WHEN** `PolicyRunner` loads a checked-in `.onnx` fixture (`Gemm -> Tanh -> Gemm`) with validated `PolicyConfig` and runs multi-step ticks across level and tilted poses, signed FRD twist, true-joint feedback, finite joint-limit saturation, and updated clamped `prev_action`
+- **THEN** every MJX-facing FLU observation, raw/clipped action, finite-saturated `q_target`, and packed `LeggedJointTargets` angle matches an independent pure-Rust oracle within `1e-5` (and wire LSB), with `vel`/`trq` and inactive bits strictly zeroed
+
+#### Scenario: Non-finite observations, raw outputs, scaled-target overflow, degenerate quaternions, mask mismatches, and joint faults fail closed
+- **WHEN** `PolicyRunner` receives `NaN`/`Inf` in attitude, gyro, twist, or joints, `quat` `norm_sq < 2^-20`, missing `active_mask` coverage, non-zero active `fault[i]`, an `.onnx` model emitting `NaN`/`Inf`, or finite `action_scale * clamped_action` overflowing `f32` before joint clamping
+- **THEN** the tick returns a typed fail-closed error, resets `prev_action` to zero without retaining failed actions, and produces no `LeggedJointTargets`
+
+### Requirement: 50 Hz `bbnav` policy supervisor with fixed 50 ms combined feedback budget and per-tick twist
+`crates/bbnav` SHALL run a `50 Hz` supervisor enforcing a fixed `50 ms` combined feedback budget (`fresh_body_rates`, `latest_read_ok`, receipt elapsed age, and joint clock alignment at entry and staging, rejecting stale inputs even if newer frames arrive) bound to original boot and source time, taking `Option<StampedTwist>` per tick (`None` or `> 300 ms` -> zero twist; invalid -> fail closed), clearing staging and history on failure, and keeping CLI flags exclusive and passive by default.
+
+#### Scenario: Healthy legged trunk emits 50 Hz targets while split age, delayed inference, and faults fail closed
+- **WHEN** the `50 Hz` supervisor runs over `tokio::io::duplex` against a legged MCU across healthy ticks, absent or `> 300 ms` twist, invalid twist, split age (`40 ms` MCU + `40 ms` receipt), delayed inference past `50 ms` while newer frames arrive, `latest_read_ok == false`, stale joints, active joint fault, non-legged domain, and reboot
+- **THEN** healthy ticks and absent/`> 300 ms` twist ticks stage boot- and source-time-bound `LeggedJointTargets` (with zero twist when absent or expired)
+- **AND** every fail-closed case clears staging, zeroes `prev_action`, and emits no resulting target on the duplex wire while legged domains stay disarmed under `#163`
+
+#### Scenario: Opt-in policy CLI flags validate startup before recording and reject competing producers
+- **WHEN** `parse_trunk_args` and `run_trunk_session` run with default flags, `--policy-onnx` without `--policy-config`, `--policy-onnx` with `--bench-hold` or `--mavlink-udp`, or an invalid ONNX/config alongside `--mcap-out`
+- **THEN** default startup stays passive (`tx_cmds == 0`), missing paired or conflicting producer flags fail CLI validation, and an invalid model or config fails before creating any `.mcap` file
