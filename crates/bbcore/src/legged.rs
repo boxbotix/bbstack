@@ -25,6 +25,14 @@ pub const PHONEBOT_3S_VBUS_CUTOFF_MV: u16 = 10_200;
 /// Nominal split-rail 20V DeWalt low-voltage cutoff (`15_300 mV` for Quadruped).
 pub const QUADRUPED_20V_VBUS_CUTOFF_MV: u16 = 15_300;
 
+/// Maximum per-joint angular speed (`0.08 rad/s`, matching `STATIONARY_MAX_GYRO_RAD_S`)
+/// allowed for legged network arming when a [`JointBus`] is active.
+pub const LEGGED_STATIONARY_JOINT_VEL_RAD_S: f32 = 0.08;
+
+/// Maximum telemetry age (`20 ms`, matching `STATIONARY_IMU_MAX_AGE_US`) allowed for legged
+/// zero-joint-velocity stationary gating.
+pub const LEGGED_STATIONARY_MAX_AGE_US: u64 = 20_000;
+
 /// Actuator energization mode issued over a [`JointBus`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum JointOutputMode {
@@ -114,6 +122,41 @@ impl JointBusTelemetry {
             temp_c: [0; MAX_JOINTS],
             fault: [0; MAX_JOINTS],
         }
+    }
+
+    /// Returns `true` iff every joint bit in non-zero `joint_mask` is present in `active_mask`,
+    /// the telemetry timestamp is fresh (`0 <= now_us - uptime_us <= max_age_us`, failing closed
+    /// on clock rollback), `max_abs_vel_rad_s` is finite and non-negative, and every masked joint
+    /// reports a finite angular speed with `|vel_rad_s| <= max_abs_vel_rad_s`.
+    #[must_use]
+    pub fn is_stationary(
+        &self,
+        joint_mask: u16,
+        max_abs_vel_rad_s: f32,
+        now_us: u64,
+        max_age_us: u64,
+    ) -> bool {
+        if joint_mask == 0
+            || !max_abs_vel_rad_s.is_finite()
+            || max_abs_vel_rad_s < 0.0
+            || (self.active_mask & joint_mask) != joint_mask
+        {
+            return false;
+        }
+        let Some(age_us) = now_us.checked_sub(self.uptime_us) else {
+            return false;
+        };
+        if age_us > max_age_us {
+            return false;
+        }
+        for (idx, &vel) in self.vel_rad_s.iter().enumerate() {
+            if (joint_mask & (1u16 << idx)) != 0
+                && (!vel.is_finite() || vel.abs() > max_abs_vel_rad_s)
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -1335,5 +1378,62 @@ mod tests {
                 lock_until_disarm: true
             }
         );
+    }
+
+    // spec: crsf-mux / MCU-side IMU stationary proxy for network arming
+    #[test]
+    fn joint_bus_telemetry_is_stationary_enforces_velocity_age_mask_rollback_and_nan_bounds() {
+        let mask_13 = LeggedSupervisorConfig::phonebot_biped_default().joint_mask;
+        assert_eq!(mask_13, 0x1FFF);
+        assert_eq!(LEGGED_STATIONARY_JOINT_VEL_RAD_S, 0.08);
+        assert_eq!(LEGGED_STATIONARY_MAX_AGE_US, 20_000);
+
+        // Fail-closed on empty telemetry.
+        assert!(!JointBusTelemetry::empty().is_stationary(
+            mask_13,
+            LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+            100_000,
+            LEGGED_STATIONARY_MAX_AGE_US,
+        ));
+
+        // Fresh snapshot at exact +/- 0.08 rad/s across all 13 joints passes at 0 and 20_000 us age,
+        // ignoring moving or NaN unmasked joints (indices 13..16).
+        let mut quiet = telem(100_000, 0xFFFF, 0.0, [11_400, 0]);
+        for i in 0..13 {
+            quiet.vel_rad_s[i] = if i % 2 == 0 { 0.08 } else { -0.08 };
+        }
+        quiet.vel_rad_s[13] = 5.0;
+        quiet.vel_rad_s[14] = f32::NAN;
+        quiet.vel_rad_s[15] = f32::INFINITY;
+        assert!(quiet.is_stationary(mask_13, 0.08, 100_000, 20_000));
+        assert!(quiet.is_stationary(mask_13, 0.08, 120_000, 20_000));
+
+        // Stale at 20_001 us age and clock rollback (99_999 < 100_000) both fail closed.
+        assert!(!quiet.is_stationary(mask_13, 0.08, 120_001, 20_000));
+        assert!(!quiet.is_stationary(mask_13, 0.08, 99_999, 20_000));
+
+        // Zero joint mask, negative or non-finite velocity limit fail closed; exact 0.0 limit passes for 0.0 vel.
+        assert!(!quiet.is_stationary(0, 0.08, 100_000, 20_000));
+        assert!(!quiet.is_stationary(mask_13, -0.001, 100_000, 20_000));
+        assert!(!quiet.is_stationary(mask_13, f32::NAN, 100_000, 20_000));
+        assert!(!quiet.is_stationary(mask_13, f32::INFINITY, 100_000, 20_000));
+        let exact_zero = telem(100_000, mask_13, 0.0, [11_400, 0]);
+        assert!(exact_zero.is_stationary(mask_13, 0.0, 100_000, 20_000));
+
+        // Missing any single configured bit in active_mask fails closed.
+        for bit in 0..13 {
+            let mut missing = quiet;
+            missing.active_mask = mask_13 & !(1u16 << bit);
+            assert!(!missing.is_stationary(mask_13, 0.08, 100_000, 20_000));
+        }
+
+        // Exceeding 0.08 rad/s (+/- 0.081), NaN, or +/- inf on any masked joint (including bit 0 and bit 15) fails closed.
+        for bad_vel in [0.081, -0.081, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for idx in [0usize, 6, 12, 15] {
+                let mut moving = telem(100_000, 0xFFFF, 0.0, [11_400, 0]);
+                moving.vel_rad_s[idx] = bad_vel;
+                assert!(!moving.is_stationary(1u16 << idx, 0.08, 100_000, 20_000));
+            }
+        }
     }
 }

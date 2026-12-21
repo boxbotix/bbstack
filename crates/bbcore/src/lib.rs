@@ -24,9 +24,10 @@ pub use imu::{
 
 pub use legged::{
     JointAxisTarget, JointBus, JointBusCommand, JointBusTelemetry, JointOutputMode,
-    LEGGED_CROUCH_DURATION_US, LEGGED_STAND_STICK_DEADBAND, LeggedConfigError, LeggedPosturePhase,
-    LeggedPostureSupervisor, LeggedReflexStep, LeggedSupervisorConfig, LeggedSupervisorOutput,
-    PHONEBOT_3S_VBUS_CUTOFF_MV, QUADRUPED_20V_VBUS_CUTOFF_MV, step_legged_reflex,
+    LEGGED_CROUCH_DURATION_US, LEGGED_STAND_STICK_DEADBAND, LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+    LEGGED_STATIONARY_MAX_AGE_US, LeggedConfigError, LeggedPosturePhase, LeggedPostureSupervisor,
+    LeggedReflexStep, LeggedSupervisorConfig, LeggedSupervisorOutput, PHONEBOT_3S_VBUS_CUTOFF_MV,
+    QUADRUPED_20V_VBUS_CUTOFF_MV, step_legged_reflex,
 };
 
 pub use mixer::{
