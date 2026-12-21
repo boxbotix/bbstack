@@ -28,8 +28,8 @@ External facts, fetched 2026-12-21 and not reproduced on a bench: the Gateworks 
 ## Decisions
 
 ### Decision 1 (`OPEN-Q-1`, needs ruling): What `bblink` owns
-- **Option 1A (Recommended):** Replace the Reticulum ownership Requirement with one stating that `bblink` carries vehicle C2 and telemetry as authenticated plain UDP over the router's IP interface, never implements `RNS`, `RNodeInterface` or LoRa, and sends each frame as one datagram of at most `383 B`.
-  - *Cost / blast radius:* one Requirement swapped; `#168` keeps its envelope design. The `383 B` figure is kept as the single-datagram cap so `#168`'s envelope text stays valid and frames would still fit a Reticulum-sized packet if another project carries them later. *Forecloses:* nothing in code; a later Reticulum transport needs a new spec change.
+- **Option 1A (Recommended):** Replace the Reticulum ownership Requirement with one stating that `bblink` carries vehicle C2 and telemetry as authenticated plain UDP over the router's IP interface, never implements `RNS`, `RNodeInterface` or LoRa, and sends one datagram per inner RF frame of at most `383 B`, with the authentication envelope's bytes excluded from that count.
+  - *Cost / blast radius:* one Requirement swapped; `#168` keeps its envelope design. The `383 B` figure is kept as the inner-frame cap, which is what `#168`'s envelope already bounds (`<= 383 B` inner frame, plus its 60 B header and 64 B signature, 507 B in UDP), so inner frames would still fit a Reticulum-sized packet if another project carries them later. *Forecloses:* nothing in code; a later Reticulum transport needs a new spec change.
 - **Option 1B:** Keep the Reticulum Requirement and mark it deferred.
   - *Cost / blast radius:* a normative SHALL nobody will implement stays in the spec `#168` builds against. *Forecloses:* a clean `ateam test-spec` story for `#168`.
 - **Adopter seam:** a `bblink` developer needs only an IP interface and UDP sockets; the mesh is router configuration. If they do nothing, `#168` implements against a contract that contradicts the owner decision.

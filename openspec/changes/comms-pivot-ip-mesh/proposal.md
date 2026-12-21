@@ -3,7 +3,7 @@
 Track: `design` (removes and modifies `bblink-ipc` Requirements, changes the cross-repo `bbops` adopter seam, edits `PROVENANCE.md` and `AGENTS.md`)
 Addresses: #168 (amends the `#128` contract that `#168` implements)
 Author: `claude` (`claude-fable-5-2`, `high`)
-Approved-by: coby (2026-12-21) sha256:bae988f55724
+Approved-by:
 
 ## Decisions you are making by approving
 
@@ -24,7 +24,7 @@ The repository still says the opposite. `openspec/specs/bblink-ipc/spec.md` requ
 
 ## What Changes
 
-- Amend `bblink-ipc`: remove 9 Requirements (Reticulum ownership, the COP channel and its queues, the shared-radio airtime reservation, fragmentation and reassembly), modify 5 (drop the COP channel and LoRa tier from the header, link status, handshake, deadline and rejection rules), and add 3 (plain IP/UDP transport ownership with a single-datagram cap, vehicle-only static routes, per-vehicle link-status snapshot). The handshake table, telemetry and velocity frames, and the supervisory command table are untouched.
+- Amend `bblink-ipc`: remove 9 Requirements (Reticulum ownership, the COP channel and its queues, the shared-radio airtime reservation, fragmentation and reassembly), modify 5 (drop the COP channel and LoRa tier from the header, link status, handshake, deadline and rejection rules), and add 3 (plain IP/UDP transport ownership with one datagram per inner frame of at most `383 B`, envelope excluded, vehicle-only static routes, per-vehicle link-status snapshot). The handshake table, telemetry and velocity frames, and the supervisory command table are untouched.
 - Docs sweep after approval: `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/architecture/control-mux-and-protocols.md`, `docs/hardware/bench-wiring.md`, `docs/architecture/ras-a-iop-v1.2-assessment.md`, `PROVENANCE.md`, and two doc comments in `crates/bbnav/src/mavlink.rs`.
 - Leave `LinkTier::MeshSupervisory`, its constants and tests, and the `mavlink-edge` spec as they are.
 

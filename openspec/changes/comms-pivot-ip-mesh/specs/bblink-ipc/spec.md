@@ -22,7 +22,7 @@
 
 ### Requirement: Reserved P0 service admission across shared radios
 **Reason**: `bblink` no longer admits bulk traffic, and the `1 Hz` LoRa reservation has no radio. Video and peer sync on the mesh were never governed by `bblink`.
-**Migration**: Protecting C2 latency from other mesh traffic is router queueing configuration, measured in the `#168` bench record.
+**Migration**: Protecting C2 latency from other mesh traffic is router queueing configuration, to be measured in the `#168` bench record.
 
 ### Requirement: Full per-key initial LinkState snapshot and two-sided COP suppression
 **Reason**: The `[0;16]` COP key, `pli_suppressed`, and LoRa cutover suppression leave with Channel 1 and LoRa.
@@ -30,7 +30,7 @@
 
 ### Requirement: Distinct RF kind bytes and HaLow 370 B restart-safe fragmentation
 **Reason**: Fragmentation existed to carry `4096 B` COP objects inside the `500 B` `RNS` MTU.
-**Migration**: The single-datagram `383 B` cap moves into `Authenticated IP/UDP C2 transport ownership in bblink`; nothing is fragmented.
+**Migration**: The `383 B` inner-frame cap moves into `Authenticated IP/UDP C2 transport ownership in bblink` (one datagram per inner frame, envelope overhead excluded); nothing is fragmented.
 
 ### Requirement: Restart-safe sender+ID reassembly, session invalidation, and cutover discard
 **Reason**: Nothing is fragmented, so nothing is reassembled.
@@ -82,11 +82,11 @@ Per vehicle, `TeleopVelocity` (latest-wins) and `SupervisoryCmd` SHALL each have
 ## ADDED Requirements
 
 ### Requirement: Authenticated IP/UDP C2 transport ownership in bblink
-`crates/bblink` SHALL carry cross-node vehicle C2 and `UxsTelemetry` as authenticated plain UDP over the IP interface the node's mesh router provides, one frame per datagram of at most `383 B`, never fragmented. `bblink` SHALL NOT implement Reticulum (`RNS`), an `RNodeInterface`, or a LoRa serial driver, nor host `semengine`, NATS, CoT XML, `ardupilotmega`, RTP video, or peer COP sync. `bbops`, `bbnav`, and `#![no_std]` crates SHALL NOT implement the RF framing or hold its keys.
+`crates/bblink` SHALL carry cross-node vehicle C2 and `UxsTelemetry` as authenticated plain UDP over the node mesh router's IP interface: one datagram per inner RF frame of at most `383 B` (envelope bytes excluded), never fragmented. `bblink` SHALL NOT implement Reticulum (`RNS`), an `RNodeInterface`, or a LoRa driver, nor host `semengine`, NATS, CoT XML, `ardupilotmega`, RTP video, or peer COP sync. `bbops`, `bbnav`, and `#![no_std]` crates SHALL NOT implement the RF framing or hold its keys.
 
 #### Scenario: Ground node runs bblink over the router's IP interface while standalone bbops stays independent
-- **WHEN** `bblink` runs beside `bbops` on a ground node whose only cross-node link is the mesh router's IP interface and is offered a `383 B` and a `384 B` RF payload, and separately `bbops` runs on bench, `bbsim` SITL, or an IP-only TOC without `bblink`
-- **THEN** `bblink` opens only UDP sockets and the optional local IPC socket (no serial radio device), sends the `383 B` payload as one datagram, rejects the `384 B` payload without fragmenting, and standalone `bbops` runs with zero dependency on `bblink`
+- **WHEN** `bblink` runs beside `bbops` on a ground node whose only cross-node link is the mesh router's IP interface and is offered a `383 B` and a `384 B` inner RF frame, and separately `bbops` runs on bench, `bbsim` SITL, or an IP-only TOC without `bblink`
+- **THEN** `bblink` opens only UDP sockets and the optional local IPC socket (no serial radio device), sends the `383 B` inner frame in exactly one datagram (its envelope bytes added on top), rejects the `384 B` inner frame before sending anything, and standalone `bbops` runs with zero dependency on `bblink`
 
 ### Requirement: Individually unique static vehicle routes
 Startup SHALL configure static vehicle routes where each nonzero `dest_hash[16]` and each `sysid` (`1..=254`) is individually unique (`VehicleDomain` is route metadata), with no dynamic discovery protocol. Duplicate `dest_hash`, duplicate `sysid` (even across domains), a zero `dest_hash`, or unmapped routes SHALL fail closed; link tier changes independently of identity.
@@ -98,6 +98,6 @@ Startup SHALL configure static vehicle routes where each nonzero `dest_hash[16]`
 ### Requirement: Full per-vehicle initial LinkState snapshot
 After every `Ready` (including unchanged reconnects), `bblink` SHALL emit one `LinkState` per configured vehicle in ascending `sysid` order, then only changed vehicles. Until the initial `LinkState` for a vehicle arrives, `bbops` SHALL withhold `TeleopVelocity` for that vehicle.
 
-#### Scenario: Multi-route initial snapshot, unchanged reconnect, and single-vehicle update
-- **WHEN** a host configures a `MeshHighRate` vehicle (`sysid=1`) and an `Unavailable` vehicle (`sysid=2`) at `Ready`, reconnects with unchanged tiers, and later only `sysid=1` becomes `Unavailable`
-- **THEN** `bbops` withholds velocity until the 2-record snapshot (`sysid=1`, `sysid=2`) arrives, reconnect re-emits both records, and the single-vehicle change emits only `sysid=1`'s record
+#### Scenario: Per-vehicle release across the initial snapshot, unchanged reconnect, and single-vehicle update
+- **WHEN** a host configures two `MeshHighRate` vehicles (`sysid=1`, `sysid=2`) at `Ready`, the `sysid=1` record arrives before the `sysid=2` record, the host reconnects with unchanged tiers, and later only `sysid=1` becomes `Unavailable`
+- **THEN** `bbops` may send velocity for `sysid=1` once its record arrives while still withholding `sysid=2` until its own record, reconnect withholds both again until `bblink` re-emits each record, and the single-vehicle change emits only `sysid=1`'s record
