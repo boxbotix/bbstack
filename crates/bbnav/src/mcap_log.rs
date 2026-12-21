@@ -12,13 +12,17 @@
 //! nanoseconds (`>= 0` and `<= u64::MAX`), else `log_time` (retaining the raw MCU timestamp and
 //! recorded `clock_offset_us` in the payload).
 
-// shortcut: no SITL ground-truth channel, add `/sim/truth_pose` when `bbnav sitl` gains recording (#107)
-
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::net::SocketAddr;
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use bbcore::ACTUATOR_CHANNELS;
+use bbsim::{VehicleState, Wgs84Pose};
 use bbwire::{
     CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, MAX_JOINTS, McuTelemetry,
     ParamLoadStatus, VehicleDomain, WIRE_SCHEMA_HASH,
@@ -31,6 +35,7 @@ use mcap::records::MessageHeader;
 use mcap::{McapError, WriteOptions, Writer};
 use schemars::JsonSchema;
 use serde::Serialize;
+use tokio::sync::Notify;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::trunk::{
@@ -49,6 +54,31 @@ pub const TOPIC_DROPS: &str = "/bbnav/recorder_drops";
 pub const TOPIC_POLICY_OBSERVATION: &str = "/policy/observation";
 /// Policy tick raw/clamped actions, joint targets, inference latency, and fail-closed status.
 pub const TOPIC_POLICY_ACTION: &str = "/policy/action";
+/// Simulated vehicle ground-truth state and WGS84 pose (`bbnav sitl`).
+pub const TOPIC_TRUTH_POSE: &str = "/sim/truth_pose";
+
+/// Creates an `.mcap` file only if `path` does not exist yet, so a mistyped or reused path can
+/// never truncate an earlier recording.
+///
+/// # Errors
+/// Returns the underlying [`std::io::Error`] if the file already exists or cannot be created.
+pub fn create_recording(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Returns the uniform multi-vehicle SITL topic prefix `/sysid/<n>`.
+#[must_use]
+pub fn sitl_topic_prefix(sysid: u8) -> String {
+    format!("/sysid/{sysid}")
+}
+
+fn prefixed_topic(prefix: &str, suffix: &str) -> String {
+    if prefix.is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
 
 /// Uncompressed bytes buffered per MCAP chunk before it is compressed and written.
 pub const RECORDER_CHUNK_BYTES: u64 = 64 * 1024;
@@ -469,7 +499,69 @@ impl From<&PolicyActionTap> for PolicyActionRecord {
     }
 }
 
-/// The six recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
+/// Scheduled `50 Hz` simulator ground-truth tap item emitted by `bbnav sitl`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimTruthPoseTap {
+    /// Companion monotonic time (us since SITL `base`) when the sample was emitted.
+    pub companion_us: u64,
+    /// Simulated MCU tick time (us on this vehicle's MCU clock).
+    pub mcu_us: u64,
+    /// Constant MCU-to-base offset (`mcu_us - base_us`) for this simulated vehicle.
+    pub mcu_offset_us: u64,
+    pub sysid: u8,
+    pub domain: VehicleDomain,
+    pub armed: bool,
+    pub active_authority: ControlAuthority,
+    pub state: VehicleState,
+    pub pose: Wgs84Pose,
+}
+
+/// One `/sim/truth_pose` message carrying full simulated rigid-body state, WGS84 pose, arming,
+/// and active authority. Non-finite floats serialize as JSON `null`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SimTruthPoseRecord {
+    pub sysid: u8,
+    pub domain: DomainRecord,
+    pub mcu_us: u64,
+    pub armed: bool,
+    pub active_authority: AuthorityRecord,
+    pub pos_ned_m: [Option<f32>; 3],
+    pub vel_ned_m_s: [Option<f32>; 3],
+    pub quat_wxyz: [Option<f32>; 4],
+    pub body_rates_rad_s: [Option<f32>; 3],
+    pub accel_body_m_s2: [Option<f32>; 3],
+    pub actuators: [Option<f32>; ACTUATOR_CHANNELS],
+    pub lat_deg_e7: i32,
+    pub lon_deg_e7: i32,
+    pub alt_mm: i32,
+    pub relative_alt_mm: i32,
+    pub hdg_cdeg: u16,
+}
+
+impl From<&SimTruthPoseTap> for SimTruthPoseRecord {
+    fn from(tap: &SimTruthPoseTap) -> Self {
+        Self {
+            sysid: tap.sysid,
+            domain: tap.domain.into(),
+            mcu_us: tap.mcu_us,
+            armed: tap.armed,
+            active_authority: tap.active_authority.into(),
+            pos_ned_m: tap.state.pos_ned_m.map(finite),
+            vel_ned_m_s: tap.state.vel_ned_m_s.map(finite),
+            quat_wxyz: tap.state.quat_wxyz.map(finite),
+            body_rates_rad_s: tap.state.body_rates_rad_s.map(finite),
+            accel_body_m_s2: tap.state.accel_body_m_s2.map(finite),
+            actuators: tap.state.actuators.map(finite),
+            lat_deg_e7: tap.pose.lat_deg_e7,
+            lon_deg_e7: tap.pose.lon_deg_e7,
+            alt_mm: tap.pose.alt_mm,
+            relative_alt_mm: tap.pose.relative_alt_mm,
+            hdg_cdeg: tap.pose.hdg_cdeg,
+        }
+    }
+}
+
+/// The six trunk recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
 #[must_use]
 pub fn channel_specs() -> [ChannelSpec; 6] {
     [
@@ -506,17 +598,29 @@ pub fn channel_specs() -> [ChannelSpec; 6] {
     ]
 }
 
+/// Channel schema specification for SITL `/sim/truth_pose`.
+#[must_use]
+pub fn truth_pose_channel_spec() -> ChannelSpec {
+    ChannelSpec {
+        topic: TOPIC_TRUTH_POSE,
+        schema_name: "bbnav.SimTruthPoseRecord",
+        schema_json: json_schema::<SimTruthPoseRecord>(),
+    }
+}
+
 const CH_TELEMETRY: usize = 0;
 const CH_COMMAND: usize = 1;
 const CH_HEALTH: usize = 2;
 const CH_DROPS: usize = 3;
 const CH_POLICY_OBSERVATION: usize = 4;
 const CH_POLICY_ACTION: usize = 5;
+const CH_TRUTH_POSE: usize = 6;
+const SITL_CHANNEL_COUNT: usize = 7;
 
 /// A tap item serialized for one channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedMessage {
-    /// Index into [`channel_specs`].
+    /// Index into [`channel_specs`] (or `6` for [`truth_pose_channel_spec`]).
     pub channel: usize,
     pub log_time_ns: u64,
     pub publish_time_ns: u64,
@@ -537,12 +641,44 @@ pub fn mcu_us_to_companion_ns(mcu_us: u64, clock_offset_us: Option<i64>, fallbac
         .unwrap_or(fallback_ns)
 }
 
+/// Maps a simulated vehicle's MCU tick timestamp onto the shared SITL monotonic clock in ns
+/// (`(mcu_us - mcu_offset_us) * 1_000`), falling back to `fallback_ns` on underflow or overflow.
+#[must_use]
+pub fn sim_mcu_us_to_base_ns(mcu_us: u64, mcu_offset_us: u64, fallback_ns: u64) -> u64 {
+    mcu_us
+        .checked_sub(mcu_offset_us)
+        .and_then(|us| us.checked_mul(1_000))
+        .unwrap_or(fallback_ns)
+}
+
+/// Shifts a trunk-local encoded message onto the shared SITL `base` monotonic clock by adding
+/// `trunk_boot_offset_us` (microseconds between SITL `base` and trunk boot).
+#[must_use]
+pub fn shift_encoded_time(mut msg: EncodedMessage, trunk_boot_offset_us: u64) -> EncodedMessage {
+    let delta_ns = us_to_ns(trunk_boot_offset_us);
+    msg.log_time_ns = msg.log_time_ns.saturating_add(delta_ns);
+    msg.publish_time_ns = msg.publish_time_ns.saturating_add(delta_ns);
+    msg
+}
+
 fn us_to_ns(us: u64) -> u64 {
     us.saturating_mul(1_000)
 }
 
 fn to_json<T: Serialize>(record: &T) -> Vec<u8> {
     serde_json::to_vec(record).expect("record types serialize to JSON")
+}
+
+/// Serializes one SITL ground-truth sample for `/sim/truth_pose`.
+#[must_use]
+pub fn encode_truth_pose(tap: &SimTruthPoseTap) -> EncodedMessage {
+    let log_time_ns = us_to_ns(tap.companion_us);
+    EncodedMessage {
+        channel: CH_TRUTH_POSE,
+        log_time_ns,
+        publish_time_ns: sim_mcu_us_to_base_ns(tap.mcu_us, tap.mcu_offset_us, log_time_ns),
+        data: to_json(&SimTruthPoseRecord::from(tap)),
+    }
 }
 
 /// Serializes one tap item for its channel.
@@ -641,22 +777,151 @@ pub struct RecorderSummary {
     pub dropped: u64,
 }
 
-/// Writes tap items to an `.mcap` stream. File I/O is blocking: run it on a blocking thread
-/// ([`run_mcap_recorder`]), never on a trunk task.
-pub struct McapRecorder<W: Write + Seek> {
-    writer: Writer<W>,
-    channel_ids: [u16; 6],
-    sequence: u32,
-    summary: RecorderSummary,
-    last_log_time_ns: u64,
+/// Per-vehicle sink accounting with generated drop reports separated from source data events.
+/// After draining, `source_events_produced_during_subscription == data_messages + dropped`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleSinkSummary {
+    pub sysid: u8,
+    /// Data events written or forwarded, excluding generated `/bbnav/recorder_drops` reports.
+    pub data_messages: u64,
+    /// Generated `/bbnav/recorder_drops` messages written or forwarded.
+    pub drop_reports: u64,
+    /// Sum of `RecvError::Lagged(n)` loss increments attributed to this vehicle on this sink.
+    pub dropped: u64,
+}
+
+/// Detailed multi-vehicle sink summary pairing the aggregate [`RecorderSummary`] with exact
+/// per-vehicle accounting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultiSinkSummary {
+    pub total: RecorderSummary,
+    pub vehicles: Vec<VehicleSinkSummary>,
+}
+
+/// One vehicle's independent per-sink broadcast subscriptions (no intermediate queue).
+pub struct VehicleTapSubscription {
+    pub sysid: u8,
+    /// Microseconds between SITL `base` and this vehicle's trunk boot instant.
+    pub trunk_boot_offset_us: u64,
+    pub trunk_rx: broadcast::Receiver<TrunkTapEvent>,
+    pub truth_rx: broadcast::Receiver<SimTruthPoseTap>,
+}
+
+struct VehicleRecorderState {
     sysid: u8,
+    topic_prefix: String,
+    metadata_name: String,
+    channel_ids: [u16; SITL_CHANNEL_COUNT],
+    has_truth_channel: bool,
+    last_log_time_ns: u64,
+    last_channel_log_time_ns: [u64; SITL_CHANNEL_COUNT],
+    data_messages: u64,
+    drop_reports: u64,
+    dropped: u64,
     domain: Option<VehicleDomain>,
     peer_build_id: Option<u64>,
 }
 
+impl VehicleRecorderState {
+    fn summary(&self) -> VehicleSinkSummary {
+        VehicleSinkSummary {
+            sysid: self.sysid,
+            data_messages: self.data_messages,
+            drop_reports: self.drop_reports,
+            dropped: self.dropped,
+        }
+    }
+}
+
+/// Writes tap items to an `.mcap` stream for either a single `bbnav trunk` vehicle (unprefixed
+/// topics, `"vehicle"` metadata) or multi-vehicle `bbnav sitl` (`/sysid/<n>/...` topics, shared
+/// schemas, `"vehicle:<sysid>"` metadata). File I/O is blocking: run on a dedicated OS thread.
+pub struct McapRecorder<W: Write + Seek> {
+    writer: Writer<W>,
+    sequence: u32,
+    summary: RecorderSummary,
+    vehicles: Vec<VehicleRecorderState>,
+}
+
 impl<W: Write + Seek> McapRecorder<W> {
-    /// Starts a recording and writes the `clock` metadata record pairing `wall_clock_unix_ns`
-    /// with `start_companion_us` on the trunk's monotonic clock.
+    fn create_writer(
+        w: W,
+        wall_clock_unix_ns: u64,
+        start_us: u64,
+        log_time_desc: &str,
+        publish_time_desc: &str,
+    ) -> Result<Writer<W>, McapError> {
+        let mut writer = WriteOptions::new()
+            .compression(Some(mcap::Compression::Zstd))
+            // Small chunks bound what an abrupt stop loses and how long a disk fault stays
+            // unnoticed: about 0.5 s of 250 Hz telemetry plus health per chunk.
+            .chunk_size(Some(RECORDER_CHUNK_BYTES))
+            .profile("")
+            .library(concat!("bbnav/", env!("CARGO_PKG_VERSION")))
+            .create(w)?;
+        writer.write_metadata(&mcap::records::Metadata {
+            name: "clock".to_string(),
+            metadata: BTreeMap::from([
+                (
+                    "wall_clock_unix_ns".to_string(),
+                    wall_clock_unix_ns.to_string(),
+                ),
+                (
+                    "companion_monotonic_ns".to_string(),
+                    us_to_ns(start_us).to_string(),
+                ),
+                ("log_time".to_string(), log_time_desc.to_string()),
+                ("publish_time".to_string(), publish_time_desc.to_string()),
+            ]),
+        })?;
+        Ok(writer)
+    }
+
+    fn register_vehicle_channels(
+        writer: &mut Writer<W>,
+        schema_ids: &[u16],
+        topic_prefix: &str,
+        include_truth_pose: bool,
+    ) -> Result<[u16; SITL_CHANNEL_COUNT], McapError> {
+        let mut channel_ids = [0u16; SITL_CHANNEL_COUNT];
+        for (idx, spec) in channel_specs().iter().enumerate() {
+            let topic = prefixed_topic(topic_prefix, spec.topic);
+            channel_ids[idx] =
+                writer.add_channel(schema_ids[idx], &topic, "json", &BTreeMap::new())?;
+        }
+        if include_truth_pose {
+            let topic = prefixed_topic(topic_prefix, TOPIC_TRUTH_POSE);
+            channel_ids[CH_TRUTH_POSE] =
+                writer.add_channel(schema_ids[CH_TRUTH_POSE], &topic, "json", &BTreeMap::new())?;
+        }
+        Ok(channel_ids)
+    }
+
+    fn add_shared_schemas(
+        writer: &mut Writer<W>,
+        include_truth_pose: bool,
+    ) -> Result<Vec<u16>, McapError> {
+        let mut schema_ids = Vec::with_capacity(SITL_CHANNEL_COUNT);
+        for spec in channel_specs() {
+            schema_ids.push(writer.add_schema(
+                spec.schema_name,
+                "jsonschema",
+                &spec.schema_json,
+            )?);
+        }
+        if include_truth_pose {
+            let truth = truth_pose_channel_spec();
+            schema_ids.push(writer.add_schema(
+                truth.schema_name,
+                "jsonschema",
+                &truth.schema_json,
+            )?);
+        }
+        Ok(schema_ids)
+    }
+
+    /// Starts a single-vehicle `bbnav trunk` recording and writes the `clock` metadata record
+    /// pairing `wall_clock_unix_ns` with `start_companion_us` on the trunk's monotonic clock.
     ///
     /// # Errors
     /// Returns the underlying [`McapError`] if the header, schemas, channels or metadata cannot
@@ -667,132 +932,250 @@ impl<W: Write + Seek> McapRecorder<W> {
         wall_clock_unix_ns: u64,
         start_companion_us: u64,
     ) -> Result<Self, McapError> {
-        let mut writer = WriteOptions::new()
-            .compression(Some(mcap::Compression::Zstd))
-            // Small chunks bound what an abrupt stop loses and how long a disk fault stays
-            // unnoticed: about 0.5 s of 250 Hz telemetry plus health per chunk.
-            .chunk_size(Some(RECORDER_CHUNK_BYTES))
-            .profile("")
-            .library(concat!("bbnav/", env!("CARGO_PKG_VERSION")))
-            .create(w)?;
-        let mut channel_ids = [0u16; 6];
-        for (slot, spec) in channel_ids.iter_mut().zip(channel_specs()) {
-            let schema_id = writer.add_schema(spec.schema_name, "jsonschema", &spec.schema_json)?;
-            *slot = writer.add_channel(schema_id, spec.topic, "json", &BTreeMap::new())?;
-        }
-        writer.write_metadata(&mcap::records::Metadata {
-            name: "clock".to_string(),
-            metadata: BTreeMap::from([
-                (
-                    "wall_clock_unix_ns".to_string(),
-                    wall_clock_unix_ns.to_string(),
-                ),
-                (
-                    "companion_monotonic_ns".to_string(),
-                    us_to_ns(start_companion_us).to_string(),
-                ),
-                (
-                    "log_time".to_string(),
-                    "companion monotonic ns since trunk start".to_string(),
-                ),
-                (
-                    "publish_time".to_string(),
-                    "MCU time mapped onto the companion clock by the ClockSync offset when locked, else log_time".to_string(),
-                ),
-            ]),
-        })?;
+        let mut writer = Self::create_writer(
+            w,
+            wall_clock_unix_ns,
+            start_companion_us,
+            "companion monotonic ns since trunk start",
+            "MCU time mapped onto the companion clock by the ClockSync offset when locked, else log_time",
+        )?;
+        let schema_ids = Self::add_shared_schemas(&mut writer, false)?;
+        let channel_ids = Self::register_vehicle_channels(&mut writer, &schema_ids, "", false)?;
+        let start_ns = us_to_ns(start_companion_us);
         Ok(Self {
             writer,
-            channel_ids,
             sequence: 0,
             summary: RecorderSummary::default(),
-            last_log_time_ns: us_to_ns(start_companion_us),
-            sysid,
-            domain: None,
-            peer_build_id: None,
+            vehicles: vec![VehicleRecorderState {
+                sysid,
+                topic_prefix: String::new(),
+                metadata_name: "vehicle".to_string(),
+                channel_ids,
+                has_truth_channel: false,
+                last_log_time_ns: start_ns,
+                last_channel_log_time_ns: [0; SITL_CHANNEL_COUNT],
+                data_messages: 0,
+                drop_reports: 0,
+                dropped: 0,
+                domain: None,
+                peer_build_id: None,
+            }],
         })
     }
 
-    fn write_encoded(&mut self, msg: &EncodedMessage) -> Result<(), McapError> {
+    /// Starts a multi-vehicle `bbnav sitl` recording sharing one set of `jsonschema` schemas
+    /// across uniform `/sysid/<n>/...` channels and one shared SITL monotonic `base` clock.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] if the header, schemas, channels or metadata cannot
+    /// be written.
+    pub fn new_sitl(
+        w: W,
+        sysids: &[u8],
+        wall_clock_unix_ns: u64,
+        start_base_us: u64,
+    ) -> Result<Self, McapError> {
+        let mut writer = Self::create_writer(
+            w,
+            wall_clock_unix_ns,
+            start_base_us,
+            "companion monotonic ns since SITL start",
+            "MCU or simulated tick time mapped onto the shared SITL monotonic clock when locked/known, else log_time",
+        )?;
+        let schema_ids = Self::add_shared_schemas(&mut writer, true)?;
+        let start_ns = us_to_ns(start_base_us);
+        let mut vehicles = Vec::with_capacity(sysids.len());
+        for &sysid in sysids {
+            let prefix = sitl_topic_prefix(sysid);
+            let channel_ids =
+                Self::register_vehicle_channels(&mut writer, &schema_ids, &prefix, true)?;
+            vehicles.push(VehicleRecorderState {
+                sysid,
+                topic_prefix: prefix,
+                metadata_name: format!("vehicle:{sysid}"),
+                channel_ids,
+                has_truth_channel: true,
+                last_log_time_ns: start_ns,
+                last_channel_log_time_ns: [0; SITL_CHANNEL_COUNT],
+                data_messages: 0,
+                drop_reports: 0,
+                dropped: 0,
+                domain: None,
+                peer_build_id: None,
+            });
+        }
+        Ok(Self {
+            writer,
+            sequence: 0,
+            summary: RecorderSummary::default(),
+            vehicles,
+        })
+    }
+
+    fn write_encoded_for(
+        &mut self,
+        vehicle_idx: usize,
+        msg: &EncodedMessage,
+        is_drop_report: bool,
+    ) -> Result<(), McapError> {
+        let v = &mut self.vehicles[vehicle_idx];
+        debug_assert!(msg.channel < CH_TRUTH_POSE || v.has_truth_channel);
+        let log_time_ns = msg.log_time_ns.max(v.last_channel_log_time_ns[msg.channel]);
         self.sequence = self.sequence.wrapping_add(1);
         self.writer.write_to_known_channel(
             &MessageHeader {
-                channel_id: self.channel_ids[msg.channel],
+                channel_id: v.channel_ids[msg.channel],
                 sequence: self.sequence,
-                log_time: msg.log_time_ns,
+                log_time: log_time_ns,
                 publish_time: msg.publish_time_ns,
             },
             &msg.data,
         )?;
         self.summary.messages += 1;
-        self.last_log_time_ns = self.last_log_time_ns.max(msg.log_time_ns);
+        if is_drop_report {
+            v.drop_reports += 1;
+        } else {
+            v.data_messages += 1;
+        }
+        v.last_channel_log_time_ns[msg.channel] = log_time_ns;
+        v.last_log_time_ns = v.last_log_time_ns.max(log_time_ns);
         Ok(())
     }
 
-    /// Records one tap item on its channel.
+    /// Records one tap item for the single-vehicle recorder (`vehicle_idx = 0`).
     ///
     /// # Errors
     /// Returns the underlying [`McapError`] on a write failure.
     pub fn record(&mut self, event: &TrunkTapEvent) -> Result<(), McapError> {
+        self.record_for(0, 0, event)
+    }
+
+    /// Records one trunk tap item for `vehicle_idx`, shifting timestamps onto the shared SITL
+    /// `base` clock by `trunk_boot_offset_us`.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] on a write failure.
+    pub fn record_for(
+        &mut self,
+        vehicle_idx: usize,
+        trunk_boot_offset_us: u64,
+        event: &TrunkTapEvent,
+    ) -> Result<(), McapError> {
+        let v = &mut self.vehicles[vehicle_idx];
         match event {
             TrunkTapEvent::Telemetry { telemetry, .. } => {
                 if telemetry.param_status == ParamLoadStatus::Loaded
                     && let Some(domain) = telemetry.domain
                 {
-                    self.domain.get_or_insert(domain);
+                    v.domain.get_or_insert(domain);
                 }
             }
             TrunkTapEvent::Health { health, .. } => {
                 if let Some(id) = health.peer_build_id {
-                    self.peer_build_id.get_or_insert(id);
+                    v.peer_build_id.get_or_insert(id);
                 }
             }
             TrunkTapEvent::CommandSent { .. }
             | TrunkTapEvent::PolicyObservation(_)
             | TrunkTapEvent::PolicyAction(_) => {}
         }
-        self.write_encoded(&encode_tap_event(event))
+        let msg = shift_encoded_time(encode_tap_event(event), trunk_boot_offset_us);
+        self.write_encoded_for(vehicle_idx, &msg, false)
     }
 
-    /// Records that this recorder lost `dropped` tap items, stamped at the latest `log_time` seen
-    /// so the drops channel stays monotonic.
+    /// Records one scheduled `/sim/truth_pose` sample for `vehicle_idx`.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] on a write failure.
+    pub fn record_truth_for(
+        &mut self,
+        vehicle_idx: usize,
+        tap: &SimTruthPoseTap,
+    ) -> Result<(), McapError> {
+        self.vehicles[vehicle_idx].domain.get_or_insert(tap.domain);
+        let msg = encode_truth_pose(tap);
+        self.write_encoded_for(vehicle_idx, &msg, false)
+    }
+
+    /// Records that this single-vehicle recorder lost `dropped` tap items, stamped at the latest
+    /// `log_time` seen so the drops channel stays monotonic.
     ///
     /// # Errors
     /// Returns the underlying [`McapError`] on a write failure.
     pub fn record_dropped(&mut self, dropped: u64) -> Result<(), McapError> {
+        self.record_dropped_for(0, dropped)
+    }
+
+    /// Records that this recorder lost `dropped` source items on `vehicle_idx`, stamped at that
+    /// vehicle's latest `log_time` seen so its drops channel stays monotonic.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] on a write failure.
+    pub fn record_dropped_for(
+        &mut self,
+        vehicle_idx: usize,
+        dropped: u64,
+    ) -> Result<(), McapError> {
         self.summary.dropped += dropped;
-        let msg = encode_drops("mcap", self.last_log_time_ns, dropped, self.summary.dropped);
-        self.write_encoded(&msg)
+        let (log_time_ns, dropped_total) = {
+            let v = &mut self.vehicles[vehicle_idx];
+            v.dropped += dropped;
+            (v.last_log_time_ns, v.dropped)
+        };
+        let msg = encode_drops("mcap", log_time_ns, dropped, dropped_total);
+        self.write_encoded_for(vehicle_idx, &msg, true)
+    }
+
+    /// Writes per-vehicle metadata records (`"vehicle"` or `"vehicle:<sysid>"`), the MCAP summary
+    /// and footer, and returns both aggregate and per-vehicle accounting.
+    ///
+    /// # Errors
+    /// Returns the underlying [`McapError`] if metadata or the summary cannot be written.
+    pub fn finish_detailed(mut self) -> Result<(W, MultiSinkSummary), McapError> {
+        let mut vehicle_summaries = Vec::with_capacity(self.vehicles.len());
+        for v in &self.vehicles {
+            let mut metadata = BTreeMap::from([
+                ("sysid".to_string(), v.sysid.to_string()),
+                (
+                    "wire_schema_hash".to_string(),
+                    format!("{WIRE_SCHEMA_HASH:08x}"),
+                ),
+                (
+                    "bbnav_version".to_string(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                ),
+            ]);
+            if !v.topic_prefix.is_empty() {
+                metadata.insert("topic_prefix".to_string(), v.topic_prefix.clone());
+            }
+            if let Some(domain) = v.domain {
+                metadata.insert("domain".to_string(), format!("{domain:?}"));
+            }
+            if let Some(id) = v.peer_build_id {
+                metadata.insert("peer_build_id".to_string(), format!("{id:016x}"));
+            }
+            self.writer.write_metadata(&mcap::records::Metadata {
+                name: v.metadata_name.clone(),
+                metadata,
+            })?;
+            vehicle_summaries.push(v.summary());
+        }
+        self.writer.finish()?;
+        Ok((
+            self.writer.into_inner(),
+            MultiSinkSummary {
+                total: self.summary,
+                vehicles: vehicle_summaries,
+            },
+        ))
     }
 
     /// Writes the `vehicle` metadata record and the MCAP summary and footer.
     ///
     /// # Errors
     /// Returns the underlying [`McapError`] if metadata or the summary cannot be written.
-    pub fn finish(mut self) -> Result<(W, RecorderSummary), McapError> {
-        let mut vehicle = BTreeMap::from([
-            ("sysid".to_string(), self.sysid.to_string()),
-            (
-                "wire_schema_hash".to_string(),
-                format!("{WIRE_SCHEMA_HASH:08x}"),
-            ),
-            (
-                "bbnav_version".to_string(),
-                env!("CARGO_PKG_VERSION").to_string(),
-            ),
-        ]);
-        if let Some(domain) = self.domain {
-            vehicle.insert("domain".to_string(), format!("{domain:?}"));
-        }
-        if let Some(id) = self.peer_build_id {
-            vehicle.insert("peer_build_id".to_string(), format!("{id:016x}"));
-        }
-        self.writer.write_metadata(&mcap::records::Metadata {
-            name: "vehicle".to_string(),
-            metadata: vehicle,
-        })?;
-        self.writer.finish()?;
-        Ok((self.writer.into_inner(), self.summary))
+    pub fn finish(self) -> Result<(W, RecorderSummary), McapError> {
+        self.finish_detailed().map(|(w, s)| (w, s.total))
     }
 }
 
@@ -813,6 +1196,190 @@ pub fn run_mcap_recorder<W: Write + Seek>(
             Err(RecvError::Closed) => return recorder.finish(),
         }
     }
+}
+
+trait MultiVehicleSink: 'static {
+    fn on_trunk(&mut self, vehicle_idx: usize, offset_us: u64, ev: &TrunkTapEvent) -> bool;
+    fn on_truth(&mut self, vehicle_idx: usize, tap: &SimTruthPoseTap) -> bool;
+    fn on_lag(&mut self, vehicle_idx: usize, dropped: u64) -> bool;
+}
+
+/// Directly drains every vehicle's trunk and truth `broadcast::Receiver`s on the current OS
+/// thread with zero intermediate ring buffer. Blocking inside any callback stalls only this
+/// thread, letting each source `broadcast` overflow independently and report exact
+/// `RecvError::Lagged(n)` counts attributed to its `(vehicle_idx, sink)`.
+fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
+    subscriptions: Vec<VehicleTapSubscription>,
+    sink: S,
+) -> S {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread sink runtime");
+    let state = Rc::new(RefCell::new((sink, false)));
+    let abort = Rc::new(Notify::new());
+    let local = tokio::task::LocalSet::new();
+
+    for (idx, sub) in subscriptions.into_iter().enumerate() {
+        let mut trunk_rx = sub.trunk_rx;
+        let offset = sub.trunk_boot_offset_us;
+        let trunk_state = Rc::clone(&state);
+        let trunk_abort = Rc::clone(&abort);
+        local.spawn_local(async move {
+            loop {
+                if trunk_state.borrow().1 {
+                    break;
+                }
+                let item = tokio::select! {
+                    biased;
+                    () = trunk_abort.notified() => break,
+                    res = trunk_rx.recv() => res,
+                };
+                let keep_going = {
+                    let mut s = trunk_state.borrow_mut();
+                    if s.1 {
+                        false
+                    } else {
+                        let ok = match item {
+                            Ok(ev) => s.0.on_trunk(idx, offset, &ev),
+                            Err(RecvError::Lagged(n)) => s.0.on_lag(idx, n),
+                            Err(RecvError::Closed) => break,
+                        };
+                        if !ok {
+                            s.1 = true;
+                        }
+                        ok
+                    }
+                };
+                if !keep_going {
+                    trunk_abort.notify_waiters();
+                    break;
+                }
+            }
+        });
+
+        let mut truth_rx = sub.truth_rx;
+        let truth_state = Rc::clone(&state);
+        let truth_abort = Rc::clone(&abort);
+        local.spawn_local(async move {
+            loop {
+                if truth_state.borrow().1 {
+                    break;
+                }
+                let item = tokio::select! {
+                    biased;
+                    () = truth_abort.notified() => break,
+                    res = truth_rx.recv() => res,
+                };
+                let keep_going = {
+                    let mut s = truth_state.borrow_mut();
+                    if s.1 {
+                        false
+                    } else {
+                        let ok = match item {
+                            Ok(tap) => s.0.on_truth(idx, &tap),
+                            Err(RecvError::Lagged(n)) => s.0.on_lag(idx, n),
+                            Err(RecvError::Closed) => break,
+                        };
+                        if !ok {
+                            s.1 = true;
+                        }
+                        ok
+                    }
+                };
+                if !keep_going {
+                    truth_abort.notify_waiters();
+                    break;
+                }
+            }
+        });
+    }
+
+    rt.block_on(local);
+    Rc::try_unwrap(state)
+        .ok()
+        .expect("all local drain tasks completed")
+        .into_inner()
+        .0
+}
+
+struct McapSink<W: Write + Seek> {
+    recorder: McapRecorder<W>,
+    error: Option<McapError>,
+}
+
+impl<W: Write + Seek + 'static> MultiVehicleSink for McapSink<W> {
+    fn on_trunk(&mut self, vehicle_idx: usize, offset_us: u64, ev: &TrunkTapEvent) -> bool {
+        match self.recorder.record_for(vehicle_idx, offset_us, ev) {
+            Ok(()) => true,
+            Err(err) => {
+                self.error = Some(err);
+                false
+            }
+        }
+    }
+
+    fn on_truth(&mut self, vehicle_idx: usize, tap: &SimTruthPoseTap) -> bool {
+        match self.recorder.record_truth_for(vehicle_idx, tap) {
+            Ok(()) => true,
+            Err(err) => {
+                self.error = Some(err);
+                false
+            }
+        }
+    }
+
+    fn on_lag(&mut self, vehicle_idx: usize, dropped: u64) -> bool {
+        match self.recorder.record_dropped_for(vehicle_idx, dropped) {
+            Ok(()) => true,
+            Err(err) => {
+                self.error = Some(err);
+                false
+            }
+        }
+    }
+}
+
+/// Drains per-vehicle trunk and truth subscriptions directly into `recorder` until every sender
+/// drops, then finishes the `.mcap` file. Must run on a dedicated OS thread (not inside a tokio
+/// runtime worker thread).
+///
+/// # Errors
+/// Returns the first [`McapError`]; vehicle trunks and physics continue unaffected.
+pub fn run_sitl_mcap_recorder<W: Write + Seek + 'static>(
+    subscriptions: Vec<VehicleTapSubscription>,
+    recorder: McapRecorder<W>,
+) -> Result<(W, MultiSinkSummary), McapError> {
+    let sink = drain_vehicle_subscriptions(
+        subscriptions,
+        McapSink {
+            recorder,
+            error: None,
+        },
+    );
+    if let Some(err) = sink.error {
+        return Err(err);
+    }
+    sink.recorder.finish_detailed()
+}
+
+/// Runs [`run_sitl_mcap_recorder`] on its own OS thread and reports the first write error
+/// immediately via `on_error` while simulated vehicles keep running.
+pub fn spawn_sitl_mcap_recorder<W, F>(
+    subscriptions: Vec<VehicleTapSubscription>,
+    recorder: McapRecorder<W>,
+    on_error: F,
+) -> std::thread::JoinHandle<Result<(W, MultiSinkSummary), McapError>>
+where
+    W: Write + Seek + Send + 'static,
+    F: FnOnce(&McapError) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let result = run_sitl_mcap_recorder(subscriptions, recorder);
+        if let Err(err) = &result {
+            on_error(err);
+        }
+        result
+    })
 }
 
 /// The live forwarder's accounting: turns each tap receive into the message to log, or `None`
@@ -843,6 +1410,46 @@ impl LiveForwardState {
     }
 }
 
+struct VehicleLiveState {
+    sysid: u8,
+    channels: Vec<Arc<RawChannel>>,
+    last_log_time_ns: u64,
+    last_channel_log_time_ns: [u64; SITL_CHANNEL_COUNT],
+    data_messages: u64,
+    drop_reports: u64,
+    dropped: u64,
+}
+
+impl VehicleLiveState {
+    fn log_msg(&mut self, msg: &EncodedMessage, is_drop_report: bool) {
+        let log_time_ns = msg
+            .log_time_ns
+            .max(self.last_channel_log_time_ns[msg.channel]);
+        self.channels[msg.channel].log_with_meta(
+            &msg.data,
+            PartialMetadata {
+                log_time: Some(log_time_ns),
+            },
+        );
+        self.last_channel_log_time_ns[msg.channel] = log_time_ns;
+        self.last_log_time_ns = self.last_log_time_ns.max(log_time_ns);
+        if is_drop_report {
+            self.drop_reports += 1;
+        } else {
+            self.data_messages += 1;
+        }
+    }
+
+    fn summary(&self) -> VehicleSinkSummary {
+        VehicleSinkSummary {
+            sysid: self.sysid,
+            data_messages: self.data_messages,
+            drop_reports: self.drop_reports,
+            dropped: self.dropped,
+        }
+    }
+}
+
 /// Runs [`run_mcap_recorder`] on its own OS thread and calls `on_error` from that thread the
 /// moment the recording fails, while the trunk keeps running, so a disk fault is reported during
 /// the flight rather than when the trunk exits.
@@ -864,10 +1471,67 @@ where
     })
 }
 
-/// A running read-only Foxglove WebSocket server and the thread forwarding the tap into it.
+enum LiveForwarderJoin {
+    Single(std::thread::JoinHandle<RecorderSummary>),
+    Multi(std::thread::JoinHandle<MultiSinkSummary>),
+}
+
+/// A bound read-only Foxglove WebSocket server awaiting channel registration and forwarder start.
+/// Allows callers such as `bbnav sitl` to bind the listener before creating an `.mcap` file.
+pub struct BoundFoxgloveServer {
+    ctx: Arc<Context>,
+    server: WebSocketServerHandle,
+}
+
+impl BoundFoxgloveServer {
+    /// Binds a read-only Foxglove WebSocket server on `addr` advertising no client-publish,
+    /// parameter, or service capabilities.
+    ///
+    /// # Errors
+    /// Returns [`FoxgloveError`] if the listener cannot bind.
+    pub async fn bind(addr: SocketAddr) -> Result<Self, FoxgloveError> {
+        let ctx = Context::new();
+        let server = WebSocketServer::new()
+            .name("bbnav")
+            .context(&ctx)
+            .bind(addr.ip().to_string(), addr.port())
+            .start()
+            .await?;
+        Ok(Self { ctx, server })
+    }
+
+    /// The bound TCP port (useful when listening on port `0`).
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    /// Registers `/sysid/<n>/...` channels for every vehicle in `subscriptions` and starts the
+    /// live forwarder thread on this server.
+    ///
+    /// # Errors
+    /// Returns [`FoxgloveError`] if a channel cannot be created.
+    pub fn start_sitl(
+        self,
+        subscriptions: Vec<VehicleTapSubscription>,
+    ) -> Result<FoxgloveLive, FoxgloveError> {
+        let forwarder = spawn_sitl_live_forwarder(&self.ctx, subscriptions)?;
+        Ok(FoxgloveLive {
+            server: self.server,
+            forwarder: LiveForwarderJoin::Multi(forwarder),
+        })
+    }
+
+    /// Stops a bound server that was never started (for atomic startup rollback).
+    pub async fn stop(self) {
+        self.server.stop().wait().await;
+    }
+}
+
+/// A running read-only Foxglove WebSocket server and the thread forwarding tap items into it.
 pub struct FoxgloveLive {
     server: WebSocketServerHandle,
-    forwarder: std::thread::JoinHandle<RecorderSummary>,
+    forwarder: LiveForwarderJoin,
 }
 
 impl FoxgloveLive {
@@ -877,21 +1541,75 @@ impl FoxgloveLive {
         self.server.port()
     }
 
-    /// Stops the server and returns what the forwarder sent and lost. The forwarder ends when
-    /// every tap sender is dropped, so shut the trunk down first.
-    pub async fn stop(self) -> RecorderSummary {
+    /// Stops the server and returns detailed per-vehicle and aggregate forwarder accounting. The
+    /// forwarder ends when every tap sender is dropped, so shut the trunk(s) down first.
+    pub async fn stop_detailed(self) -> MultiSinkSummary {
         let forwarder = self.forwarder;
-        let summary = tokio::task::spawn_blocking(move || forwarder.join())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let summary = tokio::task::spawn_blocking(move || match forwarder {
+            LiveForwarderJoin::Single(handle) => {
+                let total = handle.join().ok().unwrap_or_default();
+                MultiSinkSummary {
+                    total,
+                    vehicles: Vec::new(),
+                }
+            }
+            LiveForwarderJoin::Multi(handle) => handle.join().ok().unwrap_or_default(),
+        })
+        .await
+        .ok()
+        .unwrap_or_default();
         self.server.stop().wait().await;
         summary
     }
+
+    /// Stops the server and returns what the forwarder sent and lost. The forwarder ends when
+    /// every tap sender is dropped, so shut the trunk down first.
+    pub async fn stop(self) -> RecorderSummary {
+        self.stop_detailed().await.total
+    }
 }
 
-/// Registers the four recorded channels on `ctx` and forwards `rx` into them from a dedicated OS
+fn register_foxglove_channels(
+    ctx: &Arc<Context>,
+    topic_prefix: &str,
+    include_truth_pose: bool,
+) -> Result<Vec<Arc<RawChannel>>, FoxgloveError> {
+    let mut channels = Vec::with_capacity(if include_truth_pose {
+        SITL_CHANNEL_COUNT
+    } else {
+        6
+    });
+    for spec in channel_specs() {
+        let topic = prefixed_topic(topic_prefix, spec.topic);
+        channels.push(
+            ctx.channel_builder(&topic)
+                .message_encoding("json")
+                .schema(Schema::new(
+                    spec.schema_name,
+                    "jsonschema",
+                    spec.schema_json,
+                ))
+                .build_raw()?,
+        );
+    }
+    if include_truth_pose {
+        let spec = truth_pose_channel_spec();
+        let topic = prefixed_topic(topic_prefix, spec.topic);
+        channels.push(
+            ctx.channel_builder(&topic)
+                .message_encoding("json")
+                .schema(Schema::new(
+                    spec.schema_name,
+                    "jsonschema",
+                    spec.schema_json,
+                ))
+                .build_raw()?,
+        );
+    }
+    Ok(channels)
+}
+
+/// Registers the six trunk channels on `ctx` and forwards `rx` into them from a dedicated OS
 /// thread. Logging to a sink happens on that thread only, so even a sink that blocks outright
 /// stalls just the forwarder: the tap keeps its never-waiting send, the forwarder lags, and the
 /// loss is written to `/bbnav/recorder_drops` once it catches up.
@@ -902,19 +1620,7 @@ pub fn spawn_live_forwarder(
     ctx: &Arc<Context>,
     mut rx: broadcast::Receiver<TrunkTapEvent>,
 ) -> Result<std::thread::JoinHandle<RecorderSummary>, FoxgloveError> {
-    let mut channels: Vec<Arc<RawChannel>> = Vec::with_capacity(6);
-    for spec in channel_specs() {
-        channels.push(
-            ctx.channel_builder(spec.topic)
-                .message_encoding("json")
-                .schema(Schema::new(
-                    spec.schema_name,
-                    "jsonschema",
-                    spec.schema_json,
-                ))
-                .build_raw()?,
-        );
-    }
+    let channels = register_foxglove_channels(ctx, "", false)?;
     let ctx = Arc::clone(ctx);
     Ok(std::thread::spawn(move || {
         let mut state = LiveForwardState::default();
@@ -932,9 +1638,80 @@ pub fn spawn_live_forwarder(
     }))
 }
 
-/// Starts a Foxglove WebSocket server on `addr` advertising the four recorded channels with
-/// their `jsonschema` schemas and no client capabilities (no publish, parameters or services),
-/// and forwards `rx` into it ([`spawn_live_forwarder`]). The server queues a bounded backlog per
+struct FoxgloveMultiSink {
+    vehicles: Vec<VehicleLiveState>,
+}
+
+impl MultiVehicleSink for FoxgloveMultiSink {
+    fn on_trunk(&mut self, vehicle_idx: usize, offset_us: u64, ev: &TrunkTapEvent) -> bool {
+        let msg = shift_encoded_time(encode_tap_event(ev), offset_us);
+        self.vehicles[vehicle_idx].log_msg(&msg, false);
+        true
+    }
+
+    fn on_truth(&mut self, vehicle_idx: usize, tap: &SimTruthPoseTap) -> bool {
+        let msg = encode_truth_pose(tap);
+        self.vehicles[vehicle_idx].log_msg(&msg, false);
+        true
+    }
+
+    fn on_lag(&mut self, vehicle_idx: usize, dropped: u64) -> bool {
+        let v = &mut self.vehicles[vehicle_idx];
+        v.dropped += dropped;
+        let msg = encode_drops("foxglove", v.last_log_time_ns, dropped, v.dropped);
+        v.log_msg(&msg, true);
+        true
+    }
+}
+
+/// Registers `/sysid/<n>/...` channels (including `/sim/truth_pose`) on `ctx` for each vehicle
+/// and forwards its trunk and truth subscriptions directly from a dedicated OS thread with no
+/// intermediate ring buffer. Lag at any source receiver is attributed directly to `(sysid,
+/// "foxglove")` on `/sysid/<n>/bbnav/recorder_drops` and excluded from `data_messages`.
+///
+/// # Errors
+/// Returns [`FoxgloveError`] if a channel cannot be created.
+pub fn spawn_sitl_live_forwarder(
+    ctx: &Arc<Context>,
+    subscriptions: Vec<VehicleTapSubscription>,
+) -> Result<std::thread::JoinHandle<MultiSinkSummary>, FoxgloveError> {
+    let mut vehicles = Vec::with_capacity(subscriptions.len());
+    for sub in &subscriptions {
+        let prefix = sitl_topic_prefix(sub.sysid);
+        let channels = register_foxglove_channels(ctx, &prefix, true)?;
+        vehicles.push(VehicleLiveState {
+            sysid: sub.sysid,
+            channels,
+            last_log_time_ns: 0,
+            last_channel_log_time_ns: [0; SITL_CHANNEL_COUNT],
+            data_messages: 0,
+            drop_reports: 0,
+            dropped: 0,
+        });
+    }
+    let ctx = Arc::clone(ctx);
+    Ok(std::thread::spawn(move || {
+        let sink = drain_vehicle_subscriptions(subscriptions, FoxgloveMultiSink { vehicles });
+        // Keep the context (and its channels) alive until every tap closes.
+        drop(ctx);
+        let mut total = RecorderSummary::default();
+        let mut summaries = Vec::with_capacity(sink.vehicles.len());
+        for v in sink.vehicles {
+            let s = v.summary();
+            total.messages += s.data_messages + s.drop_reports;
+            total.dropped += s.dropped;
+            summaries.push(s);
+        }
+        MultiSinkSummary {
+            total,
+            vehicles: summaries,
+        }
+    }))
+}
+
+/// Starts a Foxglove WebSocket server on `addr` advertising the six trunk channels with their
+/// `jsonschema` schemas and no client capabilities (no publish, parameters or services), and
+/// forwards `rx` into it ([`spawn_live_forwarder`]). The server queues a bounded backlog per
 /// client and drops a slow client's oldest messages rather than wait.
 ///
 /// # Errors
@@ -943,15 +1720,26 @@ pub async fn start_foxglove_live(
     addr: SocketAddr,
     rx: broadcast::Receiver<TrunkTapEvent>,
 ) -> Result<FoxgloveLive, FoxgloveError> {
-    let ctx = Context::new();
-    let server = WebSocketServer::new()
-        .name("bbnav")
-        .context(&ctx)
-        .bind(addr.ip().to_string(), addr.port())
-        .start()
-        .await?;
-    let forwarder = spawn_live_forwarder(&ctx, rx)?;
-    Ok(FoxgloveLive { server, forwarder })
+    let bound = BoundFoxgloveServer::bind(addr).await?;
+    let forwarder = spawn_live_forwarder(&bound.ctx, rx)?;
+    Ok(FoxgloveLive {
+        server: bound.server,
+        forwarder: LiveForwarderJoin::Single(forwarder),
+    })
+}
+
+/// Starts one read-only Foxglove WebSocket server on `addr` serving every simulated vehicle under
+/// `/sysid/<n>/...` with no client-publish, parameter, or service capabilities.
+///
+/// # Errors
+/// Returns [`FoxgloveError`] if the listener cannot bind or a channel cannot be created.
+pub async fn start_sitl_foxglove_live(
+    addr: SocketAddr,
+    subscriptions: Vec<VehicleTapSubscription>,
+) -> Result<FoxgloveLive, FoxgloveError> {
+    BoundFoxgloveServer::bind(addr)
+        .await?
+        .start_sitl(subscriptions)
 }
 
 #[cfg(test)]
@@ -1324,5 +2112,507 @@ mod tests {
             .map(|(_, _, _, v)| v["domain"].as_str().unwrap())
             .collect();
         assert_eq!(domains, ["Rover", "Quadcopter"]);
+    }
+
+    fn truth_tap(sysid: u8, domain: VehicleDomain, mcu_us: u64, offset_us: u64) -> SimTruthPoseTap {
+        SimTruthPoseTap {
+            companion_us: mcu_us.saturating_sub(offset_us) + 500,
+            mcu_us,
+            mcu_offset_us: offset_us,
+            sysid,
+            domain,
+            armed: true,
+            active_authority: ControlAuthority::CompanionTeleop,
+            state: VehicleState {
+                pos_ned_m: [1.5, -2.0, -3.5],
+                vel_ned_m_s: [0.5, 0.25, -0.1],
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                body_rates_rad_s: [0.01, -0.02, 0.03],
+                accel_body_m_s2: [0.0, 0.0, -9.80665],
+                actuators: [0.1, 0.2, 0.3, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            pose: Wgs84Pose {
+                lat_deg_e7: 302_672_000,
+                lon_deg_e7: -977_431_000,
+                alt_mm: 153_500,
+                relative_alt_mm: 3_500,
+                hdg_cdeg: 9_000,
+            },
+        }
+    }
+
+    // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+    #[test]
+    fn truth_pose_clock_mapping_shift_and_nonfinite_schema_validation() {
+        // Exact offset subtraction: (2_500_000 - 1_000_000) * 1_000 = 1_500_000_000 ns.
+        assert_eq!(
+            sim_mcu_us_to_base_ns(2_500_000, 1_000_000, 99),
+            1_500_000_000
+        );
+        // Underflow (mcu_us < mcu_offset_us) and u64 overflow fall back to fallback_ns.
+        assert_eq!(sim_mcu_us_to_base_ns(500_000, 1_000_000, 99), 99);
+        assert_eq!(sim_mcu_us_to_base_ns(u64::MAX, 0, 77), 77);
+
+        let base_msg = EncodedMessage {
+            channel: CH_TELEMETRY,
+            log_time_ns: 100_000,
+            publish_time_ns: 80_000,
+            data: Vec::new(),
+        };
+        let shifted = shift_encoded_time(base_msg.clone(), 25);
+        assert_eq!(shifted.log_time_ns, 125_000);
+        assert_eq!(shifted.publish_time_ns, 105_000);
+        assert_eq!(shift_encoded_time(base_msg.clone(), 0), base_msg);
+
+        // Non-finite floats across every VehicleState array serialize as JSON null and pass
+        // validation against the embedded SimTruthPoseRecord JSON Schema.
+        let mut tap = truth_tap(3, VehicleDomain::SurfaceBoat, 3_020_000, 3_000_000);
+        tap.state.pos_ned_m[1] = f32::NAN;
+        tap.state.vel_ned_m_s[0] = f32::INFINITY;
+        tap.state.quat_wxyz[2] = f32::NEG_INFINITY;
+        tap.state.body_rates_rad_s[2] = f32::NAN;
+        tap.state.accel_body_m_s2[0] = f32::INFINITY;
+        tap.state.actuators[4] = f32::NEG_INFINITY;
+
+        let encoded = encode_truth_pose(&tap);
+        assert_eq!(encoded.channel, CH_TRUTH_POSE);
+        assert_eq!(encoded.log_time_ns, 20_500_000);
+        assert_eq!(encoded.publish_time_ns, 20_000_000);
+
+        let spec = truth_pose_channel_spec();
+        let schema_val: serde_json::Value = serde_json::from_slice(&spec.schema_json).unwrap();
+        let validator = jsonschema::validator_for(&schema_val).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&encoded.data).unwrap();
+        assert!(
+            validator.is_valid(&payload),
+            "truth pose payload failed embedded schema validation"
+        );
+        assert_eq!(payload["sysid"], 3);
+        assert_eq!(payload["domain"], "SurfaceBoat");
+        assert_eq!(payload["mcu_us"], 3_020_000);
+        assert_eq!(payload["armed"], true);
+        assert_eq!(payload["active_authority"], "CompanionTeleop");
+        assert!(payload["pos_ned_m"][1].is_null());
+        assert!(payload["vel_ned_m_s"][0].is_null());
+        assert!(payload["quat_wxyz"][2].is_null());
+        assert!(payload["body_rates_rad_s"][2].is_null());
+        assert!(payload["accel_body_m_s2"][0].is_null());
+        assert!(payload["actuators"][4].is_null());
+        assert_eq!(payload["lat_deg_e7"], 302_672_000);
+        assert_eq!(payload["hdg_cdeg"], 9_000);
+    }
+
+    // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+    #[test]
+    fn sitl_mcap_recorder_shares_schemas_prefixes_topics_and_tracks_first_seen_metadata() {
+        let mut rec =
+            McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7, 8], 1_700_000_000_000, 0).unwrap();
+        let base_health = crate::trunk::CompanionTrunkCore::new(200_000, 20_000, 500).snapshot(0);
+        let mut h7 = base_health;
+        h7.peer_build_id = Some(0x1111_0000_0000_0007);
+        let mut h8 = base_health;
+        h8.peer_build_id = Some(0x2222_0000_0000_0008);
+
+        rec.record_for(
+            0,
+            100,
+            &TrunkTapEvent::Telemetry {
+                rx_companion_us: 10_000,
+                clock_offset_us: Some(1_000_100),
+                telemetry: telemetry(1_010_000, VehicleDomain::Quadcopter),
+            },
+        )
+        .unwrap();
+        rec.record_for(
+            0,
+            100,
+            &TrunkTapEvent::Health {
+                companion_us: 10_500,
+                health: h7,
+            },
+        )
+        .unwrap();
+        rec.record_truth_for(
+            0,
+            &truth_tap(7, VehicleDomain::Quadcopter, 1_010_000, 1_000_000),
+        )
+        .unwrap();
+        rec.record_for(
+            1,
+            250,
+            &TrunkTapEvent::Telemetry {
+                rx_companion_us: 20_000,
+                clock_offset_us: Some(2_000_250),
+                telemetry: telemetry(2_020_000, VehicleDomain::Rover),
+            },
+        )
+        .unwrap();
+        rec.record_for(
+            1,
+            250,
+            &TrunkTapEvent::Health {
+                companion_us: 20_500,
+                health: h8,
+            },
+        )
+        .unwrap();
+        rec.record_truth_for(1, &truth_tap(8, VehicleDomain::Rover, 2_020_000, 2_000_000))
+            .unwrap();
+        rec.record_dropped_for(0, 4).unwrap();
+
+        let (cursor, summary) = rec.finish_detailed().unwrap();
+        assert_eq!(
+            summary.vehicles,
+            vec![
+                VehicleSinkSummary {
+                    sysid: 7,
+                    data_messages: 3,
+                    drop_reports: 1,
+                    dropped: 4,
+                },
+                VehicleSinkSummary {
+                    sysid: 8,
+                    data_messages: 3,
+                    drop_reports: 0,
+                    dropped: 0,
+                },
+            ]
+        );
+        assert_eq!(
+            summary.total,
+            RecorderSummary {
+                messages: 7,
+                dropped: 4,
+            }
+        );
+
+        let buf = cursor.into_inner();
+        // Exactly 7 shared Schema records across 2 vehicles (14 Channel records).
+        let mut schema_count = 0usize;
+        let mut channel_count = 0usize;
+        for record in mcap::read::LinearReader::new(&buf).unwrap() {
+            match record.unwrap() {
+                mcap::records::Record::Schema { .. } => schema_count += 1,
+                mcap::records::Record::Channel(_) => channel_count += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(schema_count, SITL_CHANNEL_COUNT);
+        assert_eq!(channel_count, 2 * SITL_CHANNEL_COUNT);
+
+        // Trunk telemetry shifted by trunk_boot_offset_us aligns publish_time with /sim/truth_pose.
+        let msgs = recorded(&buf);
+        let v7_telem = msgs
+            .iter()
+            .find(|(t, ..)| t == "/sysid/7/mcu/telemetry")
+            .unwrap();
+        let v7_truth = msgs
+            .iter()
+            .find(|(t, ..)| t == "/sysid/7/sim/truth_pose")
+            .unwrap();
+        // (1_010_000 - 1_000_100 + 100) * 1_000 = 10_000_000 ns on shared base clock.
+        assert_eq!(v7_telem.1, 10_100_000);
+        assert_eq!(v7_telem.2, 10_000_000);
+        assert_eq!(v7_truth.2, 10_000_000);
+
+        let v7_meta = metadata(&buf, "vehicle:7");
+        assert_eq!(v7_meta["sysid"], "7");
+        assert_eq!(v7_meta["topic_prefix"], "/sysid/7");
+        assert_eq!(v7_meta["domain"], "Quadcopter");
+        assert_eq!(v7_meta["peer_build_id"], "1111000000000007");
+        let v8_meta = metadata(&buf, "vehicle:8");
+        assert_eq!(v8_meta["sysid"], "8");
+        assert_eq!(v8_meta["topic_prefix"], "/sysid/8");
+        assert_eq!(v8_meta["domain"], "Rover");
+        assert_eq!(v8_meta["peer_build_id"], "2222000000000008");
+    }
+
+    struct LiveTestSink {
+        id: foxglove::SinkId,
+        gate: std::sync::Mutex<LiveSinkGate>,
+        cv: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct LiveSinkGate {
+        open: bool,
+        entered: bool,
+        data_by_sysid: BTreeMap<u8, u64>,
+        drops_by_sysid: BTreeMap<u8, u64>,
+    }
+
+    impl LiveTestSink {
+        fn new(open: bool) -> Arc<Self> {
+            Arc::new(Self {
+                id: foxglove::SinkId::next(),
+                gate: std::sync::Mutex::new(LiveSinkGate {
+                    open,
+                    ..LiveSinkGate::default()
+                }),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn wait_entered(&self) {
+            let mut g = self.gate.lock().unwrap();
+            while !g.entered {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            let mut g = self.gate.lock().unwrap();
+            g.open = true;
+            self.cv.notify_all();
+        }
+    }
+
+    impl foxglove::Sink for LiveTestSink {
+        fn id(&self) -> foxglove::SinkId {
+            self.id
+        }
+
+        fn log(
+            &self,
+            channel: &foxglove::RawChannel,
+            msg: &[u8],
+            _metadata: &foxglove::Metadata,
+        ) -> Result<(), foxglove::FoxgloveError> {
+            let topic = channel.topic();
+            let sysid: u8 = topic
+                .strip_prefix("/sysid/")
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|s| s.parse().ok())
+                .expect("SITL topic carries /sysid/<n>/ prefix");
+            let mut g = self.gate.lock().unwrap();
+            g.entered = true;
+            self.cv.notify_all();
+            if topic.ends_with(TOPIC_DROPS) {
+                let v: serde_json::Value = serde_json::from_slice(msg).unwrap();
+                *g.drops_by_sysid.entry(sysid).or_default() += v["dropped"].as_u64().unwrap();
+            } else {
+                *g.data_by_sysid.entry(sysid).or_default() += 1;
+            }
+            while !g.open {
+                g = self.cv.wait(g).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+    #[test]
+    fn independent_sink_stalls_attribute_unequal_per_vehicle_losses_without_affecting_healthy_sink()
+    {
+        for stall_mcap in [true, false] {
+            // Two vehicles with bounded broadcasts (cap 16) publishing interleaved events at
+            // unequal rates: sysid 1 sends 80 trunk + 36 truth (116 total); sysid 2 sends
+            // 36 trunk + 24 truth (60 total), including non-finite float fixtures on both.
+            let (v1_trunk_tx, _) = broadcast::channel::<TrunkTapEvent>(16);
+            let (v1_truth_tx, _) = broadcast::channel::<SimTruthPoseTap>(16);
+            let (v2_trunk_tx, _) = broadcast::channel::<TrunkTapEvent>(16);
+            let (v2_truth_tx, _) = broadcast::channel::<SimTruthPoseTap>(16);
+
+            let mcap_subs = vec![
+                VehicleTapSubscription {
+                    sysid: 1,
+                    trunk_boot_offset_us: 0,
+                    trunk_rx: v1_trunk_tx.subscribe(),
+                    truth_rx: v1_truth_tx.subscribe(),
+                },
+                VehicleTapSubscription {
+                    sysid: 2,
+                    trunk_boot_offset_us: 0,
+                    trunk_rx: v2_trunk_tx.subscribe(),
+                    truth_rx: v2_truth_tx.subscribe(),
+                },
+            ];
+            let fg_subs = vec![
+                VehicleTapSubscription {
+                    sysid: 1,
+                    trunk_boot_offset_us: 0,
+                    trunk_rx: v1_trunk_tx.subscribe(),
+                    truth_rx: v1_truth_tx.subscribe(),
+                },
+                VehicleTapSubscription {
+                    sysid: 2,
+                    trunk_boot_offset_us: 0,
+                    trunk_rx: v2_trunk_tx.subscribe(),
+                    truth_rx: v2_truth_tx.subscribe(),
+                },
+            ];
+
+            let live_ctx = Context::new();
+            let live_sink = LiveTestSink::new(stall_mcap);
+            live_ctx.add_sink(live_sink.clone());
+            let fg_thread = spawn_sitl_live_forwarder(&live_ctx, fg_subs).unwrap();
+
+            let mcap_recorder =
+                McapRecorder::new_sitl(Cursor::new(Vec::new()), &[1, 2], 1_700_000_000_000, 0)
+                    .unwrap();
+
+            // When stall_mcap is true, keep mcap_subs unread until all sends finish while
+            // Foxglove drains live; when stall_mcap is false, run MCAP live while Foxglove is
+            // blocked inside LiveTestSink on its first event.
+            let (mcap_thread, deferred_mcap) = if stall_mcap {
+                (None, Some((mcap_subs, mcap_recorder)))
+            } else {
+                (
+                    Some(spawn_sitl_mcap_recorder(mcap_subs, mcap_recorder, |e| {
+                        panic!("unexpected mcap error: {e}")
+                    })),
+                    None,
+                )
+            };
+
+            let mut produced: BTreeMap<u8, u64> = BTreeMap::from([(1, 0), (2, 0)]);
+
+            let send_trunk = |produced: &mut BTreeMap<u8, u64>,
+                              sysid: u8,
+                              seq: u64,
+                              tx: &broadcast::Sender<TrunkTapEvent>| {
+                let dom = if sysid == 1 {
+                    VehicleDomain::Quadcopter
+                } else {
+                    VehicleDomain::Rover
+                };
+                let _ = tx.send(TrunkTapEvent::Telemetry {
+                    rx_companion_us: 1_000 + seq * 4_000,
+                    clock_offset_us: Some(1_000_000),
+                    telemetry: telemetry(1_001_000 + seq * 4_000, dom),
+                });
+                *produced.get_mut(&sysid).unwrap() += 1;
+            };
+            let send_truth =
+                |produced: &mut BTreeMap<u8, u64>,
+                 sysid: u8,
+                 seq: u64,
+                 nonfinite: bool,
+                 tx: &broadcast::Sender<SimTruthPoseTap>| {
+                    let dom = if sysid == 1 {
+                        VehicleDomain::Quadcopter
+                    } else {
+                        VehicleDomain::Rover
+                    };
+                    let mut tap = truth_tap(sysid, dom, 1_000_000 + (seq + 1) * 20_000, 1_000_000);
+                    if nonfinite {
+                        tap.state.pos_ned_m[0] = f32::NAN;
+                    }
+                    let _ = tx.send(tap);
+                    *produced.get_mut(&sysid).unwrap() += 1;
+                };
+
+            if !stall_mcap {
+                send_trunk(&mut produced, 1, 0, &v1_trunk_tx);
+                live_sink.wait_entered();
+            }
+
+            // Interleave unequal bursts across both vehicles, pausing every 4 sends so the
+            // unaffected sink stays well within the 16-slot capacity while the stalled sink
+            // overflows all four source broadcasts by unequal amounts.
+            for i in 0..80u64 {
+                let seq = if stall_mcap { i } else { i + 1 };
+                send_trunk(&mut produced, 1, seq, &v1_trunk_tx);
+                if i < 36 {
+                    send_truth(&mut produced, 1, i, i == 0, &v1_truth_tx);
+                    send_trunk(&mut produced, 2, i, &v2_trunk_tx);
+                }
+                if i < 24 {
+                    send_truth(&mut produced, 2, i, i == 0, &v2_truth_tx);
+                }
+                if i % 4 == 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+
+            // Close all senders.
+            drop(v1_trunk_tx);
+            drop(v1_truth_tx);
+            drop(v2_trunk_tx);
+            drop(v2_truth_tx);
+
+            if !stall_mcap {
+                live_sink.open();
+            }
+
+            let fg_summary = fg_thread.join().unwrap();
+            let (mcap_cursor, mcap_summary) = match (mcap_thread, deferred_mcap) {
+                (Some(h), None) => h.join().unwrap().unwrap(),
+                (None, Some((subs, rec))) => {
+                    spawn_sitl_mcap_recorder(subs, rec, |e| panic!("unexpected mcap error: {e}"))
+                        .join()
+                        .unwrap()
+                        .unwrap()
+                }
+                _ => unreachable!(),
+            };
+
+            // Independent MCAP read-back verifying schema validity, data counts (excluding drop
+            // reports), and drop-report sums per sysid.
+            let buf = mcap_cursor.into_inner();
+            let mut mcap_data_by_sysid: BTreeMap<u8, u64> = BTreeMap::from([(1, 0), (2, 0)]);
+            let mut mcap_drops_by_sysid: BTreeMap<u8, u64> = BTreeMap::from([(1, 0), (2, 0)]);
+            let mut validators = BTreeMap::new();
+            for msg in mcap::MessageStream::new(&buf).unwrap() {
+                let msg = msg.unwrap();
+                let schema = msg.channel.schema.as_ref().unwrap();
+                let validator = validators.entry(schema.id).or_insert_with(|| {
+                    let s: serde_json::Value = serde_json::from_slice(&schema.data).unwrap();
+                    jsonschema::validator_for(&s).unwrap()
+                });
+                let val: serde_json::Value = serde_json::from_slice(&msg.data).unwrap();
+                assert!(validator.is_valid(&val));
+                let sysid: u8 = msg
+                    .channel
+                    .topic
+                    .strip_prefix("/sysid/")
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if msg.channel.topic.ends_with(TOPIC_DROPS) {
+                    *mcap_drops_by_sysid.get_mut(&sysid).unwrap() +=
+                        val["dropped"].as_u64().unwrap();
+                } else {
+                    *mcap_data_by_sysid.get_mut(&sysid).unwrap() += 1;
+                }
+            }
+
+            let live_gate = live_sink.gate.lock().unwrap();
+            for (idx, sysid) in [1u8, 2u8].into_iter().enumerate() {
+                let prod = produced[&sysid];
+                let m = mcap_summary.vehicles[idx];
+                let f = fg_summary.vehicles[idx];
+                assert_eq!(m.sysid, sysid);
+                assert_eq!(f.sysid, sysid);
+                assert_eq!(m.data_messages, mcap_data_by_sysid[&sysid]);
+                assert_eq!(m.dropped, mcap_drops_by_sysid[&sysid]);
+                assert_eq!(m.data_messages + m.dropped, prod);
+
+                let live_data = *live_gate.data_by_sysid.get(&sysid).unwrap_or(&0);
+                let live_drops = *live_gate.drops_by_sysid.get(&sysid).unwrap_or(&0);
+                assert_eq!(f.data_messages, live_data);
+                assert_eq!(f.dropped, live_drops);
+                assert_eq!(f.data_messages + f.dropped, prod);
+            }
+
+            if stall_mcap {
+                // MCAP was stalled and lost unequal counts (sysid 1 > sysid 2); Foxglove had 0 loss.
+                assert!(mcap_summary.vehicles[0].dropped > mcap_summary.vehicles[1].dropped);
+                assert!(mcap_summary.vehicles[1].dropped > 0);
+                assert_eq!(fg_summary.total.dropped, 0);
+                assert_eq!(fg_summary.vehicles[0].data_messages, produced[&1]);
+                assert_eq!(fg_summary.vehicles[1].data_messages, produced[&2]);
+            } else {
+                // Foxglove was stalled and lost unequal counts (sysid 1 > sysid 2); MCAP had 0 loss.
+                assert!(fg_summary.vehicles[0].dropped > fg_summary.vehicles[1].dropped);
+                assert!(fg_summary.vehicles[1].dropped > 0);
+                assert_eq!(mcap_summary.total.dropped, 0);
+                assert_eq!(mcap_summary.vehicles[0].data_messages, produced[&1]);
+                assert_eq!(mcap_summary.vehicles[1].data_messages, produced[&2]);
+            }
+        }
     }
 }
