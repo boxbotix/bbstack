@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [x] 1.1 Proposal approved by judge
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
   - Premise: `.agents/protocol.md:19`, `openspec/changes/mujoco-jointbus-bridge-167/{proposal.md,design.md,specs/sitl-physics/spec.md}` (planned gate files: none). Acceptance: owner or judge records approval matching `ateam state spec-queue` digest, clears this hold in one commit, and `ateam state spec-check` passes.
 
 ## 2. `JointBus` Plant Seam, Fixed Model Conventions, and `VirtualReflexNode` Wiring (`crates/bbsim`)
@@ -32,4 +32,9 @@
 ## 6. Round-2 Review Fixes (`Verdict: REQUEST CHANGES` at `1350d56`)
 
 - [x] 6.1 Preserve compatible unsent `(McuTelemetry, JointTelemetry)` pairs across delayed TX polls in `crates/bbsim/src/reflex_node.rs` so `5 ms`, `10 ms`, and `20 ms` poll schedules keep bounded progress on both streams within the `50 ms` `PolicySupervisor` budget without backward timestamps, duplicate frames, priority inversions (`Pong > Hello > McuTelemetry > JointTelemetry`), or post-fault joint leakage, and verify multi-phase `5/10/20 ms` and per-tick-to-delayed switch schedules through `bbnav::CompanionTrunkCore` in `crates/bbnav/tests/mujoco_jointbus.rs`.
-- [x] 6.2 Reject future (`jt.uptime_us > now_us`) and rolled-back (`< last valid/emitted`) `JointPlant` timestamps in `VirtualReflexNode::step_1khz` before queueing `pending_joint_telemetry` or advancing emission watermarks (failing closed without poisoning subsequent valid cycles), and verify one-shot future `jt.uptime_us` recovery through `bbnav::CompanionTrunkCore` in `crates/bbnav/tests/mujoco_jointbus.rs`.
+- [x] 6.2 Reject future (`jt.uptime_us > now_us`) and rolled-back (`< last valid/emitted`) `JointPlant` timestamps in `VirtualReflexNode::step_1khz` before queueing `pending_joint_telemetry` or advancing emission watermarks (failing closed without poisoning subsequent valid cycles), and verify one-shot future `jt.uptime_us` recovery through `bbnav::CompanionTrunkCore` in `crates/bbnav/tests/mujoco_jointbus.rs` (emitted-watermark acceptance half superseded by Task `7.1`).
+
+## 7. Round-4 Architect Alignment (`RL-1` Option A, `RL-2a`, `RL-Q3`, `RL-Q4`)
+
+- [ ] 7.1 Simplify `crates/bbsim/src/reflex_node.rs` per `design.md` `## Round-limit read` (superseding Tasks `5.2`, `6.1`, and the emitted-watermark half of `6.2`): remove `pending_compatible_pair`, the `last_emitted_telem_uptime_us` check in plant acceptance, and `emit_telemetry_if_monotonic`; accept joint snapshots by own-stream checks only (`Ok`, `jt.uptime_us <= now_us`, `jt.uptime_us >= prev_valid_jt_uptime_us`, wire-quantizable), counting future or own-stream-rollback joint stamps as failed reads (`RL-Q4`); drain `Pong`/`Hello` first in `poll_companion_tx`, then take both slots and emit `McuTelemetry` and `JointTelemetry` in ascending `uptime_us` order (`McuTelemetry` first on ties) with original timestamps, skipping only a `JointTelemetry` strictly older than the last telemetry timestamp sent (`RL-1` Option A); update the two pinned old-behavior unit cases in `crates/bbsim/src/reflex_node.rs` and add multi-phase `1/4/5/10/20 ms` + per-tick-to-delayed switch + `0..1 tick` lag + `> 1 tick` poll-invariance tests in `crates/bbsim/src/reflex_node.rs` and `crates/bbnav/tests/mujoco_jointbus.rs`.
+  - Premise: `openspec/changes/mujoco-jointbus-bridge-167/design.md` `## Round-limit read`, `crates/bbsim/src/reflex_node.rs`, `crates/bbnav/tests/mujoco_jointbus.rs`. Acceptance: zero regression on `McuTelemetry` vs base, bounded joint delivery across every phase of `1/4/5/10/20 ms` polls and per-tick-to-delayed switches up to `1 tick` lag, poll-independent simulated state for `> 1 tick` lag, `0` survivors on scoped `cargo mutants -p bbsim`, and green `task verify` + required CI.
