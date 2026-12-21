@@ -2854,7 +2854,7 @@ impl MavlinkEdgeAdapter {
         }
         match cmd.command {
             MAV_CMD_COMPONENT_ARM_DISARM => {
-                // shortcut: deny both companion ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink until the companion arm request frame and its MCU-side checks land (#90)
+                // shortcut: deny both ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink until a dedicated GCS arm/disarm design settles async MCU ack feedback and RAS-A param2=21196 forced-disarm policy (#168)
                 (MAV_RESULT_DENIED, None, None)
             }
             MAV_CMD_NAV_LOITER_UNLIM => {
@@ -6376,7 +6376,9 @@ mod tests {
                     if let Some(res) = mcu_rx.push_byte(b) {
                         let frame = res.expect("valid companion->MCU wire frame");
                         match frame {
-                            CompanionFrame::Ping(_) | CompanionFrame::Hello(_) => {}
+                            CompanionFrame::Ping(_)
+                            | CompanionFrame::Hello(_)
+                            | CompanionFrame::ArmRequest(_) => {}
                             CompanionFrame::Command(cmd) => {
                                 mux.update_companion_command(now_mcu_us, cmd);
                             }

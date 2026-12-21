@@ -4,14 +4,17 @@
 //! and 6-DOF physics behind raw byte streams.
 
 use crate::physics::{SitlConfig, SitlVehicle};
-use bbcore::{CommandMux, MuxOutput, RcPolicy, SafeEnvelope};
+use bbcore::{
+    CommandMux, ImuSample, MuxOutput, NetworkArmReject, NetworkArmRequest, RcPolicy, SafeEnvelope,
+    StationaryDetector,
+};
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcChannelMap,
     RcPhysicalBus, encode_rc_channels,
 };
 use bbwire::{
-    CompanionCommand, DEFAULT_PENDING_PONGS, MAX_WIRE_FRAME_LEN, McuTelemetry, McuTrunkEndpoint,
-    VehicleDomain,
+    ArmRequestFrame, CompanionCommand, DEFAULT_PENDING_PONGS, MAX_WIRE_FRAME_LEN, McuTelemetry,
+    McuTrunkEndpoint, VehicleDomain,
 };
 
 /// Deterministic `SplitMix64` PRNG for reproducible multi-seed fault campaigns without extra deps.
@@ -51,11 +54,16 @@ pub struct VirtualReflexNode {
     rc: McuRcEndpoint,
     /// Newest companion command since the last tick, like the firmware's `COMPANION_CMD_WATCH`.
     latest_cmd: Option<(u64, CompanionCommand)>,
+    /// Pending one-shot companion arm request since the last tick, like `ARM_REQUEST_SIGNAL`.
+    latest_arm_request: Option<(u64, ArmRequestFrame)>,
+    /// Most recent `CommandMux::request_network_arm` evaluation outcome, if any arm request ran.
+    last_arm_outcome: Option<Result<(), NetworkArmReject>>,
     /// Newest companion command ever decoded, with its MCU receive time.
     last_command: Option<(u64, CompanionCommand)>,
     /// Newest unsent telemetry, like the firmware's `TELEMETRY_WATCH`.
     pending_telemetry: Option<McuTelemetry>,
     mux: CommandMux,
+    stationary: StationaryDetector,
     physics: Option<SitlVehicle>,
     tick: u32,
     last_step_us: Option<u64>,
@@ -75,9 +83,12 @@ impl VirtualReflexNode {
             // A provisioned fixed CRSF bus: the simulator models no receiver auto-scan.
             rc: McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplex),
             latest_cmd: None,
+            latest_arm_request: None,
+            last_arm_outcome: None,
             last_command: None,
             pending_telemetry: None,
             mux: CommandMux::with_rc_policy(domain, rc_policy),
+            stationary: StationaryDetector::new(),
             physics: None,
             tick: 0,
             last_step_us: None,
@@ -141,6 +152,30 @@ impl VirtualReflexNode {
         self.wire_trunk.replayed_commands()
     }
 
+    pub const fn replayed_arm_requests(&self) -> u32 {
+        self.wire_trunk.replayed_arm_requests()
+    }
+
+    pub const fn last_arm_outcome(&self) -> Option<Result<(), NetworkArmReject>> {
+        self.last_arm_outcome
+    }
+
+    pub fn take_last_arm_outcome(&mut self) -> Option<Result<(), NetworkArmReject>> {
+        self.last_arm_outcome.take()
+    }
+
+    pub const fn is_stationary(&self, now_us: u64) -> bool {
+        self.stationary.is_stationary(now_us)
+    }
+
+    pub const fn wire_trunk(&self) -> &McuTrunkEndpoint<DEFAULT_PENDING_PONGS> {
+        &self.wire_trunk
+    }
+
+    pub fn wire_trunk_mut(&mut self) -> &mut McuTrunkEndpoint<DEFAULT_PENDING_PONGS> {
+        &mut self.wire_trunk
+    }
+
     pub const fn max_loop_dt_us(&self) -> u16 {
         self.max_loop_dt_us
     }
@@ -164,12 +199,16 @@ impl VirtualReflexNode {
     }
 
     /// Feeds one companion UART RX chunk stamped at MCU time `rx_us`, as the firmware's
-    /// `ingest_uart_rx_chunk` does: only the newest decoded command is kept until the next tick.
+    /// `ingest_uart_rx_chunk` does: only the newest decoded command and pending one-shot arm
+    /// request are kept until the next tick.
     pub fn feed_companion_bytes(&mut self, rx_us: u64, bytes: &[u8]) {
         let step = self.wire_trunk.ingest_rx_bytes(rx_us, bytes);
         if let Some(latest) = step.latest_command {
             self.last_command = Some(latest);
             self.latest_cmd = Some(latest);
+        }
+        if let Some(latest_arm) = step.latest_arm_request {
+            self.latest_arm_request = Some(latest_arm);
         }
     }
 
@@ -195,12 +234,43 @@ impl VirtualReflexNode {
         self.last_loop_dt_us = dt_u16;
         self.max_loop_dt_us = self.max_loop_dt_us.max(dt_u16);
 
-        let out = bbcore::reflex::step_inputs(
+        let pre_step_imu = self.physics.as_ref().map(|sim| {
+            let s = sim.state();
+            ImuSample {
+                gyro_rad_s: s.body_rates_rad_s,
+                accel_m_s2: s.accel_body_m_s2,
+                temp_c: 25.0,
+            }
+        });
+        self.stationary.record_poll(now_us, pre_step_imu);
+
+        let latest_arm = self.latest_arm_request.take().map(|(arm_rx_us, req)| {
+            let clock_locked = self.wire_trunk.matches_recent_sent_pong(
+                now_us,
+                req.sync_ping_seq,
+                req.sync_t3_mcu_us,
+            );
+            (
+                arm_rx_us,
+                NetworkArmRequest {
+                    seq: req.seq,
+                    timestamp_us: req.timestamp_us,
+                    clock_locked,
+                    vehicle_stationary: self.stationary.is_stationary(now_us),
+                },
+            )
+        });
+
+        let (out, arm_outcome) = bbcore::reflex::step_inputs(
             &mut self.mux,
             core::iter::empty(),
             self.latest_cmd.take(),
+            latest_arm,
             now_us,
         );
+        if arm_outcome.is_some() {
+            self.last_arm_outcome = arm_outcome;
+        }
         let env = out.safe_envelope();
 
         let (quat_wxyz, imu) = if let Some(sim) = &mut self.physics {
@@ -1653,5 +1723,437 @@ mod tests {
                 );
             }
         }
+    }
+
+    // spec: crsf-mux / Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
+    // spec: crsf-mux / MCU-side IMU stationary proxy for network arming
+    #[test]
+    fn virtual_reflex_node_end_to_end_network_arm_preconditions_restart_and_already_armed_in_flight()
+     {
+        use bbcore::{DomainMixOutput, mix_safe_envelope};
+        use bbwire::ArmRequestFrame;
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+
+        // 1. Absent IMU (physics-less node) always fails closed with VehicleNotStationary.
+        let mut no_imu =
+            VirtualReflexNode::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        let mut tx = Vec::new();
+        no_imu.feed_companion_bytes(
+            10_000,
+            encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: 1,
+                    t1_companion_tx_us: 10_000,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        no_imu.poll_companion_tx(10_050, &mut tx);
+        let nonce = no_imu.wire_trunk().session_nonce();
+        for (seq, t, mode) in [
+            (1, 11_000, CompanionMode::Disarmed),
+            (2, 12_000, CompanionMode::HoldPosition),
+        ] {
+            no_imu.feed_companion_bytes(
+                t,
+                encode_companion_frame(
+                    &CompanionFrame::Command(CompanionCommand {
+                        seq,
+                        mcu_session_nonce: nonce,
+                        producer_mcu_us: t,
+                        source_age_us: 0,
+                        mode,
+                    }),
+                    &mut wire_buf,
+                )
+                .unwrap(),
+            );
+            let _ = no_imu.step_1khz(t);
+        }
+        for step in 1..=600u64 {
+            let _ = no_imu.step_1khz(12_000 + step * 1_000);
+        }
+        assert!(!no_imu.is_stationary(612_000));
+        no_imu.feed_companion_bytes(
+            613_000,
+            encode_companion_frame(
+                &CompanionFrame::Command(CompanionCommand {
+                    seq: 3,
+                    mcu_session_nonce: nonce,
+                    producer_mcu_us: 613_000,
+                    source_age_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        no_imu.feed_companion_bytes(
+            613_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: nonce,
+                    timestamp_us: 613_000,
+                    sync_ping_seq: 1,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = no_imu.step_1khz(613_000);
+        assert_eq!(
+            no_imu.last_arm_outcome(),
+            Some(Err(NetworkArmReject::VehicleNotStationary))
+        );
+        assert!(!out.armed);
+
+        // 2. RcPolicy::Required and legged domains fail closed.
+        let mut req_node =
+            VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
+        let req_nonce = req_node.wire_trunk().session_nonce();
+        req_node.feed_companion_bytes(
+            10_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: req_nonce,
+                    timestamp_us: 10_000,
+                    sync_ping_seq: 1,
+                    sync_t3_mcu_us: 10_000,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = req_node.step_1khz(10_000);
+        assert_eq!(
+            req_node.last_arm_outcome(),
+            Some(Err(NetworkArmReject::RcPolicyRequired))
+        );
+        assert!(!out.armed);
+
+        for legged in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            let mut lnode = VirtualReflexNode::with_rc_policy(legged, RcPolicy::Optional);
+            let lnonce = lnode.wire_trunk().session_nonce();
+            // Without Pong clock lock or companion heartbeat, legged network arm fails closed.
+            lnode.feed_companion_bytes(
+                10_000,
+                encode_companion_frame(
+                    &CompanionFrame::ArmRequest(ArmRequestFrame {
+                        seq: 1,
+                        mcu_session_nonce: lnonce,
+                        timestamp_us: 10_000,
+                        sync_ping_seq: 1,
+                        sync_t3_mcu_us: 10_000,
+                    }),
+                    &mut wire_buf,
+                )
+                .unwrap(),
+            );
+            let (out, _) = lnode.step_1khz(10_000);
+            assert_eq!(
+                lnode.last_arm_outcome(),
+                Some(Err(NetworkArmReject::CompanionUnhealthyOrUnlocked))
+            );
+            assert!(!out.armed);
+        }
+
+        // 3. Full physics-backed RcPolicy::Optional Rover: dwell, preconditions, arming,
+        //    replay, and AlreadyArmed in motion leaving propulsion uncut.
+        let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+            VehicleDomain::Rover,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
+        let n = node.wire_trunk().session_nonce();
+        let mut cmd_seq = 0u32;
+        let send_cmd = |node: &mut VirtualReflexNode,
+                        t: u64,
+                        seq: &mut u32,
+                        mode: CompanionMode,
+                        buf: &mut [u8; MAX_WIRE_FRAME_LEN]| {
+            *seq += 1;
+            node.feed_companion_bytes(
+                t,
+                encode_companion_frame(
+                    &CompanionFrame::Command(CompanionCommand {
+                        seq: *seq,
+                        mcu_session_nonce: n,
+                        producer_mcu_us: t,
+                        source_age_us: 0,
+                        mode,
+                    }),
+                    buf,
+                )
+                .unwrap(),
+            );
+        };
+
+        // Ping/Pong at t = 10_000 -> t3 = 10_050.
+        node.feed_companion_bytes(
+            10_000,
+            encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: 5,
+                    t1_companion_tx_us: 10_000,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        tx.clear();
+        node.poll_companion_tx(10_050, &mut tx);
+
+        // Before 500 ms dwell (step 0..499): still not stationary.
+        send_cmd(
+            &mut node,
+            10_000,
+            &mut cmd_seq,
+            CompanionMode::Disarmed,
+            &mut wire_buf,
+        );
+        let _ = node.step_1khz(10_000);
+        for ms in 1..500u64 {
+            let t = 10_000 + ms * 1_000;
+            if ms % 50 == 0 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                );
+            }
+            let _ = node.step_1khz(t);
+        }
+        assert!(!node.is_stationary(509_000));
+
+        // Step 500 -> t = 510_000: 500 ms continuous quiet IMU achieved!
+        send_cmd(
+            &mut node,
+            510_000,
+            &mut cmd_seq,
+            CompanionMode::HoldPosition,
+            &mut wire_buf,
+        );
+        let _ = node.step_1khz(510_000);
+        assert!(node.is_stationary(510_000));
+
+        // Wrong boot nonce dropped silently.
+        node.feed_companion_bytes(
+            511_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: n ^ 0xFF,
+                    timestamp_us: 511_000,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(511_000);
+        assert_eq!(node.last_arm_outcome(), None);
+        assert!(!out.armed);
+
+        // Unmatched Pong echo -> CompanionUnhealthyOrUnlocked.
+        node.feed_companion_bytes(
+            512_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: n,
+                    timestamp_us: 512_000,
+                    sync_ping_seq: 99,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(512_000);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::CompanionUnhealthyOrUnlocked))
+        );
+        assert!(!out.armed);
+
+        // #88 future timestamp (+2_001 us) -> ReplayOrStaleRequest.
+        node.feed_companion_bytes(
+            513_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 2,
+                    mcu_session_nonce: n,
+                    timestamp_us: 515_001,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(513_000);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::ReplayOrStaleRequest))
+        );
+        assert!(!out.armed);
+
+        // Fresh RC arm-low veto blocks arming.
+        node.feed_rc_bytes(
+            514_000,
+            &rc_with_stats(992, 992, 172, 992, false, false, &mut crsf_buf),
+        );
+        node.feed_companion_bytes(
+            514_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 3,
+                    mcu_session_nonce: n,
+                    timestamp_us: 514_000,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(514_000);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::RcSwitchVeto))
+        );
+        assert!(!out.armed);
+
+        // Let RC expire (> 150 ms) while keeping HoldPosition fresh. Because the fresh RC arm-low
+        // veto cleared `seen_companion_disarm`, send a fresh `Disarmed` command followed by
+        // `HoldPosition` before the valid ArmRequest!
+        for ms in 1..=160u64 {
+            let t = 514_000 + ms * 1_000;
+            if ms == 155 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::Disarmed,
+                    &mut wire_buf,
+                );
+            } else if ms % 50 == 0 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                );
+            }
+            let _ = node.step_1khz(t);
+        }
+        let arm_t = 675_000u64;
+        send_cmd(
+            &mut node,
+            arm_t,
+            &mut cmd_seq,
+            CompanionMode::HoldPosition,
+            &mut wire_buf,
+        );
+        let valid_arm_wire = encode_companion_frame(
+            &CompanionFrame::ArmRequest(ArmRequestFrame {
+                seq: 4,
+                mcu_session_nonce: n,
+                timestamp_us: arm_t,
+                sync_ping_seq: 5,
+                sync_t3_mcu_us: 10_050,
+            }),
+            &mut wire_buf,
+        )
+        .unwrap()
+        .to_vec();
+        node.feed_companion_bytes(arm_t, &valid_arm_wire);
+        let (armed_out, armed_env) = node.step_1khz(arm_t);
+        assert_eq!(node.take_last_arm_outcome(), Some(Ok(())));
+        assert!(armed_out.armed && !armed_out.has_launched);
+        assert_eq!(
+            mix_safe_envelope(
+                VehicleDomain::Rover,
+                &armed_env,
+                bbcore::BodyFeedback::level_at_rest()
+            ),
+            DomainMixOutput::armed_idle()
+        );
+
+        // Replaying the exact same frame is dropped at endpoint without disturbing armed state.
+        node.feed_companion_bytes(arm_t + 1_000, &valid_arm_wire);
+        let (after_dup, _) = node.step_1khz(arm_t + 1_000);
+        assert_eq!(node.replayed_arm_requests(), 1);
+        assert_eq!(node.last_arm_outcome(), None);
+        assert!(after_dup.armed);
+
+        // Launch rover into motion and confirm AlreadyArmed in motion NEVER cuts propulsion!
+        for ms in 2..=600u64 {
+            let t = arm_t + ms * 1_000;
+            if ms % 20 == 0 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::AutonomousVelocity {
+                        vx_m_s: 2.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    &mut wire_buf,
+                );
+            }
+            let _ = node.step_1khz(t);
+        }
+        let motion_t = arm_t + 601_000;
+        send_cmd(
+            &mut node,
+            motion_t,
+            &mut cmd_seq,
+            CompanionMode::AutonomousVelocity {
+                vx_m_s: 2.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+            &mut wire_buf,
+        );
+        node.feed_companion_bytes(
+            motion_t,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 5,
+                    mcu_session_nonce: n,
+                    timestamp_us: motion_t,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (in_motion_out, in_motion_env) = node.step_1khz(motion_t);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::AlreadyArmed))
+        );
+        assert!(in_motion_out.armed && in_motion_out.has_launched);
+        let mix_out = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &in_motion_env,
+            bbcore::BodyFeedback::level_at_rest(),
+        );
+        assert!(mix_out.armed && mix_out.wrench.throttle_or_surge_norm > 0.5);
     }
 }
