@@ -22,7 +22,7 @@
 
 ## Coordination
 
-- [ ] 7. Tell the two adopters: comment on PR `#207` with the `OPEN-Q-6` ruling, the Requirements its delta must restate on top of this change (`Control status and CmdReject`, `Single-slot stop cancellation`), and the seven citations and the Channel 1, fragmentation, bulk-scheduling and tier-`3` code to delete; open an issue in `boxbotix/bbops` stating that Channel 1 is retired and peer COP sync moves to IP.
+- [x] 7. Tell the two adopters: comment on PR `#207` with the `OPEN-Q-6` ruling, the Requirements its delta must restate on top of this change (`Control status and CmdReject`, `Single-slot stop cancellation`), and the seven citations and the Channel 1, fragmentation, bulk-scheduling and tier-`3` code to delete; open an issue in `boxbotix/bbops` stating that Channel 1 is retired and peer COP sync moves to IP.
   - Premise: `origin/agy/gate1-teleop-bench-168:openspec/changes/gate1-teleop-bench-168/specs/bblink-ipc/spec.md:9,22`, `origin/agy/gate1-teleop-bench-168:crates/bblink/tests/bblink_ipc_rf.rs:54,264,266,536-539`, `design.md` Decision 6 and Migration Plan. Acceptance: both links are recorded in this PR's description.
 
 ## Verify and archive
