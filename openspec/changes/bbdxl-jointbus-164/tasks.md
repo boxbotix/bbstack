@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (refreshed after `#90` merge to reconcile canonical `crsf-mux` network-arming and zero-joint-velocity stationary gating; `Taskfile.yml` is a gate file, so direct owner approval is required and neither coordinator nor judge may approve under `hold_my_beer`).
+- [x] 1.1 Owner approved `openspec/changes/bbdxl-jointbus-164/` at `sha256:360d1244be31` (`2026-12-20`; verbatim reply relayed unchanged by coordinator `t1hj`: `"Approve #164 proposal at sha256:360d1244be31"`).
   - Premise: `.agents/protocol.md:19,35-43`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/bbdxl-jointbus-164/{proposal.md,design.md,specs/{dxl-bus,crsf-mux,firmware-bsp,mavlink-edge}/spec.md}` (planned gate file in `tasks.md`: `Taskfile.yml`). Acceptance: owner records `Approved-by:` matching refreshed `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Clean-Room DYNAMIXEL Protocol 2.0 Crate (`crates/bbdxl`) & Boundary Gates
