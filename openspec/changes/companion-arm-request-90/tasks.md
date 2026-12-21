@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval.
+- [x] 1.1 Proposal and design judged at `sha256:320105053fd2`.
   - Premise: `proposal.md` (`Track: design`, `OPEN-Q-1..4`), `design.md` (Decisions 1–4). Acceptance: `proposal.md` carries an explicit owner `Approved-by:` or Hold-my-beer `Judged-by:` line matching the current OpenSpec digest before Round-4 review and archive.
 
 ## 2. Wire v7 `ArmRequestFrame`, `HelloFrame::last_arm_seq` & `McuTrunkEndpoint` (`crates/bbwire`)
