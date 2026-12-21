@@ -7,13 +7,13 @@
 ## MODIFIED Requirements
 
 ### Requirement: Normative IPC wire table — Control status and CmdReject (ch=0xFF, 0x05..0x06)
-Control status payloads (`flags=0x00`, `bblink->bbops` and vehicle `bbnav->bblink`, LE) SHALL match:
+Control status payloads (`flags=0x00`, LE; ground `bblink->bbops`, vehicle `bblink->bbnav` for `LinkState` and `bbnav->bblink` for `CmdReject`) SHALL match:
 - `0x05 LinkState` (`24 B`): `dest_hash[16]`, `link_tier:u8` (`2=HaLow,3=LoRa,0xFF=Unavail`), `pli_suppressed:u8` (`0|1`), `max_cop_payload:u16`, `cop_budget_bps:u32`
-- `0x06 CmdReject` (`4 B`): `sysid:u8` (raw incoming `0..=255`), `rejected_type:u8` (`0x02|0x03`), `rejected_cmd:u8` (`0x00` for `0x02`; raw incoming `cmd` `0..=255` for `0x03`, including unknown tags), `reason:u8` (`1..=6`)
+- `0x06 CmdReject` (`4 B`): `sysid:u8` (raw `0..=255`), `rejected_type:u8` (`0x02|0x03`), `rejected_cmd:u8` (`0x00` for `0x02`; raw `cmd` for `0x03`), `reason:u8` (`1..=6`)
 
 #### Scenario: LinkState and CmdReject layouts round-trip identically across Rust and Go
-- **WHEN** Rust `bblink` and Go `bbops` encode and decode `LinkState (24 B)` and `CmdReject (4 B)` with `flags = 0x00`
-- **THEN** both frames round-trip bit-exact across Rust and Go and any length or direction mismatch closes the stream
+- **WHEN** Rust `bblink`, Rust `bbnav`, and Go `bbops` encode and decode `LinkState (24 B)` (ground `bblink->bbops` and vehicle `bblink->bbnav`) and `CmdReject (4 B)` (ground `bblink->bbops` and vehicle `bbnav->bblink`) with `flags = 0x00`
+- **THEN** both frames round-trip bit-exact and any length or direction mismatch closes the stream
 
 #### Scenario: Literal CmdReject payloads cover unknown supervisory tags, bad params, velocity, and subsequent valid frames
 - **WHEN** mapped `sysid=1` (`Rover`) receives `SupervisoryCmd` with `cmd` `0`, `10`, `255` (`param=0.0`), legged `Stand` (`cmd=7`, `param=0.0`), `Arm` (`cmd=1`, `param=1.0`), `TeleopVelocity` with `vx=NaN`, and unmapped `sysid=0` `cmd=10`, followed by a valid `Hold` on the same stream
@@ -35,9 +35,11 @@ Per vehicle, `TeleopVelocity` (latest-wins) and `SupervisoryCmd` SHALL each have
 - **WHEN** rigid (`Rover`) and legged (`Biped`) routes receive valid `1..=9` commands versus unknown `cmd` (`0`, `10`, `255`), non-zero `param` on `1..=4`/`7..=9`, out-of-range `NudgeHeading`/`SetCruiseSpeed`, legged `7..=9` on `Rover`, or rigid `4..=6` on `Biped`
 - **THEN** only domain-valid commands with exact units enter the supervisory slot and encode `8 B` RF payloads, while invalid or domain-mismatched commands emit `CmdReject(reason=3)` echoing the raw `cmd` byte, keeping the stream open without mutating the slot
 
-### Requirement: crates/bblink daemon IPC server, authenticated UDP HaLow link, and vehicle-local IPC bridge
-`crates/bblink` (`std`, `#![forbid(unsafe_code)]`, `tokio`, `ed25519-dalek`) SHALL implement optional `0600` UDS servers (`--ground-ipc`, `--vehicle-ipc`, off by default) and an authenticated `Ed25519`-signed UDP Wi-Fi/HaLow link carrying `<= 383 B` `ENCRYPTED_MDU` RF frames (`0x02`, `0x03`, `0x04` `0xB1` `UxsTelemetry`, `0x01`/`0x02`/`0x11`/`0x12` COP) with session nonce, advancing `u64` replay counters, and TTL preservation into vehicle IPC.
+### Requirement: Authenticated session-bound UDP RF envelope and peer ClockSync lifetime bound
+`crates/bblink` SHALL bind route, `traffic_class` (`0x00=uxs_c2`, `0x01=cop_sync`, `0xFF=link_ctrl`), negotiated `session_id`, advancing `seq`, `tx_mono_us`, and `<= 383 B` inner frame under `Ed25519`, accounting for complete datagrams in admission, rejecting stale sessions across restart, and bounding elapsed RF time via peer `LinkPing`/`LinkPong` `ClockSync` into vehicle IPC (`bblink->bbnav` `LinkState` & commands; `bbnav->bblink` telemetry & `CmdReject`).
 
-#### Scenario: Ground-to-vehicle UDP HaLow relay enforces mutual Ed25519 auth, replay protection, P0 reservation, 370 B COP reassembly, and TTL preservation
-- **WHEN** ground `bblink` and vehicle `bblink` run end-to-end over loopback UDP with `0600` UDS clients across mutual `Ed25519` handshake (valid vs unknown key/bad signature/timeout), replayed or forged RF UDP packets, `TeleopVelocity` with creation-time delay, `SupervisoryCmd` stop cancellation, reserved-P0 `t_next_p0` admission, `4096 B` `P1`/`P2` `370 B` HaLow fragmentation and cutover discard, and `UxsTelemetry` return frames
-- **THEN** forged, unknown-key, or replayed frames are dropped without mutating state, valid velocity preserves its remaining `<= 300 ms` lifetime into vehicle IPC, stop cancellation and `t_next_p0` admission hold, `4096 B` COP objects reassemble bit-exact without cross-object stitching, and route-matched `0xB1` telemetry returns to the ground IPC client
+#### Scenario: Both 0x02 classes, stale-session rejection, full-datagram admission, and delayed delivery with independent clocks
+- **WHEN** ground and vehicle `bblink` run with independent clock origins across `traffic_class=0x00` `0x02` velocity vs `traffic_class=0x01` `0x02` `P2` COP, peer restart (stale `session_id` and replayed `SessionHello`), and `4096 B` `370 B` COP fragments with full-datagram `t_next_p0` admission
+- **AND** packets incur post-signing RF delay (`100 ms` in flight; first delivery past expiry for velocity and `Arm`) or unlocked `ClockSync`
+- **THEN** both `0x02` classes dispatch unambiguously, stale-session and replayed packets drop, and `370 B` fragments stay within the `383 B` inner budget under full-datagram admission
+- **AND** vehicle `bblink` sends `LinkState` and conservatively bounded commands to `bbnav` while `bbnav` returns `0xB1` telemetry and `CmdReject`, rejecting expired or unbounded velocity and `Arm` packets on first delivery without restarting deadlines
