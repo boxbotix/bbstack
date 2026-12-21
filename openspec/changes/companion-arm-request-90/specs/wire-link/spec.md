@@ -1,3 +1,12 @@
+## MODIFIED Requirements
+
+### Requirement: Companion trunk exclusive port lock, Stale TX buffer purge, and opt-in Gate-3 bench producer
+`bbnav::trunk` SHALL fail open on `SerialStream::set_exclusive(true)` error, purge OS TX bytes (`ClearBuffer::Output`) on `LinkHealthState::Stale` or write timeout and prepend `MAX_COBS_BODY_LEN + 1` (`256`) `0xFF` bytes then `0x00` so any partial body in the MCU decoder overflows and discards instead of completing, and keep default startup uncommanded (`tx_cmds == 0`) while supporting opt-in `--bench-hold` `50 Hz` `HoldPosition` once `ClockSync` locks.
+
+#### Scenario: Exclusive lock contention, Stale TX purge, and opt-in `--bench-hold` `P3 -> P4` failsafe
+- **WHEN** a second `open_serial_trunk` opens a locked Unix tty/pty, a stalled link enters `LinkHealthState::Stale` before reconnecting, or `bbnav trunk` runs uncommanded vs with `--bench-hold` across a `> 200 ms` blackout
+- **THEN** the second open returns `Err(TrunkError::...)`, `Stale` purges queued OS TX bytes and resynchronizes cleanly on reconnect, uncommanded `bbnav trunk` sends `tx_cmds == 0`, and `--bench-hold` enters disarmed `CompanionAutonomous` (`HoldPosition`) and increments `failsafe_count` across the blackout
+
 ## ADDED Requirements
 
 ### Requirement: Wire v7 one-shot ArmRequest frame, MCU Pong echo check, and wrapping Hello arm-seq floor

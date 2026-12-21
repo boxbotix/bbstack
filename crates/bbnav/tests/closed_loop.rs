@@ -1512,20 +1512,22 @@ fn closed_loop_cross_core_intent_and_resident_pong_mcu_expiry() {
     assert!(!out_b0.armed);
     assert_eq!(mix_node(&node_b, &env_b0), DomainMixOutput::disarmed());
 
-    // Single-use & superseded intent on Core B: one intent arms at 520_500 -> Disarmed +
-    // HoldPosition -> superseded earlier intent cannot re-arm without a fresh submission.
-    let stale_superseded = core_b.begin_arm_request(520_100).unwrap();
-    let valid_b1 = core_b.begin_arm_request(520_200).unwrap();
-    assert!(!core_b.is_arm_intent_valid(520_300, &stale_superseded));
-    assert_eq!(
-        core_b.encode_arm_request(520_300, stale_superseded, &mut wire_buf),
-        Ok(None)
-    );
+    // Two intents begun on Core B before any encode: the older intent still encodes once
+    // (seq 1) and arms the quad into idle; after Disarmed + HoldPosition, a new submission
+    // encodes with seq 2 (continuous-lock newer-Pong control).
+    let valid_b1 = core_b.begin_arm_request(520_100).unwrap();
+    let unused_b_extra = core_b.begin_arm_request(520_200).unwrap();
+    assert!(core_b.is_arm_intent_valid(520_300, &valid_b1));
     let w_b1 = core_b
         .encode_arm_request(520_300, valid_b1, &mut wire_buf)
         .unwrap()
         .unwrap()
         .to_vec();
+    let CompanionFrame::ArmRequest(a_b1) = decode_companion_frame(&w_b1).unwrap() else {
+        panic!("expected ArmRequest");
+    };
+    assert_eq!(a_b1.seq, 1);
+    drop(unused_b_extra);
     node_b.feed_companion_bytes(520_400, &w_b1);
     let (out_b1, env_b1) = node_b.step_1khz(520_500);
     assert_eq!(node_b.take_last_arm_outcome(), Some(Ok(())));

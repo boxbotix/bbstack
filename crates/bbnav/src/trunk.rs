@@ -555,8 +555,8 @@ static NEXT_CORE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// `boot_session_epoch`.
 ///
 /// Construct exclusively via [`CompanionTrunkCore::begin_arm_request`] and consume once in
-/// [`CompanionTrunkCore::encode_arm_request`] so an unlocked, pre-lock, cross-core, superseded,
-/// or already-encoded intent cannot be forged, replayed, or revived after a lock transition or
+/// [`CompanionTrunkCore::encode_arm_request`] so an unlocked, pre-lock, cross-core, or
+/// already-encoded intent cannot be forged, replayed, or revived after a lock transition or
 /// reboot.
 ///
 /// Attempting to reuse an already-encoded intent fails at compile time:
@@ -572,7 +572,6 @@ static NEXT_CORE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArmRequestIntent {
     core_instance_id: u64,
-    intent_id: u64,
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
@@ -624,8 +623,6 @@ impl ArmRequestIntent {
 #[derive(Debug)]
 pub struct CompanionTrunkCore {
     core_instance_id: u64,
-    next_arm_intent_id: u64,
-    active_arm_intent_id: Option<u64>,
     decoder: McuFrameDecoder<MAX_COBS_BODY_LEN>,
     clock_sync: ClockSync,
     clock_lock_epoch: u64,
@@ -692,8 +689,6 @@ impl CompanionTrunkCore {
     ) -> Self {
         Self {
             core_instance_id: 0,
-            next_arm_intent_id: 0,
-            active_arm_intent_id: None,
             decoder: McuFrameDecoder::new(),
             clock_sync: ClockSync::new(max_rtt_us, max_slew_us),
             clock_lock_epoch: 0,
@@ -833,7 +828,6 @@ impl CompanionTrunkCore {
         self.clock_sync = ClockSync::new(self.max_rtt_us, self.max_slew_us);
         self.clock_lock_started_companion_us = None;
         self.last_accepted_pong = None;
-        self.active_arm_intent_id = None;
         self.peer_hello = None;
         self.inflight_pings = [None; MAX_INFLIGHT_PINGS];
     }
@@ -979,8 +973,7 @@ impl CompanionTrunkCore {
     /// `requested_at_companion_us` bound to this [`CompanionTrunkCore`] instance and its current
     /// continuous `clock_lock_epoch` and `boot_session_epoch`.
     ///
-    /// Submitting a new intent supersedes any prior unencoded intent on this core. Returns `None`
-    /// when no live MCU `Hello` and fresh `ClockSync`-accepted `Pong` exist at
+    /// Returns `None` when no live MCU `Hello` and fresh `ClockSync`-accepted `Pong` exist at
     /// `requested_at_companion_us`, or when `requested_at_companion_us` predates the start of the
     /// current continuous clock lock (preventing backdating or reviving a pre-lock/pre-relock
     /// intent).
@@ -997,12 +990,8 @@ impl CompanionTrunkCore {
             return None;
         }
         let core_instance_id = self.ensure_core_instance_id();
-        let intent_id = self.next_arm_intent_id.wrapping_add(1);
-        self.next_arm_intent_id = intent_id;
-        self.active_arm_intent_id = Some(intent_id);
         Some(ArmRequestIntent {
             core_instance_id,
-            intent_id,
             requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
@@ -1028,19 +1017,16 @@ impl CompanionTrunkCore {
             <= COMPANION_TIMEOUT_US
     }
 
-    /// Returns `true` iff `intent` still belongs to this core's unconsumed active arm slot and
-    /// remains valid for encoding at `now_companion_us`: originating core instance, same
-    /// continuous `clock_lock_epoch` and `boot_session_epoch`, fresh accepted sync, non-future
-    /// submission time, and skew-bounded intent age `<= COMPANION_TIMEOUT_US` (`200_000 us`).
+    /// Returns `true` iff `intent` was issued by this core and remains valid for encoding at
+    /// `now_companion_us`: originating core instance, same continuous `clock_lock_epoch` and
+    /// `boot_session_epoch`, fresh accepted sync, non-future submission time, and skew-bounded
+    /// intent age `<= COMPANION_TIMEOUT_US` (`200_000 us`).
     #[must_use]
     pub fn is_arm_intent_valid(
         &mut self,
         now_companion_us: u64,
         intent: &ArmRequestIntent,
     ) -> bool {
-        if self.active_arm_intent_id != Some(intent.intent_id) {
-            return false;
-        }
         self.is_arm_write_guard_valid(now_companion_us, intent.write_guard())
     }
 
@@ -1280,10 +1266,10 @@ impl CompanionTrunkCore {
     /// on this core and encodes one Wire v7 [`CompanionFrame::ArmRequest`], preserving the
     /// original submission timestamp `intent.requested_at_companion_us()`.
     ///
-    /// Returns `Ok(None)` if the intent belongs to a different core, was already superseded or
-    /// consumed, the session is closed or stale, the submitting `clock_lock_epoch` or
-    /// `boot_session_epoch` no longer matches, the intent predates the active lock or is in the
-    /// future, or its skew-bounded age exceeds `COMPANION_TIMEOUT_US` (`200_000 us`).
+    /// Returns `Ok(None)` if the intent belongs to a different core, the session is closed or
+    /// stale, the submitting `clock_lock_epoch` or `boot_session_epoch` no longer matches, the
+    /// intent predates the active lock or is in the future, or its skew-bounded age exceeds
+    /// `COMPANION_TIMEOUT_US` (`200_000 us`).
     pub fn encode_arm_request<'a>(
         &mut self,
         now_companion_us: u64,
@@ -1293,7 +1279,6 @@ impl CompanionTrunkCore {
         if !self.is_arm_intent_valid(now_companion_us, &intent) {
             return Ok(None);
         }
-        self.active_arm_intent_id = None;
         let Some(peer_hello) = self.peer_hello else {
             return Ok(None);
         };
@@ -2129,8 +2114,9 @@ where
 /// `on_tx_discard` callback invoked whenever the link crosses `stale_timeout_us` (latched across
 /// short reconnects between writer ticks while `!transport_closed`) or encounters a bounded TX
 /// write timeout, allowing OS serial streams to flush queued kernel output bytes
-/// (`ClearBuffer::Output`) alongside prepending a `0x00` COBS resynchronization delimiter before
-/// the next frame. If `on_tx_discard` returns `Err(_)`, the writer marks `transport_closed` and
+/// (`ClearBuffer::Output`) alongside prepending the `COBS_ABORT_RESYNC` overflow padding (`256`
+/// bytes of `0xFF`, then `0x00`) before the next frame. If `on_tx_discard` returns `Err(_)`, the
+/// writer marks `transport_closed` and
 /// stops immediately so unpurged pre-blackout bytes cannot be followed by fresh frames.
 pub fn spawn_companion_trunk_io_with_tx_discard<R, W, F>(
     mut reader: R,
@@ -12760,23 +12746,25 @@ mod tests {
         };
         assert_eq!(exact_arm.seq, 2);
 
-        // Submitting a newer intent supersedes an older unencoded intent on the same core.
-        let superseded_intent = core.begin_arm_request(360_000).unwrap();
-        let newer_intent = core.begin_arm_request(360_000).unwrap();
-        assert!(!core.is_arm_intent_valid(360_000, &superseded_intent));
-        assert!(core.is_arm_intent_valid(360_000, &newer_intent));
-        assert_eq!(
-            core.encode_arm_request(360_000, superseded_intent, &mut buf),
-            Ok(None),
-            "superseded unencoded intent must never encode"
-        );
-        assert!(core.is_arm_intent_valid(360_000, &newer_intent));
-        assert!(
-            core.encode_arm_request(360_000, newer_intent, &mut buf)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(core.active_arm_intent_id, None);
+        // Two intents begun on the same core before any encode: the older one still encodes one
+        // frame carrying the literal next sequence (no active-intent slot race), and each intent
+        // is consumed by value once.
+        let earlier_intent = core.begin_arm_request(360_000).unwrap();
+        let later_intent = core.begin_arm_request(360_000).unwrap();
+        assert!(core.is_arm_intent_valid(360_000, &earlier_intent));
+        assert!(core.is_arm_intent_valid(360_000, &later_intent));
+        let earlier_wire = core
+            .encode_arm_request(360_000, earlier_intent, &mut buf)
+            .unwrap()
+            .expect("earlier intent on same core must encode")
+            .to_vec();
+        let CompanionFrame::ArmRequest(earlier_arm) =
+            decode_companion_frame(&earlier_wire).unwrap()
+        else {
+            panic!("expected ArmRequest");
+        };
+        assert_eq!(earlier_arm.seq, 3);
+        drop(later_intent);
 
         // Future submission timestamp (> now) is discarded.
         let intent_360_001 = core.begin_arm_request(360_001).unwrap();
@@ -13645,7 +13633,7 @@ mod tests {
             "intent from core A must never encode on core B even with equal (1, 1) epochs"
         );
 
-        // Even when a fresh core C ALSO reaches (1, 1) and B ALSO holds active intent_id == 1,
+        // Even when a fresh core C ALSO reaches (1, 1) and B ALSO begins its own intents,
         // C's intent is still rejected on B by core_instance_id!
         let mut core_c =
             CompanionTrunkCore::with_session_nonce(200_000, DEFAULT_MAX_RTT_US, 500, 0xCAFE_C001);
@@ -13661,17 +13649,22 @@ mod tests {
             .to_vec();
         let _ = core_c.ingest_rx_bytes(515_200, &pongc);
         let intent_c = core_c.begin_arm_request(519_000).unwrap();
-        let intent_b = core_b.begin_arm_request(519_200).unwrap();
-        assert_eq!(intent_c.clock_lock_epoch(), intent_b.clock_lock_epoch());
-        assert_eq!(intent_c.boot_session_epoch(), intent_b.boot_session_epoch());
+        let intent_b1 = core_b.begin_arm_request(519_100).unwrap();
+        let intent_b2 = core_b.begin_arm_request(519_200).unwrap();
+        assert_eq!(intent_c.clock_lock_epoch(), intent_b1.clock_lock_epoch());
+        assert_eq!(
+            intent_c.boot_session_epoch(),
+            intent_b1.boot_session_epoch()
+        );
         assert!(!core_b.is_arm_intent_valid(519_400, &intent_c));
         assert_eq!(
             core_b.encode_arm_request(519_400, intent_c, &mut buf),
             Ok(None),
-            "foreign core intent must be rejected even when target core has matching intent_id=1"
+            "foreign core intent must be rejected even when target core has equal (1, 1) epochs"
         );
-        // Core B's own intent_b remains untouched and encodes once, even after a newer Pong in
-        // the same continuous lock (continuous-lock newer-Pong control).
+        // Core B's earlier intent_b1 remains valid even though intent_b2 was begun before any
+        // encode, and survives a newer Pong in the same continuous lock (continuous-lock
+        // newer-Pong control).
         let pb2 = core_b.encode_ping(519_300, &mut buf).unwrap().to_vec();
         let _ = ep_b.ingest_rx_bytes(519_340, &pb2);
         let pongb2 = ep_b
@@ -13680,11 +13673,13 @@ mod tests {
             .unwrap()
             .to_vec();
         let _ = core_b.ingest_rx_bytes(519_400, &pongb2);
-        assert!(core_b.is_arm_intent_valid(519_500, &intent_b));
+        assert!(core_b.is_arm_intent_valid(519_500, &intent_b1));
         let wire_b = core_b
-            .encode_arm_request(519_500, intent_b, &mut buf)
+            .encode_arm_request(519_500, intent_b1, &mut buf)
             .unwrap()
-            .expect("own intent survives newer Pong in same continuous lock")
+            .expect(
+                "earlier own intent encodes once and survives newer Pong in same continuous lock",
+            )
             .to_vec();
         let CompanionFrame::ArmRequest(decoded_b) = decode_companion_frame(&wire_b).unwrap() else {
             panic!("expected ArmRequest");
@@ -13692,10 +13687,171 @@ mod tests {
         assert_eq!(decoded_b.seq, 1);
         assert_eq!(decoded_b.mcu_session_nonce, 1);
         assert_eq!(decoded_b.sync_t3_mcu_us, 519_360);
+        drop(intent_b2);
+    }
+
+    // spec: wire-link / Intent-preserving companion one-shot ArmRequest encoding and restart recovery
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_and_competing_handle_arm_submissions_emit_one_frame_and_ignore_wrong_boot()
+    {
+        use bbwire::CompanionFrameDecoder;
+        use std::collections::VecDeque;
+        use std::sync::Barrier;
+
+        struct CaptureTx(Arc<Mutex<VecDeque<u8>>>);
+
+        impl AsyncWrite for CaptureTx {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.0.lock().unwrap().extend(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (mut mcu_tx, comp_rx) = tokio::io::duplex(4096);
+        let captured = Arc::new(Mutex::new(VecDeque::<u8>::new()));
+        let handle = spawn_companion_trunk_io(
+            comp_rx,
+            CaptureTx(Arc::clone(&captured)),
+            TrunkConfig::default(),
+        )
+        .unwrap();
+
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0x4444_0001);
+        let mut raw_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut t_mcu = 100_000u64;
+
+        let hw = ep.encode_hello(t_mcu, &mut mcu_buf).unwrap().to_vec();
+        mcu_tx.write_all(&hw).await.unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_millis(2)).await;
+            t_mcu += 2_000;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            let bytes: Vec<u8> = captured.lock().unwrap().drain(..).collect();
+            let _ = ep.ingest_rx_bytes(t_mcu, &bytes);
+            let mut pongs = Vec::new();
+            while ep.has_pending_pong() {
+                pongs.extend_from_slice(
+                    ep.encode_next_pong(t_mcu + 20, &mut mcu_buf)
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            if !pongs.is_empty() {
+                tokio::time::advance(Duration::from_micros(200)).await;
+                t_mcu += 200;
+                mcu_tx.write_all(&pongs).await.unwrap();
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if handle.latest_health().clock_locked {
+                break;
+            }
+        }
+        assert!(handle.latest_health().clock_locked);
+        let epoch = handle.observe_state().boot_session_epoch;
+        let cmd1 = handle.command_handle();
+        let cmd2 = handle.command_handle();
+
+        // 1. Two competing submissions before the writer drains + a wrong-boot submission:
+        //    both valid calls return true, the wrong-boot call returns false without displacing
+        //    the pending request, and draining emits exactly 1 valid raw ArmRequest frame (seq 1).
+        captured.lock().unwrap().clear();
+        assert!(cmd1.request_network_arm());
+        assert!(cmd2.request_network_arm_for_boot(epoch));
+        assert!(!cmd1.request_network_arm_for_boot(epoch.wrapping_add(1)));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let drain1: Vec<u8> = captured.lock().unwrap().drain(..).collect();
+        let mut arms1 = Vec::new();
+        for &b in &drain1 {
+            if let Some(Ok(CompanionFrame::ArmRequest(req))) = raw_dec.push_byte(b) {
+                arms1.push(req);
+            }
+        }
         assert_eq!(
-            core_b.active_arm_intent_id, None,
-            "encoding must consume active_arm_intent_id once"
+            arms1.len(),
+            1,
+            "competing submissions + wrong-boot rejection before drain must emit exactly 1 valid ArmRequest"
         );
+        assert_eq!(arms1[0].seq, 1);
+        assert_eq!(arms1[0].mcu_session_nonce, 0x4444_0001);
+
+        // 2. Multi-threaded barrier-synchronized concurrent submissions across 4 cloned handles
+        //    alternating ordinary and boot-specific APIs before writer drains (100 batches):
+        //    every single batch emits exactly 1 valid raw ArmRequest with monotonically advancing seq.
+        let rt_handle = tokio::runtime::Handle::current();
+        for batch in 0..100u32 {
+            captured.lock().unwrap().clear();
+            let barrier = Arc::new(Barrier::new(4));
+            let mut threads = Vec::with_capacity(4);
+            for tid in 0..4usize {
+                let h = handle.command_handle();
+                let b = Arc::clone(&barrier);
+                let rt = rt_handle.clone();
+                threads.push(std::thread::spawn(move || {
+                    let _enter = rt.enter();
+                    b.wait();
+                    if tid % 2 == 0 {
+                        h.request_network_arm()
+                    } else {
+                        h.request_network_arm_for_boot(epoch)
+                    }
+                }));
+            }
+            for th in threads {
+                assert!(
+                    th.join().unwrap(),
+                    "every concurrent valid submission in batch {batch} must return true"
+                );
+            }
+            // Wrong-boot call after concurrent submissions must return false without displacing!
+            assert!(!cmd2.request_network_arm_for_boot(epoch.wrapping_add(1)));
+
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let batch_bytes: Vec<u8> = captured.lock().unwrap().drain(..).collect();
+            let mut batch_arms = Vec::new();
+            for &b in &batch_bytes {
+                if let Some(Ok(CompanionFrame::ArmRequest(req))) = raw_dec.push_byte(b) {
+                    batch_arms.push(req);
+                }
+            }
+            assert_eq!(
+                batch_arms.len(),
+                1,
+                "concurrent 4-thread batch {batch} must emit exactly 1 valid raw ArmRequest frame"
+            );
+            assert_eq!(batch_arms[0].seq, 2 + batch);
+        }
+
+        let _ = handle.shutdown().await;
     }
 
     // spec: wire-link / Intent-preserving companion one-shot ArmRequest encoding and restart recovery
