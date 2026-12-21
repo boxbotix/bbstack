@@ -80,14 +80,14 @@ omitting an interface for a capability the vehicle has, p.8); `O` optional. **Ro
 | N9 | Peer identity is `(IP, port)`; system ID collisions are expected and ignored; multi-unicast, no participant routing (pp.14–15) | V,G | R | Inbound frames filtered on own `(sysid, compid)` or broadcast `0`. The bound address fixes `EdgeIngress` (#41); `LinkTier` is a separate constructor argument that `set_link_tier` can change independently | Compatible on the vehicle side if the GCS targets the advertised sysid. Fleet identity keyed on sysid would break with colliding peers | bbops (fleet identity), bbstack (target filtering) | T-ID-2 |
 | N10 | Signing optional; the DoD datalink provides AES-256 after pairing (pp.14, 22, 30) | V,G | O | Unsigned only; a frame with `incompat_flags != 0` (signed) is rejected; a network bind is telemetry-only (#41) | **Conflict** with any unsigned remote command path. #41 stands; #95 is the only lift | bbstack (#95), bbops | T-AUTH-1..4 |
 | N11 | If signing is used: 48-bit timestamps, link IDs, replay streams per `(sysid, compid, linkID)`, unsigned-acceptance rules, key handling, signature stripped from logs (pp.22–27) | V,G | C | Not implemented | Aligns with #95's rules. p.25 also suggests "accept all unsigned until a signed packet arrives" and "accept unsigned by parameter": both contradict #41 and must not be adopted | bbstack (#95) | T-AUTH-2..4 |
-| N12 | Datalink pairing protocol v1 (pp.29–53); `MAV_CMD_START_RX_PAIR` when the pairing trigger and pairing service are on different processors (p.134) | V,G | O | None | Out of scope. Reticulum (`bblink`) owns transport security | bbops / bblink | — |
+| N12 | Datalink pairing protocol v1 (pp.29–53); `MAV_CMD_START_RX_PAIR` when the pairing trigger and pairing service are on different processors (p.134) | V,G | O | None | Out of scope. `bblink` signed commands and node-router mesh encryption own transport security | bbops / bblink | — |
 
 ### 3.2 Telemetry (pp.60–61, "Required" rows unless noted)
 
 | ID | Message, rate min–max (page) | Req. | Current | Gap / conflict | Owner | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | T1 | `ATTITUDE` 15–30 Hz (p.60) | R | `ATTITUDE_QUATERNION` (#31) at 20 Hz | Gap: #30 is not emitted | bbstack | T-TEL-1 |
-| T2 | `GLOBAL_POSITION_INT` 5–10 Hz (p.60) | R | 5 Hz on high-rate tiers; 1 Hz on `MeshSupervisory` | Below minimum on LoRa, by design | bbstack | T-TEL-2 |
+| T2 | `GLOBAL_POSITION_INT` 5–10 Hz (p.60) | R | 5 Hz on high-rate tiers; 1 Hz on `MeshSupervisory` | Below minimum on the low-rate supervisory tier, by design (no MVP link selects it) | bbstack | T-TEL-2 |
 | T3 | `ALTITUDE` 5–10 Hz when `GLOBAL_POSITION_INT` is unavailable (p.60) | C | None | Gap (bench and no-GNSS cases) | bbstack | T-TEL-1 |
 | T4 | `BATTERY_STATUS` 1 Hz (p.60) | R | None | Gap: needs an MCU battery source (DroneCAN BMS, M2.2) | bbstack | T-TEL-1 |
 | T5 | `SMART_BATTERY_STATUS` one-shot (p.60) | R | None | Gap. Not present in our pinned `common.xml` (only `SMART_BATTERY_INFO` #370); source dialect unverified | bbstack | Deferred: needs a one-shot `MAV_CMD_REQUEST_MESSAGE` scenario once the source dialect is identified. Passive T-TEL-1 cannot detect a one-shot message |
@@ -95,7 +95,7 @@ omitting an interface for a capability the vehicle has, p.8); `O` optional. **Ro
 | T7 | `GPS_RAW_INT` 5 Hz (p.60) | R | None | Gap | bbstack | T-TEL-1 |
 | T8 | `HEARTBEAT` 1 Hz (p.61) | R | 1 Hz plus edge bursts | Bursts exceed the stated max | bbstack | T-TEL-2 |
 | T9 | `HOME_POSITION` one-shot (p.61) | R | None | Gap | bbstack | T-CAP-1 |
-| T10 | `RADIO_STATUS` 1 Hz, injected by the radio (p.61) | R | None | Gap: would come from `bblink` link statistics | bbstack (bblink) | T-TEL-1 |
+| T10 | `RADIO_STATUS` 1 Hz, injected by the radio (p.61) | R | None | Gap: radio statistics live on the node mesh router; no source is wired to `bblink` | bbstack (bblink) | T-TEL-1 |
 | T11 | `SYS_STATUS` 1–1 Hz (p.61) | R | 2 Hz high-rate; 0.2 Hz `MeshSupervisory` | Rate conflict on both tiers | bbstack | T-TEL-2 |
 | T12 | Recommended: `ACTUATOR_OUTPUT_STATUS` 5–20, `ESTIMATOR_STATUS` 1, `LOCAL_POSITION_NED` 5–30 Hz (p.61) | O | `LOCAL_POSITION_NED` at 20 Hz | None for LPN | bbstack | — |
 | T13 | `MAV_CMD_SET_MESSAGE_INTERVAL` (511), every required and supported stream configurable (p.134) | R | Fixed `LinkTier` scheduler; 511 answers `UNSUPPORTED` | Gap. A peer-set interval must stay bounded by the tier ceiling, or the LoRa step-down breaks | bbstack | T-CAP-3 |
@@ -191,7 +191,7 @@ peer commit or build version. Under the 2026-11-28 ruling on #108, **`bbops` is 
 while #24 has since landed the `SitlLocal` UDP runner (`bbnav sitl`), M1 bench acceptance
 (`docs/hardware/bench-wiring.md` Gate 4) narrows to live `bbops` `0xB1` telemetry over `:14550` at
 `LinkTier::DirectBench` via #106 (`bbnav trunk --mavlink-udp` / `--mavlink-peer`) and remains **pending** until
-#106 lands and the bench run executes (with later `bblink` Reticulum failover in Phase 4 also out of M1
+#106 lands and the bench run executes (with later `bblink` IP mesh failover in Phase 4 also out of M1
 acceptance). Prospective generic-GCS read-only interoperability rows and black-box **stock QGroundControl**
 qualification (pinned build/version against the SITL UDP edge, separate from the RAS-A QGC Government Edition
 peer below) are deferred to **#108 in M2+**.
@@ -253,7 +253,7 @@ made (flight termination, forced in-air disarm, failsafe selection over MAVLink)
   ([comment 7239116959](https://github.com/boxbotix/bbstack/issues/108#issuecomment-7239116959)). Option A (no RAS-A
   adoption) stands unchanged. M1 bench Gate 4 (`docs/hardware/bench-wiring.md`) narrows to live `bbops` `0xB1`
   telemetry over `:14550` via #106 (`DirectBench`, pending until #106 lands and the bench run executes); later
-  `bblink` Reticulum failover (`Phase 4`) and stock-QGC qualification stay out of M1 acceptance.
+  `bblink` IP mesh failover (`Phase 4`) and stock-QGC qualification stay out of M1 acceptance.
 - Follow-up (M2+): prospective generic-GCS read-only discovery, telemetry, and mode-advertisement rows (the B1
   candidate set plus `common.xml` `AVAILABLE_MODES` / `CURRENT_MODE` — MIT `common.xml` / `standard.xml` only,
   no `ras_a` definitions and no RAS-A conformance claim) and black-box **stock QGroundControl** qualification are

@@ -424,7 +424,7 @@ Matches standard Pixhawk Debug Mini (`JST-SH` 1.0 mm pitch; pairs directly with 
   * `bbops` receives live MAVLink v2 (`0xFD`) `0xB1` telemetry over `:14550` — `1 Hz` `#0 HEARTBEAT` (decoding `LinkTier::DirectBench`, `VehicleDomain`, `HealthFlags` including `clock_sync_locked` and `companion_trunk_healthy`, `ControlAuthority`, `CompanionMode`, and disarmed `MAV_MODE_FLAG_SAFETY_ARMED == 0`) and `2 Hz` `#1 SYS_STATUS`. *(Pre-EKF `#31 ATTITUDE_QUATERNION`, `#32 LOCAL_POSITION_NED`, and `#33 GLOBAL_POSITION_INT` stay withheld until EKF/pose sources come online in `M2.1`/`M2.2`.)*
   * Triggering an authority or trunk-health change (toggling the RC Override switch into/out of `P1` `DirectCrsfOverride`, or pulling the Gate 3 trunk cable into `P4` `McuFailsafe`) emits an immediate `#0 HEARTBEAT` + `#253 STATUSTEXT` transition reflected in `bbops`.
   * On an unsigned LAN bind (`--mavlink-allow-network-bind` without a #95 signing key), the #41 startup warning is logged and `UntrustedNetworkTelemetryOnly` holds: telemetry renders in `bbops`, while any unsigned inbound `#76` command is answered `MAV_RESULT_DENIED` with no state change.
-  * *Out of M1 acceptance:* Later `bblink` Reticulum failover (`Phase 4`: severing `:14550` while retaining `bbops` state and `TeleopVelocity` `300 ms` deadman / supervisory authority over Reticulum) and generic-GCS / stock QGroundControl read-only qualification (#108, `M2+`) are not part of M1 Gate 4.
+  * *Out of M1 acceptance:* Later `bblink` IP mesh failover (`Phase 4`: severing `:14550` while retaining `bbops` state and `TeleopVelocity` `300 ms` deadman / supervisory authority over `bblink`) and generic-GCS / stock QGroundControl read-only qualification (#108, `M2+`) are not part of M1 Gate 4.
 
 ---
 
