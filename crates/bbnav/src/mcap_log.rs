@@ -1629,8 +1629,9 @@ enum LiveForwarderJoin {
 }
 
 /// A bound read-only Foxglove WebSocket server awaiting channel registration and forwarder start.
-/// Allows callers such as `bbnav sitl` to bind the listener before creating an `.mcap` file.
-pub struct BoundFoxgloveServer {
+/// Allows `bbnav sitl` to bind the listener before creating an `.mcap` file while keeping
+/// fallible multi-vehicle shutdown restricted to the checked SITL runner.
+pub(crate) struct BoundFoxgloveServer {
     ctx: Arc<Context>,
     server: WebSocketServerHandle,
 }
@@ -1641,7 +1642,7 @@ impl BoundFoxgloveServer {
     ///
     /// # Errors
     /// Returns [`FoxgloveError`] if the listener cannot bind.
-    pub async fn bind(addr: SocketAddr) -> Result<Self, FoxgloveError> {
+    pub(crate) async fn bind(addr: SocketAddr) -> Result<Self, FoxgloveError> {
         let ctx = Context::new();
         let server = WebSocketServer::new()
             .name("bbnav")
@@ -1654,7 +1655,7 @@ impl BoundFoxgloveServer {
 
     /// The bound TCP port (useful when listening on port `0`).
     #[must_use]
-    pub fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.server.port()
     }
 
@@ -1663,7 +1664,7 @@ impl BoundFoxgloveServer {
     ///
     /// # Errors
     /// Returns [`FoxgloveError`] if a channel cannot be created.
-    pub fn start_sitl(
+    pub(crate) fn start_sitl(
         self,
         subscriptions: Vec<VehicleTapSubscription>,
     ) -> Result<FoxgloveLive, FoxgloveError> {
@@ -1675,7 +1676,7 @@ impl BoundFoxgloveServer {
     }
 
     /// Stops a bound server that was never started (for atomic startup rollback).
-    pub async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.server.stop().wait().await;
     }
 }
@@ -1699,7 +1700,7 @@ impl FoxgloveLive {
     /// # Errors
     /// Returns an error string if the multi-vehicle forwarder rejected an inconsistent payload or
     /// its OS thread panicked.
-    pub async fn stop_detailed(self) -> Result<MultiSinkSummary, String> {
+    pub(crate) async fn stop_detailed(self) -> Result<MultiSinkSummary, String> {
         let forwarder = self.forwarder;
         let result = tokio::task::spawn_blocking(move || match forwarder {
             LiveForwarderJoin::Single(handle) => handle
@@ -1721,8 +1722,8 @@ impl FoxgloveLive {
         result
     }
 
-    /// Stops the server and returns what the forwarder sent and lost. The forwarder ends when
-    /// every tap sender is dropped, so shut the trunk down first.
+    /// Stops the single-vehicle server and returns what the forwarder sent and lost. The
+    /// forwarder ends when every tap sender is dropped, so shut the trunk down first.
     pub async fn stop(self) -> RecorderSummary {
         self.stop_detailed()
             .await
@@ -1911,20 +1912,6 @@ pub async fn start_foxglove_live(
         server: bound.server,
         forwarder: LiveForwarderJoin::Single(forwarder),
     })
-}
-
-/// Starts one read-only Foxglove WebSocket server on `addr` serving every simulated vehicle under
-/// `/sysid/<n>/...` with no client-publish, parameter, or service capabilities.
-///
-/// # Errors
-/// Returns [`FoxgloveError`] if the listener cannot bind or a channel cannot be created.
-pub async fn start_sitl_foxglove_live(
-    addr: SocketAddr,
-    subscriptions: Vec<VehicleTapSubscription>,
-) -> Result<FoxgloveLive, FoxgloveError> {
-    BoundFoxgloveServer::bind(addr)
-        .await?
-        .start_sitl(subscriptions)
 }
 
 #[cfg(test)]
@@ -2922,8 +2909,9 @@ mod tests {
         let fg_ctx = Context::new();
         assert!(spawn_sitl_live_forwarder(&fg_ctx, vec![empty_sub(7), empty_sub(7)]).is_err());
 
-        // 4. Inconsistent SimTruthPoseTap.sysid (sysid 7 sent on slot 8) fails both MCAP and
-        //    Foxglove without forwarding the corrupt frame or reporting Ok.
+        // 4. Inconsistent SimTruthPoseTap.sysid after a valid sample (valid 8 then invalid 7 on
+        //    slot 8) fails both MCAP and Foxglove without forwarding the corrupt sample or
+        //    reporting Ok.
         let (t8_tx, _) = broadcast::channel::<TrunkTapEvent>(4);
         let (p8_tx, _) = broadcast::channel::<SimTruthPoseTap>(4);
         let mcap_bad_sub = vec![VehicleTapSubscription {
@@ -2938,7 +2926,8 @@ mod tests {
             trunk_rx: t8_tx.subscribe(),
             truth_rx: p8_tx.subscribe(),
         }];
-        let _ = p8_tx.send(truth_tap(7, VehicleDomain::Rover, 2_020_000, 2_000_000));
+        let _ = p8_tx.send(truth_tap(8, VehicleDomain::Rover, 2_020_000, 2_000_000));
+        let _ = p8_tx.send(truth_tap(7, VehicleDomain::Rover, 2_040_000, 2_000_000));
         drop((t8_tx, p8_tx));
 
         let rec_bad = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[8], 0, 0).unwrap();
@@ -2949,9 +2938,56 @@ mod tests {
         bad_ctx.add_sink(bad_sink.clone());
         let fg_handle = spawn_sitl_live_forwarder(&bad_ctx, fg_bad_sub).unwrap();
         assert!(fg_handle.join().unwrap().is_err());
-        assert!(bad_sink.gate.lock().unwrap().data_by_sysid.is_empty());
+        // Only the single valid sysid-8 sample was forwarded; the invalid sysid-7 sample was not.
+        assert_eq!(
+            bad_sink.gate.lock().unwrap().data_by_sysid.get(&8).copied(),
+            Some(1)
+        );
+        assert!(!bad_sink.gate.lock().unwrap().data_by_sysid.contains_key(&7));
 
-        // 5. A panic inside a local drain task wakes idle sibling tasks and propagates instead of
+        // 5. Crate-internal SITL server path (BoundFoxgloveServer::start_sitl -> stop_detailed)
+        //    surfaces the valid-then-invalid sysid error rather than hiding it behind a zeroed
+        //    summary, while the valid-only control returns Ok with count 1.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for send_invalid in [false, true] {
+                let (t8_tx, _) = broadcast::channel::<TrunkTapEvent>(4);
+                let (p8_tx, _) = broadcast::channel::<SimTruthPoseTap>(4);
+                let bound = BoundFoxgloveServer::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let live = bound
+                    .start_sitl(vec![VehicleTapSubscription {
+                        sysid: 8,
+                        trunk_boot_offset_us: 0,
+                        trunk_rx: t8_tx.subscribe(),
+                        truth_rx: p8_tx.subscribe(),
+                    }])
+                    .unwrap();
+                let _ = p8_tx.send(truth_tap(8, VehicleDomain::Rover, 2_020_000, 2_000_000));
+                if send_invalid {
+                    let _ = p8_tx.send(truth_tap(7, VehicleDomain::Rover, 2_040_000, 2_000_000));
+                }
+                drop((t8_tx, p8_tx));
+                let res = live.stop_detailed().await;
+                if send_invalid {
+                    let err = res.expect_err("valid-then-invalid must fail stop_detailed");
+                    assert!(
+                        err.contains("truth pose sysid 7 does not match Foxglove slot sysid 8"),
+                        "{err}"
+                    );
+                } else {
+                    let summary = res.expect("valid-only control must succeed");
+                    assert_eq!(summary.total.messages, 1);
+                    assert_eq!(summary.vehicles[0].data_messages, 1);
+                }
+            }
+        });
+
+        // 6. A panic inside a local drain task wakes idle sibling tasks and propagates instead of
         //    being swallowed as success.
         struct PanickingSink;
         impl MultiVehicleSink for PanickingSink {

@@ -27,3 +27,11 @@
 
 - [x] 8. Add automated multi-vehicle mid-run write-failure regression test in `crates/bbnav/tests/sitl_recording.rs` reusing the `FailingFile` fixture with `spawn_sitl_mcap_recorder` (second vehicle senders open and idle, chunk flush failure on first vehicle wakes idle tasks and triggers error callback and `Err` join within bounded wait before closing senders, while independent Foxglove live sink continues receiving subsequent data from both vehicles with zero drops).
   - Premise: `crates/bbnav/tests/telemetry_mcap.rs:856-917`, `crates/bbnav/src/mcap_log.rs:1227-1382`. Acceptance: `cargo test -p bbnav --test sitl_recording` and full `task verify` pass.
+
+## Round-2 review fixes (PR #209)
+
+- [x] 9. Remove unused public `start_sitl_foxglove_live` and narrow `BoundFoxgloveServer` / `BoundFoxgloveServer::start_sitl` / `FoxgloveLive::stop_detailed` to `pub(crate)` in `crates/bbnav/src/mcap_log.rs` so only the checked SITL runner obtains a multi-vehicle `FoxgloveLive` handle while preserving the original single-trunk `FoxgloveLive` API; test valid-then-invalid `sysid` (`8` then `7` on slot `8`) across `run_sitl_mcap_recorder`, `spawn_sitl_live_forwarder`, and `BoundFoxgloveServer::start_sitl -> stop_detailed`.
+  - Premise: `crates/bbnav/src/mcap_log.rs:1666-1729,1921-1928`. Acceptance: `cargo test -p bbnav --lib mcap_log` passes with valid-only control `Ok(1)` and valid-then-invalid `Err`.
+
+- [x] 10. Schedule idle vehicle 2 first in `mcap_subs` and synchronize on a priming chunk flush in `FailingFile` before arming `fail = true` and forcing chunk #2 failure on vehicle 1 in `crates/bbnav/tests/sitl_recording.rs`, guaranteeing vehicle 2's receivers are parked on `abort.notified()` before the write error; prove removing `trunk_abort.notify_waiters()` fails the test via non-destructive `cp` + `shasum -a 256` verification.
+  - Premise: `crates/bbnav/tests/sitl_recording.rs:972-1045`, `crates/bbnav/src/mcap_log.rs:1310-1355`. Acceptance: baseline passes and removing `trunk_abort.notify_waiters()` fails with timeout (detection), then full `task verify` passes.

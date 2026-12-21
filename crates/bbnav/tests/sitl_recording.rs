@@ -935,11 +935,12 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
     }
 }
 
-/// Recording writer that succeeds until `fail` is set, then fails every write (simulating disk
-/// full mid-run, mirroring `telemetry_mcap::FailingFile`).
+/// Recording writer that tracks completed write calls and fails every write once `fail` is set
+/// (simulating disk full mid-run, mirroring `telemetry_mcap::FailingFile`).
 struct FailingFile {
     inner: Cursor<Vec<u8>>,
     fail: Arc<std::sync::atomic::AtomicBool>,
+    writes: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl std::io::Write for FailingFile {
@@ -947,7 +948,11 @@ impl std::io::Write for FailingFile {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::other("disk full"));
         }
-        std::io::Write::write(&mut self.inner, buf)
+        let n = std::io::Write::write(&mut self.inner, buf)?;
+        let (lock, cv) = &*self.writes;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -969,18 +974,21 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
     let (v2_trunk_tx, _) = broadcast::channel::<TrunkTapEvent>(4096);
     let (v2_truth_tx, _) = broadcast::channel::<SimTruthPoseTap>(4096);
 
+    // Schedule idle vehicle 2 FIRST in `mcap_subs` (resolved by sysid to slot 1) so its trunk and
+    // truth drain tasks poll Pending and park on `abort.notified()` before vehicle 1 flushes even
+    // the first chunk, then fail chunk #2 while vehicle 2 stays open and idle.
     let mcap_subs = vec![
-        VehicleTapSubscription {
-            sysid: 1,
-            trunk_boot_offset_us: 0,
-            trunk_rx: v1_trunk_tx.subscribe(),
-            truth_rx: v1_truth_tx.subscribe(),
-        },
         VehicleTapSubscription {
             sysid: 2,
             trunk_boot_offset_us: 0,
             trunk_rx: v2_trunk_tx.subscribe(),
             truth_rx: v2_truth_tx.subscribe(),
+        },
+        VehicleTapSubscription {
+            sysid: 1,
+            trunk_boot_offset_us: 0,
+            trunk_rx: v1_trunk_tx.subscribe(),
+            truth_rx: v1_truth_tx.subscribe(),
         },
     ];
     let fg_subs = vec![
@@ -1004,22 +1012,24 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
     let fg_thread = spawn_sitl_live_forwarder(&live_ctx, fg_subs).unwrap();
 
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes = Arc::new((Mutex::new(0usize), Condvar::new()));
     let sink = FailingFile {
         inner: Cursor::new(Vec::new()),
         fail: Arc::clone(&fail),
+        writes: Arc::clone(&writes),
     };
     let recorder = McapRecorder::new_sitl(sink, &[1, 2], 1_700_000_000_000, 0).unwrap();
-    // Header, schemas, channels and clock metadata are written; the first > 64 KiB chunk flush
-    // will now fail with "disk full".
-    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let header_writes = *writes.0.lock().unwrap();
 
     let (err_tx, err_rx) = std::sync::mpsc::channel();
     let mcap_thread = spawn_sitl_mcap_recorder(mcap_subs, recorder, move |err| {
         let _ = err_tx.send(err.to_string());
     });
 
-    // Keep vehicle 2's senders completely open and idle while vehicle 1 overflows the 64 KiB
-    // chunk buffer to force a chunk write failure.
+    // Step 1: With fail == false and vehicle 2 completely idle, send one > 64 KiB chunk on
+    // vehicle 1 and wait until FailingFile records that chunk flush. Because vehicle 2's tasks
+    // were spawned first in LocalSet with empty receivers, both of vehicle 2's tasks are now
+    // guaranteed to have polled Pending and parked on `abort.notified()`.
     let mut v1_sent = 0u64;
     for seq in 0..400u64 {
         let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
@@ -1029,12 +1039,35 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
         });
         v1_sent += 1;
     }
+    {
+        let (lock, cv) = &*writes;
+        let count = lock.lock().unwrap();
+        let (count, timeout) = cv
+            .wait_timeout_while(count, Duration::from_secs(2), |c| *c <= header_writes)
+            .unwrap();
+        assert!(
+            !timeout.timed_out() && *count > header_writes,
+            "first chunk flush did not complete while priming MCAP thread"
+        );
+    }
+
+    // Step 2: Arm the disk failure and force chunk #2 on vehicle 1 while vehicle 2 remains
+    // parked on `abort.notified()` with open, idle senders.
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    for seq in 400..800u64 {
+        let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
+            rx_companion_us: 1_000 + seq * 4_000,
+            clock_offset_us: Some(1_000_000),
+            telemetry: make_telem(1_001_000 + seq * 4_000, VehicleDomain::Quadcopter),
+        });
+        v1_sent += 1;
+    }
 
     // Callback and error result must arrive promptly BEFORE closing either vehicle's senders,
-    // proving abort.notify_waiters() woke vehicle 2's idle trunk and truth drain tasks.
+    // proving `trunk_abort.notify_waiters()` woke vehicle 2's parked trunk and truth tasks.
     let reported = err_rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("mid-run MCAP write failure callback did not fire while vehicle 2 stayed idle");
+        .expect("mid-run MCAP write failure callback did not fire while vehicle 2 stayed parked");
     assert!(reported.contains("I/O error"), "{reported}");
 
     let (join_tx, join_rx) = std::sync::mpsc::channel();
@@ -1051,7 +1084,7 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
     // After MCAP has failed and exited, the independent Foxglove live sink must continue
     // receiving subsequent events from both vehicle 1 and vehicle 2 with zero drops.
     let mut v2_sent = 0u64;
-    for seq in 400..410u64 {
+    for seq in 800..810u64 {
         let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
             rx_companion_us: 1_000 + seq * 4_000,
             clock_offset_us: Some(1_000_000),
