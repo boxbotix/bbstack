@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1. Hold: OPEN-Q proposal awaits owner approval on `proposal.md`, `design.md` (`OPEN-Q-1`, `OPEN-Q-2`, `OPEN-Q-3`), `specs/sitl-runner/spec.md`, and `specs/telemetry-mcap/spec.md`.
+- [x] 1. Proposal approved for `proposal.md`, `design.md` (`OPEN-Q-1`, `OPEN-Q-2`, `OPEN-Q-3`), `specs/sitl-runner/spec.md`, and `specs/telemetry-mcap/spec.md`.
   - Premise: `.agents/protocol.md:19`, `openspec/changes/sitl-recording-107/design.md:27-75`. Acceptance: `Approved-by:` (or judge `Judged-by:` under `hold_my_beer`) carries approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes.
 
 ## Implementation and verification

@@ -4,6 +4,7 @@ Track: `design` (touches two capabilities `sitl-runner` and `telemetry-mcap` and
 Addresses: #107
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:17654701cb67
 
 ## Decisions you are making by approving
 
