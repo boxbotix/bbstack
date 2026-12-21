@@ -1,6 +1,6 @@
 # Design: MVP comms pivot — plain IP/UDP `bblink` behind a HaLow mesh router (amends `#128`, unblocks `#168`)
 
-Author: `claude` (`claude-fable-5-2`, `medium`). All `file:line` claims were opened at `origin/main` `1940b2a` in this run.
+Author: `claude` (`claude-fable-5-2`, `high`). All `file:line` claims were opened at `origin/main` `1940b2a` in this run.
 
 ## Context
 
