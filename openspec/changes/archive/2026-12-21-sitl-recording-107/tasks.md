@@ -17,7 +17,7 @@
 - [x] 5. Run full verification (`task verify`) and verify the rename-inclusive gate-files check reports `none`.
   - Premise: `Taskfile.yml`, `.agents/protocol.md:23,49`. Acceptance: `task verify` exits `0` and `gate-files at <sha>: none`.
 
-- [ ] 6. Mark PR ready once pushed and CI runs exist, confirm required checks pass, obtain cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/sitl-recording-107/` (applying both spec deltas into `openspec/specs/sitl-runner/spec.md` and `openspec/specs/telemetry-mcap/spec.md` and ticking all tasks) in one docs-only commit, and hold for coordinator merge release.
+- [x] 6. Mark PR ready once pushed and CI runs exist, confirm required checks pass, obtain cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/sitl-recording-107/` (applying both spec deltas into `openspec/specs/sitl-runner/spec.md` and `openspec/specs/telemetry-mcap/spec.md` and ticking all tasks) in one docs-only commit, and hold for coordinator merge release.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `ateam review gate` passes, archived change passes `ateam state spec-check` and `ateam test-spec`, and handoff reports `holding`.
 
 ## Round-1 review fixes (PR #209)
