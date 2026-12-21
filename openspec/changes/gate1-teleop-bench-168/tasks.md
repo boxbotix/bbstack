@@ -1,7 +1,6 @@
 ## Approval
 
 - [ ] 1. Proposal and design approval for `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-4`), and spec deltas (`bblink-ipc`, `policy-runner`, `wire-link`).
-  - Hold: OPEN-Q proposal awaits owner approval
   - Premise: `.agents/protocol.md:19`, `openspec/config.yaml:3-13`, `.agents/rules/safety-path.md:1-13`, `openspec/changes/gate1-teleop-bench-168/design.md:17-68`. Acceptance: `Approved-by:` (or judge `Judged-by:` under `hold_my_beer`) carries approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes with 0 warnings.
 
 ## Ground & Vehicle Radio Daemon (`crates/bblink`)
