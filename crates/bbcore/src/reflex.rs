@@ -5,7 +5,18 @@
 
 use bbwire::CompanionCommand;
 
+use crate::legged::{
+    JointBusTelemetry, LeggedPostureSupervisor, LeggedSupervisorOutput, step_legged_reflex_inner,
+};
 use crate::mux::{CommandMux, CrsfInput, MuxOutput, NetworkArmReject, NetworkArmRequest};
+
+/// Combined per-tick output of [`step_inputs_with_legged`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReflexStepOutput {
+    pub mux_out: MuxOutput,
+    pub arm_outcome: Option<Result<(), NetworkArmReject>>,
+    pub legged: Option<LeggedSupervisorOutput>,
+}
 
 /// Feeds one tick's inputs into `mux` and steps it once at `now_us`.
 ///
@@ -23,6 +34,24 @@ pub fn step_inputs(
     latest_arm: Option<(u64, NetworkArmRequest)>,
     now_us: u64,
 ) -> (MuxOutput, Option<Result<(), NetworkArmReject>>) {
+    let out = step_inputs_with_legged(mux, rc, latest_cmd, latest_arm, None, now_us);
+    (out.mux_out, out.arm_outcome)
+}
+
+/// Shared 4-step MCU input ordering plus post-mux [`LeggedPostureSupervisor`] reconciliation used
+/// identically by `firmware/bbpilot` (1 kHz ticks and RC wakeups) and `bbsim::VirtualReflexNode`.
+///
+/// When `legged` is `Some((supervisor, telemetry))`, runs the single-owner legged posture
+/// supervisor and applies both `request_mux_disarm` (T2/T4/T5/domain-mismatch) and effective
+/// `10 s` idle auto-disarm BEFORE returning [`ReflexStepOutput`].
+pub fn step_inputs_with_legged(
+    mux: &mut CommandMux,
+    rc: impl IntoIterator<Item = CrsfInput>,
+    latest_cmd: Option<(u64, CompanionCommand)>,
+    latest_arm: Option<(u64, NetworkArmRequest)>,
+    legged: Option<(&mut LeggedPostureSupervisor, &JointBusTelemetry)>,
+    now_us: u64,
+) -> ReflexStepOutput {
     for snapshot in rc {
         mux.update_crsf(snapshot);
     }
@@ -30,7 +59,22 @@ pub fn step_inputs(
         mux.update_companion_command(rx_us, cmd);
     }
     let arm_outcome = latest_arm.map(|(rx_us, req)| mux.request_network_arm_at(rx_us, now_us, req));
-    (mux.step(now_us), arm_outcome)
+    match legged {
+        Some((supervisor, telemetry)) => {
+            let (mux_out, supervisor_out) =
+                step_legged_reflex_inner(mux, supervisor, telemetry, now_us);
+            ReflexStepOutput {
+                mux_out,
+                arm_outcome,
+                legged: Some(supervisor_out),
+            }
+        }
+        None => ReflexStepOutput {
+            mux_out: mux.step(now_us),
+            arm_outcome,
+            legged: None,
+        },
+    }
 }
 
 #[cfg(test)]

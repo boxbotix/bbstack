@@ -469,6 +469,21 @@ impl DxlStatusParser {
             return Some(Err(DxlError::InvalidHeader));
         }
         if self.len < total_len {
+            // In a valid Protocol 2.0 frame, `0xFF 0xFF 0xFD 0x00` can never occur strictly
+            // before `total_len - 4` (payload occurrences of `0xFF 0xFF 0xFD` are byte-stuffed
+            // with `0xFD`, ID <= 252, and LEN_H == 0 for `total_len <= 256`). Finding a full
+            // unstuffed header while still short of `total_len` proves the current candidate has
+            // a corrupted length field, so resync directly onto the subsequent frame header.
+            if self.len >= 5 {
+                for pos in 1..=(self.len - 4) {
+                    if self.buf[pos..pos + 4] == DXL_HEADER {
+                        let new_len = self.len - pos;
+                        self.buf.copy_within(pos..self.len, 0);
+                        self.len = new_len;
+                        return Some(Err(DxlError::InvalidHeader));
+                    }
+                }
+            }
             return None;
         }
 
@@ -517,7 +532,9 @@ impl DxlStatusParser {
         let mut params = [0u8; DXL_MAX_STATUS_PARAMS];
         params[..param_len].copy_from_slice(&unstuffed[2..out_len]);
 
-        self.len = 0;
+        let remaining = self.len - total_len;
+        self.buf.copy_within(total_len..self.len, 0);
+        self.len = remaining;
 
         Some(Ok(DxlStatusFrame {
             id,
@@ -543,6 +560,187 @@ impl DxlStatusParser {
             }
         }
     }
+}
+
+/// Fault bit set on any expected servo that fails to return a timely valid `Status (0x55)` reply
+/// before the `Sync Read` response deadline.
+pub const DXL_FAULT_TIMEOUT_BIT: u8 = 0x40;
+
+/// Validated `Sync Write` plan for `N` `XL430-W250-T` servos in a single bus cycle.
+///
+/// Any requested axis whose goal position is non-finite or outside `XL430`'s representable tick
+/// range (`xl430_rad_to_ticks` returns `Err`) is cleared from `torque_mask` and omitted from
+/// `goal_entries`, ensuring a previously enabled or newly requested axis is forced torque-off
+/// rather than left enabled with a stale goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Xl430WritePlan<const N: usize> {
+    pub torque_mask: u16,
+    pub torque_entries: [(u8, bool); N],
+    pub goal_entries: [(u8, u32); N],
+    pub goal_count: usize,
+}
+
+/// Validates every requested `XL430` goal position BEFORE deriving the torque-enable mask and
+/// `Sync Write` entry lists.
+#[must_use]
+pub fn plan_xl430_writes<const N: usize>(
+    servo_ids: &[u8; N],
+    energized: bool,
+    requested_mask: u16,
+    pos_rad: &[f32],
+) -> Xl430WritePlan<N> {
+    let mut torque_mask = 0u16;
+    let mut torque_entries = [(0u8, false); N];
+    let mut goal_entries = [(0u8, 0u32); N];
+    let mut goal_count = 0usize;
+
+    for (i, &id) in servo_ids.iter().enumerate() {
+        let bit = 1u16.checked_shl(i as u32).unwrap_or(0);
+        let enable = if energized
+            && (requested_mask & bit) != 0
+            && let Some(&rad) = pos_rad.get(i)
+            && let Ok(ticks) = xl430_rad_to_ticks(rad)
+        {
+            torque_mask |= bit;
+            goal_entries[goal_count] = (id, ticks);
+            goal_count += 1;
+            true
+        } else {
+            false
+        };
+        torque_entries[i] = (id, enable);
+    }
+
+    Xl430WritePlan {
+        torque_mask,
+        torque_entries,
+        goal_entries,
+        goal_count,
+    }
+}
+
+/// Decoded `Sync Read` response summary across `N` servos for one bounded response window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Xl430SyncReadResult<const N: usize> {
+    pub seen_mask: u16,
+    pub vel_rad_s: [f32; N],
+    pub pos_rad: [f32; N],
+    pub fault: [u8; N],
+}
+
+impl<const N: usize> Xl430SyncReadResult<N> {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            seen_mask: 0,
+            vel_rad_s: [0.0; N],
+            pos_rad: [0.0; N],
+            fault: [0; N],
+        }
+    }
+}
+
+/// Hardware-neutral async RX + monotonic clock seam for isolated, deadline-bounded `Sync Read`
+/// response collection.
+pub trait DxlRxSource {
+    type Error;
+
+    /// Returns the current monotonic timestamp in microseconds.
+    fn now_us(&self) -> u64;
+
+    /// Non-blockingly drains one chunk of queued/stale RX bytes while RX echo is blanked,
+    /// returning `Ok(0)` once no queued bytes remain.
+    fn try_drain_rx(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error>;
+
+    /// Re-enables / restarts the RX stream after a hardware framing or overrun error.
+    fn restart_rx(&mut self);
+
+    /// Awaits either `deadline_us` (polled FIRST so expiry coinciding with a ready read or error
+    /// never accepts late bytes or retries) or the next RX chunk. Returns `None` on expiry.
+    fn read_until_deadline(
+        &mut self,
+        buf: &mut [u8],
+        deadline_us: u64,
+    ) -> impl core::future::Future<Output = Option<Result<usize, Self::Error>>>;
+}
+
+/// Discards all prior/stale RX bytes while RX echo is blanked and resets `parser` before opening
+/// a fresh `Sync Read` response window.
+pub fn drain_stale_rx<S: DxlRxSource>(
+    source: &mut S,
+    parser: &mut DxlStatusParser,
+    max_chunks: usize,
+) {
+    parser.reset();
+    let mut discard = [0u8; 64];
+    for _ in 0..max_chunks {
+        match source.try_drain_rx(&mut discard) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => source.restart_rx(),
+        }
+    }
+}
+
+/// Collects `Sync Read` `Status (0x55)` replies for `servo_ids` up to absolute `deadline_us`,
+/// checking absolute time BEFORE every read/retry AND BEFORE accepting returned bytes, and
+/// marking every missing servo with [`DXL_FAULT_TIMEOUT_BIT`].
+pub async fn collect_xl430_sync_read<const N: usize, S: DxlRxSource>(
+    source: &mut S,
+    parser: &mut DxlStatusParser,
+    servo_ids: &[u8; N],
+    deadline_us: u64,
+) -> Xl430SyncReadResult<N> {
+    let mut expected_mask = 0u16;
+    for k in 0..N {
+        expected_mask |= 1u16.checked_shl(k as u32).unwrap_or(0);
+    }
+
+    let mut result = Xl430SyncReadResult::<N>::empty();
+    let mut rx_chunk = [0u8; 64];
+
+    while result.seen_mask != expected_mask {
+        if source.now_us() >= deadline_us {
+            break;
+        }
+        match source.read_until_deadline(&mut rx_chunk, deadline_us).await {
+            None => break,
+            Some(Ok(0)) => {}
+            Some(Ok(n)) => {
+                if source.now_us() >= deadline_us {
+                    break;
+                }
+                parser.push_bytes(&rx_chunk[..n], |outcome| {
+                    if let Ok(frame) = outcome {
+                        for (idx, &sid) in servo_ids.iter().enumerate() {
+                            if sid == frame.id {
+                                result.fault[idx] = frame.error;
+                                if let Ok((vel_rad_s, pos_rad)) = frame.parse_xl430_vel_pos_si() {
+                                    let bit = 1u16.checked_shl(idx as u32).unwrap_or(0);
+                                    result.seen_mask |= bit;
+                                    result.vel_rad_s[idx] = vel_rad_s;
+                                    result.pos_rad[idx] = pos_rad;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Some(Err(_)) => {
+                parser.reset();
+                source.restart_rx();
+            }
+        }
+    }
+
+    for i in 0..N {
+        let bit = 1u16.checked_shl(i as u32).unwrap_or(0);
+        if (result.seen_mask & bit) == 0 {
+            result.fault[i] |= DXL_FAULT_TIMEOUT_BIT;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -976,5 +1174,368 @@ mod tests {
         assert!(xl430_raw_vel_to_rad_s(-1023).is_ok());
         assert_eq!(xl430_raw_vel_to_rad_s(1024), Err(DxlError::OutOfRange));
         assert_eq!(xl430_raw_vel_to_rad_s(-1024), Err(DxlError::OutOfRange));
+    }
+
+    fn encode_xl430_status_frame(
+        id: u8,
+        error: u8,
+        raw_vel: i32,
+        raw_pos: i32,
+    ) -> ([u8; 32], usize) {
+        let mut params = [0u8; 9];
+        params[0] = error;
+        params[1..5].copy_from_slice(&raw_vel.to_le_bytes());
+        params[5..9].copy_from_slice(&raw_pos.to_le_bytes());
+        let mut out = [0u8; 32];
+        let len = encode_instruction_packet(id, DXL_INST_STATUS, &params, &mut out).unwrap();
+        (out, len)
+    }
+
+    // spec: dxl-bus / Clean-room `#![no_std]` DYNAMIXEL Protocol 2.0 codec (`crates/bbdxl`)
+    #[test]
+    fn corrupt_status_lengths_resync_on_subsequent_header_and_retain_suffix_across_chunks() {
+        let (f1_orig, l1) = encode_xl430_status_frame(1, 0, 0, 2048);
+        let (f2, l2) = encode_xl430_status_frame(2, 0, 0, 2048);
+        let (f3, l3) = encode_xl430_status_frame(3, 0, 0, 2048);
+        assert_eq!((l1, l2, l3), (19, 19, 19));
+        assert_eq!(f1_orig[5], 12);
+
+        // One-bit corruptions of byte 5 (`12 -> 44` and `12 -> 76`) across 1-byte, 7-byte,
+        // and whole-stream chunks MUST both recover `[2, 3]`.
+        for bad_len_lo in [44u8, 76u8] {
+            let mut stream = [0u8; 57];
+            let mut f1 = f1_orig;
+            f1[5] = bad_len_lo;
+            stream[0..19].copy_from_slice(&f1[..19]);
+            stream[19..38].copy_from_slice(&f2[..19]);
+            stream[38..57].copy_from_slice(&f3[..19]);
+
+            for chunk_size in [1usize, 7, 57] {
+                let mut parser = DxlStatusParser::new();
+                let mut ids = [0u8; 4];
+                let mut count = 0usize;
+                for chunk in stream.chunks(chunk_size) {
+                    parser.push_bytes(chunk, |res| {
+                        if let Ok(frame) = res {
+                            ids[count] = frame.id;
+                            count += 1;
+                        }
+                    });
+                }
+                assert_eq!(
+                    &ids[..count],
+                    &[2, 3],
+                    "bad_len_lo={bad_len_lo} chunk_size={chunk_size}"
+                );
+            }
+        }
+
+        // Control: valid stuffed `0xFF 0xFF 0xFD 0xFD` inside payload MUST NOT trigger false resync,
+        // and trailing suffix bytes already buffered after a short frame MUST be preserved.
+        let stuffed_params = [0x00u8, 0xFF, 0xFF, 0xFD, 0x00, 0xAA, 0xFF, 0xFF, 0xFD];
+        let mut sf = [0u8; 32];
+        let sfl = encode_instruction_packet(7, DXL_INST_STATUS, &stuffed_params, &mut sf).unwrap();
+        let mut combined = [0u8; 64];
+        combined[..sfl].copy_from_slice(&sf[..sfl]);
+        combined[sfl..sfl + l3].copy_from_slice(&f3[..l3]);
+        for chunk_size in [1usize, 7, sfl + l3] {
+            let mut parser = DxlStatusParser::new();
+            let mut got_ids = [0u8; 4];
+            let mut n = 0usize;
+            for chunk in combined[..sfl + l3].chunks(chunk_size) {
+                parser.push_bytes(chunk, |res| {
+                    let frame = res.unwrap();
+                    got_ids[n] = frame.id;
+                    if frame.id == 7 {
+                        assert_eq!(frame.params(), &stuffed_params[1..]);
+                    }
+                    n += 1;
+                });
+            }
+            assert_eq!(&got_ids[..n], &[7, 3]);
+        }
+
+        // Explicit suffix-retention check: pre-fill parser buffer with 1 junk byte + frame 2 + frame 3
+        // in one buffer state (simulating a resync where suffix bytes sit behind total_len).
+        let mut parser = DxlStatusParser::new();
+        parser.buf[0] = 0xAA;
+        parser.buf[1..20].copy_from_slice(&f2[..19]);
+        parser.buf[20..39].copy_from_slice(&f3[..19]);
+        parser.len = 39;
+        let first = parser.decode_buffered_frame().unwrap().unwrap();
+        assert_eq!(first.id, 2);
+        assert_eq!(parser.len, 19);
+        let second = parser.decode_buffered_frame().unwrap().unwrap();
+        assert_eq!(second.id, 3);
+        assert_eq!(parser.len, 0);
+    }
+
+    // spec: dxl-bus / Clean-room `#![no_std]` DYNAMIXEL Protocol 2.0 codec (`crates/bbdxl`)
+    #[test]
+    fn plan_xl430_writes_validates_goals_before_deriving_torque_mask() {
+        let ids = [1u8, 2, 3, 4];
+        // Axis 0 valid (0.0 rad -> 2048), Axis 1 out-of-range (3.999977 rad from wire 4 rad),
+        // Axis 2 NaN, Axis 3 valid (-pi/2 -> 1024).
+        let pos = [0.0f32, 3.999_977, f32::NAN, -core::f32::consts::FRAC_PI_2];
+        let plan = plan_xl430_writes(&ids, true, 0b1111, &pos);
+
+        // Previously enabled axes 1 and 2 MUST be cleared from torque_mask (Torque Enable = false)
+        // and omitted from goal_entries; valid axes 0 and 3 remain enabled with exact ticks.
+        assert_eq!(plan.torque_mask, 0b1001);
+        assert_eq!(
+            plan.torque_entries,
+            [(1, true), (2, false), (3, false), (4, true)]
+        );
+        assert_eq!(plan.goal_count, 2);
+        assert_eq!(plan.goal_entries[..2], [(1, 2048), (4, 1024)]);
+
+        // TorqueOff forces every axis false and zero goal writes regardless of valid positions.
+        let off = plan_xl430_writes(&ids, false, 0b1111, &[0.0; 4]);
+        assert_eq!(off.torque_mask, 0);
+        assert_eq!(off.goal_count, 0);
+        assert_eq!(
+            off.torque_entries,
+            [(1, false), (2, false), (3, false), (4, false)]
+        );
+
+        // Partial requested_mask leaves unrequested valid axes disabled.
+        let partial = plan_xl430_writes(&ids, true, 0b0101, &[0.0; 4]);
+        assert_eq!(partial.torque_mask, 0b0101);
+        assert_eq!(
+            partial.torque_entries,
+            [(1, true), (2, false), (3, true), (4, false)]
+        );
+        assert_eq!(partial.goal_count, 2);
+        assert_eq!(partial.goal_entries[..2], [(1, 2048), (3, 2048)]);
+    }
+
+    fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("deterministic mock future must resolve immediately"),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockRxEvent {
+        Chunk {
+            at_us: u64,
+            data: [u8; 32],
+            len: usize,
+        },
+        Error {
+            at_us: u64,
+        },
+        Timeout,
+    }
+
+    struct MockDxlRx {
+        now_us: u64,
+        stale_queue: [([u8; 32], usize); 4],
+        stale_count: usize,
+        stale_idx: usize,
+        stale_err_once: bool,
+        events: [MockRxEvent; 16],
+        event_count: usize,
+        event_idx: usize,
+        restarts: usize,
+        reads_attempted: usize,
+    }
+
+    impl MockDxlRx {
+        fn new(now_us: u64) -> Self {
+            Self {
+                now_us,
+                stale_queue: [([0u8; 32], 0); 4],
+                stale_count: 0,
+                stale_idx: 0,
+                stale_err_once: false,
+                events: [MockRxEvent::Timeout; 16],
+                event_count: 0,
+                event_idx: 0,
+                restarts: 0,
+                reads_attempted: 0,
+            }
+        }
+
+        fn push_stale(&mut self, bytes: &[u8]) {
+            let mut slot = [0u8; 32];
+            slot[..bytes.len()].copy_from_slice(bytes);
+            self.stale_queue[self.stale_count] = (slot, bytes.len());
+            self.stale_count += 1;
+        }
+
+        fn push_event(&mut self, ev: MockRxEvent) {
+            self.events[self.event_count] = ev;
+            self.event_count += 1;
+        }
+    }
+
+    impl DxlRxSource for MockDxlRx {
+        type Error = ();
+
+        fn now_us(&self) -> u64 {
+            self.now_us
+        }
+
+        fn try_drain_rx(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            if self.stale_err_once {
+                self.stale_err_once = false;
+                return Err(());
+            }
+            if self.stale_idx < self.stale_count {
+                let (data, len) = self.stale_queue[self.stale_idx];
+                self.stale_idx += 1;
+                buf[..len].copy_from_slice(&data[..len]);
+                Ok(len)
+            } else {
+                Ok(0)
+            }
+        }
+
+        fn restart_rx(&mut self) {
+            self.restarts += 1;
+        }
+
+        async fn read_until_deadline(
+            &mut self,
+            buf: &mut [u8],
+            deadline_us: u64,
+        ) -> Option<Result<usize, Self::Error>> {
+            self.reads_attempted += 1;
+            if self.now_us >= deadline_us {
+                return None;
+            }
+            if self.event_idx >= self.event_count {
+                self.now_us = deadline_us;
+                return None;
+            }
+            let ev = self.events[self.event_idx];
+            self.event_idx += 1;
+            match ev {
+                MockRxEvent::Chunk { at_us, data, len } => {
+                    self.now_us = at_us;
+                    buf[..len].copy_from_slice(&data[..len]);
+                    Some(Ok(len))
+                }
+                MockRxEvent::Error { at_us } => {
+                    self.now_us = at_us;
+                    Some(Err(()))
+                }
+                MockRxEvent::Timeout => {
+                    self.now_us = deadline_us;
+                    None
+                }
+            }
+        }
+    }
+
+    // spec: dxl-bus / Clean-room `#![no_std]` DYNAMIXEL Protocol 2.0 codec (`crates/bbdxl`)
+    #[test]
+    fn sync_read_window_drains_stale_replies_enforces_deadline_on_ready_read_or_error_and_collects_13_timely()
+     {
+        let ids: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let mut parser = DxlStatusParser::new();
+
+        // 1. Queued stale ID 13 from prior cycle is discarded during echo-blanked drain;
+        //    only IDs 1..=12 reply in current cycle -> ID 13 MUST be absent with TIMEOUT bit!
+        let mut mock1 = MockDxlRx::new(10_000);
+        let (stale_13, s13_len) = encode_xl430_status_frame(13, 0, 0, 2048);
+        mock1.stale_err_once = true;
+        mock1.push_stale(&stale_13[..s13_len]);
+        for id in 1..=12u8 {
+            let (f, l) = encode_xl430_status_frame(id, 0, 0, 2048);
+            mock1.push_event(MockRxEvent::Chunk {
+                at_us: 10_000 + u64::from(id) * 100,
+                data: f,
+                len: l,
+            });
+        }
+        mock1.push_event(MockRxEvent::Timeout);
+        drain_stale_rx(&mut mock1, &mut parser, 16);
+        assert_eq!(mock1.restarts, 1);
+        let r1 = block_on_ready(collect_xl430_sync_read(
+            &mut mock1,
+            &mut parser,
+            &ids,
+            13_000,
+        ));
+        assert_eq!(r1.seen_mask, 0x0FFF);
+        assert_eq!(r1.fault[12] & DXL_FAULT_TIMEOUT_BIT, DXL_FAULT_TIMEOUT_BIT);
+        for i in 0..12 {
+            assert_eq!(r1.fault[i], 0);
+        }
+
+        // 2. Expiry coinciding with a ready read (`at_us == deadline_us`): late reply MUST be
+        //    rejected by the absolute deadline check before accepting bytes.
+        let mut mock2 = MockDxlRx::new(20_000);
+        let (f1, l1) = encode_xl430_status_frame(1, 0, 0, 2048);
+        mock2.push_event(MockRxEvent::Chunk {
+            at_us: 23_000, // arrives at exact deadline
+            data: f1,
+            len: l1,
+        });
+        drain_stale_rx(&mut mock2, &mut parser, 16);
+        let r2 = block_on_ready(collect_xl430_sync_read(
+            &mut mock2,
+            &mut parser,
+            &ids,
+            23_000,
+        ));
+        assert_eq!(r2.seen_mask, 0);
+        assert_eq!(r2.fault[0] & DXL_FAULT_TIMEOUT_BIT, DXL_FAULT_TIMEOUT_BIT);
+
+        // 3. Expiry coinciding with a ready UART error (`at_us == deadline_us`) MUST break
+        //    without looping or retrying past the deadline.
+        let mut mock3 = MockDxlRx::new(30_000);
+        mock3.push_event(MockRxEvent::Error { at_us: 33_000 });
+        mock3.push_event(MockRxEvent::Chunk {
+            at_us: 33_100,
+            data: f1,
+            len: l1,
+        });
+        drain_stale_rx(&mut mock3, &mut parser, 16);
+        let r3 = block_on_ready(collect_xl430_sync_read(
+            &mut mock3,
+            &mut parser,
+            &ids,
+            33_000,
+        ));
+        assert_eq!(r3.seen_mask, 0);
+        assert_eq!(mock3.reads_attempted, 1);
+        assert_eq!(mock3.restarts, 1);
+
+        // 4. All 13 timely replies before deadline (including mid-window error recovery) succeed
+        //    with seen_mask == 0x1FFF, zero timeout faults, and exact decoded positions/velocities.
+        let mut mock4 = MockDxlRx::new(40_000);
+        mock4.push_event(MockRxEvent::Error { at_us: 40_050 });
+        for id in 1..=13u8 {
+            let (f, l) = encode_xl430_status_frame(id, 0, i32::from(id), 2048 + i32::from(id) * 10);
+            mock4.push_event(MockRxEvent::Chunk {
+                at_us: 40_050 + u64::from(id) * 100,
+                data: f,
+                len: l,
+            });
+        }
+        drain_stale_rx(&mut mock4, &mut parser, 16);
+        let r4 = block_on_ready(collect_xl430_sync_read(
+            &mut mock4,
+            &mut parser,
+            &ids,
+            43_000,
+        ));
+        assert_eq!(r4.seen_mask, 0x1FFF);
+        assert_eq!(mock4.restarts, 1);
+        for i in 0..13 {
+            assert_eq!(r4.fault[i], 0);
+            let expected_pos = xl430_ticks_to_rad(2048 + ((i as i32) + 1) * 10).unwrap();
+            let expected_vel = xl430_raw_vel_to_rad_s((i as i32) + 1).unwrap();
+            assert!((r4.pos_rad[i] - expected_pos).abs() < 1e-6);
+            assert!((r4.vel_rad_s[i] - expected_vel).abs() < 1e-6);
+        }
     }
 }

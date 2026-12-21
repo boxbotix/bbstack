@@ -30,6 +30,8 @@ pub use legged::{
     QUADRUPED_20V_VBUS_CUTOFF_MV, step_legged_reflex,
 };
 
+pub use reflex::{ReflexStepOutput, step_inputs_with_legged};
+
 pub use mixer::{
     BOAT_LAT_TRIM_KP, BOAT_MAX_SURGE_M_S, BOAT_MAX_YAW_RATE_RAD_S, BodyFeedback,
     DOMAIN_GAINS_BYTES, DomainGains, DomainMixOutput, DomainWrench, QUAD_DESCENT_MAX_THROTTLE_NORM,

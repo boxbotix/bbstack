@@ -183,18 +183,30 @@ pub enum LeggedConfigError {
 }
 
 /// Validated configuration for [`LeggedPostureSupervisor`].
+///
+/// Fields are private so external callers can only construct a configuration through
+/// [`Self::new`] or a validated default constructor (`phonebot_biped_default`,
+/// `quadruped_default`, `default_for_domain`).
+///
+/// ```compile_fail
+/// use bbcore::LeggedSupervisorConfig;
+/// let _bad = LeggedSupervisorConfig {
+///     active_vbus_rails: 0,
+///     ..LeggedSupervisorConfig::phonebot_biped_default()
+/// };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LeggedSupervisorConfig {
-    pub domain: VehicleDomain,
-    pub active_vbus_rails: u8,
-    pub vbus_cutoff_mv: u16,
-    pub joint_mask: u16,
-    pub q_belly_rest_rad: [f32; MAX_JOINTS],
-    pub q_stand_neutral_rad: [f32; MAX_JOINTS],
-    pub crouch_kp_scale: f32,
-    pub crouch_kd_scale: f32,
-    pub stand_kp_scale: f32,
-    pub stand_kd_scale: f32,
+    domain: VehicleDomain,
+    active_vbus_rails: u8,
+    vbus_cutoff_mv: u16,
+    joint_mask: u16,
+    q_belly_rest_rad: [f32; MAX_JOINTS],
+    q_stand_neutral_rad: [f32; MAX_JOINTS],
+    crouch_kp_scale: f32,
+    crouch_kd_scale: f32,
+    stand_kp_scale: f32,
+    stand_kd_scale: f32,
 }
 
 impl LeggedSupervisorConfig {
@@ -268,6 +280,95 @@ impl LeggedSupervisorConfig {
             stand_kp_scale: 1.0,
             stand_kd_scale: 1.0,
         }
+    }
+
+    /// Default 12-DoF `Quadruped` supervisor configuration (`2` active 20V split rails,
+    /// `15_300 mV` cutoff, `12`-joint mask `0x0FFF`).
+    #[must_use]
+    pub const fn quadruped_default() -> Self {
+        Self {
+            domain: VehicleDomain::Quadruped,
+            active_vbus_rails: 2,
+            vbus_cutoff_mv: QUADRUPED_20V_VBUS_CUTOFF_MV,
+            joint_mask: 0x0FFF,
+            q_belly_rest_rad: [0.0; MAX_JOINTS],
+            q_stand_neutral_rad: [0.0; MAX_JOINTS],
+            crouch_kp_scale: 0.6,
+            crouch_kd_scale: 1.8,
+            stand_kp_scale: 1.0,
+            stand_kd_scale: 1.0,
+        }
+    }
+
+    /// Returns the validated default supervisor configuration for legged domains (`Biped`,
+    /// `Quadruped`), or `None` for rigid domains.
+    #[must_use]
+    pub const fn default_for_domain(domain: VehicleDomain) -> Option<Self> {
+        match domain {
+            VehicleDomain::Biped => Some(Self::phonebot_biped_default()),
+            VehicleDomain::Quadruped => Some(Self::quadruped_default()),
+            VehicleDomain::Quadcopter | VehicleDomain::Rover | VehicleDomain::SurfaceBoat => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn domain(&self) -> VehicleDomain {
+        self.domain
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_vbus_rails(&self) -> u8 {
+        self.active_vbus_rails
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn vbus_cutoff_mv(&self) -> u16 {
+        self.vbus_cutoff_mv
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn joint_mask(&self) -> u16 {
+        self.joint_mask
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn q_belly_rest_rad(&self) -> &[f32; MAX_JOINTS] {
+        &self.q_belly_rest_rad
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn q_stand_neutral_rad(&self) -> &[f32; MAX_JOINTS] {
+        &self.q_stand_neutral_rad
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn crouch_kp_scale(&self) -> f32 {
+        self.crouch_kp_scale
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn crouch_kd_scale(&self) -> f32 {
+        self.crouch_kd_scale
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn stand_kp_scale(&self) -> f32 {
+        self.stand_kp_scale
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn stand_kd_scale(&self) -> f32 {
+        self.stand_kd_scale
     }
 }
 
@@ -355,6 +456,9 @@ impl LeggedPostureSupervisor {
     #[inline]
     fn active_rail_fault(&self, telemetry: &JointBusTelemetry) -> bool {
         let rails = self.config.active_vbus_rails as usize;
+        if rails == 0 || rails > telemetry.vbus_mv.len() {
+            return true;
+        }
         let mut i = 0;
         while i < rails {
             if telemetry.vbus_mv[i] <= self.config.vbus_cutoff_mv {
@@ -470,6 +574,32 @@ impl LeggedPostureSupervisor {
             stand_continuity: self.stand_continuity,
             request_mux_disarm,
         }
+    }
+
+    /// Evaluates one deterministic control tick after verifying `mux_domain == Some(self.config.domain)`.
+    ///
+    /// On any domain mismatch (e.g. a `Quadruped` supervisor paired with a reconfigured `Biped` or
+    /// rigid `CommandMux`), fails closed before generating joint outputs: clears `stand_continuity`,
+    /// emits `TorqueOff (0 W)`, and requests mux disarm when armed.
+    pub fn step_for_domain(
+        &mut self,
+        mux_domain: Option<VehicleDomain>,
+        mux_out: &MuxOutput,
+        rc_arm_low: bool,
+        telemetry: &JointBusTelemetry,
+        now_us: u64,
+    ) -> LeggedSupervisorOutput {
+        if mux_domain != Some(self.config.domain) {
+            self.stand_continuity = false;
+            if rc_arm_low || !mux_out.armed {
+                self.phase = LeggedPosturePhase::Disarmed;
+                self.vbus_cutoff_latched = self.active_rail_fault(telemetry);
+                return self.torque_off_output(false);
+            }
+            self.phase = LeggedPosturePhase::FaultLatchedTorqueOff;
+            return self.torque_off_output(true);
+        }
+        self.step(mux_out, rc_arm_low, telemetry, now_us)
     }
 
     /// Evaluates one deterministic control tick obeying transition table rows `T0..T9`.
@@ -665,20 +795,49 @@ impl LeggedPostureSupervisor {
     }
 }
 
+/// Shared post-mux legged supervisor step used by [`step_legged_reflex`],
+/// [`crate::reflex::step_inputs_with_legged`], `bbsim::VirtualReflexNode`, and `firmware/bbpilot`.
+///
+/// Steps `mux` without prematurely resetting the legged idle timer, enforces domain match +
+/// rows `T0..T9` in `supervisor`, applies `request_mux_disarm` AND effective-idle `10 s` disarm
+/// BEFORE reporting `mux_out` to callers so `mux_out.armed == mux.is_armed()` always holds.
+pub(crate) fn step_legged_reflex_inner(
+    mux: &mut CommandMux,
+    supervisor: &mut LeggedPostureSupervisor,
+    telemetry: &JointBusTelemetry,
+    now_us: u64,
+) -> (MuxOutput, LeggedSupervisorOutput) {
+    let mut mux_out = mux.step_for_legged_supervisor(now_us);
+    let rc_arm_low = mux.is_rc_arm_switch_low(now_us);
+    let mut supervisor_out =
+        supervisor.step_for_domain(mux.domain(), &mux_out, rc_arm_low, telemetry, now_us);
+    if supervisor_out.request_mux_disarm && mux.is_armed() {
+        mux.note_legged_crouch_disarm();
+        mux_out = mux.disarmed_fault_output();
+    } else if mux.is_armed()
+        && mux.update_legged_effective_idle(
+            supervisor_out.phase == LeggedPosturePhase::ArmedIdle,
+            now_us,
+        )
+    {
+        mux_out.armed = false;
+        mux_out.has_launched = false;
+        supervisor_out =
+            supervisor.step_for_domain(mux.domain(), &mux_out, rc_arm_low, telemetry, now_us);
+    }
+    (mux_out, supervisor_out)
+}
+
 /// Steps [`CommandMux`] and [`LeggedPostureSupervisor`] in lockstep so single-owner `700 ms`
-/// fault-crouch completion disarms `CommandMux` cleanly on the exact `TorqueOff` tick.
+/// fault-crouch completion, domain-mismatch rejection, and effective `10 s` idle auto-disarm
+/// disarm `CommandMux` cleanly BEFORE returning state.
 pub fn step_legged_reflex(
     mux: &mut CommandMux,
     supervisor: &mut LeggedPostureSupervisor,
     telemetry: &JointBusTelemetry,
     now_us: u64,
 ) -> LeggedReflexStep {
-    let mux_out = mux.step(now_us);
-    let rc_arm_low = mux.is_rc_arm_switch_low(now_us);
-    let supervisor_out = supervisor.step(&mux_out, rc_arm_low, telemetry, now_us);
-    if supervisor_out.request_mux_disarm && mux.is_armed() {
-        mux.note_legged_crouch_disarm();
-    }
+    let (mux_out, supervisor_out) = step_legged_reflex_inner(mux, supervisor, telemetry, now_us);
     LeggedReflexStep {
         mux_out,
         supervisor_out,
@@ -1383,7 +1542,7 @@ mod tests {
     // spec: crsf-mux / MCU-side IMU stationary proxy for network arming
     #[test]
     fn joint_bus_telemetry_is_stationary_enforces_velocity_age_mask_rollback_and_nan_bounds() {
-        let mask_13 = LeggedSupervisorConfig::phonebot_biped_default().joint_mask;
+        let mask_13 = LeggedSupervisorConfig::phonebot_biped_default().joint_mask();
         assert_eq!(mask_13, 0x1FFF);
         assert_eq!(LEGGED_STATIONARY_JOINT_VEL_RAD_S, 0.08);
         assert_eq!(LEGGED_STATIONARY_MAX_AGE_US, 20_000);
@@ -1434,6 +1593,326 @@ mod tests {
                 moving.vel_rad_s[idx] = bad_vel;
                 assert!(!moving.is_stationary(1u16 << idx, 0.08, 100_000, 20_000));
             }
+        }
+    }
+
+    // spec: dxl-bus / `#![no_std]` `JointBus` trait and single-table `LeggedPostureSupervisor` (`crates/bbcore/src/legged.rs`)
+    #[test]
+    fn domain_mismatch_rejects_output_clears_stand_continuity_and_invalid_config_rejected() {
+        assert!(LeggedSupervisorConfig::default_for_domain(VehicleDomain::Biped).is_some());
+        assert!(LeggedSupervisorConfig::default_for_domain(VehicleDomain::Quadruped).is_some());
+        assert!(LeggedSupervisorConfig::default_for_domain(VehicleDomain::Quadcopter).is_none());
+        assert!(LeggedSupervisorConfig::default_for_domain(VehicleDomain::Rover).is_none());
+        assert!(LeggedSupervisorConfig::default_for_domain(VehicleDomain::SurfaceBoat).is_none());
+
+        // Public constructor rejects 0 and 3 rails.
+        for bad_rails in [0u8, 3u8] {
+            assert_eq!(
+                LeggedSupervisorConfig::new(
+                    VehicleDomain::Quadruped,
+                    bad_rails,
+                    QUADRUPED_20V_VBUS_CUTOFF_MV,
+                    0x0FFF,
+                    [0.0; MAX_JOINTS],
+                    [0.0; MAX_JOINTS],
+                    0.6,
+                    1.8,
+                    1.0,
+                    1.0,
+                ),
+                Err(LeggedConfigError::InvalidVbusRails)
+            );
+        }
+
+        // 1. Quadruped supervisor established in Standing (stand_continuity == true), then mux
+        //    reconfigured to Biped and re-armed with centered P1 stand + healthy rails -> MUST
+        //    fail closed (TorqueOff, stand_continuity == false, mux disarmed), never Standing!
+        let mut mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+        let mut q_sup = LeggedPostureSupervisor::new(quad_cfg());
+        let q_ok = telem(10_000, 0xFFFF, 0.0, [19_500, 19_500]);
+
+        mux.update_crsf(rc(10_000, false, true, false, 0.0, 0.0, 0.0));
+        let _ = step_legged_reflex(&mut mux, &mut q_sup, &q_ok, 10_000);
+        mux.update_crsf(rc(20_000, true, true, true, 0.0, 0.0, 0.0));
+        let standing = step_legged_reflex(&mut mux, &mut q_sup, &q_ok, 20_000);
+        assert_eq!(standing.supervisor_out.phase, LeggedPosturePhase::Standing);
+        assert!(q_sup.stand_continuity());
+
+        // Reconfigure mux Quadruped -> Biped and attempt P1 stand.
+        mux.set_domain(VehicleDomain::Biped);
+        mux.update_crsf(rc(30_000, false, true, false, 0.0, 0.0, 0.0));
+        let disarmed_step = step_legged_reflex(&mut mux, &mut q_sup, &q_ok, 30_000);
+        assert_eq!(
+            disarmed_step.supervisor_out.command.mode,
+            JointOutputMode::TorqueOff
+        );
+        assert!(!q_sup.stand_continuity());
+
+        mux.update_crsf(rc(40_000, true, true, true, 0.0, 0.0, 0.0));
+        let mismatched = step_legged_reflex(&mut mux, &mut q_sup, &q_ok, 40_000);
+        assert_eq!(
+            mismatched.supervisor_out.command.mode,
+            JointOutputMode::TorqueOff
+        );
+        assert_eq!(
+            mismatched.supervisor_out.phase,
+            LeggedPosturePhase::FaultLatchedTorqueOff
+        );
+        assert!(mismatched.supervisor_out.request_mux_disarm);
+        assert!(!mismatched.supervisor_out.stand_continuity);
+        assert!(!mismatched.mux_out.armed);
+        assert!(!mismatched.mux_armed_after);
+
+        // Also test live-standing Quadruped supervisor directly handed a mismatched Biped MuxOutput:
+        // must clear stand_continuity and refuse ImpedanceControl immediately.
+        let mut q_sup2 = LeggedPostureSupervisor::new(quad_cfg());
+        let mut q_mux2 = CommandMux::for_domain(VehicleDomain::Quadruped);
+        q_mux2.update_crsf(rc(10_000, false, true, false, 0.0, 0.0, 0.0));
+        let _ = step_legged_reflex(&mut q_mux2, &mut q_sup2, &q_ok, 10_000);
+        q_mux2.update_crsf(rc(20_000, true, true, true, 0.0, 0.0, 0.0));
+        let st2 = step_legged_reflex(&mut q_mux2, &mut q_sup2, &q_ok, 20_000);
+        assert!(q_sup2.stand_continuity());
+        let bad_step = q_sup2.step_for_domain(
+            Some(VehicleDomain::Biped),
+            &st2.mux_out,
+            false,
+            &q_ok,
+            21_000,
+        );
+        assert_eq!(bad_step.command.mode, JointOutputMode::TorqueOff);
+        assert!(!q_sup2.stand_continuity());
+        assert!(bad_step.request_mux_disarm);
+
+        // Domain mismatch with rc_arm_low == true on an armed MuxOutput still obeys T0 -> Disarmed.
+        let rc_low_mismatch = q_sup2.step_for_domain(
+            Some(VehicleDomain::Biped),
+            &st2.mux_out,
+            true,
+            &q_ok,
+            22_000,
+        );
+        assert_eq!(rc_low_mismatch.phase, LeggedPosturePhase::Disarmed);
+        assert!(!rc_low_mismatch.request_mux_disarm);
+
+        // 2. Reverse direction: Biped supervisor paired with Quadruped mux (and rigid Quadcopter mux).
+        for other in [VehicleDomain::Quadruped, VehicleDomain::Quadcopter] {
+            let mut b_sup = LeggedPostureSupervisor::new(biped_cfg());
+            let mut o_mux = CommandMux::for_domain(other);
+            o_mux.update_companion_command(10_000, cmd(1, 10_000, CompanionMode::HoldPosition));
+            let mut rc_low = rc(10_000, false, false, false, 0.0, 0.0, 0.0);
+            rc_low.throttle_norm = 0.0;
+            o_mux.update_crsf(rc_low);
+            let _ = step_legged_reflex(&mut o_mux, &mut b_sup, &q_ok, 10_000);
+            let before_fs = o_mux.transitions().to_mcu_failsafe;
+            o_mux.update_companion_command(20_000, cmd(2, 20_000, CompanionMode::HoldPosition));
+            let mut rc_hi = rc(20_000, true, false, false, 0.0, 0.0, 0.0);
+            rc_hi.throttle_norm = 0.0;
+            o_mux.update_crsf(rc_hi);
+            let res = step_legged_reflex(&mut o_mux, &mut b_sup, &q_ok, 20_000);
+            assert_eq!(res.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+            assert!(!res.mux_out.armed);
+            assert!(!res.mux_armed_after);
+            assert_eq!(o_mux.transitions().to_mcu_failsafe, before_fs + 1);
+        }
+    }
+
+    // spec: crsf-mux / Legged `CommandMux` arming, `CrouchSafe` failsafe, single `10 s` idle disarm, and rigid-domain rejection
+    #[test]
+    fn effective_idle_timer_disarms_denied_p1_stand_and_masked_out_p3_pre_and_post_walk_while_preserving_standing()
+     {
+        let q_ok = |t: u64| telem(t, 0x0FFF, 0.0, [19_500, 19_500]);
+        let idle_limit = crate::mux::GROUND_IDLE_DISARM_US;
+
+        // 1. Pre-walk denied P1 stand (roll = 0.6) and masked-out P3 (active_mask = 0x8000 vs 0x0FFF):
+        //    both stay in ArmedIdle through 10_000_000 us and disarm at 10_000_001 us.
+        for use_denied_p1 in [true, false] {
+            let mut mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+            let mut sup = LeggedPostureSupervisor::new(quad_cfg());
+            mux.update_companion_command(1_000, cmd(1, 1_000, CompanionMode::HoldPosition));
+            mux.update_crsf(rc(1_000, false, false, false, 0.0, 0.0, 0.0));
+            let _ = step_legged_reflex(&mut mux, &mut sup, &q_ok(1_000), 1_000);
+
+            // Arm centered on HoldPosition at t = 2_000 us -> ArmedIdle starts at 2_000 us.
+            mux.update_companion_command(2_000, cmd(2, 2_000, CompanionMode::HoldPosition));
+            mux.update_crsf(rc(2_000, true, false, false, 0.0, 0.0, 0.0));
+            let armed = step_legged_reflex(&mut mux, &mut sup, &q_ok(2_000), 2_000);
+            assert!(armed.mux_out.armed);
+            assert_eq!(armed.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+
+            let mut seq = 3u32;
+            let mut t = 3_000u64;
+            while t <= 2_000 + idle_limit {
+                if use_denied_p1 {
+                    mux.update_crsf(rc(t, true, true, true, 0.6, 0.0, 0.0));
+                } else {
+                    mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0));
+                    mux.update_companion_command(t, cmd(seq, t, active_targets(0x8000, 0.2)));
+                    seq += 1;
+                }
+                let s = step_legged_reflex(&mut mux, &mut sup, &q_ok(t), t);
+                assert!(s.mux_out.armed, "use_denied_p1={use_denied_p1} t={t}");
+                assert_eq!(s.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+                t += 50_000;
+            }
+
+            // Exact boundary: 10_000_000 us of idle -> still armed; 10_000_001 us -> disarmed!
+            let t_edge = 2_000 + idle_limit;
+            if use_denied_p1 {
+                mux.update_crsf(rc(t_edge, true, true, true, 0.6, 0.0, 0.0));
+            } else {
+                mux.update_crsf(rc(t_edge, true, false, false, 0.0, 0.0, 0.0));
+                mux.update_companion_command(t_edge, cmd(seq, t_edge, active_targets(0x8000, 0.2)));
+                seq += 1;
+            }
+            let at_edge = step_legged_reflex(&mut mux, &mut sup, &q_ok(t_edge), t_edge);
+            assert!(at_edge.mux_out.armed);
+            assert_eq!(at_edge.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+
+            let t_over = t_edge + 1;
+            if use_denied_p1 {
+                mux.update_crsf(rc(t_over, true, true, true, 0.6, 0.0, 0.0));
+            } else {
+                mux.update_crsf(rc(t_over, true, false, false, 0.0, 0.0, 0.0));
+                mux.update_companion_command(t_over, cmd(seq, t_over, active_targets(0x8000, 0.2)));
+            }
+            let over = step_legged_reflex(&mut mux, &mut sup, &q_ok(t_over), t_over);
+            assert!(!over.mux_out.armed);
+            assert!(!over.mux_armed_after);
+            assert_eq!(over.supervisor_out.phase, LeggedPosturePhase::Disarmed);
+            assert_eq!(over.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+
+            // Centering the stick after idle disarm MUST NOT raise the robot without a fresh arm cycle.
+            mux.update_crsf(rc(t_over + 1_000, true, true, true, 0.0, 0.0, 0.0));
+            let after =
+                step_legged_reflex(&mut mux, &mut sup, &q_ok(t_over + 1_000), t_over + 1_000);
+            assert!(!after.mux_out.armed);
+            assert_eq!(
+                after.supervisor_out.command.mode,
+                JointOutputMode::TorqueOff
+            );
+        }
+
+        // 2. Post-walk denied P1 stand (roll = 0.6) and masked-out P3 (0x8000):
+        //    700 ms voluntary crouch completes into ArmedIdle, then disarms at 10_000_001 us of idle.
+        for use_denied_p1 in [true, false] {
+            let mut mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+            let mut sup = LeggedPostureSupervisor::new(quad_cfg());
+            mux.update_companion_command(1_000, cmd(1, 1_000, CompanionMode::HoldPosition));
+            mux.update_crsf(rc(1_000, false, false, false, 0.0, 0.0, 0.0));
+            let _ = step_legged_reflex(&mut mux, &mut sup, &q_ok(1_000), 1_000);
+            mux.update_companion_command(2_000, cmd(2, 2_000, CompanionMode::HoldPosition));
+            mux.update_crsf(rc(2_000, true, false, false, 0.0, 0.0, 0.0));
+            let _ = step_legged_reflex(&mut mux, &mut sup, &q_ok(2_000), 2_000);
+
+            // Walk actively on 0x0FFF.
+            mux.update_crsf(rc(10_000, true, false, false, 0.0, 0.0, 0.0));
+            mux.update_companion_command(10_000, cmd(3, 10_000, active_targets(0x0FFF, 0.3)));
+            let walk = step_legged_reflex(&mut mux, &mut sup, &q_ok(10_000), 10_000);
+            assert_eq!(
+                walk.supervisor_out.phase,
+                LeggedPosturePhase::CompanionActive
+            );
+
+            // Switch to denied P1 stand or masked-out P3 at t = 20_000 -> 700 ms voluntary crouch.
+            let mut seq = 4u32;
+            let mut t = 20_000u64;
+            let crouch_done = 20_000 + LEGGED_CROUCH_DURATION_US;
+            while t < crouch_done {
+                if use_denied_p1 {
+                    mux.update_crsf(rc(t, true, true, true, 0.6, 0.0, 0.0));
+                } else {
+                    mux.update_crsf(rc(t, true, false, false, 0.0, 0.0, 0.0));
+                    mux.update_companion_command(t, cmd(seq, t, active_targets(0x8000, 0.2)));
+                    seq += 1;
+                }
+                let s = step_legged_reflex(&mut mux, &mut sup, &q_ok(t), t);
+                assert!(matches!(
+                    s.supervisor_out.phase,
+                    LeggedPosturePhase::Crouching {
+                        lock_until_disarm: false,
+                        ..
+                    }
+                ));
+                t += 50_000;
+            }
+
+            // At crouch_done (720_000 us): enters ArmedIdle; 10 s idle timer begins here!
+            if use_denied_p1 {
+                mux.update_crsf(rc(crouch_done, true, true, true, 0.6, 0.0, 0.0));
+            } else {
+                mux.update_crsf(rc(crouch_done, true, false, false, 0.0, 0.0, 0.0));
+                mux.update_companion_command(
+                    crouch_done,
+                    cmd(seq, crouch_done, active_targets(0x8000, 0.2)),
+                );
+                seq += 1;
+            }
+            let idle0 = step_legged_reflex(&mut mux, &mut sup, &q_ok(crouch_done), crouch_done);
+            assert!(idle0.mux_out.armed);
+            assert_eq!(idle0.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+
+            let mut t2 = crouch_done + 50_000;
+            while t2 < crouch_done + idle_limit {
+                if use_denied_p1 {
+                    mux.update_crsf(rc(t2, true, true, true, 0.6, 0.0, 0.0));
+                } else {
+                    mux.update_crsf(rc(t2, true, false, false, 0.0, 0.0, 0.0));
+                    mux.update_companion_command(t2, cmd(seq, t2, active_targets(0x8000, 0.2)));
+                    seq += 1;
+                }
+                let s = step_legged_reflex(&mut mux, &mut sup, &q_ok(t2), t2);
+                assert!(s.mux_out.armed);
+                t2 += 50_000;
+            }
+
+            let t_edge = crouch_done + idle_limit;
+            if use_denied_p1 {
+                mux.update_crsf(rc(t_edge, true, true, true, 0.6, 0.0, 0.0));
+            } else {
+                mux.update_crsf(rc(t_edge, true, false, false, 0.0, 0.0, 0.0));
+                mux.update_companion_command(t_edge, cmd(seq, t_edge, active_targets(0x8000, 0.2)));
+                seq += 1;
+            }
+            assert!(
+                step_legged_reflex(&mut mux, &mut sup, &q_ok(t_edge), t_edge)
+                    .mux_out
+                    .armed
+            );
+
+            let t_over = t_edge + 1;
+            if use_denied_p1 {
+                mux.update_crsf(rc(t_over, true, true, true, 0.6, 0.0, 0.0));
+            } else {
+                mux.update_crsf(rc(t_over, true, false, false, 0.0, 0.0, 0.0));
+                mux.update_companion_command(t_over, cmd(seq, t_over, active_targets(0x8000, 0.2)));
+            }
+            let over = step_legged_reflex(&mut mux, &mut sup, &q_ok(t_over), t_over);
+            assert!(!over.mux_out.armed);
+            assert!(!over.mux_armed_after);
+            assert_eq!(over.supervisor_out.phase, LeggedPosturePhase::Disarmed);
+        }
+
+        // 3. Control: accepted continuous P1 Standing with subsequent stick deflection stays
+        //    Standing and armed past 10 s (never falsely timed out as idle).
+        let mut s_mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+        let mut s_sup = LeggedPostureSupervisor::new(quad_cfg());
+        s_mux.update_crsf(rc(1_000, false, true, false, 0.0, 0.0, 0.0));
+        let _ = step_legged_reflex(&mut s_mux, &mut s_sup, &q_ok(1_000), 1_000);
+        s_mux.update_crsf(rc(2_000, true, true, true, 0.0, 0.0, 0.0));
+        assert_eq!(
+            step_legged_reflex(&mut s_mux, &mut s_sup, &q_ok(2_000), 2_000)
+                .supervisor_out
+                .phase,
+            LeggedPosturePhase::Standing
+        );
+        let mut t = 52_000u64;
+        while t <= 12_002_000 {
+            s_mux.update_crsf(rc(t, true, true, true, 0.6, -0.5, 0.4));
+            let s = step_legged_reflex(&mut s_mux, &mut s_sup, &q_ok(t), t);
+            assert!(s.mux_out.armed);
+            assert_eq!(s.supervisor_out.phase, LeggedPosturePhase::Standing);
+            assert!(s.supervisor_out.stand_continuity);
+            t += 50_000;
         }
     }
 }

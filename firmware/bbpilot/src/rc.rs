@@ -20,7 +20,10 @@
 
 use core::cell::RefCell;
 
-use bbcore::{CommandMux, MuxOutput, NetworkArmReject, NetworkArmRequest, RcReceiverMode};
+use bbcore::{
+    CommandMux, JointBusTelemetry, LeggedPostureSupervisor, LeggedSupervisorConfig,
+    LeggedSupervisorOutput, MuxOutput, NetworkArmReject, NetworkArmRequest, RcReceiverMode,
+};
 use bbcrsf::{McuRcEndpoint, RcChannelMap, RcMuxSnapshot, RcPhysicalBus, RcRxStep};
 use bbwire::{CompanionCommand, VehicleDomain};
 use embassy_sync::blocking_mutex::Mutex;
@@ -42,6 +45,7 @@ pub static RC_MUX_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 struct RcSharedState {
     endpoint: McuRcEndpoint,
     mux: CommandMux,
+    legged_supervisor: Option<LeggedPostureSupervisor>,
     board_arm_inhibit: bool,
     ever_published_healthy: bool,
 }
@@ -51,6 +55,7 @@ impl RcSharedState {
         Self {
             endpoint: McuRcEndpoint::new_fixed(RcPhysicalBus::GhstHalfDuplex),
             mux: CommandMux::new(),
+            legged_supervisor: None,
             board_arm_inhibit: false,
             ever_published_healthy: false,
         }
@@ -60,11 +65,18 @@ impl RcSharedState {
 static RC_STATE: Mutex<ThreadModeRawMutex, RefCell<RcSharedState>> =
     Mutex::new(RefCell::new(RcSharedState::new()));
 
-/// Installs the boot-configured [`CommandMux`] into [`RC_STATE`] before spawning the `USART6`
-/// receiver task so every decoded RC snapshot applies directly to the provisioned domain/policy.
+/// Installs the boot-configured [`CommandMux`] (and, for `Biped` or `Quadruped`, its paired
+/// [`LeggedPostureSupervisor`]) into [`RC_STATE`] before spawning the `USART6` receiver task so
+/// every decoded RC snapshot and step applies directly to the provisioned domain/policy.
 pub fn install_command_mux(mux: CommandMux) {
+    let legged_supervisor = mux
+        .domain()
+        .and_then(LeggedSupervisorConfig::default_for_domain)
+        .map(LeggedPostureSupervisor::new);
     RC_STATE.lock(|cell| {
-        cell.borrow_mut().mux = mux;
+        let mut guard = cell.borrow_mut();
+        guard.mux = mux;
+        guard.legged_supervisor = legged_supervisor;
     });
 }
 
@@ -79,37 +91,51 @@ pub fn set_board_arm_inhibit(inhibited: bool, now_mcu_us: u64) {
     });
 }
 
-/// Steps [`CommandMux`] via [`bbcore::reflex::step_inputs`] with the newest companion command and
-/// at most one pending one-shot [`NetworkArmRequest`] (all decoded RC snapshots were already
-/// applied in wire arrival order by [`ingest_rc_rx_chunk`]), returning
-/// `(mux_output, configured_domain, to_mcu_failsafe_count, arm_outcome)`.
+/// Steps [`CommandMux`] (and, for `Biped`/`Quadruped`, its paired [`LeggedPostureSupervisor`])
+/// via [`bbcore::reflex::step_inputs_with_legged`] with the newest companion command and at most
+/// one pending one-shot [`NetworkArmRequest`], applying supervisor fault/idle disarms BEFORE
+/// updating RC bus-scan inhibit and returning `(mux_output, legged_output, configured_domain,
+/// to_mcu_failsafe_count, arm_outcome)`.
 #[must_use]
 pub fn step_mux(
     latest_cmd: Option<(u64, CompanionCommand)>,
     latest_arm: Option<(u64, NetworkArmRequest)>,
+    joint_telemetry: Option<&JointBusTelemetry>,
     now_mcu_us: u64,
 ) -> (
     MuxOutput,
+    Option<LeggedSupervisorOutput>,
     Option<VehicleDomain>,
     u32,
     Option<Result<(), NetworkArmReject>>,
 ) {
+    let empty_telem = JointBusTelemetry::empty();
+    let telem = joint_telemetry.unwrap_or(&empty_telem);
     RC_STATE.lock(|cell| {
         let mut guard = cell.borrow_mut();
-        let (out, arm_outcome) = bbcore::reflex::step_inputs(
-            &mut guard.mux,
+        let RcSharedState {
+            endpoint,
+            mux,
+            legged_supervisor,
+            board_arm_inhibit,
+            ..
+        } = &mut *guard;
+        let step = bbcore::reflex::step_inputs_with_legged(
+            mux,
             core::iter::empty(),
             latest_cmd,
             latest_arm,
+            legged_supervisor.as_mut().map(|sup| (sup, telem)),
             now_mcu_us,
         );
-        let total_inhibit = guard.mux.is_armed() || guard.board_arm_inhibit;
-        guard.endpoint.note_scan_inhibit(total_inhibit, now_mcu_us);
+        let total_inhibit = mux.is_armed() || *board_arm_inhibit;
+        endpoint.note_scan_inhibit(total_inhibit, now_mcu_us);
         (
-            out,
-            guard.mux.domain(),
-            guard.mux.transitions().to_mcu_failsafe,
-            arm_outcome,
+            step.mux_out,
+            step.legged,
+            mux.domain(),
+            mux.transitions().to_mcu_failsafe,
+            step.arm_outcome,
         )
     })
 }
@@ -205,6 +231,7 @@ pub fn ingest_rc_rx_chunk(rx_mcu_us: u64, bytes: &[u8]) -> RcRxStep {
             mux,
             board_arm_inhibit,
             ever_published_healthy,
+            ..
         } = &mut *guard;
         let step = endpoint.ingest_rx_bytes(rx_mcu_us, bytes, |snap| {
             // shortcut: firmware projects RC channels with RcChannelMap::AETR_DEFAULT, load custom channel map and switch thresholds from ParamBlock once a companion/GCS parameter provisioning path exists

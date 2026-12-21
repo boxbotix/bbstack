@@ -1711,6 +1711,65 @@ impl CommandMux {
 
     /// Evaluates the 1 kHz 4-state safety multiplexer at MCU monotonic timestamp `now_us`.
     pub fn step(&mut self, now_us: u64) -> MuxOutput {
+        self.step_inner(now_us, true)
+    }
+
+    /// Evaluates the 1 kHz 4-state safety multiplexer for paired [`crate::legged::LeggedPostureSupervisor`]
+    /// stepping, deferring the `10 s` legged idle timer to [`Self::update_legged_effective_idle`] so
+    /// denied `P1` stand attempts and masked-out `P3` joint masks still count as idle.
+    pub(crate) fn step_for_legged_supervisor(&mut self, now_us: u64) -> MuxOutput {
+        self.step_inner(now_us, false)
+    }
+
+    /// Applies the single `10 s` (`GROUND_IDLE_DISARM_US`) legged idle auto-disarm timer based on
+    /// effective supervisor activity (`ArmedIdle` vs active `Standing`/`CompanionActive`/`Crouching`).
+    /// Returns `true` if the timeout expired and disarmed the multiplexer on this tick.
+    pub(crate) fn update_legged_effective_idle(
+        &mut self,
+        effectively_idle: bool,
+        now_us: u64,
+    ) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if effectively_idle {
+            let idle_since = *self.legged_idle_since_us.get_or_insert(now_us);
+            if !is_fresh(now_us, idle_since, GROUND_IDLE_DISARM_US) {
+                self.disarm_now();
+                self.seen_clean_disarm = false;
+                return true;
+            }
+            false
+        } else {
+            self.legged_idle_since_us = None;
+            false
+        }
+    }
+
+    /// Reconciles `MuxOutput` and `active_authority` after a supervisor-requested fault/mismatch
+    /// disarm (`note_legged_crouch_disarm`) before reporting state to callers. Also disarms any
+    /// mismatched rigid mux if still armed.
+    pub(crate) fn disarmed_fault_output(&mut self) -> MuxOutput {
+        if self.armed {
+            self.disarm_now();
+            self.seen_clean_disarm = false;
+        }
+        let command = MuxCommand::McuFailsafe(FailsafeAction::Disarm);
+        let authority = command.authority();
+        if authority != self.active_authority {
+            self.active_authority = authority;
+            self.transitions.total = self.transitions.total.saturating_add(1);
+            self.transitions.to_mcu_failsafe = self.transitions.to_mcu_failsafe.saturating_add(1);
+        }
+        self.teleop_deadman_active = false;
+        MuxOutput {
+            armed: false,
+            has_launched: false,
+            command,
+        }
+    }
+
+    fn step_inner(&mut self, now_us: u64, apply_legged_idle_timer: bool) -> MuxOutput {
         self.last_step_us = Some(now_us);
         let Some((domain, rc_policy)) = self.config else {
             self.disarm_now();
@@ -1870,7 +1929,7 @@ impl CommandMux {
 
         if legged {
             self.has_launched = false;
-            if self.armed {
+            if apply_legged_idle_timer && self.armed {
                 let is_idle_legged = match command {
                     MuxCommand::CompanionAutonomous(
                         AutonomousAction::BellyFlopPerch | AutonomousAction::HoldPosition,

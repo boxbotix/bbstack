@@ -28,12 +28,14 @@ use bbdrv::stm32h7::{
     stm32h7_pll1_vco_matches, stm32h7_spi1_target_hz_for_ceiling,
 };
 use bbdxl::{
-    DXL_BAUDRATE_2M, DXL_MAX_FRAME_LEN, DxlStatusParser, encode_sync_read_present_vel_pos,
-    encode_sync_write_goal_position, encode_sync_write_torque_enable, xl430_rad_to_ticks,
+    DXL_BAUDRATE_2M, DXL_MAX_FRAME_LEN, DxlRxSource, DxlStatusParser, collect_xl430_sync_read,
+    drain_stale_rx, encode_sync_read_present_vel_pos, encode_sync_write_goal_position,
+    encode_sync_write_torque_enable, plan_xl430_writes,
 };
 use bbwire::{DEFAULT_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, is_valid_trunk_baud};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_executor::Spawner;
+use embassy_futures::poll_once;
 use embassy_futures::select::{Either, select};
 use embassy_stm32::exti::{self, ExtiInput};
 use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as FlashError, Flash};
@@ -1694,7 +1696,7 @@ pub const DXL_PHONEBOT_JOINT_MASK: u16 = 0x1FFF;
 pub const DXL_SYNC_READ_DEADLINE_US: u64 = 3_000;
 
 /// Fault flag set in [`JointBusTelemetry::fault`] when a polled servo misses the `Sync Read` window.
-pub const DXL_FAULT_TIMEOUT_BIT: u8 = 0x40;
+pub use bbdxl::DXL_FAULT_TIMEOUT_BIT;
 
 #[repr(align(32))]
 struct AlignedUsart1DxlDmaRxRing([u8; USART1_DXL_DMA_RX_RING_BYTES]);
@@ -1827,7 +1829,7 @@ impl DxlUartBus {
         }
     }
 
-    async fn tx_frame_break_before_make(&mut self, len: usize) {
+    async fn tx_frame_break_before_make(&mut self, len: usize, drain_rx_before_open: bool) {
         // 1. Blank RX echo first (`PB9 = HIGH`), then assert TX driver (`PB8 = LOW`).
         self.n_rx_en.set_high();
         cortex_m::asm::dsb();
@@ -1843,112 +1845,135 @@ impl DxlUartBus {
         }
         cortex_m::asm::dsb();
 
-        // 3. Tri-state TX driver first (`PB8 = HIGH`), then re-enable RX (`PB9 = LOW`).
+        // 3. Tri-state TX driver first (`PB8 = HIGH`), optionally drain stale RX bytes while
+        //    RX echo is still blanked (`PB9 = HIGH`), then re-enable RX (`PB9 = LOW`).
         self.n_tx_en.set_high();
         cortex_m::asm::dsb();
+        if drain_rx_before_open {
+            let mut rx_adapter = ArkDxlRxAdapter { rx: &mut self.rx };
+            drain_stale_rx(&mut rx_adapter, &mut self.parser, 16);
+        }
         self.n_rx_en.set_low();
         cortex_m::asm::dsb();
     }
 
     /// Executes one deterministic `200 Hz` `Sync Write (0x83)` + `Sync Read (0x82)` cycle across
-    /// `IDs 1..=13`, ignoring `tau_ff_nm` and reporting `trq_nm = [0.0; 16]` and fail-closed
-    /// `vbus_mv = [0, 0]`.
+    /// `IDs 1..=13`, validating goal representability BEFORE deriving the torque mask, isolating
+    /// each `3 ms` response window via echo-blanked RX drain and timer-first deadline checks,
+    /// ignoring `tau_ff_nm`, and reporting `trq_nm = [0.0; 16]` and fail-closed `vbus_mv = [0, 0]`.
     pub async fn exchange_cycle(
         &mut self,
         cmd: &JointBusCommand,
         now_us: u64,
     ) -> JointBusTelemetry {
-        let desired_mask = match cmd.mode {
-            JointOutputMode::TorqueOff => 0,
-            JointOutputMode::ImpedanceControl => cmd.active_mask & DXL_PHONEBOT_JOINT_MASK,
-        };
+        let mut pos_rad = [0.0f32; DXL_PHONEBOT_JOINT_COUNT];
+        let mut i = 0;
+        while i < DXL_PHONEBOT_JOINT_COUNT {
+            pos_rad[i] = cmd.targets[i].pos_rad;
+            i += 1;
+        }
+        let plan = plan_xl430_writes(
+            &self.servo_ids,
+            cmd.mode == JointOutputMode::ImpedanceControl,
+            cmd.active_mask & DXL_PHONEBOT_JOINT_MASK,
+            &pos_rad,
+        );
 
         // 1. Sync Write Torque Enable (Addr 64, 1 B x 13) on state change or while TorqueOff.
-        if desired_mask != self.torque_enabled_mask || desired_mask == 0 {
-            let mut entries = [(0u8, false); DXL_PHONEBOT_JOINT_COUNT];
-            let mut i = 0;
-            while i < DXL_PHONEBOT_JOINT_COUNT {
-                let en = (desired_mask & (1u16 << i)) != 0;
-                entries[i] = (self.servo_ids[i], en);
-                i += 1;
-            }
-            if let Ok(len) = encode_sync_write_torque_enable(&entries, &mut self.tx_buf) {
-                self.tx_frame_break_before_make(len).await;
-                self.torque_enabled_mask = desired_mask;
-            }
-        }
-
-        // 2. Sync Write Goal Position (Addr 116, 4 B LE x N) when energized (ignoring tau_ff).
-        if cmd.mode == JointOutputMode::ImpedanceControl && desired_mask != 0 {
-            let mut entries = [(0u8, 0u32); DXL_PHONEBOT_JOINT_COUNT];
-            let mut count = 0usize;
-            let mut i = 0;
-            while i < DXL_PHONEBOT_JOINT_COUNT {
-                if (desired_mask & (1u16 << i)) != 0
-                    && let Ok(ticks) = xl430_rad_to_ticks(cmd.targets[i].pos_rad)
-                {
-                    entries[count] = (self.servo_ids[i], ticks);
-                    count += 1;
-                }
-                i += 1;
-            }
-            if count > 0
-                && let Ok(len) =
-                    encode_sync_write_goal_position(&entries[..count], &mut self.tx_buf)
+        //    Unrepresentable goals were already cleared from `plan.torque_mask`, turning any
+        //    previously enabled out-of-range axis off rather than leaving a stale goal enabled.
+        if plan.torque_mask != self.torque_enabled_mask || plan.torque_mask == 0 {
+            if let Ok(len) = encode_sync_write_torque_enable(&plan.torque_entries, &mut self.tx_buf)
             {
-                self.tx_frame_break_before_make(len).await;
+                self.tx_frame_break_before_make(len, false).await;
+                self.torque_enabled_mask = plan.torque_mask;
             }
         }
 
-        // 3. Sync Read Present Velocity + Present Position (Addr 128, 8 B x 13) with bounded timeout.
-        self.parser.reset();
+        // 2. Sync Write Goal Position (Addr 116, 4 B LE x N) for validated enabled axes only.
+        if plan.goal_count > 0
+            && let Ok(len) = encode_sync_write_goal_position(
+                &plan.goal_entries[..plan.goal_count],
+                &mut self.tx_buf,
+            )
+        {
+            self.tx_frame_break_before_make(len, false).await;
+        }
+
+        // 3. Sync Read Present Velocity + Present Position (Addr 128, 8 B x 13) with echo-blanked
+        //    stale RX drain and timer-first absolute 3 ms deadline enforcement.
         let mut telem = JointBusTelemetry {
             uptime_us: now_us,
             ..JointBusTelemetry::empty()
         };
         if let Ok(len) = encode_sync_read_present_vel_pos(&self.servo_ids, &mut self.tx_buf) {
-            self.tx_frame_break_before_make(len).await;
-            let deadline = Instant::now() + Duration::from_micros(DXL_SYNC_READ_DEADLINE_US);
-            let mut rx_chunk = [0u8; 64];
-            let mut seen_mask = 0u16;
-            while seen_mask != DXL_PHONEBOT_JOINT_MASK {
-                match select(self.rx.read(&mut rx_chunk), AsyncTimer::at(deadline)).await {
-                    Either::First(Ok(0)) => {}
-                    Either::First(Ok(n)) => {
-                        self.parser.push_bytes(&rx_chunk[..n], |outcome| {
-                            if let Ok(frame) = outcome
-                                && frame.id >= 1
-                                && usize::from(frame.id) <= DXL_PHONEBOT_JOINT_COUNT
-                            {
-                                let idx = usize::from(frame.id - 1);
-                                telem.fault[idx] = frame.error;
-                                if let Ok((vel_rad_s, pos_rad)) = frame.parse_xl430_vel_pos_si() {
-                                    let bit = 1u16 << idx;
-                                    seen_mask |= bit;
-                                    telem.active_mask |= bit;
-                                    telem.vel_rad_s[idx] = vel_rad_s;
-                                    telem.pos_rad[idx] = pos_rad;
-                                    telem.trq_nm[idx] = 0.0;
-                                }
-                            }
-                        });
-                    }
-                    Either::First(Err(_)) => {
-                        self.parser.reset();
-                        self.rx.start_uart();
-                    }
-                    Either::Second(()) => break,
-                }
-            }
-            let mut i = 0;
-            while i < DXL_PHONEBOT_JOINT_COUNT {
-                if (seen_mask & (1u16 << i)) == 0 {
-                    telem.fault[i] |= DXL_FAULT_TIMEOUT_BIT;
-                }
-                i += 1;
+            self.tx_frame_break_before_make(len, true).await;
+            let deadline_us = Instant::now()
+                .as_micros()
+                .saturating_add(DXL_SYNC_READ_DEADLINE_US);
+            let mut rx_adapter = ArkDxlRxAdapter { rx: &mut self.rx };
+            let rx_res = collect_xl430_sync_read(
+                &mut rx_adapter,
+                &mut self.parser,
+                &self.servo_ids,
+                deadline_us,
+            )
+            .await;
+            telem.active_mask = rx_res.seen_mask;
+            let mut j = 0;
+            while j < DXL_PHONEBOT_JOINT_COUNT {
+                telem.vel_rad_s[j] = rx_res.vel_rad_s[j];
+                telem.pos_rad[j] = rx_res.pos_rad[j];
+                telem.trq_nm[j] = 0.0;
+                telem.fault[j] = rx_res.fault[j];
+                j += 1;
             }
         }
         telem
+    }
+}
+
+struct ArkDxlRxAdapter<'a> {
+    rx: &'a mut RingBufferedUartRx<'static>,
+}
+
+impl DxlRxSource for ArkDxlRxAdapter<'_> {
+    type Error = usart::Error;
+
+    fn now_us(&self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    fn try_drain_rx(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        match poll_once(self.rx.read(buf)) {
+            core::task::Poll::Ready(res) => res,
+            core::task::Poll::Pending => Ok(0),
+        }
+    }
+
+    fn restart_rx(&mut self) {
+        self.rx.start_uart();
+    }
+
+    async fn read_until_deadline(
+        &mut self,
+        buf: &mut [u8],
+        deadline_us: u64,
+    ) -> Option<Result<usize, Self::Error>> {
+        if Instant::now().as_micros() >= deadline_us {
+            return None;
+        }
+        // Poll the timer FIRST so expiry coinciding with a ready read or ready error never
+        // accepts late bytes or retries past the 3 ms window.
+        match select(
+            AsyncTimer::at(Instant::from_micros(deadline_us)),
+            self.rx.read(buf),
+        )
+        .await
+        {
+            Either::First(()) => None,
+            Either::Second(res) => Some(res),
+        }
     }
 }
 
