@@ -4,14 +4,19 @@
 //! and 6-DOF physics behind raw byte streams.
 
 use crate::physics::{SitlConfig, SitlVehicle};
-use bbcore::{CommandMux, MuxOutput, RcPolicy, SafeEnvelope};
+use bbcore::{
+    CommandMux, ImuSample, JointBusTelemetry, LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+    LEGGED_STATIONARY_MAX_AGE_US, LeggedPostureSupervisor, LeggedSupervisorConfig,
+    LeggedSupervisorOutput, MuxOutput, NetworkArmReject, NetworkArmRequest, RcPolicy, SafeEnvelope,
+    StationaryDetector,
+};
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcChannelMap,
     RcPhysicalBus, encode_rc_channels,
 };
 use bbwire::{
-    CompanionCommand, DEFAULT_PENDING_PONGS, MAX_WIRE_FRAME_LEN, McuTelemetry, McuTrunkEndpoint,
-    VehicleDomain,
+    ArmRequestFrame, CompanionCommand, DEFAULT_PENDING_PONGS, MAX_WIRE_FRAME_LEN, McuTelemetry,
+    McuTrunkEndpoint, VehicleDomain,
 };
 
 /// Deterministic `SplitMix64` PRNG for reproducible multi-seed fault campaigns without extra deps.
@@ -51,11 +56,20 @@ pub struct VirtualReflexNode {
     rc: McuRcEndpoint,
     /// Newest companion command since the last tick, like the firmware's `COMPANION_CMD_WATCH`.
     latest_cmd: Option<(u64, CompanionCommand)>,
+    /// Pending one-shot companion arm request since the last tick, like `ARM_REQUEST_SIGNAL`.
+    latest_arm_request: Option<(u64, ArmRequestFrame)>,
+    /// Most recent `CommandMux::request_network_arm` evaluation outcome, if any arm request ran.
+    last_arm_outcome: Option<Result<(), NetworkArmReject>>,
     /// Newest companion command ever decoded, with its MCU receive time.
     last_command: Option<(u64, CompanionCommand)>,
     /// Newest unsent telemetry, like the firmware's `TELEMETRY_WATCH`.
     pending_telemetry: Option<McuTelemetry>,
     mux: CommandMux,
+    legged_supervisor: Option<LeggedPostureSupervisor>,
+    joint_telemetry: JointBusTelemetry,
+    custom_joint_telemetry: bool,
+    last_legged_output: Option<LeggedSupervisorOutput>,
+    stationary: StationaryDetector,
     physics: Option<SitlVehicle>,
     tick: u32,
     last_step_us: Option<u64>,
@@ -69,15 +83,37 @@ impl VirtualReflexNode {
     }
 
     pub fn with_rc_policy(domain: VehicleDomain, rc_policy: RcPolicy) -> Self {
+        let legged_supervisor =
+            LeggedSupervisorConfig::default_for_domain(domain).map(LeggedPostureSupervisor::new);
+        let joint_telemetry = match domain {
+            VehicleDomain::Biped => JointBusTelemetry {
+                active_mask: 0x1FFF,
+                vbus_mv: [11_400, 0],
+                ..JointBusTelemetry::empty()
+            },
+            VehicleDomain::Quadruped => JointBusTelemetry {
+                active_mask: 0x0FFF,
+                vbus_mv: [19_500, 19_500],
+                ..JointBusTelemetry::empty()
+            },
+            _ => JointBusTelemetry::empty(),
+        };
         Self {
             domain,
             wire_trunk: McuTrunkEndpoint::new(),
             // A provisioned fixed CRSF bus: the simulator models no receiver auto-scan.
             rc: McuRcEndpoint::new_fixed(RcPhysicalBus::CrsfFullDuplex),
             latest_cmd: None,
+            latest_arm_request: None,
+            last_arm_outcome: None,
             last_command: None,
             pending_telemetry: None,
             mux: CommandMux::with_rc_policy(domain, rc_policy),
+            legged_supervisor,
+            joint_telemetry,
+            custom_joint_telemetry: false,
+            last_legged_output: None,
+            stationary: StationaryDetector::new(),
             physics: None,
             tick: 0,
             last_step_us: None,
@@ -123,6 +159,19 @@ impl VirtualReflexNode {
         &mut self.mux
     }
 
+    /// Sets explicit simulated [`JointBusTelemetry`] (e.g. VBUS sag, moving or stale joints) for
+    /// legged supervisor and stationary-gating tests.
+    pub fn set_joint_telemetry(&mut self, telemetry: JointBusTelemetry) {
+        self.joint_telemetry = telemetry;
+        self.custom_joint_telemetry = true;
+    }
+
+    /// Most recent post-mux [`LeggedSupervisorOutput`] evaluated by [`Self::step_1khz`], if this
+    /// node is configured for a legged domain (`Biped` or `Quadruped`).
+    pub const fn last_legged_output(&self) -> Option<LeggedSupervisorOutput> {
+        self.last_legged_output
+    }
+
     pub const fn crc_error_count(&self) -> u32 {
         self.wire_trunk
             .crc_error_count()
@@ -139,6 +188,30 @@ impl VirtualReflexNode {
 
     pub const fn replayed_commands(&self) -> u32 {
         self.wire_trunk.replayed_commands()
+    }
+
+    pub const fn replayed_arm_requests(&self) -> u32 {
+        self.wire_trunk.replayed_arm_requests()
+    }
+
+    pub const fn last_arm_outcome(&self) -> Option<Result<(), NetworkArmReject>> {
+        self.last_arm_outcome
+    }
+
+    pub fn take_last_arm_outcome(&mut self) -> Option<Result<(), NetworkArmReject>> {
+        self.last_arm_outcome.take()
+    }
+
+    pub const fn is_stationary(&self, now_us: u64) -> bool {
+        self.stationary.is_stationary(now_us)
+    }
+
+    pub const fn wire_trunk(&self) -> &McuTrunkEndpoint<DEFAULT_PENDING_PONGS> {
+        &self.wire_trunk
+    }
+
+    pub fn wire_trunk_mut(&mut self) -> &mut McuTrunkEndpoint<DEFAULT_PENDING_PONGS> {
+        &mut self.wire_trunk
     }
 
     pub const fn max_loop_dt_us(&self) -> u16 {
@@ -164,12 +237,16 @@ impl VirtualReflexNode {
     }
 
     /// Feeds one companion UART RX chunk stamped at MCU time `rx_us`, as the firmware's
-    /// `ingest_uart_rx_chunk` does: only the newest decoded command is kept until the next tick.
+    /// `ingest_uart_rx_chunk` does: only the newest decoded command and pending one-shot arm
+    /// request are kept until the next tick.
     pub fn feed_companion_bytes(&mut self, rx_us: u64, bytes: &[u8]) {
         let step = self.wire_trunk.ingest_rx_bytes(rx_us, bytes);
         if let Some(latest) = step.latest_command {
             self.last_command = Some(latest);
             self.latest_cmd = Some(latest);
+        }
+        if let Some(latest_arm) = step.latest_arm_request {
+            self.latest_arm_request = Some(latest_arm);
         }
     }
 
@@ -195,12 +272,65 @@ impl VirtualReflexNode {
         self.last_loop_dt_us = dt_u16;
         self.max_loop_dt_us = self.max_loop_dt_us.max(dt_u16);
 
-        let out = bbcore::reflex::step_inputs(
+        let pre_step_imu = self.physics.as_ref().map(|sim| {
+            let s = sim.state();
+            ImuSample {
+                gyro_rad_s: s.body_rates_rad_s,
+                accel_m_s2: s.accel_body_m_s2,
+                temp_c: 25.0,
+            }
+        });
+        self.stationary.record_poll(now_us, pre_step_imu);
+
+        if self.legged_supervisor.is_some() && !self.custom_joint_telemetry {
+            self.joint_telemetry.uptime_us = now_us;
+        }
+        let joints_stationary = if let Some(sup) = self.legged_supervisor.as_ref() {
+            self.joint_telemetry.is_stationary(
+                sup.config().joint_mask(),
+                LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+                now_us,
+                LEGGED_STATIONARY_MAX_AGE_US,
+            )
+        } else {
+            true
+        };
+
+        let latest_arm = self.latest_arm_request.take().map(|(arm_rx_us, req)| {
+            let clock_locked = self.wire_trunk.matches_recent_sent_pong(
+                now_us,
+                req.sync_ping_seq,
+                req.sync_t3_mcu_us,
+            );
+            (
+                arm_rx_us,
+                NetworkArmRequest {
+                    seq: req.seq,
+                    timestamp_us: req.timestamp_us,
+                    clock_locked,
+                    vehicle_stationary: self.stationary.is_stationary(now_us) && joints_stationary,
+                },
+            )
+        });
+
+        let legged_pair = self
+            .legged_supervisor
+            .as_mut()
+            .map(|sup| (sup, &self.joint_telemetry));
+        let step = bbcore::reflex::step_inputs_with_legged(
             &mut self.mux,
             core::iter::empty(),
             self.latest_cmd.take(),
+            latest_arm,
+            legged_pair,
             now_us,
         );
+        let out = step.mux_out;
+        let arm_outcome = step.arm_outcome;
+        self.last_legged_output = step.legged;
+        if arm_outcome.is_some() {
+            self.last_arm_outcome = arm_outcome;
+        }
         let env = out.safe_envelope();
 
         let (quat_wxyz, imu) = if let Some(sim) = &mut self.physics {
@@ -1651,6 +1781,1527 @@ mod tests {
                     Some(201_000),
                     "{domain:?} {mode:?} must enter McuFailsafe at exact 201_000 us"
                 );
+            }
+        }
+    }
+
+    // spec: crsf-mux / Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
+    // spec: crsf-mux / MCU-side IMU stationary proxy for network arming
+    #[test]
+    fn virtual_reflex_node_end_to_end_network_arm_preconditions_restart_and_already_armed_in_flight()
+     {
+        use bbcore::{DomainMixOutput, mix_safe_envelope};
+        use bbwire::ArmRequestFrame;
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut crsf_buf = [0u8; CRSF_MAX_PACKET_LEN];
+
+        // 1. Absent IMU (physics-less node) always fails closed with VehicleNotStationary.
+        let mut no_imu =
+            VirtualReflexNode::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
+        let mut tx = Vec::new();
+        no_imu.feed_companion_bytes(
+            10_000,
+            encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: 1,
+                    t1_companion_tx_us: 10_000,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        no_imu.poll_companion_tx(10_050, &mut tx);
+        let nonce = no_imu.wire_trunk().session_nonce();
+        for (seq, t, mode) in [
+            (1, 11_000, CompanionMode::Disarmed),
+            (2, 12_000, CompanionMode::HoldPosition),
+        ] {
+            no_imu.feed_companion_bytes(
+                t,
+                encode_companion_frame(
+                    &CompanionFrame::Command(CompanionCommand {
+                        seq,
+                        mcu_session_nonce: nonce,
+                        producer_mcu_us: t,
+                        source_age_us: 0,
+                        mode,
+                    }),
+                    &mut wire_buf,
+                )
+                .unwrap(),
+            );
+            let _ = no_imu.step_1khz(t);
+        }
+        for step in 1..=600u64 {
+            let _ = no_imu.step_1khz(12_000 + step * 1_000);
+        }
+        assert!(!no_imu.is_stationary(612_000));
+        no_imu.feed_companion_bytes(
+            613_000,
+            encode_companion_frame(
+                &CompanionFrame::Command(CompanionCommand {
+                    seq: 3,
+                    mcu_session_nonce: nonce,
+                    producer_mcu_us: 613_000,
+                    source_age_us: 0,
+                    mode: CompanionMode::HoldPosition,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        no_imu.feed_companion_bytes(
+            613_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: nonce,
+                    timestamp_us: 613_000,
+                    sync_ping_seq: 1,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = no_imu.step_1khz(613_000);
+        assert_eq!(
+            no_imu.last_arm_outcome(),
+            Some(Err(NetworkArmReject::VehicleNotStationary))
+        );
+        assert!(!out.armed);
+
+        // 2. RcPolicy::Required and legged domains fail closed.
+        let mut req_node =
+            VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
+        let req_nonce = req_node.wire_trunk().session_nonce();
+        req_node.feed_companion_bytes(
+            10_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: req_nonce,
+                    timestamp_us: 10_000,
+                    sync_ping_seq: 1,
+                    sync_t3_mcu_us: 10_000,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = req_node.step_1khz(10_000);
+        assert_eq!(
+            req_node.last_arm_outcome(),
+            Some(Err(NetworkArmReject::RcPolicyRequired))
+        );
+        assert!(!out.armed);
+
+        for legged in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            let mut lnode = VirtualReflexNode::with_rc_policy(legged, RcPolicy::Optional);
+            let lnonce = lnode.wire_trunk().session_nonce();
+            // Without Pong clock lock or companion heartbeat, legged network arm fails closed.
+            lnode.feed_companion_bytes(
+                10_000,
+                encode_companion_frame(
+                    &CompanionFrame::ArmRequest(ArmRequestFrame {
+                        seq: 1,
+                        mcu_session_nonce: lnonce,
+                        timestamp_us: 10_000,
+                        sync_ping_seq: 1,
+                        sync_t3_mcu_us: 10_000,
+                    }),
+                    &mut wire_buf,
+                )
+                .unwrap(),
+            );
+            let (out, _) = lnode.step_1khz(10_000);
+            assert_eq!(
+                lnode.last_arm_outcome(),
+                Some(Err(NetworkArmReject::CompanionUnhealthyOrUnlocked))
+            );
+            assert!(!out.armed);
+        }
+
+        // 3. Full physics-backed RcPolicy::Optional Rover: dwell, preconditions, arming,
+        //    replay, and AlreadyArmed in motion leaving propulsion uncut.
+        let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+            VehicleDomain::Rover,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
+        let n = node.wire_trunk().session_nonce();
+        let mut cmd_seq = 0u32;
+        let send_cmd = |node: &mut VirtualReflexNode,
+                        t: u64,
+                        seq: &mut u32,
+                        mode: CompanionMode,
+                        buf: &mut [u8; MAX_WIRE_FRAME_LEN]| {
+            *seq += 1;
+            node.feed_companion_bytes(
+                t,
+                encode_companion_frame(
+                    &CompanionFrame::Command(CompanionCommand {
+                        seq: *seq,
+                        mcu_session_nonce: n,
+                        producer_mcu_us: t,
+                        source_age_us: 0,
+                        mode,
+                    }),
+                    buf,
+                )
+                .unwrap(),
+            );
+        };
+
+        // Ping/Pong at t = 10_000 -> t3 = 10_050.
+        node.feed_companion_bytes(
+            10_000,
+            encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: 5,
+                    t1_companion_tx_us: 10_000,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        tx.clear();
+        node.poll_companion_tx(10_050, &mut tx);
+
+        // Before 500 ms dwell (step 0..499): still not stationary.
+        send_cmd(
+            &mut node,
+            10_000,
+            &mut cmd_seq,
+            CompanionMode::Disarmed,
+            &mut wire_buf,
+        );
+        let _ = node.step_1khz(10_000);
+        for ms in 1..500u64 {
+            let t = 10_000 + ms * 1_000;
+            if ms % 50 == 0 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                );
+            }
+            let _ = node.step_1khz(t);
+        }
+        assert!(!node.is_stationary(509_000));
+
+        // Step 500 -> t = 510_000: 500 ms continuous quiet IMU achieved!
+        send_cmd(
+            &mut node,
+            510_000,
+            &mut cmd_seq,
+            CompanionMode::HoldPosition,
+            &mut wire_buf,
+        );
+        let _ = node.step_1khz(510_000);
+        assert!(node.is_stationary(510_000));
+
+        // Wrong boot nonce dropped silently.
+        node.feed_companion_bytes(
+            511_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: n ^ 0xFF,
+                    timestamp_us: 511_000,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(511_000);
+        assert_eq!(node.last_arm_outcome(), None);
+        assert!(!out.armed);
+
+        // Unmatched Pong echo -> CompanionUnhealthyOrUnlocked.
+        node.feed_companion_bytes(
+            512_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 1,
+                    mcu_session_nonce: n,
+                    timestamp_us: 512_000,
+                    sync_ping_seq: 99,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(512_000);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::CompanionUnhealthyOrUnlocked))
+        );
+        assert!(!out.armed);
+
+        // #88 future timestamp (+2_001 us) -> ReplayOrStaleRequest.
+        node.feed_companion_bytes(
+            513_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 2,
+                    mcu_session_nonce: n,
+                    timestamp_us: 515_001,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(513_000);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::ReplayOrStaleRequest))
+        );
+        assert!(!out.armed);
+
+        // Fresh RC arm-low veto blocks arming.
+        node.feed_rc_bytes(
+            514_000,
+            &rc_with_stats(992, 992, 172, 992, false, false, &mut crsf_buf),
+        );
+        node.feed_companion_bytes(
+            514_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 3,
+                    mcu_session_nonce: n,
+                    timestamp_us: 514_000,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (out, _) = node.step_1khz(514_000);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::RcSwitchVeto))
+        );
+        assert!(!out.armed);
+
+        // Let RC expire (> 150 ms) while keeping HoldPosition fresh. Because the fresh RC arm-low
+        // veto cleared `seen_companion_disarm`, send a fresh `Disarmed` command followed by
+        // `HoldPosition` before the valid ArmRequest!
+        for ms in 1..=160u64 {
+            let t = 514_000 + ms * 1_000;
+            if ms == 155 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::Disarmed,
+                    &mut wire_buf,
+                );
+            } else if ms % 50 == 0 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::HoldPosition,
+                    &mut wire_buf,
+                );
+            }
+            let _ = node.step_1khz(t);
+        }
+        let arm_t = 675_000u64;
+        send_cmd(
+            &mut node,
+            arm_t,
+            &mut cmd_seq,
+            CompanionMode::HoldPosition,
+            &mut wire_buf,
+        );
+        let valid_arm_wire = encode_companion_frame(
+            &CompanionFrame::ArmRequest(ArmRequestFrame {
+                seq: 4,
+                mcu_session_nonce: n,
+                timestamp_us: arm_t,
+                sync_ping_seq: 5,
+                sync_t3_mcu_us: 10_050,
+            }),
+            &mut wire_buf,
+        )
+        .unwrap()
+        .to_vec();
+        node.feed_companion_bytes(arm_t, &valid_arm_wire);
+        let (armed_out, armed_env) = node.step_1khz(arm_t);
+        assert_eq!(node.take_last_arm_outcome(), Some(Ok(())));
+        assert!(armed_out.armed && !armed_out.has_launched);
+        assert_eq!(
+            mix_safe_envelope(
+                VehicleDomain::Rover,
+                &armed_env,
+                bbcore::BodyFeedback::level_at_rest()
+            ),
+            DomainMixOutput::armed_idle()
+        );
+
+        // Replaying the exact same frame is dropped at endpoint without disturbing armed state.
+        node.feed_companion_bytes(arm_t + 1_000, &valid_arm_wire);
+        let (after_dup, _) = node.step_1khz(arm_t + 1_000);
+        assert_eq!(node.replayed_arm_requests(), 1);
+        assert_eq!(node.last_arm_outcome(), None);
+        assert!(after_dup.armed);
+
+        // Launch rover into motion and confirm AlreadyArmed in motion NEVER cuts propulsion!
+        for ms in 2..=600u64 {
+            let t = arm_t + ms * 1_000;
+            if ms % 20 == 0 {
+                send_cmd(
+                    &mut node,
+                    t,
+                    &mut cmd_seq,
+                    CompanionMode::AutonomousVelocity {
+                        vx_m_s: 2.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    &mut wire_buf,
+                );
+            }
+            let _ = node.step_1khz(t);
+        }
+        let motion_t = arm_t + 601_000;
+        send_cmd(
+            &mut node,
+            motion_t,
+            &mut cmd_seq,
+            CompanionMode::AutonomousVelocity {
+                vx_m_s: 2.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+            &mut wire_buf,
+        );
+        node.feed_companion_bytes(
+            motion_t,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: 5,
+                    mcu_session_nonce: n,
+                    timestamp_us: motion_t,
+                    sync_ping_seq: 5,
+                    sync_t3_mcu_us: 10_050,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        );
+        let (in_motion_out, in_motion_env) = node.step_1khz(motion_t);
+        assert_eq!(
+            node.take_last_arm_outcome(),
+            Some(Err(NetworkArmReject::AlreadyArmed))
+        );
+        assert!(in_motion_out.armed && in_motion_out.has_launched);
+        let mix_out = mix_safe_envelope(
+            VehicleDomain::Rover,
+            &in_motion_env,
+            bbcore::BodyFeedback::level_at_rest(),
+        );
+        assert!(mix_out.armed && mix_out.wrench.throttle_or_surge_norm > 0.5);
+    }
+
+    // spec: dxl-bus / `#![no_std]` `JointBus` trait and single-table `LeggedPostureSupervisor` (`crates/bbcore/src/legged.rs`)
+    // spec: crsf-mux / Legged `CommandMux` arming, `CrouchSafe` failsafe, single `10 s` idle disarm, and rigid-domain rejection
+    #[test]
+    fn virtual_reflex_node_legged_post_mux_supervisor_disarms_on_blackout_disarm_rc_loss_idle_fault_and_effective_idle()
+     {
+        use bbcore::{JointOutputMode, LeggedPosturePhase};
+        use bbwire::{CompanionFrame, CompanionMode, LeggedJointTargets, encode_companion_frame};
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rc_buf = [0u8; CRSF_MAX_PACKET_LEN];
+
+        let feed_rc = |node: &mut VirtualReflexNode,
+                       t_us: u64,
+                       arm_high: bool,
+                       override_high: bool,
+                       aux_stand: bool,
+                       roll_ticks: u16,
+                       rc_buf: &mut [u8; CRSF_MAX_PACKET_LEN]| {
+            let mut ch = [CRSF_TICKS_MID; CRSF_NUM_CHANNELS];
+            ch[0] = roll_ticks;
+            ch[2] = bbcrsf::CRSF_TICKS_MIN;
+            ch[4] = if arm_high {
+                bbcrsf::CRSF_TICKS_MAX
+            } else {
+                bbcrsf::CRSF_TICKS_MIN
+            };
+            ch[5] = if override_high {
+                bbcrsf::CRSF_TICKS_MAX
+            } else {
+                bbcrsf::CRSF_TICKS_MIN
+            };
+            ch[6] = if aux_stand {
+                bbcrsf::CRSF_TICKS_MAX
+            } else {
+                bbcrsf::CRSF_TICKS_MIN
+            };
+            let ls = bbcrsf::encode_link_statistics(
+                &bbcrsf::LinkStatistics {
+                    uplink_rssi_ant1: 50,
+                    uplink_rssi_ant2: 50,
+                    uplink_link_quality: 100,
+                    uplink_snr_db: 10,
+                    active_antenna: 0,
+                    rf_mode: 2,
+                    uplink_tx_power: 1,
+                    downlink_rssi: 50,
+                    downlink_link_quality: 100,
+                    downlink_snr_db: 10,
+                },
+                rc_buf,
+            )
+            .unwrap();
+            node.feed_rc_bytes(t_us, ls);
+            let f = encode_rc_channels(&ch, rc_buf).unwrap();
+            node.feed_rc_bytes(t_us, f);
+        };
+
+        let send_cmd = |node: &mut VirtualReflexNode,
+                        t_us: u64,
+                        seq: &mut u32,
+                        mode: CompanionMode,
+                        wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN]| {
+            let s = *seq;
+            *seq += 1;
+            let nonce = node.wire_trunk().session_nonce();
+            let f = encode_companion_frame(
+                &CompanionFrame::Command(CompanionCommand {
+                    seq: s,
+                    mcu_session_nonce: nonce,
+                    producer_mcu_us: t_us,
+                    source_age_us: 0,
+                    mode,
+                }),
+                wire_buf,
+            )
+            .unwrap();
+            node.feed_companion_bytes(t_us, f);
+        };
+
+        let active_target = |mask: u16| {
+            let mut pos = [0.0f32; bbwire::MAX_JOINTS];
+            pos[0] = 0.25;
+            LeggedJointTargets::from_physical(
+                mask,
+                &pos,
+                &[0.0; bbwire::MAX_JOINTS],
+                &[0.0; bbwire::MAX_JOINTS],
+                &[1.0; bbwire::MAX_JOINTS],
+                &[0.5; bbwire::MAX_JOINTS],
+            )
+            .unwrap()
+        };
+
+        // 1. Both Biped and Quadruped (RcPolicy::Optional): arm via neutral RC at 2 ms, command one
+        //    joint at 3 ms, black out -> CrouchSafe at 204 ms, finishes 700 ms crouch at 904 ms
+        //    disarming BOTH mux_out and mux BEFORE returning; recovered targets before 700 ms (500 ms)
+        //    do NOT preempt crouch and fresh targets after 700 ms (906 ms) do NOT re-arm!
+        for domain in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            let mut node = VirtualReflexNode::with_rc_policy(domain, RcPolicy::Optional);
+
+            let mut seq = 1u32;
+            send_cmd(
+                &mut node,
+                1_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                1_000,
+                false,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(1_000);
+
+            send_cmd(
+                &mut node,
+                2_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                2_000,
+                true,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let (armed_out, _) = node.step_1khz(2_000);
+            assert!(armed_out.armed);
+
+            // Command joint 0 at 3 ms -> CompanionActive.
+            send_cmd(
+                &mut node,
+                3_000,
+                &mut seq,
+                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                &mut wire_buf,
+            );
+            let (walk_out, _) = node.step_1khz(3_000);
+            assert!(walk_out.armed);
+            assert_eq!(
+                node.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::CompanionActive
+            );
+
+            // Step every ms through blackout at 204 ms -> CrouchSafe starts at 204 ms.
+            for ms in 4..=204u64 {
+                let (out, _) = node.step_1khz(ms * 1_000);
+                if ms == 204 {
+                    assert!(out.armed);
+                    assert_eq!(
+                        node.last_legged_output().unwrap().phase,
+                        LeggedPosturePhase::Crouching {
+                            start_us: 204_000,
+                            lock_until_disarm: true
+                        }
+                    );
+                }
+            }
+
+            // Recovering companion targets mid-crouch (500 ms) MUST NOT preempt crouch.
+            for ms in 205..=903u64 {
+                let t = ms * 1_000;
+                if ms == 500 || ms == 600 || ms == 700 || ms == 800 {
+                    send_cmd(
+                        &mut node,
+                        t,
+                        &mut seq,
+                        CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                        &mut wire_buf,
+                    );
+                }
+                let (out, _) = node.step_1khz(t);
+                assert!(out.armed);
+                assert!(matches!(
+                    node.last_legged_output().unwrap().phase,
+                    LeggedPosturePhase::Crouching {
+                        start_us: 204_000,
+                        lock_until_disarm: true
+                    }
+                ));
+            }
+
+            // At 904 ms (204 ms + 700 ms): crouch finishes -> TorqueOff + mux disarmed BEFORE return!
+            let (done_out, _) = node.step_1khz(904_000);
+            assert!(
+                !done_out.armed,
+                "domain={domain:?} must report disarmed at 904 ms"
+            );
+            assert!(!node.mux().is_armed());
+            assert_eq!(
+                node.last_legged_output().unwrap().command.mode,
+                JointOutputMode::TorqueOff
+            );
+
+            // Fresh companion targets at 906 ms MUST NOT regain armed companion authority!
+            send_cmd(
+                &mut node,
+                906_000,
+                &mut seq,
+                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                &mut wire_buf,
+            );
+            let (after_out, _) = node.step_1khz(906_000);
+            assert!(
+                !after_out.armed,
+                "domain={domain:?} must stay disarmed at 906 ms"
+            );
+            assert!(!node.mux().is_armed());
+            assert_eq!(
+                node.last_legged_output().unwrap().command.mode,
+                JointOutputMode::TorqueOff
+            );
+        }
+
+        // 2. Explicit companion Disarmed while walking -> 700 ms crouch -> disarms mux cleanly.
+        {
+            let mut node =
+                VirtualReflexNode::with_rc_policy(VehicleDomain::Biped, RcPolicy::Optional);
+            let mut seq = 1u32;
+            send_cmd(
+                &mut node,
+                1_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                1_000,
+                false,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(1_000);
+            send_cmd(
+                &mut node,
+                2_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                2_000,
+                true,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(2_000);
+            send_cmd(
+                &mut node,
+                3_000,
+                &mut seq,
+                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                &mut wire_buf,
+            );
+            let _ = node.step_1khz(3_000);
+            send_cmd(
+                &mut node,
+                10_000,
+                &mut seq,
+                CompanionMode::Disarmed,
+                &mut wire_buf,
+            );
+            let (c0, _) = node.step_1khz(10_000);
+            assert!(c0.armed);
+            assert!(matches!(
+                node.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::Crouching {
+                    start_us: 10_000,
+                    lock_until_disarm: true
+                }
+            ));
+            let (done, _) = node.step_1khz(710_000);
+            assert!(!done.armed && !node.mux().is_armed());
+        }
+
+        // 3. Required-RC loss while walking -> 700 ms crouch -> disarms mux cleanly.
+        {
+            let mut node =
+                VirtualReflexNode::with_rc_policy(VehicleDomain::Quadruped, RcPolicy::Required);
+            let mut seq = 1u32;
+            send_cmd(
+                &mut node,
+                1_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                1_000,
+                false,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(1_000);
+            send_cmd(
+                &mut node,
+                2_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                2_000,
+                true,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(2_000);
+            send_cmd(
+                &mut node,
+                3_000,
+                &mut seq,
+                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                &mut wire_buf,
+            );
+            let _ = node.step_1khz(3_000);
+            // Stop RC at 2 ms while keeping companion fresh -> RC expires at 152_001 us -> CrouchSafe.
+            send_cmd(
+                &mut node,
+                160_000,
+                &mut seq,
+                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                &mut wire_buf,
+            );
+            let (rc_lost, _) = node.step_1khz(160_000);
+            assert!(rc_lost.armed);
+            assert!(matches!(
+                node.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::Crouching {
+                    start_us: 160_000,
+                    lock_until_disarm: true
+                }
+            ));
+            let (done, _) = node.step_1khz(860_000);
+            assert!(!done.armed && !node.mux().is_armed());
+        }
+
+        // 4. Idle fault (companion blackout while ArmedIdle) disarms IMMEDIATELY on the fault tick!
+        {
+            let mut node =
+                VirtualReflexNode::with_rc_policy(VehicleDomain::Biped, RcPolicy::Optional);
+            let mut seq = 1u32;
+            send_cmd(
+                &mut node,
+                1_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                1_000,
+                false,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(1_000);
+            send_cmd(
+                &mut node,
+                2_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                2_000,
+                true,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let (armed, _) = node.step_1khz(2_000);
+            assert!(armed.armed);
+            assert_eq!(
+                node.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::ArmedIdle
+            );
+            // Companion expires at 202_001 us -> immediate disarm on the exact fault tick!
+            let (idle_fault, _) = node.step_1khz(202_001);
+            assert!(!idle_fault.armed && !node.mux().is_armed());
+            assert_eq!(
+                node.last_legged_output().unwrap().command.mode,
+                JointOutputMode::TorqueOff
+            );
+        }
+
+        // 5. Effective idle timeout in VirtualReflexNode for denied P1 stand (roll deflected)
+        //    and masked-out P3 active_mask (0x8000 vs 0x0FFF) -> disarms at 10_000_001 us!
+        for use_denied_p1 in [true, false] {
+            let mut node =
+                VirtualReflexNode::with_rc_policy(VehicleDomain::Quadruped, RcPolicy::Required);
+            let mut seq = 1u32;
+            send_cmd(
+                &mut node,
+                1_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                1_000,
+                false,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let _ = node.step_1khz(1_000);
+            send_cmd(
+                &mut node,
+                2_000,
+                &mut seq,
+                CompanionMode::HoldPosition,
+                &mut wire_buf,
+            );
+            feed_rc(
+                &mut node,
+                2_000,
+                true,
+                false,
+                false,
+                CRSF_TICKS_MID,
+                &mut rc_buf,
+            );
+            let (armed, _) = node.step_1khz(2_000);
+            assert!(armed.armed);
+
+            let mut t = 52_000u64;
+            while t <= 10_002_000 {
+                if use_denied_p1 {
+                    feed_rc(
+                        &mut node,
+                        t,
+                        true,
+                        true,
+                        true,
+                        bbcrsf::CRSF_TICKS_MAX,
+                        &mut rc_buf,
+                    );
+                } else {
+                    feed_rc(
+                        &mut node,
+                        t,
+                        true,
+                        false,
+                        false,
+                        CRSF_TICKS_MID,
+                        &mut rc_buf,
+                    );
+                    send_cmd(
+                        &mut node,
+                        t,
+                        &mut seq,
+                        CompanionMode::LeggedJointTargets(active_target(0x8000)),
+                        &mut wire_buf,
+                    );
+                }
+                let (s, _) = node.step_1khz(t);
+                assert!(s.armed, "use_denied_p1={use_denied_p1} t={t}");
+                assert_eq!(
+                    node.last_legged_output().unwrap().phase,
+                    LeggedPosturePhase::ArmedIdle
+                );
+                t += 50_000;
+            }
+
+            let t_over = 10_002_001u64;
+            if use_denied_p1 {
+                feed_rc(
+                    &mut node,
+                    t_over,
+                    true,
+                    true,
+                    true,
+                    bbcrsf::CRSF_TICKS_MAX,
+                    &mut rc_buf,
+                );
+            } else {
+                feed_rc(
+                    &mut node,
+                    t_over,
+                    true,
+                    false,
+                    false,
+                    CRSF_TICKS_MID,
+                    &mut rc_buf,
+                );
+                send_cmd(
+                    &mut node,
+                    t_over,
+                    &mut seq,
+                    CompanionMode::LeggedJointTargets(active_target(0x8000)),
+                    &mut wire_buf,
+                );
+            }
+            let (over, _) = node.step_1khz(t_over);
+            assert!(!over.armed && !node.mux().is_armed());
+        }
+    }
+
+    // spec: dxl-bus / `#![no_std]` `JointBus` trait and single-table `LeggedPostureSupervisor` (`crates/bbcore/src/legged.rs`)
+    // spec: crsf-mux / Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
+    #[test]
+    fn virtual_reflex_node_batched_crsf_arm_low_forces_t0_and_domain_reconfig_fails_closed() {
+        use bbcore::{JointOutputMode, LeggedPosturePhase};
+        use bbwire::{CompanionFrame, CompanionMode, LeggedJointTargets, encode_companion_frame};
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut rc_buf = [0u8; CRSF_MAX_PACKET_LEN];
+
+        let encode_rc_frame =
+            |arm_high: bool,
+             override_high: bool,
+             aux_stand: bool,
+             roll_ticks: u16,
+             rc_buf: &mut [u8; CRSF_MAX_PACKET_LEN]| {
+                let mut ch = [CRSF_TICKS_MID; CRSF_NUM_CHANNELS];
+                ch[0] = roll_ticks;
+                ch[2] = bbcrsf::CRSF_TICKS_MIN;
+                ch[4] = if arm_high {
+                    bbcrsf::CRSF_TICKS_MAX
+                } else {
+                    bbcrsf::CRSF_TICKS_MIN
+                };
+                ch[5] = if override_high {
+                    bbcrsf::CRSF_TICKS_MAX
+                } else {
+                    bbcrsf::CRSF_TICKS_MIN
+                };
+                ch[6] = if aux_stand {
+                    bbcrsf::CRSF_TICKS_MAX
+                } else {
+                    bbcrsf::CRSF_TICKS_MIN
+                };
+                encode_rc_channels(&ch, rc_buf).unwrap().to_vec()
+            };
+
+        let feed_stats =
+            |node: &mut VirtualReflexNode, t_us: u64, rc_buf: &mut [u8; CRSF_MAX_PACKET_LEN]| {
+                let ls = bbcrsf::encode_link_statistics(
+                    &bbcrsf::LinkStatistics {
+                        uplink_rssi_ant1: 50,
+                        uplink_rssi_ant2: 50,
+                        uplink_link_quality: 100,
+                        uplink_snr_db: 10,
+                        active_antenna: 0,
+                        rf_mode: 2,
+                        uplink_tx_power: 1,
+                        downlink_rssi: 50,
+                        downlink_link_quality: 100,
+                        downlink_snr_db: 10,
+                    },
+                    rc_buf,
+                )
+                .unwrap();
+                node.feed_rc_bytes(t_us, ls);
+            };
+
+        let send_cmd = |node: &mut VirtualReflexNode,
+                        t_us: u64,
+                        seq: &mut u32,
+                        mode: CompanionMode,
+                        wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN]| {
+            let s = *seq;
+            *seq += 1;
+            let nonce = node.wire_trunk().session_nonce();
+            let f = encode_companion_frame(
+                &CompanionFrame::Command(CompanionCommand {
+                    seq: s,
+                    mcu_session_nonce: nonce,
+                    producer_mcu_us: t_us,
+                    source_age_us: 0,
+                    mode,
+                }),
+                wire_buf,
+            )
+            .unwrap();
+            node.feed_companion_bytes(t_us, f);
+        };
+
+        let active_target = |mask: u16| {
+            let mut pos = [0.0f32; bbwire::MAX_JOINTS];
+            pos[0] = 0.25;
+            LeggedJointTargets::from_physical(
+                mask,
+                &pos,
+                &[0.0; bbwire::MAX_JOINTS],
+                &[0.0; bbwire::MAX_JOINTS],
+                &[1.0; bbwire::MAX_JOINTS],
+                &[0.5; bbwire::MAX_JOINTS],
+            )
+            .unwrap()
+        };
+
+        // 1. Real encoded 52-byte CRSF burst [arm_low, arm_high] AND successive chunks before wake
+        //    on BOTH Biped and Quadruped from CompanionActive, Standing (Quadruped), and Crouching:
+        //    MUST force T0 (Disarmed, TorqueOff, stand_continuity=false) on tick 5 ms and NEVER
+        //    enter Crouching / ImpedanceControl on tick 5 ms or 6 ms!
+        for domain in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            for delivery in [0u8, 1, 2] {
+                // 0 = single 52-byte burst, 1 = two successive chunks before wake, 2 = stepped separately
+                for start_phase in [0u8, 1, 2] {
+                    if start_phase == 1 && domain == VehicleDomain::Biped {
+                        continue;
+                    }
+                    let mut node = VirtualReflexNode::with_rc_policy(domain, RcPolicy::Optional);
+                    let mut seq = 1u32;
+                    feed_stats(&mut node, 1_000, &mut rc_buf);
+                    let f_low = encode_rc_frame(false, false, false, CRSF_TICKS_MID, &mut rc_buf);
+                    node.feed_rc_bytes(1_000, &f_low);
+                    send_cmd(
+                        &mut node,
+                        1_000,
+                        &mut seq,
+                        CompanionMode::HoldPosition,
+                        &mut wire_buf,
+                    );
+                    let _ = node.step_1khz(1_000);
+
+                    feed_stats(&mut node, 2_000, &mut rc_buf);
+                    let f_hi = encode_rc_frame(true, false, false, CRSF_TICKS_MID, &mut rc_buf);
+                    node.feed_rc_bytes(2_000, &f_hi);
+                    send_cmd(
+                        &mut node,
+                        2_000,
+                        &mut seq,
+                        CompanionMode::HoldPosition,
+                        &mut wire_buf,
+                    );
+                    let (armed, _) = node.step_1khz(2_000);
+                    assert!(armed.armed);
+
+                    match start_phase {
+                        0 => {
+                            // CompanionActive
+                            send_cmd(
+                                &mut node,
+                                3_000,
+                                &mut seq,
+                                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                                &mut wire_buf,
+                            );
+                            let _ = node.step_1khz(3_000);
+                            assert_eq!(
+                                node.last_legged_output().unwrap().phase,
+                                LeggedPosturePhase::CompanionActive
+                            );
+                        }
+                        1 => {
+                            // Standing (Quadruped)
+                            feed_stats(&mut node, 3_000, &mut rc_buf);
+                            let f_st =
+                                encode_rc_frame(true, true, true, CRSF_TICKS_MID, &mut rc_buf);
+                            node.feed_rc_bytes(3_000, &f_st);
+                            let _ = node.step_1khz(3_000);
+                            assert_eq!(
+                                node.last_legged_output().unwrap().phase,
+                                LeggedPosturePhase::Standing
+                            );
+                        }
+                        _ => {
+                            // Crouching
+                            send_cmd(
+                                &mut node,
+                                3_000,
+                                &mut seq,
+                                CompanionMode::LeggedJointTargets(active_target(0x0001)),
+                                &mut wire_buf,
+                            );
+                            let _ = node.step_1khz(3_000);
+                            send_cmd(
+                                &mut node,
+                                4_000,
+                                &mut seq,
+                                CompanionMode::BellyFlopPerch,
+                                &mut wire_buf,
+                            );
+                            let _ = node.step_1khz(4_000);
+                            assert!(matches!(
+                                node.last_legged_output().unwrap().phase,
+                                LeggedPosturePhase::Crouching { .. }
+                            ));
+                        }
+                    }
+
+                    feed_stats(&mut node, 5_000, &mut rc_buf);
+                    let low_ovr = encode_rc_frame(false, true, false, CRSF_TICKS_MID, &mut rc_buf);
+                    let hi_ovr = encode_rc_frame(true, true, false, CRSF_TICKS_MID, &mut rc_buf);
+                    assert_eq!(low_ovr.len() + hi_ovr.len(), 52);
+
+                    match delivery {
+                        0 => {
+                            let mut burst = Vec::with_capacity(52);
+                            burst.extend_from_slice(&low_ovr);
+                            burst.extend_from_slice(&hi_ovr);
+                            node.feed_rc_bytes(5_000, &burst);
+                            let _ = node.step_1khz(5_000);
+                            let l5 = node.last_legged_output().unwrap();
+                            assert_eq!(l5.phase, LeggedPosturePhase::Disarmed);
+                            assert_eq!(l5.command.mode, JointOutputMode::TorqueOff);
+                            assert!(!l5.stand_continuity);
+
+                            let (o6, _) = node.step_1khz(6_000);
+                            assert!(o6.armed);
+                            let l6 = node.last_legged_output().unwrap();
+                            assert_eq!(l6.phase, LeggedPosturePhase::ArmedIdle);
+                            assert_eq!(l6.command.mode, JointOutputMode::TorqueOff);
+                        }
+                        1 => {
+                            // Two successive RX chunks before the next step/wake.
+                            node.feed_rc_bytes(5_000, &low_ovr);
+                            node.feed_rc_bytes(5_100, &hi_ovr);
+                            let _ = node.step_1khz(5_200);
+                            let l5 = node.last_legged_output().unwrap();
+                            assert_eq!(l5.phase, LeggedPosturePhase::Disarmed);
+                            assert_eq!(l5.command.mode, JointOutputMode::TorqueOff);
+                            assert!(!l5.stand_continuity);
+
+                            let _ = node.step_1khz(6_200);
+                            let l6 = node.last_legged_output().unwrap();
+                            assert_eq!(l6.phase, LeggedPosturePhase::ArmedIdle);
+                            assert_eq!(l6.command.mode, JointOutputMode::TorqueOff);
+                        }
+                        _ => {
+                            // Separate ticks.
+                            node.feed_rc_bytes(5_000, &low_ovr);
+                            let (o5, _) = node.step_1khz(5_000);
+                            assert!(!o5.armed);
+                            assert_eq!(
+                                node.last_legged_output().unwrap().command.mode,
+                                JointOutputMode::TorqueOff
+                            );
+                            node.feed_rc_bytes(6_000, &hi_ovr);
+                            let (o6, _) = node.step_1khz(6_000);
+                            assert!(o6.armed);
+                            assert_eq!(
+                                node.last_legged_output().unwrap().phase,
+                                LeggedPosturePhase::ArmedIdle
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1b. Quadruped Standing -> 52-byte CRSF burst [arm_low, arm_high (stand=true, centered)]
+        //     forces T0 (Disarmed, TorqueOff, stand_continuity=false) on tick 5 ms, and cold-start
+        //     52-byte [arm_low, arm_high] still arms cleanly on both Biped and Quadruped!
+        {
+            let mut q =
+                VirtualReflexNode::with_rc_policy(VehicleDomain::Quadruped, RcPolicy::Optional);
+            feed_stats(&mut q, 1_000, &mut rc_buf);
+            let f_low = encode_rc_frame(false, true, false, CRSF_TICKS_MID, &mut rc_buf);
+            q.feed_rc_bytes(1_000, &f_low);
+            let _ = q.step_1khz(1_000);
+            feed_stats(&mut q, 2_000, &mut rc_buf);
+            let f_st = encode_rc_frame(true, true, true, CRSF_TICKS_MID, &mut rc_buf);
+            q.feed_rc_bytes(2_000, &f_st);
+            let _ = q.step_1khz(2_000);
+            assert_eq!(
+                q.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::Standing
+            );
+
+            feed_stats(&mut q, 5_000, &mut rc_buf);
+            let low_st = encode_rc_frame(false, true, true, CRSF_TICKS_MID, &mut rc_buf);
+            let hi_st = encode_rc_frame(true, true, true, CRSF_TICKS_MID, &mut rc_buf);
+            let mut burst = Vec::with_capacity(52);
+            burst.extend_from_slice(&low_st);
+            burst.extend_from_slice(&hi_st);
+            q.feed_rc_bytes(5_000, &burst);
+            let _ = q.step_1khz(5_000);
+            let l5 = q.last_legged_output().unwrap();
+            assert_eq!(l5.phase, LeggedPosturePhase::Disarmed);
+            assert_eq!(l5.command.mode, JointOutputMode::TorqueOff);
+            assert!(!l5.stand_continuity);
+
+            // Next tick with deflected stick (roll max) MUST be denied because continuity cleared!
+            feed_stats(&mut q, 6_000, &mut rc_buf);
+            let hi_deflected =
+                encode_rc_frame(true, true, true, bbcrsf::CRSF_TICKS_MAX, &mut rc_buf);
+            q.feed_rc_bytes(6_000, &hi_deflected);
+            let _ = q.step_1khz(6_000);
+            let l6 = q.last_legged_output().unwrap();
+            assert_eq!(l6.phase, LeggedPosturePhase::ArmedIdle);
+            assert_eq!(l6.command.mode, JointOutputMode::TorqueOff);
+
+            // Cold-start 52-byte [low, high (stand=true)] arms directly into Standing.
+            let mut cold =
+                VirtualReflexNode::with_rc_policy(VehicleDomain::Quadruped, RcPolicy::Optional);
+            feed_stats(&mut cold, 1_000, &mut rc_buf);
+            cold.feed_rc_bytes(1_000, &burst);
+            let (co, _) = cold.step_1khz(1_000);
+            assert!(co.armed);
+            assert_eq!(
+                cold.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::Standing
+            );
+        }
+
+        // 2. Domain reconfiguration matrix (1 and 2 batched [low, high] bursts before tick 4 ms):
+        //    assert exact agreement among live `node.mux().is_armed()`, returned `out.armed`,
+        //    `env.is_armed()`, and decoded wire `McuTelemetry.armed` (plus `TorqueOff` on legged
+        //    supervisors) across cross-legged, rigid-to-legged, legged-to-rigid, and rigid-to-rigid
+        //    agreeing controls!
+        let low_ovr_frame = encode_rc_frame(false, true, false, CRSF_TICKS_MID, &mut rc_buf);
+        let hi_ovr_frame = encode_rc_frame(true, true, false, CRSF_TICKS_MID, &mut rc_buf);
+        let mut single_burst = Vec::with_capacity(52);
+        single_burst.extend_from_slice(&low_ovr_frame);
+        single_burst.extend_from_slice(&hi_ovr_frame);
+
+        for (start_d, target_d, expected_armed, expect_legged_out) in [
+            (VehicleDomain::Biped, VehicleDomain::Quadruped, false, true),
+            (VehicleDomain::Quadruped, VehicleDomain::Biped, false, true),
+            (VehicleDomain::Rover, VehicleDomain::Biped, false, false),
+            (VehicleDomain::Rover, VehicleDomain::Quadruped, false, false),
+            (VehicleDomain::Biped, VehicleDomain::Rover, false, true),
+            (VehicleDomain::Quadruped, VehicleDomain::Rover, false, true),
+            // Rigid-to-rigid agreeing control (matches base `adf3c1f`: armed and agreeing everywhere).
+            (VehicleDomain::Rover, VehicleDomain::Quadcopter, true, false),
+        ] {
+            for bursts in [1usize, 2] {
+                let mut node = VirtualReflexNode::with_rc_policy(start_d, RcPolicy::Optional);
+                node.mux_mut().set_domain(target_d);
+                feed_stats(&mut node, 1_000, &mut rc_buf);
+                let _ = node.step_1khz(1_000);
+                let _ = node.step_1khz(2_000);
+                let _ = node.step_1khz(3_000);
+
+                feed_stats(&mut node, 4_000, &mut rc_buf);
+                for _ in 0..bursts {
+                    node.feed_rc_bytes(4_000, &single_burst);
+                }
+                let (out4, env4) = node.step_1khz(4_000);
+
+                let mut mcu_tx = Vec::new();
+                node.poll_companion_tx(4_050, &mut mcu_tx);
+                let mut dec = bbwire::McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut wire_armed = None;
+                for &b in &mcu_tx {
+                    if let Some(Ok(bbwire::McuFrame::Telemetry(t))) = dec.push_byte(b) {
+                        wire_armed = Some(t.armed);
+                    }
+                }
+                let wire_armed = wire_armed.expect("4th tick emits 250 Hz McuTelemetry");
+                assert_eq!(
+                    out4.armed, expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: out.armed"
+                );
+                assert_eq!(
+                    env4.is_armed(),
+                    expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: env.is_armed()"
+                );
+                assert_eq!(
+                    node.mux().is_armed(),
+                    expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: mux.is_armed()"
+                );
+                assert_eq!(
+                    wire_armed, expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: wire telemetry armed"
+                );
+                if expect_legged_out {
+                    assert_eq!(
+                        node.last_legged_output().unwrap().command.mode,
+                        JointOutputMode::TorqueOff
+                    );
+                } else {
+                    assert_eq!(node.last_legged_output(), None);
+                }
+            }
+        }
+    }
+
+    // spec: crsf-mux / MCU-side IMU stationary proxy for network arming
+    // spec: crsf-mux / Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
+    #[test]
+    fn virtual_reflex_node_set_joint_telemetry_gates_network_arming_and_zero_vs_healthy_vbus() {
+        use bbcore::{JointOutputMode, LeggedPosturePhase};
+        use bbwire::{CompanionFrame, CompanionMode, PingFrame, encode_companion_frame};
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut tx = Vec::new();
+
+        for (domain, full_mask, healthy_vbus) in [
+            (VehicleDomain::Biped, 0x1FFF_u16, [11_400_u16, 0]),
+            (VehicleDomain::Quadruped, 0x0FFF_u16, [19_500_u16, 19_500]),
+        ] {
+            let setup_ready_node = |wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN], tx: &mut Vec<u8>| {
+                let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+                    domain,
+                    RcPolicy::Optional,
+                    SitlConfig::default(),
+                );
+                // 510 ms stationary IMU dwell (`1_000..=510_000 us`).
+                for ms in 1..=510u64 {
+                    let _ = node.step_1khz(ms * 1_000);
+                }
+                let nonce = node.wire_trunk().session_nonce();
+                // Valid resident Pong at `510_050 us`.
+                node.feed_companion_bytes(
+                    510_000,
+                    encode_companion_frame(
+                        &CompanionFrame::Ping(PingFrame {
+                            ping_seq: 7,
+                            t1_companion_tx_us: 510_000,
+                        }),
+                        wire_buf,
+                    )
+                    .unwrap(),
+                );
+                tx.clear();
+                node.poll_companion_tx(510_050, tx);
+
+                // Prior Disarmed + neutral BellyFlopPerch.
+                for (seq, t, mode) in [
+                    (1u32, 510_200u64, CompanionMode::Disarmed),
+                    (2u32, 510_500u64, CompanionMode::BellyFlopPerch),
+                ] {
+                    node.feed_companion_bytes(
+                        t,
+                        encode_companion_frame(
+                            &CompanionFrame::Command(CompanionCommand {
+                                seq,
+                                mcu_session_nonce: nonce,
+                                producer_mcu_us: t,
+                                source_age_us: 0,
+                                mode,
+                            }),
+                            wire_buf,
+                        )
+                        .unwrap(),
+                    );
+                    let _ = node.step_1khz(t);
+                }
+                (node, nonce)
+            };
+
+            let send_arm_at_511ms =
+                |node: &mut VirtualReflexNode,
+                 nonce: u32,
+                 wire_buf: &mut [u8; MAX_WIRE_FRAME_LEN]| {
+                    node.feed_companion_bytes(
+                        510_900,
+                        encode_companion_frame(
+                            &CompanionFrame::ArmRequest(ArmRequestFrame {
+                                seq: 1,
+                                mcu_session_nonce: nonce,
+                                timestamp_us: 510_900,
+                                sync_ping_seq: 7,
+                                sync_t3_mcu_us: 510_050,
+                            }),
+                            wire_buf,
+                        )
+                        .unwrap(),
+                    );
+                    node.step_1khz(511_000)
+                };
+
+            // 0. Default simulated joint telemetry (without set_joint_telemetry) has full
+            //    domain active_mask and healthy rails and arms cleanly at 511 ms!
+            {
+                let (mut node, nonce) = setup_ready_node(&mut wire_buf, &mut tx);
+                let (out, _) = send_arm_at_511ms(&mut node, nonce, &mut wire_buf);
+                assert_eq!(node.take_last_arm_outcome(), Some(Ok(())));
+                assert!(out.armed && node.mux().is_armed());
+            }
+
+            // 1. Moving joint (0.081 rad/s) -> VehicleNotStationary.
+            {
+                let (mut node, nonce) = setup_ready_node(&mut wire_buf, &mut tx);
+                let mut moving = JointBusTelemetry {
+                    uptime_us: 511_000,
+                    active_mask: full_mask,
+                    vbus_mv: healthy_vbus,
+                    ..JointBusTelemetry::empty()
+                };
+                moving.vel_rad_s[0] = 0.081;
+                node.set_joint_telemetry(moving);
+                let (out, _) = send_arm_at_511ms(&mut node, nonce, &mut wire_buf);
+                assert_eq!(
+                    node.take_last_arm_outcome(),
+                    Some(Err(NetworkArmReject::VehicleNotStationary))
+                );
+                assert!(!out.armed);
+            }
+
+            // 2. Missing joint bit 0 -> VehicleNotStationary.
+            {
+                let (mut node, nonce) = setup_ready_node(&mut wire_buf, &mut tx);
+                node.set_joint_telemetry(JointBusTelemetry {
+                    uptime_us: 511_000,
+                    active_mask: full_mask & !0x0001,
+                    vbus_mv: healthy_vbus,
+                    ..JointBusTelemetry::empty()
+                });
+                let (out, _) = send_arm_at_511ms(&mut node, nonce, &mut wire_buf);
+                assert_eq!(
+                    node.take_last_arm_outcome(),
+                    Some(Err(NetworkArmReject::VehicleNotStationary))
+                );
+                assert!(!out.armed);
+            }
+
+            // 3. Stale joint telemetry (age 20_001 us at 511_000 us) -> VehicleNotStationary.
+            {
+                let (mut node, nonce) = setup_ready_node(&mut wire_buf, &mut tx);
+                node.set_joint_telemetry(JointBusTelemetry {
+                    uptime_us: 511_000 - 20_001,
+                    active_mask: full_mask,
+                    vbus_mv: healthy_vbus,
+                    ..JointBusTelemetry::empty()
+                });
+                let (out, _) = send_arm_at_511ms(&mut node, nonce, &mut wire_buf);
+                assert_eq!(
+                    node.take_last_arm_outcome(),
+                    Some(Err(NetworkArmReject::VehicleNotStationary))
+                );
+                assert!(!out.armed);
+            }
+
+            // 4. Fresh quiet joints (age 20_000 us, |vel|=0.08) + zero/unmeasured VBUS [0, 0]:
+            //    preliminary mux arm_outcome is Ok(()), immediately disarmed by supervisor!
+            {
+                let (mut node, nonce) = setup_ready_node(&mut wire_buf, &mut tx);
+                let mut zero_vbus = JointBusTelemetry {
+                    uptime_us: 511_000 - 20_000,
+                    active_mask: full_mask,
+                    vbus_mv: [0, 0],
+                    ..JointBusTelemetry::empty()
+                };
+                zero_vbus.vel_rad_s[0] = 0.08;
+                node.set_joint_telemetry(zero_vbus);
+                let (out, _) = send_arm_at_511ms(&mut node, nonce, &mut wire_buf);
+                assert_eq!(node.take_last_arm_outcome(), Some(Ok(())));
+                assert!(!out.armed && !node.mux().is_armed());
+                let lo = node.last_legged_output().unwrap();
+                assert_eq!(lo.phase, LeggedPosturePhase::FaultLatchedTorqueOff);
+                assert_eq!(lo.command.mode, JointOutputMode::TorqueOff);
+            }
+
+            // 5. Fresh quiet joints (age 20_000 us, |vel|=0.08) + healthy rails -> armed idle!
+            {
+                let (mut node, nonce) = setup_ready_node(&mut wire_buf, &mut tx);
+                let mut ok_telem = JointBusTelemetry {
+                    uptime_us: 511_000 - 20_000,
+                    active_mask: full_mask,
+                    vbus_mv: healthy_vbus,
+                    ..JointBusTelemetry::empty()
+                };
+                ok_telem.vel_rad_s[0] = 0.08;
+                node.set_joint_telemetry(ok_telem);
+                let (out, _) = send_arm_at_511ms(&mut node, nonce, &mut wire_buf);
+                assert_eq!(node.take_last_arm_outcome(), Some(Ok(())));
+                assert!(out.armed && node.mux().is_armed());
+                let lo = node.last_legged_output().unwrap();
+                assert_eq!(lo.phase, LeggedPosturePhase::ArmedIdle);
+                assert_eq!(lo.command.mode, JointOutputMode::TorqueOff);
             }
         }
     }

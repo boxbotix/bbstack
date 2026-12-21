@@ -7,6 +7,7 @@
 
 use bbcore::actuator::{ACTUATOR_CHANNELS, ActuatorConfig};
 use bbcore::imu::{BoardRotation, ImuSample};
+use bbcore::legged::{JointBus, JointBusCommand, JointBusTelemetry, JointOutputMode};
 use bbcore::param::{
     BootParamState, BootParamStatus, DisarmedActuatorGuard, FLASHWORD_BYTES, ParamBlock,
     ParamStore, ParamStoreError, RcReceiverMode, SlotReadFlash, SplitEraseFlash,
@@ -26,9 +27,15 @@ use bbdrv::stm32h7::{
     build_bank_erase_cr, evaluate_stm32h7_flashword_probe, stm32h7_can_start_flashword_probe,
     stm32h7_pll1_vco_matches, stm32h7_spi1_target_hz_for_ceiling,
 };
+use bbdxl::{
+    DXL_BAUDRATE_2M, DXL_MAX_FRAME_LEN, DxlRxSource, DxlStatusParser, collect_xl430_sync_read,
+    drain_stale_rx, encode_sync_read_present_vel_pos, encode_sync_write_goal_position,
+    encode_sync_write_torque_enable, plan_xl430_writes,
+};
 use bbwire::{DEFAULT_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, is_valid_trunk_baud};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_executor::Spawner;
+use embassy_futures::poll_once;
 use embassy_futures::select::{Either, select};
 use embassy_stm32::exti::{self, ExtiInput};
 use embassy_stm32::flash::{Bank2Region, Blocking as FlashBlocking, Error as FlashError, Flash};
@@ -45,7 +52,9 @@ use embassy_stm32::usart::{
     self, HalfDuplexReadback, OutputConfig, RingBufferedUartRx, Uart, UartTx,
 };
 use embassy_stm32::{Peri, bind_interrupts, dma, interrupt, pac, peripherals};
-use embassy_time::{Duration, Instant, Timer as AsyncTimer};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::watch::Watch;
+use embassy_time::{Duration, Instant, Ticker, Timer as AsyncTimer};
 use embedded_storage::nor_flash::{
     ErrorType as NorFlashErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
@@ -57,6 +66,9 @@ bind_interrupts!(struct ArkIrqs {
     DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
     DMA1_STREAM4 => dma::InterruptHandler<peripherals::DMA1_CH4>;
     DMA1_STREAM5 => dma::InterruptHandler<peripherals::DMA1_CH5>;
+    DMA1_STREAM6 => dma::InterruptHandler<peripherals::DMA1_CH6>;
+    DMA1_STREAM7 => dma::InterruptHandler<peripherals::DMA1_CH7>;
+    USART1 => usart::InterruptHandler<peripherals::USART1>;
     UART7 => usart::InterruptHandler<peripherals::UART7>;
     USART6 => usart::InterruptHandler<peripherals::USART6>;
     EXTI2 => exti::InterruptHandler<interrupt::typelevel::EXTI2>;
@@ -1668,10 +1680,322 @@ async fn usart6_rc_rx_task(mut rc_bus: ArkUsart6RcBus) {
     }
 }
 
+/// `ARK FPV` `GPS` (`USART1`: `PB6` TX DMA, `PB7` RX DMA w/ `Pull::Up`, `PB8` `nTX_EN` active-low,
+/// `PB9` `nRX_EN` active-low) ring-buffered DMA RX capacity (`512` bytes > `2x` 13-servo `Sync Read`
+/// status burst) placed in DMA-reachable `D1 AXISRAM` (`0x2401_8000..0x2408_0000`).
+pub const USART1_DXL_DMA_RX_RING_BYTES: usize = 512;
+
+/// Number of Gate-1 `PhoneBot` `XL430-W250-T` joints (`IDs 1..=13`) polled at `200 Hz`.
+pub const DXL_PHONEBOT_JOINT_COUNT: usize = 13;
+
+/// Bitmask covering Gate-1 `PhoneBot` joint `IDs 1..=13` (`0x1FFF`).
+pub const DXL_PHONEBOT_JOINT_MASK: u16 = 0x1FFF;
+
+/// Bounded per-cycle `Sync Read` receive deadline (`3_000 us`) inside the `5_000 us` (`200 Hz`)
+/// cycle budget (`~1.90 ms` modelled wire cycle across 13 `XL430`s at `2 Mbps`, `RDT = 5`).
+pub const DXL_SYNC_READ_DEADLINE_US: u64 = 3_000;
+
+/// Fault flag set in [`JointBusTelemetry::fault`] when a polled servo misses the `Sync Read` window.
+pub use bbdxl::DXL_FAULT_TIMEOUT_BIT;
+
+#[repr(align(32))]
+struct AlignedUsart1DxlDmaRxRing([u8; USART1_DXL_DMA_RX_RING_BYTES]);
+
+static mut USART1_DXL_RX_DMA_RING: AlignedUsart1DxlDmaRxRing =
+    AlignedUsart1DxlDmaRxRing([0u8; USART1_DXL_DMA_RX_RING_BYTES]);
+static USART1_DXL_RING_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+static DXL_CMD_WATCH: Watch<CriticalSectionRawMutex, JointBusCommand, 2> = Watch::new();
+static DXL_TELEM_WATCH: Watch<CriticalSectionRawMutex, JointBusTelemetry, 2> = Watch::new();
+
+/// Non-blocking `1 kHz` [`JointBus`] handle bridging `LeggedPostureSupervisor` to the `200 Hz`
+/// `USART1` DMA [`DxlUartBus`] task without awaiting serial I/O in the control loop.
+pub struct ArkDxlJointBusHandle {
+    last_telemetry: JointBusTelemetry,
+}
+
+impl Default for ArkDxlJointBusHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArkDxlJointBusHandle {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_telemetry: JointBusTelemetry::empty(),
+        }
+    }
+}
+
+impl JointBus for ArkDxlJointBusHandle {
+    type Error = core::convert::Infallible;
+
+    fn write_command(&mut self, cmd: &JointBusCommand) -> Result<(), Self::Error> {
+        DXL_CMD_WATCH.sender().send(*cmd);
+        Ok(())
+    }
+
+    fn read_telemetry(&mut self) -> Result<JointBusTelemetry, Self::Error> {
+        if let Some(fresh) = DXL_TELEM_WATCH.try_get() {
+            self.last_telemetry = fresh;
+        }
+        Ok(self.last_telemetry)
+    }
+}
+
+struct ArkUsart1DxlPins {
+    usart1: Peri<'static, peripherals::USART1>,
+    tx_pb6: Peri<'static, peripherals::PB6>,
+    rx_pb7: Peri<'static, peripherals::PB7>,
+    n_tx_en_pb8: Peri<'static, peripherals::PB8>,
+    n_rx_en_pb9: Peri<'static, peripherals::PB9>,
+    tx_dma: Peri<'static, peripherals::DMA1_CH6>,
+    rx_dma: Peri<'static, peripherals::DMA1_CH7>,
+}
+
+/// `ARK FPV` `USART1` (`2,000,000` baud `8N1`) half-duplex `TI SN74LV125AN` tri-state DMA driver
+/// for `13x ROBOTIS DYNAMIXEL XL430-W250-T` (`IDs 1..=13`).
+///
+/// Break-before-make turnaround law:
+/// - Idle RX (boot & post-TX): `PB8 = HIGH` (`nTX_EN` off / tri-state), `PB9 = LOW` (`nRX_EN` on).
+/// - TX burst: `PB9 = HIGH` (blank RX echo) -> `PB8 = LOW` (drive bus) -> DMA TX + wait
+///   `USART1 ISR.TC` -> `PB8 = HIGH` (tri-state TX) -> `PB9 = LOW` (re-enable RX).
+pub struct DxlUartBus {
+    tx: UartTx<'static, Async>,
+    rx: RingBufferedUartRx<'static>,
+    n_tx_en: Output<'static>,
+    n_rx_en: Output<'static>,
+    servo_ids: [u8; DXL_PHONEBOT_JOINT_COUNT],
+    torque_enabled_mask: u16,
+    parser: DxlStatusParser,
+    tx_buf: [u8; DXL_MAX_FRAME_LEN],
+}
+
+impl DxlUartBus {
+    fn from_pins(pins: ArkUsart1DxlPins) -> Self {
+        let claimed = USART1_DXL_RING_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        assert!(
+            claimed,
+            "ARK FPV USART1 DXL DMA RX ring buffer claimed twice"
+        );
+
+        // Enforce break-before-make idle RX state (`PB8 = HIGH`, `PB9 = LOW`) before enabling USART1.
+        let n_tx_en = Output::new(pins.n_tx_en_pb8, Level::High, Speed::VeryHigh);
+        let n_rx_en = Output::new(pins.n_rx_en_pb9, Level::Low, Speed::VeryHigh);
+
+        let mut cfg = usart::Config::default();
+        cfg.baudrate = DXL_BAUDRATE_2M;
+        cfg.rx_pull = Pull::Up;
+        cfg.detect_previous_overrun = true;
+
+        let uart = Uart::new(
+            pins.usart1,
+            pins.rx_pb7,
+            pins.tx_pb6,
+            pins.tx_dma,
+            pins.rx_dma,
+            ArkIrqs,
+            cfg,
+        )
+        .expect("valid ARK FPV USART1 2 Mbps DXL configuration");
+        let (tx, rx) = uart.split();
+
+        // SAFETY: `USART1_DXL_RING_CLAIMED` atomically guarantees single-caller exclusive `'static`
+        // ownership of `USART1_DXL_RX_DMA_RING` in `D1 AXISRAM` (`0x2401_8000..0x2408_0000`).
+        let dma_ring: &'static mut [u8] =
+            unsafe { &mut (*core::ptr::addr_of_mut!(USART1_DXL_RX_DMA_RING)).0 };
+        let mut ring_rx = rx.into_ring_buffered(dma_ring);
+        ring_rx.start_uart();
+
+        defmt::info!(
+            "ark_h7 usart1: DxlUartBus online at {} bps (PB6 TX DMA1_CH6, PB7 RX DMA1_CH7 Pull::Up, PB8 nTX_EN=HIGH, PB9 nRX_EN=LOW, {}B DMA ring)",
+            DXL_BAUDRATE_2M,
+            USART1_DXL_DMA_RX_RING_BYTES,
+        );
+
+        Self {
+            tx,
+            rx: ring_rx,
+            n_tx_en,
+            n_rx_en,
+            servo_ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            torque_enabled_mask: 0xFFFF, // force initial Sync Write Torque Enable = 0 on first cycle
+            parser: DxlStatusParser::new(),
+            tx_buf: [0u8; DXL_MAX_FRAME_LEN],
+        }
+    }
+
+    async fn tx_frame_break_before_make(&mut self, len: usize, drain_rx_before_open: bool) {
+        // 1. Blank RX echo first (`PB9 = HIGH`), then assert TX driver (`PB8 = LOW`).
+        self.n_rx_en.set_high();
+        cortex_m::asm::dsb();
+        self.n_tx_en.set_low();
+        cortex_m::asm::dsb();
+
+        // 2. Transmit via DMA and wait for `USART1 ISR.TC` (final stop bit shifted out).
+        let _ = self.tx.write(&self.tx_buf[..len]).await;
+        let _ = self.tx.flush().await;
+        let mut tc_spins = 0u32;
+        while !pac::USART1.isr().read().tc() && tc_spins < 4_096 {
+            tc_spins += 1;
+        }
+        cortex_m::asm::dsb();
+
+        // 3. Tri-state TX driver first (`PB8 = HIGH`), optionally drain stale RX bytes while
+        //    RX echo is still blanked (`PB9 = HIGH`), then re-enable RX (`PB9 = LOW`).
+        self.n_tx_en.set_high();
+        cortex_m::asm::dsb();
+        if drain_rx_before_open {
+            let mut rx_adapter = ArkDxlRxAdapter { rx: &mut self.rx };
+            drain_stale_rx(&mut rx_adapter, &mut self.parser, 16);
+        }
+        self.n_rx_en.set_low();
+        cortex_m::asm::dsb();
+    }
+
+    /// Executes one deterministic `200 Hz` `Sync Write (0x83)` + `Sync Read (0x82)` cycle across
+    /// `IDs 1..=13`, validating goal representability BEFORE deriving the torque mask, isolating
+    /// each `3 ms` response window via echo-blanked RX drain and timer-first deadline checks,
+    /// ignoring `tau_ff_nm`, and reporting `trq_nm = [0.0; 16]` and fail-closed `vbus_mv = [0, 0]`.
+    pub async fn exchange_cycle(
+        &mut self,
+        cmd: &JointBusCommand,
+        now_us: u64,
+    ) -> JointBusTelemetry {
+        let mut pos_rad = [0.0f32; DXL_PHONEBOT_JOINT_COUNT];
+        let mut i = 0;
+        while i < DXL_PHONEBOT_JOINT_COUNT {
+            pos_rad[i] = cmd.targets[i].pos_rad;
+            i += 1;
+        }
+        let plan = plan_xl430_writes(
+            &self.servo_ids,
+            cmd.mode == JointOutputMode::ImpedanceControl,
+            cmd.active_mask & DXL_PHONEBOT_JOINT_MASK,
+            &pos_rad,
+        );
+
+        // 1. Sync Write Torque Enable (Addr 64, 1 B x 13) on state change or while TorqueOff.
+        //    Unrepresentable goals were already cleared from `plan.torque_mask`, turning any
+        //    previously enabled out-of-range axis off rather than leaving a stale goal enabled.
+        if plan.torque_mask != self.torque_enabled_mask || plan.torque_mask == 0 {
+            if let Ok(len) = encode_sync_write_torque_enable(&plan.torque_entries, &mut self.tx_buf)
+            {
+                self.tx_frame_break_before_make(len, false).await;
+                self.torque_enabled_mask = plan.torque_mask;
+            }
+        }
+
+        // 2. Sync Write Goal Position (Addr 116, 4 B LE x N) for validated enabled axes only.
+        if plan.goal_count > 0
+            && let Ok(len) = encode_sync_write_goal_position(
+                &plan.goal_entries[..plan.goal_count],
+                &mut self.tx_buf,
+            )
+        {
+            self.tx_frame_break_before_make(len, false).await;
+        }
+
+        // 3. Sync Read Present Velocity + Present Position (Addr 128, 8 B x 13) with echo-blanked
+        //    stale RX drain and timer-first absolute 3 ms deadline enforcement.
+        let mut telem = JointBusTelemetry {
+            uptime_us: now_us,
+            ..JointBusTelemetry::empty()
+        };
+        if let Ok(len) = encode_sync_read_present_vel_pos(&self.servo_ids, &mut self.tx_buf) {
+            self.tx_frame_break_before_make(len, true).await;
+            let deadline_us = Instant::now()
+                .as_micros()
+                .saturating_add(DXL_SYNC_READ_DEADLINE_US);
+            let mut rx_adapter = ArkDxlRxAdapter { rx: &mut self.rx };
+            let rx_res = collect_xl430_sync_read(
+                &mut rx_adapter,
+                &mut self.parser,
+                &self.servo_ids,
+                deadline_us,
+            )
+            .await;
+            telem.active_mask = rx_res.seen_mask;
+            let mut j = 0;
+            while j < DXL_PHONEBOT_JOINT_COUNT {
+                telem.vel_rad_s[j] = rx_res.vel_rad_s[j];
+                telem.pos_rad[j] = rx_res.pos_rad[j];
+                telem.trq_nm[j] = 0.0;
+                telem.fault[j] = rx_res.fault[j];
+                j += 1;
+            }
+        }
+        telem
+    }
+}
+
+struct ArkDxlRxAdapter<'a> {
+    rx: &'a mut RingBufferedUartRx<'static>,
+}
+
+impl DxlRxSource for ArkDxlRxAdapter<'_> {
+    type Error = usart::Error;
+
+    fn now_us(&self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    fn try_drain_rx(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        match poll_once(self.rx.read(buf)) {
+            core::task::Poll::Ready(res) => res,
+            core::task::Poll::Pending => Ok(0),
+        }
+    }
+
+    fn restart_rx(&mut self) {
+        self.rx.start_uart();
+    }
+
+    async fn read_until_deadline(
+        &mut self,
+        buf: &mut [u8],
+        deadline_us: u64,
+    ) -> Option<Result<usize, Self::Error>> {
+        if Instant::now().as_micros() >= deadline_us {
+            return None;
+        }
+        // Poll the timer FIRST so expiry coinciding with a ready read or ready error never
+        // accepts late bytes or retries past the 3 ms window.
+        match select(
+            AsyncTimer::at(Instant::from_micros(deadline_us)),
+            self.rx.read(buf),
+        )
+        .await
+        {
+            Either::First(()) => None,
+            Either::Second(res) => Some(res),
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn usart1_dxl_bus_task(mut bus: DxlUartBus) {
+    let mut ticker = Ticker::every(Duration::from_millis(5));
+    let mut active_cmd = JointBusCommand::torque_off();
+    loop {
+        ticker.next().await;
+        if let Some(latest) = DXL_CMD_WATCH.try_get() {
+            active_cmd = latest;
+        }
+        let now_us = Instant::now().as_micros();
+        let telem = bus.exchange_cycle(&active_cmd, now_us).await;
+        DXL_TELEM_WATCH.sender().send(telem);
+    }
+}
+
 /// Typed `ARK FPV` board handle encapsulating `StatusLeds`, private `PE6` `nARMED` interlock,
 /// 9-channel `TIM5`/`TIM8`/`TIM4` PWM output banks, `SPI1` DMA IMU, `UART7` `RTS`/`CTS` companion
-/// trunk pins, `USART6` `GHST`/`CRSF` RC pins, Bank 2 `CRC-32C` parameter storage, `RCC.RSR`
-/// reset-cause snapshot, and `IWDG1` hardware watchdog.
+/// trunk pins, `USART6` `GHST`/`CRSF` RC pins, `USART1` `DxlUartBus` pins, Bank 2 `CRC-32C`
+/// parameter storage, `RCC.RSR` reset-cause snapshot, and `IWDG1` hardware watchdog.
 pub struct Board {
     pub leds: StatusLeds,
     arm: ArmInterlock,
@@ -1679,6 +2003,7 @@ pub struct Board {
     imu: ArkSpiImu,
     uart7: Option<ArkUart7Pins>,
     usart6: Option<ArkUsart6Pins>,
+    usart1_dxl: Option<ArkUsart1DxlPins>,
     params: Bank2ParamStorage,
     boot_entropy: Result<[u32; 3], bbwire::BootEntropyError>,
     reset_cause: super::ResetCause,
@@ -1822,6 +2147,19 @@ impl Board {
         true
     }
 
+    /// Configures `ARK FPV` `GPS` (`USART1` `2,000,000` baud `8N1`, `PB6` TX `DMA1_CH6`, `PB7` RX
+    /// `DMA1_CH7` w/ `Pull::Up`, `PB8` `nTX_EN` active-low, `PB9` `nRX_EN` active-low) and spawns
+    /// the decoupled `200 Hz` [`DxlUartBus`] task (`Biped` only; leaves `PB6`–`PB9` untouched on
+    /// other domains).
+    pub fn spawn_dxl_joint_bus(&mut self, spawner: Spawner) -> bool {
+        let Some(pins) = self.usart1_dxl.take() else {
+            return false;
+        };
+        let dxl_bus = DxlUartBus::from_pins(pins);
+        spawner.spawn(usart1_dxl_bus_task(dxl_bus).expect("USART1 DXL task slot available"));
+        true
+    }
+
     /// Probes `SPI1` (`IIM-42653` / `LSM6DSV32X`) while holding `PE6` (`nARMED`) disarmed.
     pub async fn bringup_sensors(&mut self) -> Option<ImuVariant> {
         self.enforce_disarmed();
@@ -1955,6 +2293,27 @@ pub unsafe fn emergency_safe_actuators() {
         force_pins_low_push_pull(pac::GPIOH, [10, 11, 12]);
         force_pins_low_push_pull(pac::GPIOD, [12]);
     }
+    // If `USART1` (`DxlUartBus`) was enabled, tri-state `PB8` (`nTX_EN` active-low = HIGH) FIRST
+    // before `PB9` (`nRX_EN` = LOW) so a panicking MCU never jams the half-duplex DXL bus.
+    if pac::RCC.apb2enr().read().usart1en() {
+        pac::RCC.ahb4enr().modify(|w| w.set_gpioben(true));
+        let _ = pac::RCC.ahb4enr().read();
+        pac::GPIOB.bsrr().write(|w| w.set_bs(8, true));
+        pac::GPIOB
+            .otyper()
+            .modify(|w| w.set_ot(8, pac::gpio::vals::Ot::PUSH_PULL));
+        pac::GPIOB
+            .moder()
+            .modify(|w| w.set_moder(8, pac::gpio::vals::Moder::OUTPUT));
+        cortex_m::asm::dsb();
+        pac::GPIOB.bsrr().write(|w| w.set_br(9, true));
+        pac::GPIOB
+            .otyper()
+            .modify(|w| w.set_ot(9, pac::gpio::vals::Ot::PUSH_PULL));
+        pac::GPIOB
+            .moder()
+            .modify(|w| w.set_moder(9, pac::gpio::vals::Moder::OUTPUT));
+    }
     cortex_m::asm::dsb();
 }
 
@@ -2041,6 +2400,18 @@ pub fn init() -> Board {
         rx_dma: p.DMA1_CH5,
     });
 
+    // 7. Capture `GPS` (`USART1`: `PB6` TX, `PB7` RX, `PB8` nTX_EN, `PB9` nRX_EN, `DMA1_CH6`/`CH7`)
+    //    without configuring GPIO modes until `spawn_dxl_joint_bus()` is called for `Biped`.
+    let usart1_dxl = Some(ArkUsart1DxlPins {
+        usart1: p.USART1,
+        tx_pb6: p.PB6,
+        rx_pb7: p.PB7,
+        n_tx_en_pb8: p.PB8,
+        n_rx_en_pb9: p.PB9,
+        tx_dma: p.DMA1_CH6,
+        rx_dma: p.DMA1_CH7,
+    });
+
     defmt::info!(
         "ark_h7 init: nARMED=high-Z (pwm={}Hz/{}us), max_duties=[tim5={}, tim8={}, tim4={}], param_gen={}, reset_rsr=0x{:08x}",
         actuators.config().pwm_hz(),
@@ -2059,6 +2430,7 @@ pub fn init() -> Board {
         imu,
         uart7,
         usart6,
+        usart1_dxl,
         params,
         boot_entropy,
         reset_cause,
