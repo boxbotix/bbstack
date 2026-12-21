@@ -258,7 +258,8 @@ async fn multi_vehicle_sitl_records_mcap_truth_pose_across_blackout_and_streams_
         }),
     )
     .await;
-    // Put rover in hold + arm switch high.
+    // Put rover in hold first and wait for CompanionAutonomous authority before raising the
+    // synthetic arm switch (#85 neutral companion setpoint arming gate).
     send_mavlink(
         &gcs,
         udp_addr,
@@ -278,6 +279,13 @@ async fn multi_vehicle_sitl_records_mcap_truth_pose_across_blackout_and_streams_
         }),
     )
     .await;
+    tokio::time::timeout(
+        WAIT,
+        rover_obs.wait_for(|o| o.authority == ControlAuthority::CompanionAutonomous),
+    )
+    .await
+    .expect("rover companion hold authority timed out")
+    .unwrap();
     send_mavlink(
         &gcs,
         udp_addr,
