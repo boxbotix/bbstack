@@ -4,6 +4,7 @@ Track: `design` (safety-path changes across `bbwire`, `bbcore`, `bbnav/src/trunk
 Addresses: #90
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:c3bfb347c124
 
 ## Decisions you are making by approving
 
