@@ -10,16 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ed25519_dalek::VerifyingKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UdpSocket, UnixListener, UnixStream};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::ipc::{
-    IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEADER_LEN, IpcFrame, IpcFrameError, IpcLinkTier, IpcRole,
-    RedactedSigningKey, ZERO_DEST_HASH, decode_header, decode_ipc_payload, encode_ipc_frame,
-    random_nonce32, sign_client_auth, sign_server_challenge, validate_uxs_mavlink_v2,
-    verify_client_auth, verify_server_challenge,
+    IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEADER_LEN, IpcFrame, IpcFrameError, IpcLinkTier, IpcPhase,
+    IpcRole, RedactedSigningKey, ZERO_DEST_HASH, decode_header, decode_ipc_payload,
+    encode_ipc_frame, random_nonce32, sign_client_auth, sign_server_challenge,
+    validate_header_for_role_phase, validate_uxs_mavlink_v2, verify_client_auth,
+    verify_server_challenge,
 };
 use crate::rf::{
     RF_MAX_DATAGRAM_LEN, RfPeerSession, TrafficClass, UxsRfMsg, decode_rf_envelope,
@@ -27,40 +29,96 @@ use crate::rf::{
 };
 use crate::scheduler::{GroundScheduler, RouteTable, ScheduledRfTx, VehicleRoute};
 
-/// Monotonic clock helper returning microseconds since `origin` plus an optional constant offset
-/// (used in tests to verify independent host clock origins across ground and vehicle nodes).
+/// Minimum interval between `SessionHello` retries so in-flight `SessionAck` replies across
+/// high-latency (`>= 40 ms` RTT) RF links are not invalidated before arrival.
+pub const RF_HANDSHAKE_RETRY_US: u64 = 500_000;
+/// `LinkPing` cadence while locking `ClockSync` after a session commits (`50 ms`).
+pub const RF_PING_INTERVAL_UNLOCKED_US: u64 = 50_000;
+/// Steady-state `LinkPing` cadence once `ClockSync` is locked (`200 ms`).
+pub const RF_PING_INTERVAL_LOCKED_US: u64 = 200_000;
+/// Timeout before an unconfirmed/silent post-commit session (e.g., lost `SessionConfirm`) resets
+/// and negotiates a fresh 3-way handshake (`600 ms`).
+pub const RF_CONFIRM_LIVENESS_TIMEOUT_US: u64 = 600_000;
+/// Peer liveness timeout before degrading a vehicle route to `Unavailable` (`1_000 ms`).
+pub const RF_LINK_LIVENESS_TIMEOUT_US: u64 = 1_000_000;
+
+/// Returns the shared host `CLOCK_MONOTONIC` timestamp in microseconds without `unsafe`.
+/// All local IPC processes on the same host (`bbops`, `bblink`, `bbnav`) share this exact epoch.
+#[must_use]
+pub fn host_monotonic_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000).saturating_add(nanos / 1_000)
+    }
+    #[cfg(not(unix))]
+    {
+        static FALLBACK_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let origin = FALLBACK_ORIGIN.get_or_init(Instant::now);
+        u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClockSource {
+    /// Shared host `CLOCK_MONOTONIC` plus an optional constant offset (0 in production).
+    HostMonotonic { offset_us: u64 },
+    /// Deterministic caller-chosen `Instant` origin (for host tests).
+    Relative { origin: Instant, offset_us: u64 },
+}
+
+/// Monotonic clock helper returning microseconds from the shared host `CLOCK_MONOTONIC` epoch by
+/// default, with optional constant offset or synthetic origin for cross-node tests.
 #[derive(Debug, Clone, Copy)]
 pub struct MonotonicClock {
-    origin: Instant,
-    offset_us: u64,
+    source: ClockSource,
 }
 
 impl MonotonicClock {
+    /// Production clock reading the shared host `CLOCK_MONOTONIC` epoch directly.
     #[must_use]
-    pub fn now_origin() -> Self {
+    pub const fn host_monotonic() -> Self {
         Self {
-            origin: Instant::now(),
-            offset_us: 0,
+            source: ClockSource::HostMonotonic { offset_us: 0 },
         }
     }
 
+    /// Alias for [`Self::host_monotonic`] so callers default to the shared host epoch.
     #[must_use]
-    pub fn with_offset_us(offset_us: u64) -> Self {
+    pub const fn now_origin() -> Self {
+        Self::host_monotonic()
+    }
+
+    /// Shared host `CLOCK_MONOTONIC` shifted by a constant `offset_us` (useful for simulating
+    /// independent ground vs vehicle host clock origins in tests).
+    #[must_use]
+    pub const fn with_offset_us(offset_us: u64) -> Self {
         Self {
-            origin: Instant::now(),
-            offset_us,
+            source: ClockSource::HostMonotonic { offset_us },
         }
     }
 
+    /// Relative clock anchored at a caller-chosen `Instant` plus `offset_us`.
     #[must_use]
     pub const fn with_origin_and_offset_us(origin: Instant, offset_us: u64) -> Self {
-        Self { origin, offset_us }
+        Self {
+            source: ClockSource::Relative { origin, offset_us },
+        }
     }
 
     #[must_use]
     pub fn now_us(&self) -> u64 {
-        let elapsed = u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.offset_us.saturating_add(elapsed)
+        match self.source {
+            ClockSource::HostMonotonic { offset_us } => {
+                host_monotonic_us().saturating_add(offset_us)
+            }
+            ClockSource::Relative { origin, offset_us } => {
+                let elapsed = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+                offset_us.saturating_add(elapsed)
+            }
+        }
     }
 }
 
@@ -75,10 +133,12 @@ where
     stream.flush().await
 }
 
-/// Reads and structurally validates one IPC frame for `receiver_role`.
-pub async fn read_ipc_frame<R>(
+/// Reads and structurally validates one IPC frame for `receiver_role` and `phase`, validating
+/// `(version, flags, channel, msg_type, payload_len)` BEFORE awaiting any payload bytes.
+pub async fn read_ipc_frame_for_phase<R>(
     stream: &mut R,
     receiver_role: IpcRole,
+    phase: IpcPhase,
 ) -> Result<IpcFrame, std::io::Error>
 where
     R: AsyncReadExt + Unpin,
@@ -87,12 +147,25 @@ where
     stream.read_exact(&mut hdr_buf).await?;
     let hdr = decode_header(&hdr_buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    validate_header_for_role_phase(receiver_role, phase, hdr)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let mut payload = vec![0u8; usize::from(hdr.payload_len)];
     if !payload.is_empty() {
         stream.read_exact(&mut payload).await?;
     }
     decode_ipc_payload(receiver_role, hdr, &payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Reads and structurally validates one post-handshake (`Established`) IPC frame for `receiver_role`.
+pub async fn read_ipc_frame<R>(
+    stream: &mut R,
+    receiver_role: IpcRole,
+) -> Result<IpcFrame, std::io::Error>
+where
+    R: AsyncReadExt + Unpin,
+{
+    read_ipc_frame_for_phase(stream, receiver_role, IpcPhase::Established).await
 }
 
 /// Executes the server side of `#128`'s two-sided `Ed25519` handshake within `2_000 ms`.
@@ -107,7 +180,7 @@ where
 {
     let timeout = Duration::from_millis(IPC_HANDSHAKE_TIMEOUT_MS);
     tokio::time::timeout(timeout, async {
-        let frame = read_ipc_frame(stream, receiver_role).await?;
+        let frame = read_ipc_frame_for_phase(stream, receiver_role, IpcPhase::AwaitHello).await?;
         let IpcFrame::Hello {
             client_pubkey,
             client_nonce,
@@ -142,7 +215,7 @@ where
         )
         .await?;
 
-        let auth = read_ipc_frame(stream, receiver_role).await?;
+        let auth = read_ipc_frame_for_phase(stream, receiver_role, IpcPhase::AwaitAuth).await?;
         let IpcFrame::Auth { client_sig } = auth else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -192,7 +265,8 @@ where
         )
         .await?;
 
-        let frame = read_ipc_frame(stream, receiver_role).await?;
+        let frame =
+            read_ipc_frame_for_phase(stream, receiver_role, IpcPhase::AwaitChallenge).await?;
         let IpcFrame::Challenge {
             server_pubkey,
             server_nonce,
@@ -225,7 +299,7 @@ where
         );
         write_ipc_frame(stream, &IpcFrame::Auth { client_sig }).await?;
 
-        let ready = read_ipc_frame(stream, receiver_role).await?;
+        let ready = read_ipc_frame_for_phase(stream, receiver_role, IpcPhase::AwaitReady).await?;
         if !matches!(ready, IpcFrame::Ready) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -238,18 +312,85 @@ where
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC handshake timed out"))?
 }
 
-/// Binds a Unix domain stream listener with strict `0600` file permissions.
-pub fn bind_unix_0600(path: &Path) -> std::io::Result<UnixListener> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+/// Tracks the exact Unix socket inode owned by this listener so shutdown removes ONLY the socket
+/// created by this instance and never unlinks unrelated files or replacement listeners.
+#[derive(Debug)]
+pub struct OwnedSocketPath {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    cleaned: bool,
+}
+
+impl OwnedSocketPath {
+    /// Removes the socket file iff the path still points to this listener's exact socket inode.
+    pub fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Drop for OwnedSocketPath {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Binds a Unix domain stream listener with strict `0600` file permissions, failing closed if ANY
+/// file, symlink, directory, or existing socket already occupies `path`.
+pub fn bind_unix_0600(path: &Path) -> std::io::Result<(UnixListener, OwnedSocketPath)> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to overwrite occupied IPC path '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
     let listener = UnixListener::bind(path)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(listener)
+    let (dev, ino) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        (meta.dev(), meta.ino())
+    };
+    let owned = OwnedSocketPath {
+        path: path.to_path_buf(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        cleaned: false,
+    };
+    Ok((listener, owned))
 }
 
 /// Static remote RF peer entry (`dest_hash`, `Ed25519` public key, and UDP socket address).
@@ -282,7 +423,7 @@ pub struct GroundDaemonHandle {
     udp_addr: SocketAddr,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
-    ipc_path: Option<PathBuf>,
+    owned_ipc: Option<OwnedSocketPath>,
 }
 
 impl GroundDaemonHandle {
@@ -291,32 +432,91 @@ impl GroundDaemonHandle {
         self.udp_addr
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
-        if let Some(path) = self.ipc_path {
-            let _ = std::fs::remove_file(path);
+        if let Some(mut owned) = self.owned_ipc.take() {
+            owned.cleanup();
         }
     }
 }
 
-/// Starts a ground `bblink` node. When `ground_ipc_path` is `None`, opens ZERO Unix sockets.
-pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemonHandle, String> {
-    let routes = RouteTable::new(&cfg.vehicles)?;
+fn validate_ground_daemon_config(
+    cfg: &GroundDaemonConfig,
+) -> Result<(RouteTable, HashMap<[u8; 16], RfPeerConfig>), String> {
+    if cfg.local_dest_hash == ZERO_DEST_HASH {
+        return Err("ground local_dest_hash [0; 16] is forbidden".to_string());
+    }
     if cfg.ground_ipc_path.is_some() != cfg.authorized_bbops_pubkey.is_some() {
         return Err("ground_ipc_path and authorized_bbops_pubkey must be paired".to_string());
     }
+    if let Some(pk) = cfg.authorized_bbops_pubkey
+        && VerifyingKey::from_bytes(&pk).is_err()
+    {
+        return Err("authorized_bbops_pubkey is not a valid Ed25519 key".to_string());
+    }
+    let routes = RouteTable::new(&cfg.vehicles)?;
+    let mut peer_map = HashMap::with_capacity(cfg.rf_peers.len());
+    for peer in &cfg.rf_peers {
+        if peer.dest_hash == ZERO_DEST_HASH {
+            return Err("RF peer dest_hash [0; 16] is forbidden".to_string());
+        }
+        if peer.dest_hash == cfg.local_dest_hash {
+            return Err("RF peer dest_hash collides with ground local_dest_hash".to_string());
+        }
+        if VerifyingKey::from_bytes(&peer.pubkey).is_err() {
+            return Err(format!(
+                "RF peer {:02x?} has invalid Ed25519 pubkey",
+                peer.dest_hash
+            ));
+        }
+        if routes.sysid_for_dest(&peer.dest_hash).is_none() {
+            return Err(format!(
+                "RF peer {:02x?} has no matching vehicle route",
+                peer.dest_hash
+            ));
+        }
+        if peer_map.insert(peer.dest_hash, peer.clone()).is_some() {
+            return Err(format!(
+                "duplicate RF peer dest_hash {:02x?}",
+                peer.dest_hash
+            ));
+        }
+    }
+    for route in routes.vehicles_ascending() {
+        if route.dest_hash == cfg.local_dest_hash {
+            return Err(format!(
+                "vehicle sysid {} dest_hash collides with ground local_dest_hash",
+                route.sysid
+            ));
+        }
+        if !peer_map.contains_key(&route.dest_hash) {
+            return Err(format!(
+                "vehicle sysid {} ({:02x?}) is missing a matching RF peer",
+                route.sysid, route.dest_hash
+            ));
+        }
+    }
+    Ok((routes, peer_map))
+}
+
+/// Starts a ground `bblink` node. When `ground_ipc_path` is `None`, opens ZERO Unix sockets.
+/// Validates unique 1-to-1 vehicle/peer bindings and keys BEFORE binding UDP or UDS listeners.
+pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemonHandle, String> {
+    let (routes, peer_map) = validate_ground_daemon_config(&cfg)?;
     let udp = Arc::new(
         UdpSocket::bind(cfg.udp_bind)
             .await
             .map_err(|e| format!("ground UDP bind {}: {e}", cfg.udp_bind))?,
     );
     let udp_addr = udp.local_addr().map_err(|e| e.to_string())?;
-    let ipc_listener = match &cfg.ground_ipc_path {
-        Some(path) => Some(
-            bind_unix_0600(path).map_err(|e| format!("ground IPC bind {}: {e}", path.display()))?,
-        ),
-        None => None,
+    let (ipc_listener, owned_ipc) = match &cfg.ground_ipc_path {
+        Some(path) => {
+            let (listener, owned) = bind_unix_0600(path)
+                .map_err(|e| format!("ground IPC bind {}: {e}", path.display()))?;
+            (Some(listener), Some(owned))
+        }
+        None => (None, None),
     };
 
     let now_us = cfg.clock.now_us();
@@ -325,14 +525,23 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
         &cfg.initial_vehicle_tiers,
         now_us,
     )));
-    let mut peer_map = HashMap::new();
-    let mut sessions = HashMap::new();
-    for peer in &cfg.rf_peers {
-        peer_map.insert(peer.dest_hash, peer.clone());
+    let mut sessions = HashMap::with_capacity(peer_map.len());
+    let mut peer_last_liveness: HashMap<[u8; 16], Option<u64>> =
+        HashMap::with_capacity(peer_map.len());
+    for dest_hash in peer_map.keys() {
         sessions.insert(
-            peer.dest_hash,
-            RfPeerSession::new(cfg.local_dest_hash, peer.dest_hash),
+            *dest_hash,
+            RfPeerSession::new(cfg.local_dest_hash, *dest_hash),
         );
+        let init_alive = {
+            let sched = scheduler.lock().await;
+            sched
+                .routes()
+                .sysid_for_dest(dest_hash)
+                .and_then(|sid| sched.vehicle_tier(sid))
+                == Some(IpcLinkTier::MeshHighRate)
+        };
+        peer_last_liveness.insert(*dest_hash, init_alive.then_some(now_us));
     }
     let peer_map = Arc::new(peer_map);
     let sessions = Arc::new(Mutex::new(sessions));
@@ -445,7 +654,7 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
             None
         };
 
-    // Main ground RF UDP + scheduler pump task.
+    // Main ground RF UDP + scheduler + liveness pump task.
     let task = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let mut pump = tokio::time::interval(Duration::from_millis(5));
@@ -473,20 +682,49 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                     }
                     match env.traffic_class {
                         TrafficClass::LinkCtrl => {
-                            let reply = {
+                            let (outcome, active_liveness) = {
                                 let mut map = sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&env.sender_dest_hash) {
-                                    sess.handle_link_ctrl(&env, rx_us, None)
-                                        .ok()
-                                        .and_then(|outcome| outcome.reply)
+                                    let prev_rx = sess.last_rx_seq();
+                                    let res = sess.handle_link_ctrl(&env, rx_us, None).ok();
+                                    let ping_accepted = sess.active_session_id().is_some()
+                                        && sess.last_rx_seq() > prev_rx;
+                                    let committed = res.as_ref().is_some_and(|o| o.session_committed);
+                                    (res, committed || ping_accepted)
                                 } else {
-                                    None
+                                    (None, false)
                                 }
                             };
-                            if let (Some(rep), Some(peer)) = (reply, peer_map.get(&env.sender_dest_hash))
-                                && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &rep)
-                            {
-                                let _ = udp.send_to(&bytes, peer.udp_addr).await;
+                            if let Some(outcome) = outcome {
+                                if active_liveness {
+                                    peer_last_liveness.insert(env.sender_dest_hash, Some(rx_us));
+                                    let delta = {
+                                        let mut sched = scheduler.lock().await;
+                                        if let Some(sysid) =
+                                            sched.routes().sysid_for_dest(&env.sender_dest_hash)
+                                        {
+                                            if outcome.session_committed {
+                                                sched.fence_vehicle_reconnect(sysid, rx_us);
+                                            }
+                                            sched.set_vehicle_tier(
+                                                sysid,
+                                                IpcLinkTier::MeshHighRate,
+                                                rx_us,
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(ls) = delta {
+                                        let _ = ipc_tx.try_send(ls);
+                                    }
+                                }
+                                if let (Some(rep), Some(peer)) =
+                                    (outcome.reply, peer_map.get(&env.sender_dest_hash))
+                                    && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &rep)
+                                {
+                                    let _ = udp.send_to(&bytes, peer.udp_addr).await;
+                                }
                             }
                         }
                         TrafficClass::UxsC2 => {
@@ -498,27 +736,88 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                             if !accepted {
                                 continue;
                             }
-                            if let Ok(UxsRfMsg::UxsTelemetry { sysid, mavlink_frame }) =
-                                UxsRfMsg::decode(&env.inner_payload)
-                            {
-                                let route_ok = scheduler
-                                    .lock()
-                                    .await
+                            peer_last_liveness.insert(env.sender_dest_hash, Some(rx_us));
+                            let delta = {
+                                let mut sched = scheduler.lock().await;
+                                sched
                                     .routes()
                                     .sysid_for_dest(&env.sender_dest_hash)
-                                    == Some(sysid);
-                                if route_ok && validate_uxs_mavlink_v2(&mavlink_frame, sysid) {
-                                    let _ = ipc_tx.try_send(IpcFrame::UxsTelemetry {
-                                        sysid,
-                                        mavlink_frame,
-                                    });
+                                    .and_then(|sysid| {
+                                        sched.set_vehicle_tier(
+                                            sysid,
+                                            IpcLinkTier::MeshHighRate,
+                                            rx_us,
+                                        )
+                                    })
+                            };
+                            if let Some(ls) = delta {
+                                let _ = ipc_tx.try_send(ls);
+                            }
+                            match UxsRfMsg::decode(&env.inner_payload) {
+                                Ok(UxsRfMsg::UxsTelemetry { sysid, mavlink_frame }) => {
+                                    let route_ok = scheduler
+                                        .lock()
+                                        .await
+                                        .routes()
+                                        .sysid_for_dest(&env.sender_dest_hash)
+                                        == Some(sysid);
+                                    if route_ok && validate_uxs_mavlink_v2(&mavlink_frame, sysid) {
+                                        let _ = ipc_tx.try_send(IpcFrame::UxsTelemetry {
+                                            sysid,
+                                            mavlink_frame,
+                                        });
+                                    }
                                 }
+                                Ok(UxsRfMsg::CmdReject {
+                                    sysid,
+                                    rejected_type,
+                                    rejected_cmd,
+                                    reason,
+                                }) => {
+                                    let route_ok = scheduler
+                                        .lock()
+                                        .await
+                                        .routes()
+                                        .sysid_for_dest(&env.sender_dest_hash)
+                                        == Some(sysid);
+                                    if route_ok {
+                                        let _ = ipc_tx.try_send(IpcFrame::CmdReject {
+                                            sysid,
+                                            rejected_type,
+                                            rejected_cmd,
+                                            reason,
+                                        });
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
                 _ = pump.tick() => {
                     let tx_us = cfg.clock.now_us();
+                    // Check per-route RF liveness timeouts and emit LinkState deltas on loss.
+                    for (&dest_hash, last_seen) in &mut peer_last_liveness {
+                        if let Some(seen_us) = *last_seen
+                            && tx_us.saturating_sub(seen_us) > RF_LINK_LIVENESS_TIMEOUT_US
+                        {
+                            *last_seen = None;
+                            let delta = {
+                                let mut sched = scheduler.lock().await;
+                                sched.routes().sysid_for_dest(&dest_hash).and_then(|sysid| {
+                                    sched.set_vehicle_tier(
+                                        sysid,
+                                        IpcLinkTier::Unavailable,
+                                        tx_us,
+                                    )
+                                })
+                            };
+                            if let Some(ls) = delta {
+                                let _ = ipc_tx.try_send(ls);
+                            }
+                        }
+                    }
+
                     loop {
                         let next = scheduler.lock().await.pop_next_tx(tx_us);
                         let Some(item) = next else { break };
@@ -562,7 +861,7 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
         udp_addr,
         stop,
         task,
-        ipc_path: cfg.ground_ipc_path,
+        owned_ipc,
     })
 }
 
@@ -584,7 +883,7 @@ pub struct VehicleDaemonHandle {
     udp_addr: SocketAddr,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
-    ipc_path: Option<PathBuf>,
+    owned_ipc: Option<OwnedSocketPath>,
     tier_tx: watch::Sender<IpcLinkTier>,
     clock_locked_rx: watch::Receiver<bool>,
 }
@@ -620,40 +919,60 @@ impl VehicleDaemonHandle {
         .unwrap_or(false)
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
-        if let Some(path) = self.ipc_path {
-            let _ = std::fs::remove_file(path);
+        if let Some(mut owned) = self.owned_ipc.take() {
+            owned.cleanup();
         }
     }
 }
 
-/// Starts a vehicle `bblink` node bridging authenticated UDP RF (`ground_peer`) and vehicle-local
-/// `0600` UDS (`--vehicle-ipc` -> `bbnav`: `bblink` sends `LinkState` & bounded commands to `bbnav`,
-/// `bbnav` returns `0xB1` `UxsTelemetry` & `CmdReject`).
-pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDaemonHandle, String> {
+fn validate_vehicle_daemon_config(cfg: &VehicleDaemonConfig) -> Result<(), String> {
     if cfg.vehicle_route.sysid == 0 || cfg.vehicle_route.sysid == u8::MAX {
         return Err("vehicle sysid must be in 1..=254".to_string());
     }
     if cfg.vehicle_route.dest_hash == ZERO_DEST_HASH {
         return Err("vehicle dest_hash must be non-zero".to_string());
     }
+    if cfg.ground_peer.dest_hash == ZERO_DEST_HASH {
+        return Err("ground_peer dest_hash must be non-zero".to_string());
+    }
+    if cfg.ground_peer.dest_hash == cfg.vehicle_route.dest_hash {
+        return Err("ground_peer dest_hash collides with vehicle dest_hash".to_string());
+    }
+    if VerifyingKey::from_bytes(&cfg.ground_peer.pubkey).is_err() {
+        return Err("ground_peer pubkey is not a valid Ed25519 key".to_string());
+    }
     if cfg.vehicle_ipc_path.is_some() != cfg.authorized_bbnav_pubkey.is_some() {
         return Err("vehicle_ipc_path and authorized_bbnav_pubkey must be paired".to_string());
     }
+    if let Some(pk) = cfg.authorized_bbnav_pubkey
+        && VerifyingKey::from_bytes(&pk).is_err()
+    {
+        return Err("authorized_bbnav_pubkey is not a valid Ed25519 key".to_string());
+    }
+    Ok(())
+}
+
+/// Starts a vehicle `bblink` node bridging authenticated UDP RF (`ground_peer`) and vehicle-local
+/// `0600` UDS (`--vehicle-ipc` -> `bbnav`: `bblink` sends `LinkState` & bounded commands to `bbnav`,
+/// `bbnav` returns `0xB1` `UxsTelemetry` & `CmdReject`).
+pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDaemonHandle, String> {
+    validate_vehicle_daemon_config(&cfg)?;
     let udp = Arc::new(
         UdpSocket::bind(cfg.udp_bind)
             .await
             .map_err(|e| format!("vehicle UDP bind {}: {e}", cfg.udp_bind))?,
     );
     let udp_addr = udp.local_addr().map_err(|e| e.to_string())?;
-    let ipc_listener = match &cfg.vehicle_ipc_path {
-        Some(path) => Some(
-            bind_unix_0600(path)
-                .map_err(|e| format!("vehicle IPC bind {}: {e}", path.display()))?,
-        ),
-        None => None,
+    let (ipc_listener, owned_ipc) = match &cfg.vehicle_ipc_path {
+        Some(path) => {
+            let (listener, owned) = bind_unix_0600(path)
+                .map_err(|e| format!("vehicle IPC bind {}: {e}", path.display()))?;
+            (Some(listener), Some(owned))
+        }
+        None => (None, None),
     };
 
     let (tier_tx, mut tier_rx) = watch::channel(cfg.initial_link_tier);
@@ -723,6 +1042,7 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
             None
         };
 
+    let task_tier_tx = tier_tx.clone();
     let task = tokio::spawn(async move {
         let mut session =
             RfPeerSession::new(cfg.vehicle_route.dest_hash, cfg.ground_peer.dest_hash);
@@ -730,8 +1050,14 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
         let mut ctrl_tick = tokio::time::interval(Duration::from_millis(25));
         ctrl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut session_committed_us: Option<u64> = None;
+        let mut last_pong_rx_us: Option<u64> = None;
+        let mut last_ping_tx_us: Option<u64> = None;
+        let mut was_liveness_up = false;
+
         // Kick off 3-way authenticated session handshake immediately.
-        if let Ok(hello) = session.start_handshake(cfg.clock.now_us())
+        let init_us = cfg.clock.now_us();
+        if let Ok(Some(hello)) = session.maybe_start_handshake(init_us, RF_HANDSHAKE_RETRY_US)
             && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &hello)
         {
             let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
@@ -750,17 +1076,44 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                     }
                 }
                 Some(ipc_in) = from_bbnav_rx.recv() => {
-                    if let IpcFrame::UxsTelemetry { sysid, mavlink_frame } = ipc_in
-                        && sysid == cfg.vehicle_route.sysid
-                        && let Ok(inner) = UxsRfMsg::encode_telemetry(sysid, &mavlink_frame)
-                        && let Some(env) = session.build_active_envelope(
-                            TrafficClass::UxsC2,
-                            cfg.clock.now_us(),
-                            inner,
-                        )
-                        && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &env)
-                    {
-                        let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
+                    match ipc_in {
+                        IpcFrame::UxsTelemetry { sysid, mavlink_frame } => {
+                            if sysid == cfg.vehicle_route.sysid
+                                && let Ok(inner) = UxsRfMsg::encode_telemetry(sysid, &mavlink_frame)
+                                && let Some(env) = session.build_active_envelope(
+                                    TrafficClass::UxsC2,
+                                    cfg.clock.now_us(),
+                                    inner,
+                                )
+                                && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &env)
+                            {
+                                let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
+                            }
+                        }
+                        IpcFrame::CmdReject {
+                            sysid,
+                            rejected_type,
+                            rejected_cmd,
+                            reason,
+                        } => {
+                            if sysid == cfg.vehicle_route.sysid
+                                && let Ok(inner) = UxsRfMsg::encode_cmd_reject(
+                                    sysid,
+                                    rejected_type,
+                                    rejected_cmd,
+                                    reason,
+                                )
+                                && let Some(env) = session.build_active_envelope(
+                                    TrafficClass::UxsC2,
+                                    cfg.clock.now_us(),
+                                    inner,
+                                )
+                                && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &env)
+                            {
+                                let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 recv = udp.recv_from(&mut buf) => {
@@ -778,6 +1131,9 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                         TrafficClass::LinkCtrl => {
                             if let Ok(outcome) = session.handle_link_ctrl(&env, rx_v, None) {
                                 if outcome.session_committed {
+                                    session_committed_us = Some(rx_v);
+                                    last_pong_rx_us = None;
+                                    last_ping_tx_us = None;
                                     let _ = clock_locked_tx.send(false);
                                 }
                                 if let Some(rep) = outcome.reply
@@ -789,10 +1145,19 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                                     && let Some(ping) = session.build_link_ping(rx_v)
                                     && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &ping)
                                 {
+                                    last_ping_tx_us = Some(rx_v);
                                     let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
                                 }
                                 if outcome.clock_updated {
-                                    let _ = clock_locked_tx.send(session.clock.is_locked_at(rx_v));
+                                    last_pong_rx_us = Some(rx_v);
+                                    let locked = session.clock.is_locked_at(rx_v);
+                                    let _ = clock_locked_tx.send(locked);
+                                    if locked && !was_liveness_up {
+                                        was_liveness_up = true;
+                                        if *task_tier_tx.borrow() != IpcLinkTier::MeshHighRate {
+                                            let _ = task_tier_tx.send(IpcLinkTier::MeshHighRate);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -861,7 +1226,7 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                                             })
                                     }
                                 }
-                                UxsRfMsg::UxsTelemetry { .. } => None,
+                                UxsRfMsg::UxsTelemetry { .. } | UxsRfMsg::CmdReject { .. } => None,
                             };
                             if let (Some(frame), Some(tx)) =
                                 (forward, active_bbnav_tx.lock().await.as_ref())
@@ -873,17 +1238,59 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                 }
                 _ = ctrl_tick.tick() => {
                     let now_v = cfg.clock.now_us();
-                    let _ = clock_locked_tx.send(session.clock.is_locked_at(now_v));
+                    // Detect lost Confirm (session committed, zero Pongs past confirm timeout) or
+                    // dead/restarted ground (no Pong past liveness timeout): reset and re-handshake.
+                    let session_dead = if session.active_session_id().is_some() {
+                        match (last_pong_rx_us, session_committed_us) {
+                            (Some(last_pong), _) => {
+                                now_v.saturating_sub(last_pong) > RF_LINK_LIVENESS_TIMEOUT_US
+                            }
+                            (None, Some(committed)) => {
+                                now_v.saturating_sub(committed) > RF_CONFIRM_LIVENESS_TIMEOUT_US
+                            }
+                            (None, None) => true,
+                        }
+                    } else {
+                        false
+                    };
+                    if session_dead {
+                        session.reset_for_rehandshake();
+                        session_committed_us = None;
+                        last_pong_rx_us = None;
+                        last_ping_tx_us = None;
+                    }
+
+                    let locked = session.clock.is_locked_at(now_v);
+                    let _ = clock_locked_tx.send(locked);
+                    if !locked && was_liveness_up {
+                        was_liveness_up = false;
+                        if *task_tier_tx.borrow() != IpcLinkTier::Unavailable {
+                            let _ = task_tier_tx.send(IpcLinkTier::Unavailable);
+                        }
+                    }
+
                     if session.active_session_id().is_none() {
-                        if let Ok(hello) = session.start_handshake(now_v)
+                        if let Ok(Some(hello)) =
+                            session.maybe_start_handshake(now_v, RF_HANDSHAKE_RETRY_US)
                             && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &hello)
                         {
                             let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
                         }
-                    } else if let Some(ping) = session.build_link_ping(now_v)
-                        && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &ping)
-                    {
-                        let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
+                    } else {
+                        let ping_interval = if locked {
+                            RF_PING_INTERVAL_LOCKED_US
+                        } else {
+                            RF_PING_INTERVAL_UNLOCKED_US
+                        };
+                        let due = last_ping_tx_us
+                            .is_none_or(|t| now_v.saturating_sub(t) >= ping_interval);
+                        if due
+                            && let Some(ping) = session.build_link_ping(now_v)
+                            && let Ok(bytes) = encode_rf_envelope(cfg.local_key.inner(), &ping)
+                        {
+                            last_ping_tx_us = Some(now_v);
+                            let _ = udp.send_to(&bytes, cfg.ground_peer.udp_addr).await;
+                        }
                     }
                 }
             }
@@ -897,7 +1304,7 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
         udp_addr,
         stop,
         task,
-        ipc_path: cfg.vehicle_ipc_path,
+        owned_ipc,
         tier_tx,
         clock_locked_rx,
     })

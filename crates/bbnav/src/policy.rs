@@ -281,7 +281,18 @@ impl PolicySupervisor {
 
     /// Executes one `50 Hz` policy tick with an optional direct stamped twist.
     pub fn step_tick(&mut self, twist: Option<StampedTwist>) -> PolicyTickOutcome {
-        self.step_tick_with_post_infer_hook(twist, || {})
+        self.step_tick_with_deadline_and_post_infer_hook(twist, None, || {})
+    }
+
+    /// Executes one `50 Hz` policy tick carrying an explicit absolute companion monotonic
+    /// `twist_deadline_companion_us` (used by `bblink-ipc` `Walk` mode so a nonzero twist cannot
+    /// dispatch past its 300 ms deadline even across inference or TX writer stalls).
+    pub fn step_tick_with_deadline(
+        &mut self,
+        twist: Option<StampedTwist>,
+        twist_deadline_companion_us: Option<u64>,
+    ) -> PolicyTickOutcome {
+        self.step_tick_with_deadline_and_post_infer_hook(twist, twist_deadline_companion_us, || {})
     }
 
     /// Executes one policy tick, invoking `post_infer_hook` immediately after ONNX inference and
@@ -290,6 +301,19 @@ impl PolicySupervisor {
     pub fn step_tick_with_post_infer_hook(
         &mut self,
         twist: Option<StampedTwist>,
+        post_infer_hook: impl FnOnce(),
+    ) -> PolicyTickOutcome {
+        self.step_tick_with_deadline_and_post_infer_hook(twist, None, post_infer_hook)
+    }
+
+    /// Executes one policy tick with an explicit absolute `twist_deadline_companion_us` and
+    /// `post_infer_hook`. If a nonzero twist expires during inference (`stage_us >= deadline`),
+    /// suppresses the expired nonzero output, restores `prev_action`, and immediately supplies
+    /// zero-twist targets at expiry (failing closed only if sensor feedback has also expired).
+    pub fn step_tick_with_deadline_and_post_infer_hook(
+        &mut self,
+        twist: Option<StampedTwist>,
+        twist_deadline_companion_us: Option<u64>,
         post_infer_hook: impl FnOnce(),
     ) -> PolicyTickOutcome {
         let obs = self.cmd.observe_state();
@@ -362,20 +386,28 @@ impl PolicySupervisor {
             }
         };
 
-        let resolved_twist = match resolve_twist(entry_us, twist) {
-            Ok(t) => t,
-            Err(reject) => {
-                return self.fail_closed(reject, mcu_uptime_us, jt_uptime_us, None, None, 0);
-            }
+        let (resolved_twist, mut active_twist_deadline_us) = match twist_deadline_companion_us {
+            Some(dl) if entry_us >= dl => (CommandedTwist::ZERO, None),
+            dl => match resolve_twist(entry_us, twist) {
+                Ok(t) => {
+                    let is_zero = t == CommandedTwist::ZERO;
+                    (t, if is_zero { None } else { dl })
+                }
+                Err(reject) => {
+                    return self.fail_closed(reject, mcu_uptime_us, jt_uptime_us, None, None, 0);
+                }
+            },
         };
 
+        let saved_prev_action =
+            active_twist_deadline_us.map(|_| self.runner.prev_action().to_vec());
         let infer_start = Instant::now();
         let step_result = self
             .runner
             .step(telem.quat_wxyz, body_rates_frd, resolved_twist, &jt);
-        let inference_us = u32::try_from(infer_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let mut inference_us = u32::try_from(infer_start.elapsed().as_micros()).unwrap_or(u32::MAX);
 
-        let step_out = match step_result {
+        let mut step_out = match step_result {
             Ok(out) => out,
             Err(fail) => {
                 return self.fail_closed(
@@ -390,6 +422,40 @@ impl PolicySupervisor {
         };
 
         post_infer_hook();
+
+        // If a nonzero twist's absolute deadline elapsed during inference, suppress the expired
+        // nonzero targets, restore pre-tick `prev_action`, and immediately compute zero-twist
+        // targets at expiry so expired nonzero motion can never reach the trunk.
+        if let Some(dl) = active_twist_deadline_us
+            && self.cmd.now_companion_us() >= dl
+        {
+            if let Some(saved) = saved_prev_action.as_deref() {
+                self.runner.restore_prev_action(saved);
+            }
+            let retry_start = Instant::now();
+            match self
+                .runner
+                .step(telem.quat_wxyz, body_rates_frd, CommandedTwist::ZERO, &jt)
+            {
+                Ok(zero_out) => {
+                    let retry_us =
+                        u32::try_from(retry_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+                    inference_us = inference_us.saturating_add(retry_us);
+                    step_out = zero_out;
+                    active_twist_deadline_us = None;
+                }
+                Err(fail) => {
+                    return self.fail_closed(
+                        PolicyTickReject::Policy(fail.error),
+                        mcu_uptime_us,
+                        jt_uptime_us,
+                        fail.observation.as_deref(),
+                        fail.raw_action.as_deref(),
+                        inference_us,
+                    );
+                }
+            }
+        }
 
         // Re-check boot epoch, link health, and the fixed 50 ms combined feedback budget on the
         // ORIGINAL inputs at staging time (newer frames arriving during inference cannot rescue
@@ -499,11 +565,14 @@ impl PolicySupervisor {
         }
 
         // Stage with the exact `stage_us` timestamp validated above so wire `source_age_us`
-        // equals the skew-scaled `stage_us - source_companion_us` already bounded to 50,000 us.
-        let staged = self.cmd.stage_command(
+        // equals the skew-scaled `stage_us - source_companion_us` already bounded to 50,000 us,
+        // and carry any nonzero twist deadline into guarded trunk dispatch so a writer stall
+        // past expiry never transmits expired nonzero targets.
+        let staged = self.cmd.stage_command_with_deadline(
             stage_us,
             source_companion_us,
             Some(obs.boot_session_epoch),
+            active_twist_deadline_us,
             CompanionMode::LeggedJointTargets(step_out.targets),
         );
         if !staged {

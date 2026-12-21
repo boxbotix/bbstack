@@ -626,6 +626,149 @@ pub fn decode_ipc_payload(
     }
 }
 
+/// Connection phase governing which IPC headers are permitted before payload bytes are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcPhase {
+    AwaitHello,
+    AwaitChallenge,
+    AwaitAuth,
+    AwaitReady,
+    Established,
+}
+
+/// Validates an IPC frame's `(channel, msg_type, payload_len)` against the receiving role and
+/// connection phase BEFORE reading payload bytes from the socket, so malformed or premature
+/// headers close the stream immediately instead of hanging waiting for a body.
+pub fn validate_header_for_role_phase(
+    receiver_role: IpcRole,
+    phase: IpcPhase,
+    hdr: IpcHeader,
+) -> Result<(), IpcFrameError> {
+    let len = usize::from(hdr.payload_len);
+    let len_err = || IpcFrameError::InvalidPayloadLength {
+        channel: hdr.channel,
+        msg_type: hdr.msg_type,
+        len,
+    };
+    let dir_err = || IpcFrameError::WrongDirection {
+        channel: hdr.channel,
+        msg_type: hdr.msg_type,
+    };
+
+    match phase {
+        IpcPhase::AwaitHello => {
+            if !matches!(
+                receiver_role,
+                IpcRole::GroundServer | IpcRole::VehicleServer
+            ) {
+                return Err(dir_err());
+            }
+            if hdr.channel != CH_CONTROL || hdr.msg_type != CTRL_HELLO {
+                return Err(dir_err());
+            }
+            if len != 64 {
+                return Err(len_err());
+            }
+            Ok(())
+        }
+        IpcPhase::AwaitChallenge => {
+            if !matches!(
+                receiver_role,
+                IpcRole::GroundClient | IpcRole::VehicleClient
+            ) {
+                return Err(dir_err());
+            }
+            if hdr.channel != CH_CONTROL || hdr.msg_type != CTRL_CHALLENGE {
+                return Err(dir_err());
+            }
+            if len != 128 {
+                return Err(len_err());
+            }
+            Ok(())
+        }
+        IpcPhase::AwaitAuth => {
+            if !matches!(
+                receiver_role,
+                IpcRole::GroundServer | IpcRole::VehicleServer
+            ) {
+                return Err(dir_err());
+            }
+            if hdr.channel != CH_CONTROL || hdr.msg_type != CTRL_AUTH {
+                return Err(dir_err());
+            }
+            if len != 64 {
+                return Err(len_err());
+            }
+            Ok(())
+        }
+        IpcPhase::AwaitReady => {
+            if !matches!(
+                receiver_role,
+                IpcRole::GroundClient | IpcRole::VehicleClient
+            ) {
+                return Err(dir_err());
+            }
+            if hdr.channel != CH_CONTROL || hdr.msg_type != CTRL_READY {
+                return Err(dir_err());
+            }
+            if len != 0 {
+                return Err(len_err());
+            }
+            Ok(())
+        }
+        IpcPhase::Established => match (receiver_role, hdr.channel, hdr.msg_type) {
+            (IpcRole::GroundServer, CH_UXS, UXS_TELEOP_VELOCITY)
+            | (IpcRole::VehicleClient, CH_UXS, UXS_TELEOP_VELOCITY) => {
+                if len != 34 {
+                    return Err(len_err());
+                }
+                Ok(())
+            }
+            (IpcRole::GroundServer, CH_UXS, UXS_SUPERVISORY_CMD)
+            | (IpcRole::VehicleClient, CH_UXS, UXS_SUPERVISORY_CMD) => {
+                if len != 22 {
+                    return Err(len_err());
+                }
+                Ok(())
+            }
+            (IpcRole::GroundClient, CH_CONTROL, CTRL_LINK_STATE)
+            | (IpcRole::VehicleClient, CH_CONTROL, CTRL_LINK_STATE) => {
+                if len != 17 {
+                    return Err(len_err());
+                }
+                Ok(())
+            }
+            (IpcRole::GroundClient, CH_CONTROL, CTRL_CMD_REJECT)
+            | (IpcRole::VehicleServer, CH_CONTROL, CTRL_CMD_REJECT) => {
+                if len != 4 {
+                    return Err(len_err());
+                }
+                Ok(())
+            }
+            (IpcRole::GroundClient, CH_UXS, UXS_TELEMETRY)
+            | (IpcRole::VehicleServer, CH_UXS, UXS_TELEMETRY) => {
+                if !(1 + MIN_UXS_MAVLINK_LEN..=1 + MAX_UXS_MAVLINK_LEN).contains(&len) {
+                    return Err(len_err());
+                }
+                Ok(())
+            }
+            (
+                _,
+                CH_CONTROL,
+                CTRL_HELLO | CTRL_CHALLENGE | CTRL_AUTH | CTRL_READY | CTRL_LINK_STATE
+                | CTRL_CMD_REJECT,
+            )
+            | (_, CH_UXS, UXS_TELEMETRY | UXS_TELEOP_VELOCITY | UXS_SUPERVISORY_CMD) => {
+                Err(dir_err())
+            }
+            _ => Err(IpcFrameError::UnknownMsgType {
+                channel: hdr.channel,
+                msg_type: hdr.msg_type,
+            }),
+        },
+    }
+}
+
 /// Decodes a complete buffer containing one IPC frame (header + payload).
 pub fn decode_ipc_frame(receiver_role: IpcRole, bytes: &[u8]) -> Result<IpcFrame, IpcFrameError> {
     if bytes.len() < IPC_HEADER_LEN {
@@ -640,8 +783,78 @@ pub fn decode_ipc_frame(receiver_role: IpcRole, bytes: &[u8]) -> Result<IpcFrame
     decode_ipc_payload(receiver_role, hdr, &bytes[IPC_HEADER_LEN..])
 }
 
-/// Validates a MAVLink v2 frame for `0x01 UxsTelemetry`: length in `12..=280`, magic `0xFD`,
-/// supported incompat flags (`0x00` or `0x01`), exact framed length, and sender `sysid` match.
+#[inline]
+const fn mavlink_crc16_accumulate(b: u8, crc: u16) -> u16 {
+    let mut tmp = b ^ (crc as u8);
+    tmp ^= tmp << 4;
+    let tmp16 = tmp as u16;
+    (crc >> 8) ^ (tmp16 << 8) ^ (tmp16 << 3) ^ (tmp16 >> 4)
+}
+
+#[must_use]
+fn mavlink_crc16_mcrf4xx(header_and_payload: &[u8], crc_extra: u8) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in header_and_payload {
+        crc = mavlink_crc16_accumulate(b, crc);
+    }
+    mavlink_crc16_accumulate(crc_extra, crc)
+}
+
+const fn uxs_telemetry_mavlink_spec(msg_id: u32) -> Option<(u8, usize)> {
+    match msg_id {
+        0 => Some((50, 9)),    // #0 HEARTBEAT
+        1 => Some((124, 43)),  // #1 SYS_STATUS
+        31 => Some((246, 48)), // #31 ATTITUDE_QUATERNION
+        32 => Some((185, 28)), // #32 LOCAL_POSITION_NED
+        33 => Some((104, 28)), // #33 GLOBAL_POSITION_INT
+        77 => Some((143, 10)), // #77 COMMAND_ACK
+        253 => Some((83, 54)), // #253 STATUSTEXT
+        _ => None,
+    }
+}
+
+/// Validates a `0xB1` vehicle `#0 HEARTBEAT` payload (zero-extended to 9 bytes):
+/// magic `0xB1`, `link_tier` in `0..=3`, `domain` in `0..=4`, `companion_mode` in `0..=5`,
+/// `control_authority` in `0..=3`, `MAV_AUTOPILOT_GENERIC (0)`, `MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`,
+/// and matching `MAV_TYPE`.
+#[must_use]
+fn validate_0xb1_heartbeat_payload(payload: &[u8]) -> bool {
+    let mut full = [0u8; 9];
+    full[..payload.len()].copy_from_slice(payload);
+    let custom_mode = u32::from_le_bytes([full[0], full[1], full[2], full[3]]);
+    let mav_type = full[4];
+    let autopilot = full[5];
+    let base_mode = full[6];
+    let [magic, tier_and_flags, domain_and_mode, auth_raw] = custom_mode.to_be_bytes();
+    if magic != 0xB1 {
+        return false;
+    }
+    let tier_raw = tier_and_flags >> 4;
+    let domain_raw = domain_and_mode >> 4;
+    let mode_raw = domain_and_mode & 0x0F;
+    if tier_raw > 3 || domain_raw > 4 || mode_raw > 5 || auth_raw > 3 {
+        return false;
+    }
+    if autopilot != 0 || (base_mode & 0x01) == 0 {
+        return false;
+    }
+    let expected_mav_type = match domain_raw {
+        0 => 2,     // MAV_TYPE_QUADROTOR
+        1 => 10,    // MAV_TYPE_GROUND_ROVER
+        2 => 11,    // MAV_TYPE_SURFACE_BOAT
+        3 | 4 => 0, // MAV_TYPE_GENERIC (Biped / Quadruped)
+        _ => return false,
+    };
+    mav_type == expected_mav_type
+}
+
+/// Validates a MAVLink v2 frame for `0x01 UxsTelemetry`:
+/// - Length in `12..=280`, magic `0xFD`, incompat flags `0x00` or `0x01`, exact framed length
+/// - Sender `sysid` matches `expected_sysid` (`1..=254`) and `compid != 0`
+/// - Message ID is inside the closed `0xB1` outbound telemetry subset (`#0, #1, #31, #32, #33, #77, #253`)
+///   with `payload_len <= max_payload_len`
+/// - ITU-T X.25 `CRC-16/MCRF4XX` + `CRC_EXTRA` matches the frame trailer
+/// - `#0 HEARTBEAT` conforms to the `0xB1` custom-mode and `MAV_TYPE`/`MAV_AUTOPILOT` contract
 #[must_use]
 pub fn validate_uxs_mavlink_v2(frame: &[u8], expected_sysid: u8) -> bool {
     if expected_sysid == 0
@@ -663,7 +876,60 @@ pub fn validate_uxs_mavlink_v2(frame: &[u8], expected_sysid: u8) -> bool {
     if 12 + payload_len + sig_len != frame.len() {
         return false;
     }
-    frame[5] == expected_sysid
+    if frame[5] != expected_sysid || frame[6] == 0 {
+        return false;
+    }
+    if frame[8] != 0 || frame[9] != 0 {
+        return false;
+    }
+    let msg_id = u32::from(frame[7]);
+    let Some((crc_extra, max_payload_len)) = uxs_telemetry_mavlink_spec(msg_id) else {
+        return false;
+    };
+    if payload_len > max_payload_len {
+        return false;
+    }
+    let crc_offset = 10 + payload_len;
+    let got_crc = u16::from_le_bytes([frame[crc_offset], frame[crc_offset + 1]]);
+    let expected_crc = mavlink_crc16_mcrf4xx(&frame[1..crc_offset], crc_extra);
+    if got_crc != expected_crc {
+        return false;
+    }
+    if msg_id == 0 && !validate_0xb1_heartbeat_payload(&frame[10..crc_offset]) {
+        return false;
+    }
+    true
+}
+
+/// Parses a fixed-width lowercase/uppercase hex string (`2 * N` hex digits) into `[u8; N]`.
+pub fn parse_hex_bytes<const N: usize>(hex: &str, label: &str) -> Result<[u8; N], String> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 2 * N {
+        return Err(format!(
+            "{label} must be {} hex characters (got {})",
+            2 * N,
+            trimmed.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    let bytes = trimmed.as_bytes();
+    for i in 0..N {
+        let hi = hex_nibble(bytes[2 * i])
+            .ok_or_else(|| format!("invalid hex character in {label} at {}", 2 * i))?;
+        let lo = hex_nibble(bytes[2 * i + 1])
+            .ok_or_else(|| format!("invalid hex character in {label} at {}", 2 * i + 1))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Computes the server handshake transcript `b"bblink-ipc-v1-srv" || c_nonce || s_nonce || c_pub`.

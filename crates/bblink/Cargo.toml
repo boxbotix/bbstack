@@ -11,6 +11,7 @@ bbcore = { path = "../bbcore" }
 bbwire = { path = "../bbwire" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
 getrandom = "0.3"
+rustix = { version = "1.1", default-features = false, features = ["time"] }
 tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]

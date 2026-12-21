@@ -135,9 +135,10 @@ struct VehicleQueueState {
     route: VehicleRoute,
     tier: IpcLinkTier,
     last_high_rate_entry_mono_us: u64,
-    /// Ground-side `Walk` transition fence: any legged `TeleopVelocity` created before this instant
-    /// is invalidated on `Walk` entry/exit so queued old velocity cannot move a re-entered `Walk`.
-    last_walk_entry_mono_us: u64,
+    /// Ground-side motion fence across ALL domains: any `TeleopVelocity` created before a stop
+    /// (`Disarm`/`Hold`/`CrouchSafe`) or legged posture transition (`Walk`/`Stand`) is invalidated
+    /// so older queued motion can never outrace or trail a superseding stop or Walk re-entry.
+    last_motion_fence_mono_us: u64,
     velocity: Option<QueuedVelocity>,
     supervisory: Option<QueuedSupervisory>,
 }
@@ -187,7 +188,7 @@ impl GroundScheduler {
                     } else {
                         0
                     },
-                    last_walk_entry_mono_us: 0,
+                    last_motion_fence_mono_us: 0,
                     velocity: None,
                     supervisory: None,
                 },
@@ -244,6 +245,15 @@ impl GroundScheduler {
         })
     }
 
+    /// Advances the recovery fence and clears any queued velocity when a vehicle commits a fresh
+    /// RF session (including fast `< 1 s` restarts that did not trip the liveness timeout).
+    pub fn fence_vehicle_reconnect(&mut self, sysid: u8, now_us: u64) {
+        if let Some(v) = self.vehicles.get_mut(&sysid) {
+            v.last_high_rate_entry_mono_us = v.last_high_rate_entry_mono_us.max(now_us);
+            v.velocity = None;
+        }
+    }
+
     /// Enqueues an inbound `0x02 TeleopVelocity` from IPC, returning `Err(Box<CmdReject>)` on refusal.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_velocity(
@@ -293,11 +303,15 @@ impl GroundScheduler {
         if created_mono_us < v.last_high_rate_entry_mono_us {
             return Err(reject(CmdRejectReason::ExpiredOrFuture));
         }
-        let is_legged = matches!(
-            v.route.domain,
-            VehicleDomain::Biped | VehicleDomain::Quadruped
-        );
-        if is_legged && created_mono_us < v.last_walk_entry_mono_us {
+        if v.supervisory
+            .is_some_and(|existing| existing.deadline_mono_us <= read_mono_us)
+        {
+            v.supervisory = None;
+        }
+        if v.supervisory.is_some_and(|existing| existing.cmd.is_stop()) {
+            return Err(reject(CmdRejectReason::PendingStop));
+        }
+        if created_mono_us < v.last_motion_fence_mono_us {
             return Err(reject(CmdRejectReason::ExpiredOrFuture));
         }
         v.velocity = Some(QueuedVelocity {
@@ -373,25 +387,18 @@ impl GroundScheduler {
             }
         }
 
-        // Ground-side Walk transition hygiene: invalidate queued pre-entry velocity on Walk entry
-        // AND on leaving Walk (Stand/CrouchSafe/Hold/Disarm) so a queued old velocity created
-        // before Walk exit can never be signed/sent after Walk re-entry.
+        // Ground-side stop & Walk transition hygiene: on ALL domains, any stop (Disarm/Hold/
+        // CrouchSafe) purges queued motion and advances the motion fence so older velocity can
+        // never trail a stop; on legged domains, Stand/Walk also fence pre-entry velocity.
         let is_legged = matches!(
             v.route.domain,
             VehicleDomain::Biped | VehicleDomain::Quadruped
         );
-        if is_legged
-            && matches!(
-                cmd,
-                SupervisoryCommand::Walk
-                    | SupervisoryCommand::Stand
-                    | SupervisoryCommand::CrouchSafe
-                    | SupervisoryCommand::Hold
-                    | SupervisoryCommand::Disarm
-            )
+        if cmd.is_stop()
+            || (is_legged && matches!(cmd, SupervisoryCommand::Walk | SupervisoryCommand::Stand))
         {
-            let fence = v.last_walk_entry_mono_us.max(created_mono_us);
-            v.last_walk_entry_mono_us = fence;
+            let fence = v.last_motion_fence_mono_us.max(created_mono_us);
+            v.last_motion_fence_mono_us = fence;
             if v.velocity
                 .is_some_and(|vel| vel.created_mono_us < fence || cmd != SupervisoryCommand::Walk)
             {
@@ -435,14 +442,9 @@ impl GroundScheduler {
                 if v.tier != IpcLinkTier::MeshHighRate {
                     continue;
                 }
-                if vel.created_mono_us < v.last_high_rate_entry_mono_us {
-                    continue;
-                }
-                let is_legged = matches!(
-                    v.route.domain,
-                    VehicleDomain::Biped | VehicleDomain::Quadruped
-                );
-                if is_legged && vel.created_mono_us < v.last_walk_entry_mono_us {
+                if vel.created_mono_us < v.last_high_rate_entry_mono_us
+                    || vel.created_mono_us < v.last_motion_fence_mono_us
+                {
                     continue;
                 }
                 if let Some(payload) = vel.encode_rf(tx_now_us) {

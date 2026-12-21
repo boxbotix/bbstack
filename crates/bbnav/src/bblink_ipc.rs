@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use bbcore::TELEOP_DEADMAN_US;
+use bbcore::{COMPANION_TIMEOUT_US, TELEOP_DEADMAN_US};
 use bbpolicy::{CommandedTwist, PolicyConfig, PolicyRunner, QUAT_NORM_MIN_SQ};
 use bbwire::{CompanionMode, ControlAuthority, ParamLoadStatus, VehicleDomain};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -24,7 +24,7 @@ use crate::mavlink::{
     AttitudeObservation, EdgeIngress, EdgeStateInput, GroundContact, LinkTier,
     MAV_COMP_ID_AUTOPILOT1, MainloopLoad, MavlinkEdgeAdapter, encode_frame,
 };
-use crate::policy::{POLICY_PERIOD_US, PolicySupervisor, StampedTwist};
+use crate::policy::{POLICY_PERIOD_US, PolicySupervisor, PolicyTickOutcome, StampedTwist};
 use crate::trunk::{
     CompanionTrunkHandle, LinkHealthState, TrunkCommandHandle, TrunkConfig, TrunkStateObservation,
 };
@@ -33,6 +33,7 @@ const IPC_VERSION: u8 = 1;
 const IPC_HEADER_LEN: usize = 6;
 const IPC_MAX_PAYLOAD_LEN: usize = 281;
 const IPC_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
+const MAX_SUPERVISORY_TTL_US: u64 = 2_000_000;
 
 const CH_UXS: u8 = 0x00;
 const CH_CONTROL: u8 = 0xFF;
@@ -56,6 +57,32 @@ const HANDSHAKE_SRV_DOMAIN: &[u8] = b"bblink-ipc-v1-srv";
 const HANDSHAKE_CLI_DOMAIN: &[u8] = b"bblink-ipc-v1-cli";
 
 const ZERO_DEST_HASH: [u8; 16] = [0u8; 16];
+
+const ZERO_ROVER_VEL: CompanionMode = CompanionMode::TeleopVelocity {
+    vx_m_s: 0.0,
+    vy_m_s: 0.0,
+    vz_m_s: 0.0,
+    yaw_rate_rad_s: 0.0,
+};
+
+/// Returns the shared host `CLOCK_MONOTONIC` timestamp in microseconds without `unsafe`.
+/// Matches `bblink::daemon::host_monotonic_us` across separate local processes on the same host.
+#[must_use]
+pub fn host_monotonic_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000).saturating_add(nanos / 1_000)
+    }
+    #[cfg(not(unix))]
+    {
+        static FALLBACK_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let origin = FALLBACK_ORIGIN.get_or_init(Instant::now);
+        u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
 
 /// `CmdReject` reason codes (`1..=6`, matching `openspec/specs/bblink-ipc/spec.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,14 +227,19 @@ pub fn load_0600_client_key(path: &Path) -> Result<BblinkClientKey, String> {
 
 #[derive(Debug, Clone, Copy)]
 struct ActiveRoverVel {
-    deadline_v_us: u64,
+    /// Absolute trunk-domain monotonic deadline computed ONCE at socket receipt from the paired
+    /// `(rx_v_us, rx_trunk_us)` reading.
+    deadline_trunk_us: u64,
+    /// Origin timestamp in trunk monotonic microseconds (`deadline_trunk_us.saturating_sub(300ms)`).
+    source_trunk_us: u64,
     mode: CompanionMode,
-    last_source_us: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ActiveBipedTwist {
-    deadline_v_us: u64,
+    /// Absolute trunk-domain monotonic deadline computed ONCE at socket receipt.
+    deadline_trunk_us: u64,
+    source_trunk_us: u64,
     twist: CommandedTwist,
 }
 
@@ -222,10 +254,17 @@ pub struct BblinkTeleopArbiter {
     link_tier: Option<LinkTier>,
     mavlink: MavlinkEdgeAdapter,
     has_command_since_boot: bool,
+    teleop_deadman_clamped: bool,
     legged_posture: LeggedTeleopPosture,
     active_twist: Option<ActiveBipedTwist>,
+    /// Single expiring slot for nonzero Rover velocity (never duplicated in `staged_rigid_mode`).
     active_rover_vel: Option<ActiveRoverVel>,
+    /// Non-expiring rigid supervisory/zeroed clamp mode (`HoldPosition`, `Disarmed`, or explicit
+    /// `ZERO_ROVER_VEL`). Never holds nonzero `TeleopVelocity`.
     staged_rigid_mode: Option<CompanionMode>,
+    /// Trunk receipt timestamp of the most recent superseding stop (`Disarm`/`Hold`/`CrouchSafe`)
+    /// or `LinkState::Unavailable` invalidation; older buffered motion frames cannot overwrite it.
+    motion_fence_trunk_us: u64,
     /// Pre-EKF bench builds have no valid attitude observation (`AttitudeObservation::Unavailable`);
     /// set `true` when attitude fusion is active.
     attitude_valid: bool,
@@ -256,10 +295,12 @@ impl BblinkTeleopArbiter {
             link_tier: None,
             mavlink,
             has_command_since_boot: false,
+            teleop_deadman_clamped: false,
             legged_posture: LeggedTeleopPosture::CrouchSafe,
             active_twist: None,
             active_rover_vel: None,
             staged_rigid_mode: None,
+            motion_fence_trunk_us: 0,
             attitude_valid: false,
         })
     }
@@ -275,26 +316,38 @@ impl BblinkTeleopArbiter {
     }
 
     #[must_use]
+    pub const fn has_active_rover_vel(&self) -> bool {
+        self.active_rover_vel.is_some()
+    }
+
+    #[must_use]
     pub const fn link_tier(&self) -> Option<LinkTier> {
         self.link_tier
+    }
+
+    #[must_use]
+    pub const fn teleop_deadman_clamped(&self) -> bool {
+        self.teleop_deadman_clamped
     }
 
     pub fn set_attitude_valid(&mut self, valid: bool) {
         self.attitude_valid = valid;
     }
 
-    /// Resets local arbiter state, clears trunk staging, and zeroes policy history (called on MCU
-    /// boot epoch change or IPC disconnect).
+    /// Resets local arbiter state, clears trunk staging (cancelling any pending/blocked Arm), and
+    /// zeroes policy history (called on MCU boot epoch change or IPC disconnect).
     pub fn on_disconnect_or_reboot(&mut self) {
         self.cmd.clear_command_mode();
         if let Some(policy) = &mut self.policy {
             policy.reset_runner();
         }
         self.has_command_since_boot = false;
+        self.teleop_deadman_clamped = false;
         self.legged_posture = LeggedTeleopPosture::CrouchSafe;
         self.active_twist = None;
         self.active_rover_vel = None;
         self.staged_rigid_mode = None;
+        self.motion_fence_trunk_us = 0;
     }
 
     fn sync_boot(&mut self) -> (TrunkStateObservation, Option<VehicleDomain>) {
@@ -313,10 +366,33 @@ impl BblinkTeleopArbiter {
         (obs, loaded_domain)
     }
 
+    /// Returns a fresh, valid attitude quaternion iff `self.attitude_valid` is true and the
+    /// trunk's newest `McuTelemetry` sample arrived within `COMPANION_TIMEOUT_US` (`200 ms`) of
+    /// `rx_trunk_us`. Gates BOTH Biped `LOCAL_NED` and Rover `BODY_NED` yaw rotation.
+    fn fresh_valid_attitude_quat(
+        &self,
+        obs: &TrunkStateObservation,
+        rx_trunk_us: u64,
+    ) -> Option<[f32; 4]> {
+        if !self.attitude_valid {
+            return None;
+        }
+        let (telem, telem_rx_us) = obs.telemetry?;
+        let age_us = rx_trunk_us.checked_sub(telem_rx_us)?;
+        if age_us > COMPANION_TIMEOUT_US {
+            return None;
+        }
+        Some(telem.quat_wxyz)
+    }
+
     /// Processes an inbound `17 B` `0x05 LinkState` frame from vehicle `bblink`
     /// (`dest_hash != [0; 16]`, `raw_tier` in `{2=MeshHighRate, 0xFF=Unavailable}`).
     /// Returns `false` on structural violation (`dest_hash == [0; 16]` or unknown/retired tier
     /// such as `3`), signaling the caller to close the IPC stream.
+    ///
+    /// On `0xFF Unavailable`, immediately invalidates any active velocity/twist, replaces active
+    /// Rover motion with explicit `ZERO_ROVER_VEL`, and stages zero onto the trunk so link loss
+    /// and recovery never refresh stale velocity.
     pub fn handle_link_state(&mut self, dest_hash: [u8; 16], raw_tier: u8) -> bool {
         if dest_hash == ZERO_DEST_HASH {
             return false;
@@ -328,18 +404,43 @@ impl BblinkTeleopArbiter {
         };
         self.link_tier = new_tier;
         if new_tier != Some(LinkTier::MeshHighRate) {
-            self.active_twist = None;
-            self.active_rover_vel = None;
+            let trunk_now = self.cmd.now_companion_us();
+            self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(trunk_now);
+            let had_twist = self.active_twist.take().is_some();
+            let had_rover_vel = self.active_rover_vel.take().is_some();
+            if had_twist || had_rover_vel {
+                self.teleop_deadman_clamped = true;
+            }
+            if had_rover_vel {
+                self.staged_rigid_mode = Some(ZERO_ROVER_VEL);
+                let (obs, _) = self.sync_boot();
+                let _ = self.cmd.set_command_mode_for_boot(
+                    obs.boot_session_epoch,
+                    trunk_now,
+                    ZERO_ROVER_VEL,
+                );
+            }
         }
         true
     }
 
-    /// Processes an inbound `0x02 TeleopVelocity` carrying vehicle-domain absolute
-    /// `deadline_mono_us`, evaluated at vehicle monotonic time `now_v_us`.
+    /// Convenience wrapper pairing `rx_v_us` with `self.cmd.now_companion_us()` at call time.
     pub fn handle_teleop_velocity(
         &mut self,
         msg: BblinkVelocityCmd,
-        now_v_us: u64,
+        rx_v_us: u64,
+    ) -> Option<BblinkCmdReject> {
+        let rx_trunk_us = self.cmd.now_companion_us();
+        self.handle_teleop_velocity_at(msg, rx_v_us, rx_trunk_us)
+    }
+
+    /// Processes an inbound `0x02 TeleopVelocity` stamped at socket receipt with paired vehicle
+    /// monotonic `rx_v_us` and trunk monotonic `rx_trunk_us`.
+    pub fn handle_teleop_velocity_at(
+        &mut self,
+        msg: BblinkVelocityCmd,
+        rx_v_us: u64,
+        rx_trunk_us: u64,
     ) -> Option<BblinkCmdReject> {
         let rej = |reason: BblinkRejectReason| {
             Some(BblinkCmdReject {
@@ -360,10 +461,24 @@ impl BblinkTeleopArbiter {
         {
             return rej(BblinkRejectReason::InvalidFields);
         }
-        let Some(rem_v_us) = msg.deadline_mono_us.checked_sub(now_v_us) else {
+        // Validate creation <= rx_v_us, positive bounded span (1..=300 ms), and unexpired at receipt.
+        let Some(span_us) = msg.deadline_mono_us.checked_sub(msg.created_mono_us) else {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        };
+        if span_us == 0 || span_us > TELEOP_DEADMAN_US || msg.created_mono_us > rx_v_us {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        }
+        let Some(rem_v_us) = msg.deadline_mono_us.checked_sub(rx_v_us) else {
             return rej(BblinkRejectReason::ExpiredOrFuture);
         };
         if rem_v_us == 0 || rem_v_us > TELEOP_DEADMAN_US {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        }
+        // Convert ONCE to trunk monotonic time using paired (rx_v_us, rx_trunk_us); processing
+        // delay between socket receipt and arbiter consumption never extends the deadline.
+        let deadline_trunk_us = rx_trunk_us.saturating_add(rem_v_us);
+        let now_trunk_us = self.cmd.now_companion_us();
+        if now_trunk_us >= deadline_trunk_us {
             return rej(BblinkRejectReason::ExpiredOrFuture);
         }
         if self.link_tier != Some(LinkTier::MeshHighRate) {
@@ -376,6 +491,20 @@ impl BblinkTeleopArbiter {
         if obs.health.state != LinkHealthState::Healthy {
             return rej(BblinkRejectReason::InvalidFields);
         }
+        // Bind command eligibility strictly to receipt AFTER current boot's Loaded confirmation.
+        let Some(confirmed_us) = obs.boot_loaded_confirmed_us else {
+            return rej(BblinkRejectReason::InvalidFields);
+        };
+        if rx_trunk_us <= confirmed_us {
+            return rej(BblinkRejectReason::InvalidFields);
+        }
+        if rx_trunk_us < self.motion_fence_trunk_us {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        }
+
+        let source_trunk_us = deadline_trunk_us
+            .saturating_sub(TELEOP_DEADMAN_US)
+            .min(now_trunk_us);
 
         let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
         if is_legged {
@@ -389,11 +518,11 @@ impl BblinkTeleopArbiter {
                     yaw_rate_rad_s: msg.yaw_rate_rad_s,
                 }
             } else {
-                let Some((telem, _)) = obs.telemetry else {
+                let Some(quat_wxyz) = self.fresh_valid_attitude_quat(&obs, rx_trunk_us) else {
                     return rej(BblinkRejectReason::InvalidFields);
                 };
                 let Some((vx_body, vy_body)) =
-                    local_ned_to_body_frd_xy(telem.quat_wxyz, msg.vx_m_s, msg.vy_m_s)
+                    local_ned_to_body_frd_xy(quat_wxyz, msg.vx_m_s, msg.vy_m_s)
                 else {
                     return rej(BblinkRejectReason::InvalidFields);
                 };
@@ -404,9 +533,11 @@ impl BblinkTeleopArbiter {
                 }
             };
             self.active_twist = Some(ActiveBipedTwist {
-                deadline_v_us: msg.deadline_mono_us,
+                deadline_trunk_us,
+                source_trunk_us,
                 twist,
             });
+            self.teleop_deadman_clamped = false;
             self.has_command_since_boot = true;
             return None;
         }
@@ -415,22 +546,13 @@ impl BblinkTeleopArbiter {
         let (vx_ned, vy_ned) = if msg.frame == VEL_FRAME_LOCAL_NED {
             (msg.vx_m_s, msg.vy_m_s)
         } else {
-            if !self.attitude_valid {
-                return rej(BblinkRejectReason::InvalidFields);
-            }
-            let Some((telem, _)) = obs.telemetry else {
+            let Some(quat_wxyz) = self.fresh_valid_attitude_quat(&obs, rx_trunk_us) else {
                 return rej(BblinkRejectReason::InvalidFields);
             };
-            let Some(rot) = body_frd_to_local_ned_xy(telem.quat_wxyz, msg.vx_m_s, msg.vy_m_s)
-            else {
+            let Some(rot) = body_frd_to_local_ned_xy(quat_wxyz, msg.vx_m_s, msg.vy_m_s) else {
                 return rej(BblinkRejectReason::InvalidFields);
             };
             rot
-        };
-        let trunk_now = self.cmd.now_companion_us();
-        let elapsed_for_mux = TELEOP_DEADMAN_US.saturating_sub(rem_v_us);
-        let Some(source_us) = trunk_now.checked_sub(elapsed_for_mux) else {
-            return rej(BblinkRejectReason::ExpiredOrFuture);
         };
         let mode = CompanionMode::TeleopVelocity {
             vx_m_s: vx_ned,
@@ -438,28 +560,43 @@ impl BblinkTeleopArbiter {
             vz_m_s: msg.vz_m_s,
             yaw_rate_rad_s: msg.yaw_rate_rad_s,
         };
-        if !self
-            .cmd
-            .set_command_mode_for_boot(obs.boot_session_epoch, source_us, mode)
-        {
-            return rej(BblinkRejectReason::InvalidFields);
-        }
-        self.active_rover_vel = Some(ActiveRoverVel {
-            deadline_v_us: msg.deadline_mono_us,
+        if !self.cmd.set_command_mode_for_boot_before(
+            obs.boot_session_epoch,
+            source_trunk_us,
+            deadline_trunk_us,
             mode,
-            last_source_us: source_us,
+        ) {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        }
+        // Store nonzero velocity ONLY in the expiring slot — never in `staged_rigid_mode`.
+        self.active_rover_vel = Some(ActiveRoverVel {
+            deadline_trunk_us,
+            source_trunk_us,
+            mode,
         });
-        self.staged_rigid_mode = Some(mode);
+        self.staged_rigid_mode = None;
+        self.teleop_deadman_clamped = false;
         self.has_command_since_boot = true;
         None
     }
 
-    /// Processes an inbound `0x03 SupervisoryCmd` carrying vehicle-domain absolute
-    /// `deadline_mono_us`, evaluated at vehicle monotonic time `now_v_us`.
+    /// Convenience wrapper pairing `rx_v_us` with `self.cmd.now_companion_us()` at call time.
     pub fn handle_supervisory_cmd(
         &mut self,
         msg: BblinkSupervisoryCmd,
-        now_v_us: u64,
+        rx_v_us: u64,
+    ) -> Option<BblinkCmdReject> {
+        let rx_trunk_us = self.cmd.now_companion_us();
+        self.handle_supervisory_cmd_at(msg, rx_v_us, rx_trunk_us)
+    }
+
+    /// Processes an inbound `0x03 SupervisoryCmd` stamped at socket receipt with paired vehicle
+    /// monotonic `rx_v_us` and trunk monotonic `rx_trunk_us`.
+    pub fn handle_supervisory_cmd_at(
+        &mut self,
+        msg: BblinkSupervisoryCmd,
+        rx_v_us: u64,
+        rx_trunk_us: u64,
     ) -> Option<BblinkCmdReject> {
         let rej = |reason: BblinkRejectReason| {
             Some(BblinkCmdReject {
@@ -475,10 +612,23 @@ impl BblinkTeleopArbiter {
         if !msg.param.is_finite() {
             return rej(BblinkRejectReason::InvalidFields);
         }
-        let Some(rem_v_us) = msg.deadline_mono_us.checked_sub(now_v_us) else {
+        // Validate creation <= rx_v_us, positive bounded span (1..=2_000 ms), and unexpired at receipt.
+        let Some(span_us) = msg.deadline_mono_us.checked_sub(msg.created_mono_us) else {
             return rej(BblinkRejectReason::ExpiredOrFuture);
         };
-        if rem_v_us == 0 {
+        if span_us == 0 || span_us > MAX_SUPERVISORY_TTL_US || msg.created_mono_us > rx_v_us {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        }
+        let Some(rem_v_us) = msg.deadline_mono_us.checked_sub(rx_v_us) else {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        };
+        if rem_v_us == 0 || rem_v_us > MAX_SUPERVISORY_TTL_US {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        }
+        // Convert ONCE from paired receipt timestamps; processing delay never gives back TTL.
+        let deadline_trunk_us = rx_trunk_us.saturating_add(rem_v_us);
+        let trunk_now = self.cmd.now_companion_us();
+        if trunk_now >= deadline_trunk_us {
             return rej(BblinkRejectReason::ExpiredOrFuture);
         }
         if self.link_tier.is_none() {
@@ -490,9 +640,14 @@ impl BblinkTeleopArbiter {
         if obs.health.state != LinkHealthState::Healthy {
             return rej(BblinkRejectReason::InvalidFields);
         }
+        let Some(confirmed_us) = obs.boot_loaded_confirmed_us else {
+            return rej(BblinkRejectReason::InvalidFields);
+        };
+        if rx_trunk_us <= confirmed_us {
+            return rej(BblinkRejectReason::InvalidFields);
+        }
 
         let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
-        let trunk_now = self.cmd.now_companion_us();
 
         match msg.raw_cmd {
             // 1 = Arm
@@ -506,7 +661,20 @@ impl BblinkTeleopArbiter {
                         LeggedTeleopPosture::CrouchSafe | LeggedTeleopPosture::Disarmed
                     )
                 } else {
-                    match self.staged_rigid_mode {
+                    let vel_neutral = match self.active_rover_vel {
+                        None => true,
+                        Some(av) if trunk_now >= av.deadline_trunk_us => true,
+                        Some(av) => matches!(
+                            av.mode,
+                            CompanionMode::TeleopVelocity {
+                                vx_m_s: 0.0,
+                                vy_m_s: 0.0,
+                                vz_m_s: 0.0,
+                                yaw_rate_rad_s: 0.0,
+                            }
+                        ),
+                    };
+                    let staged_neutral = match self.staged_rigid_mode {
                         None | Some(CompanionMode::HoldPosition | CompanionMode::Disarmed) => true,
                         Some(CompanionMode::TeleopVelocity {
                             vx_m_s,
@@ -517,27 +685,29 @@ impl BblinkTeleopArbiter {
                             vx_m_s == 0.0 && vy_m_s == 0.0 && vz_m_s == 0.0 && yaw_rate_rad_s == 0.0
                         }
                         _ => false,
-                    }
+                    };
+                    vel_neutral && staged_neutral
                 };
                 if !neutral_ok {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
-                let trunk_deadline = trunk_now.saturating_add(rem_v_us);
                 if !self
                     .cmd
-                    .request_network_arm_for_boot_before(obs.boot_session_epoch, trunk_deadline)
+                    .request_network_arm_for_boot_before(obs.boot_session_epoch, deadline_trunk_us)
                 {
                     return rej(BblinkRejectReason::ExpiredOrFuture);
                 }
                 None
             }
-            // 2 = Disarm (stop; immediately pauses policy and stages CompanionMode::Disarmed)
+            // 2 = Disarm (stop; cancels pending/blocked Arm, clears motion, stages Disarmed)
             2 => {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
+                self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.active_rover_vel = None;
+                self.teleop_deadman_clamped = false;
                 if let Some(policy) = &mut self.policy {
                     policy.reset_runner();
                 }
@@ -554,13 +724,15 @@ impl BblinkTeleopArbiter {
                 self.has_command_since_boot = true;
                 None
             }
-            // 3 = Hold (stop; on legged immediately pauses policy and requests BellyFlopPerch crouch)
+            // 3 = Hold (stop; cancels pending/blocked Arm, clears motion; on legged requests crouch)
             3 => {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
+                self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.active_rover_vel = None;
+                self.teleop_deadman_clamped = false;
                 if is_legged {
                     if let Some(policy) = &mut self.policy {
                         policy.reset_runner();
@@ -582,57 +754,18 @@ impl BblinkTeleopArbiter {
                 self.has_command_since_boot = true;
                 None
             }
-            // 4 = RTL, 5 = NudgeHeading, 6 = SetCruiseSpeed (rigid only)
-            4 => {
-                if is_legged || msg.param != 0.0 {
-                    return rej(BblinkRejectReason::InvalidFields);
-                }
-                self.active_rover_vel = None;
-                self.staged_rigid_mode = Some(CompanionMode::HoldPosition);
-                let _ = self.cmd.set_command_mode_for_boot(
-                    obs.boot_session_epoch,
-                    trunk_now,
-                    CompanionMode::HoldPosition,
-                );
-                self.has_command_since_boot = true;
-                None
-            }
-            5 => {
-                if is_legged
-                    || !(-core::f32::consts::PI..=core::f32::consts::PI).contains(&msg.param)
-                {
-                    return rej(BblinkRejectReason::InvalidFields);
-                }
-                self.active_rover_vel = None;
-                self.staged_rigid_mode = Some(CompanionMode::HoldPosition);
-                let _ = self.cmd.set_command_mode_for_boot(
-                    obs.boot_session_epoch,
-                    trunk_now,
-                    CompanionMode::HoldPosition,
-                );
-                self.has_command_since_boot = true;
-                None
-            }
-            6 => {
-                if is_legged || msg.param <= 0.0 {
-                    return rej(BblinkRejectReason::InvalidFields);
-                }
-                self.active_rover_vel = None;
-                self.staged_rigid_mode = Some(CompanionMode::HoldPosition);
-                let _ = self.cmd.set_command_mode_for_boot(
-                    obs.boot_session_epoch,
-                    trunk_now,
-                    CompanionMode::HoldPosition,
-                );
-                self.has_command_since_boot = true;
-                None
-            }
+            // 4 = RTL, 5 = NudgeHeading, 6 = SetCruiseSpeed: accepted on ground wire per #128,
+            // but not yet wired to autonomous mission controllers in Gate-1; return observable
+            // CmdReject instead of silently substituting HoldPosition.
+            4..=6 => rej(BblinkRejectReason::InvalidFields),
             // 7 = Stand (legged only; clears active twist, runs 50 Hz policy with forced zero twist)
             7 => {
                 if !is_legged || msg.param != 0.0 || self.policy.is_none() {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
+                self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Stand;
                 self.has_command_since_boot = true;
                 None
@@ -642,17 +775,21 @@ impl BblinkTeleopArbiter {
                 if !is_legged || msg.param != 0.0 || self.policy.is_none() {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
+                self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Walk;
                 self.has_command_since_boot = true;
                 None
             }
-            // 9 = CrouchSafe / BellyFlopPerch (legged stop; immediately pauses policy & stages crouch)
+            // 9 = CrouchSafe / BellyFlopPerch (legged stop; cancels Arm, pauses policy, stages crouch)
             9 => {
                 if !is_legged || msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
+                self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.teleop_deadman_clamped = false;
                 if let Some(policy) = &mut self.policy {
                     policy.reset_runner();
                 }
@@ -669,12 +806,21 @@ impl BblinkTeleopArbiter {
         }
     }
 
-    /// Executes one `50 Hz` (`20 ms`) supervision & telemetry tick at vehicle monotonic time
-    /// `now_v_us`, enforcing exact `>= 300 ms` zeroing (even with no next packet) and returning
-    /// encoded `0xB1` MAVLink v2 telemetry frames for `0x01 UxsTelemetry`.
-    pub fn step_tick(&mut self, now_v_us: u64) -> Vec<Vec<u8>> {
+    /// Executes one `50 Hz` (`20 ms`) supervision & telemetry tick, enforcing exact `>= 300 ms`
+    /// zeroing (even with no next packet) and returning encoded `0xB1` MAVLink v2 telemetry frames.
+    pub fn step_tick(&mut self, _now_v_us: u64) -> Vec<Vec<u8>> {
+        self.step_tick_with_post_infer_hook(|| {})
+    }
+
+    /// Executes one `50 Hz` supervision & telemetry tick with a deterministic post-inference hook
+    /// (used in tests to inject inference latency across the `Walk` twist deadline boundary).
+    pub fn step_tick_with_post_infer_hook(
+        &mut self,
+        post_infer_hook: impl FnOnce(),
+    ) -> Vec<Vec<u8>> {
         let (obs, loaded_domain) = self.sync_boot();
         let trunk_now = self.cmd.now_companion_us();
+        let mut reported_mode: Option<CompanionMode> = None;
 
         if let Some(domain) = loaded_domain
             && obs.health.state == LinkHealthState::Healthy
@@ -684,13 +830,15 @@ impl BblinkTeleopArbiter {
             if is_legged {
                 match self.legged_posture {
                     LeggedTeleopPosture::CrouchSafe => {
-                        let _ = self.cmd.set_command_mode_for_boot(
+                        reported_mode = Some(CompanionMode::BellyFlopPerch);
+                        let _ = self.cmd.refresh_command_mode_for_boot(
                             obs.boot_session_epoch,
                             trunk_now,
                             CompanionMode::BellyFlopPerch,
                         );
                     }
                     LeggedTeleopPosture::Disarmed => {
+                        reported_mode = Some(CompanionMode::Disarmed);
                         let _ = self.cmd.set_command_mode_for_boot(
                             obs.boot_session_epoch,
                             trunk_now,
@@ -698,79 +846,86 @@ impl BblinkTeleopArbiter {
                         );
                     }
                     LeggedTeleopPosture::Stand => {
-                        if let Some(policy) = &mut self.policy {
-                            let _ = policy.step_tick(None);
+                        if let Some(policy) = &mut self.policy
+                            && let PolicyTickOutcome::Applied { output, .. } = policy
+                                .step_tick_with_deadline_and_post_infer_hook(
+                                    None,
+                                    None,
+                                    post_infer_hook,
+                                )
+                        {
+                            reported_mode = Some(CompanionMode::LeggedJointTargets(output.targets));
                         }
                     }
                     LeggedTeleopPosture::Walk => {
-                        let twist_arg = match self.active_twist {
-                            Some(at) if now_v_us < at.deadline_v_us => {
-                                let rem_v = (at.deadline_v_us - now_v_us).min(TELEOP_DEADMAN_US);
-                                let elapsed = TELEOP_DEADMAN_US.saturating_sub(rem_v);
-                                trunk_now
-                                    .checked_sub(elapsed)
-                                    .map(|rx_companion_us| StampedTwist {
-                                        rx_companion_us,
-                                        twist: at.twist,
-                                    })
-                            }
+                        let (twist_arg, twist_dl) = match self.active_twist {
+                            Some(at) if trunk_now < at.deadline_trunk_us => (
+                                Some(StampedTwist {
+                                    rx_companion_us: at.source_trunk_us.min(trunk_now),
+                                    twist: at.twist,
+                                }),
+                                Some(at.deadline_trunk_us),
+                            ),
                             Some(_) => {
-                                // Age >= 300 ms (even with no next packet): clear and supply zero twist.
+                                // Age >= 300 ms (even with no next packet): clear & supply zero twist.
                                 self.active_twist = None;
-                                None
+                                self.teleop_deadman_clamped = true;
+                                (None, None)
                             }
-                            None => None,
+                            None => (None, None),
                         };
-                        if let Some(policy) = &mut self.policy {
-                            let _ = policy.step_tick(twist_arg);
+                        if let Some(policy) = &mut self.policy
+                            && let PolicyTickOutcome::Applied { output, .. } = policy
+                                .step_tick_with_deadline_and_post_infer_hook(
+                                    twist_arg,
+                                    twist_dl,
+                                    post_infer_hook,
+                                )
+                        {
+                            reported_mode = Some(CompanionMode::LeggedJointTargets(output.targets));
+                        }
+                        if let Some(at) = self.active_twist
+                            && self.cmd.now_companion_us() >= at.deadline_trunk_us
+                        {
+                            self.active_twist = None;
+                            self.teleop_deadman_clamped = true;
                         }
                     }
                 }
             } else if let Some(av) = self.active_rover_vel {
-                if now_v_us >= av.deadline_v_us {
-                    // Age >= 300 ms (even with no next packet): immediately command zero velocity!
-                    let zero = CompanionMode::TeleopVelocity {
-                        vx_m_s: 0.0,
-                        vy_m_s: 0.0,
-                        vz_m_s: 0.0,
-                        yaw_rate_rad_s: 0.0,
-                    };
+                if trunk_now >= av.deadline_trunk_us {
+                    // Age >= 300 ms (even with no next packet): drop expiring slot & emit explicit zero.
                     self.active_rover_vel = None;
-                    self.staged_rigid_mode = Some(zero);
+                    self.staged_rigid_mode = Some(ZERO_ROVER_VEL);
+                    self.teleop_deadman_clamped = true;
+                    reported_mode = Some(ZERO_ROVER_VEL);
                     let _ = self.cmd.set_command_mode_for_boot(
                         obs.boot_session_epoch,
-                        av.last_source_us.min(trunk_now),
-                        zero,
+                        trunk_now,
+                        ZERO_ROVER_VEL,
                     );
                 } else {
-                    let rem_v = (av.deadline_v_us - now_v_us).min(TELEOP_DEADMAN_US);
-                    let elapsed = TELEOP_DEADMAN_US.saturating_sub(rem_v);
-                    if let Some(source_us) = trunk_now.checked_sub(elapsed) {
-                        let _ = self.cmd.set_command_mode_for_boot(
-                            obs.boot_session_epoch,
-                            source_us,
-                            av.mode,
-                        );
-                    } else {
-                        let zero = CompanionMode::TeleopVelocity {
-                            vx_m_s: 0.0,
-                            vy_m_s: 0.0,
-                            vz_m_s: 0.0,
-                            yaw_rate_rad_s: 0.0,
-                        };
-                        let _ = self.cmd.set_command_mode_for_boot(
-                            obs.boot_session_epoch,
-                            trunk_now,
-                            zero,
-                        );
-                    }
+                    reported_mode = Some(av.mode);
+                    let _ = self.cmd.set_command_mode_for_boot_before(
+                        obs.boot_session_epoch,
+                        av.source_trunk_us.min(trunk_now),
+                        av.deadline_trunk_us,
+                        av.mode,
+                    );
                 }
             } else if let Some(mode) = self.staged_rigid_mode {
-                let _ = self
-                    .cmd
-                    .set_command_mode_for_boot(obs.boot_session_epoch, trunk_now, mode);
+                reported_mode = Some(mode);
+                let _ =
+                    self.cmd
+                        .refresh_command_mode_for_boot(obs.boot_session_epoch, trunk_now, mode);
             }
         }
+
+        // Synchronize actual mode & deadman clamp state into MavlinkEdgeAdapter so 0xB1
+        // heartbeats reflect TeleopVelocity / Disarmed / BellyFlopPerch / LeggedJointTargets
+        // and deadman transitions instead of falling back to HoldPosition.
+        self.mavlink
+            .sync_external_command_state(reported_mode, self.teleop_deadman_clamped);
 
         // Poll LinkState-paced 0xB1 MAVLink v2 telemetry frames when link tier is active.
         let Some(tier) = self.link_tier else {
@@ -779,11 +934,19 @@ impl BblinkTeleopArbiter {
         let Some((telemetry, telemetry_rx_us)) = obs.telemetry else {
             return Vec::new();
         };
+        let attitude = if self.attitude_valid {
+            AttitudeObservation::Valid {
+                observed_us: telemetry_rx_us,
+                quat_wxyz: telemetry.quat_wxyz,
+            }
+        } else {
+            AttitudeObservation::Unavailable
+        };
         let input = EdgeStateInput {
             link_tier: tier,
             telemetry,
             telemetry_rx_us,
-            attitude: AttitudeObservation::Unavailable,
+            attitude,
             mainloop_load: MainloopLoad::UNAVAILABLE,
             ground_contact: GroundContact::Unknown,
             clock_sync_locked: obs.health.clock_locked,
@@ -843,6 +1006,43 @@ pub fn body_frd_to_local_ned_xy(quat_wxyz: [f32; 4], vx_b: f32, vy_b: f32) -> Op
     (vx_n.is_finite() && vy_e.is_finite()).then_some((vx_n, vy_e))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VehicleClientPhase {
+    AwaitChallenge,
+    AwaitReady,
+    Established,
+}
+
+fn validate_vehicle_client_header(
+    phase: VehicleClientPhase,
+    channel: u8,
+    msg_type: u8,
+    len: usize,
+) -> std::io::Result<()> {
+    let ok = match phase {
+        VehicleClientPhase::AwaitChallenge => {
+            channel == CH_CONTROL && msg_type == CTRL_CHALLENGE && len == 128
+        }
+        VehicleClientPhase::AwaitReady => {
+            channel == CH_CONTROL && msg_type == CTRL_READY && len == 0
+        }
+        VehicleClientPhase::Established => matches!(
+            (channel, msg_type, len),
+            (CH_CONTROL, CTRL_LINK_STATE, 17)
+                | (CH_UXS, UXS_TELEOP_VELOCITY, 34)
+                | (CH_UXS, UXS_SUPERVISORY_CMD, 22)
+        ),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid vehicle-client IPC header ({channel:#x}, {msg_type:#x}, len={len})"),
+        ))
+    }
+}
+
 async fn write_raw_frame(
     writer: &mut (impl AsyncWriteExt + Unpin),
     channel: u8,
@@ -862,8 +1062,9 @@ async fn write_raw_frame(
     writer.flush().await
 }
 
-async fn read_raw_frame(
+async fn read_raw_frame_for_phase(
     reader: &mut (impl AsyncReadExt + Unpin),
+    phase: VehicleClientPhase,
 ) -> std::io::Result<(u8, u8, Vec<u8>)> {
     let mut hdr = [0u8; IPC_HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
@@ -886,6 +1087,8 @@ async fn read_raw_frame(
             "IPC payload exceeds 281 bytes",
         ));
     }
+    // Validate channel, message type, direction, and exact width BEFORE awaiting payload bytes.
+    validate_vehicle_client_header(phase, hdr[1], hdr[2], len)?;
     let mut payload = vec![0u8; len];
     if len > 0 {
         reader.read_exact(&mut payload).await?;
@@ -909,13 +1112,8 @@ async fn run_client_handshake(
         hello.extend_from_slice(&client_nonce);
         write_raw_frame(stream, CH_CONTROL, CTRL_HELLO, &hello).await?;
 
-        let (ch, ty, payload) = read_raw_frame(stream).await?;
-        if ch != CH_CONTROL || ty != CTRL_CHALLENGE || payload.len() != 128 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "expected 128 B Challenge",
-            ));
-        }
+        let (_, _, payload) =
+            read_raw_frame_for_phase(stream, VehicleClientPhase::AwaitChallenge).await?;
         let server_pub: [u8; 32] = payload[0..32].try_into().unwrap();
         let server_nonce: [u8; 32] = payload[32..64].try_into().unwrap();
         let server_sig_bytes: [u8; 64] = payload[64..128].try_into().unwrap();
@@ -952,13 +1150,7 @@ async fn run_client_handshake(
         let cli_sig = client_key.0.sign(&cli_msg).to_bytes();
         write_raw_frame(stream, CH_CONTROL, CTRL_AUTH, &cli_sig).await?;
 
-        let (ch, ty, payload) = read_raw_frame(stream).await?;
-        if ch != CH_CONTROL || ty != CTRL_READY || !payload.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "expected 0 B Ready",
-            ));
-        }
+        let _ = read_raw_frame_for_phase(stream, VehicleClientPhase::AwaitReady).await?;
         Ok(())
     })
     .await
@@ -978,16 +1170,28 @@ impl TrunkBblinkTask {
     }
 }
 
-/// Validates `--bblink-ipc` config and optional `--policy-onnx`/`--policy-config`, connects and
-/// mutually authenticates over the `0600` UDS socket, and spawns the `50 Hz` teleop/posture loop.
-///
-/// `vehicle_clock_offset_us` is `0` in production and may be set in host tests to align with a
-/// test `bblink` daemon's synthetic monotonic clock offset.
-pub async fn start_trunk_bblink_ipc_with_clock_offset(
+#[derive(Debug, Clone, Copy)]
+enum VehicleClockSource {
+    HostMonotonic { offset_us: u64 },
+    Relative { origin: Instant, offset_us: u64 },
+}
+
+impl VehicleClockSource {
+    fn now_us(self) -> u64 {
+        match self {
+            Self::HostMonotonic { offset_us } => host_monotonic_us().saturating_add(offset_us),
+            Self::Relative { origin, offset_us } => {
+                let elapsed = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+                offset_us.saturating_add(elapsed)
+            }
+        }
+    }
+}
+
+async fn start_trunk_bblink_ipc_inner(
     cfg: &TrunkConfig,
     handle: &CompanionTrunkHandle,
-    vehicle_clock_origin: Instant,
-    vehicle_clock_offset_us: u64,
+    clock: VehicleClockSource,
 ) -> Result<TrunkBblinkTask, String> {
     cfg.validate()?;
     let ipc_path = cfg
@@ -1023,27 +1227,32 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
         .await
         .map_err(|e| format!("--bblink-ipc handshake error: {e}"))?;
 
+    let reader_cmd = handle.command_handle();
     let mut arbiter = BblinkTeleopArbiter::new(cfg.sysid, handle.command_handle(), policy)?;
     let (stop, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let (mut reader, mut writer) = stream.into_split();
-        // Dedicated reader task so `read_exact` is never cancelled by `tokio::select!` ticks.
-        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<(u8, u8, Vec<u8>)>(128);
+        // Dedicated reader task stamps paired `(rx_v_us, rx_trunk_us)` immediately upon socket
+        // frame receipt so channel buffering or processing delay never extends command deadlines
+        // or smuggles pre-confirmation commands past a later Loaded confirmation.
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<(u8, u8, Vec<u8>, u64, u64)>(128);
         let reader_task = tokio::spawn(async move {
-            while let Ok(frame) = read_raw_frame(&mut reader).await {
-                if in_tx.send(frame).await.is_err() {
+            while let Ok((ch, ty, payload)) =
+                read_raw_frame_for_phase(&mut reader, VehicleClientPhase::Established).await
+            {
+                let rx_v_us = clock.now_us();
+                let rx_trunk_us = reader_cmd.now_companion_us();
+                if in_tx
+                    .send((ch, ty, payload, rx_v_us, rx_trunk_us))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         let mut ticker = tokio::time::interval(Duration::from_micros(POLICY_PERIOD_US));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        let now_v = || -> u64 {
-            let elapsed =
-                u64::try_from(vehicle_clock_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-            vehicle_clock_offset_us.saturating_add(elapsed)
-        };
 
         loop {
             tokio::select! {
@@ -1054,10 +1263,9 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
                     }
                 }
                 frame = in_rx.recv() => {
-                    let Some((ch, ty, payload)) = frame else {
+                    let Some((ch, ty, payload, rx_v_us, rx_trunk_us)) = frame else {
                         break;
                     };
-                    let t_now = now_v();
                     let reject = match (ch, ty) {
                         (CH_CONTROL, CTRL_LINK_STATE) if payload.len() == 17 => {
                             let mut dest = [0u8; 16];
@@ -1078,7 +1286,7 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
                                 vz_m_s: f32::from_le_bytes(payload[26..30].try_into().unwrap()),
                                 yaw_rate_rad_s: f32::from_le_bytes(payload[30..34].try_into().unwrap()),
                             };
-                            arbiter.handle_teleop_velocity(msg, t_now)
+                            arbiter.handle_teleop_velocity_at(msg, rx_v_us, rx_trunk_us)
                         }
                         (CH_UXS, UXS_SUPERVISORY_CMD) if payload.len() == 22 => {
                             let msg = BblinkSupervisoryCmd {
@@ -1088,7 +1296,7 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
                                 raw_cmd: payload[17],
                                 param: f32::from_le_bytes(payload[18..22].try_into().unwrap()),
                             };
-                            arbiter.handle_supervisory_cmd(msg, t_now)
+                            arbiter.handle_supervisory_cmd_at(msg, rx_v_us, rx_trunk_us)
                         }
                         _ => break,
                     };
@@ -1103,7 +1311,7 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
                     }
                 }
                 _ = ticker.tick() => {
-                    let frames = arbiter.step_tick(now_v());
+                    let frames = arbiter.step_tick(clock.now_us());
                     for mav in frames {
                         let mut body = Vec::with_capacity(1 + mav.len());
                         body.push(arbiter.sysid);
@@ -1127,10 +1335,186 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
     Ok(TrunkBblinkTask { stop, task })
 }
 
-/// Production entry point for `bbnav trunk --bblink-ipc`.
+/// Test helper aligning vehicle IPC clock to a caller-chosen `Instant` origin plus offset.
+pub async fn start_trunk_bblink_ipc_with_clock_offset(
+    cfg: &TrunkConfig,
+    handle: &CompanionTrunkHandle,
+    vehicle_clock_origin: Instant,
+    vehicle_clock_offset_us: u64,
+) -> Result<TrunkBblinkTask, String> {
+    start_trunk_bblink_ipc_inner(
+        cfg,
+        handle,
+        VehicleClockSource::Relative {
+            origin: vehicle_clock_origin,
+            offset_us: vehicle_clock_offset_us,
+        },
+    )
+    .await
+}
+
+/// Test helper shifting shared host `CLOCK_MONOTONIC` by a constant offset (simulating an
+/// independent vehicle host clock origin paired with `bblink::MonotonicClock::with_offset_us`).
+pub async fn start_trunk_bblink_ipc_with_host_offset(
+    cfg: &TrunkConfig,
+    handle: &CompanionTrunkHandle,
+    host_offset_us: u64,
+) -> Result<TrunkBblinkTask, String> {
+    start_trunk_bblink_ipc_inner(
+        cfg,
+        handle,
+        VehicleClockSource::HostMonotonic {
+            offset_us: host_offset_us,
+        },
+    )
+    .await
+}
+
+/// Production entry point for `bbnav trunk --bblink-ipc` reading shared host `CLOCK_MONOTONIC`.
 pub async fn start_trunk_bblink_ipc(
     cfg: &TrunkConfig,
     handle: &CompanionTrunkHandle,
 ) -> Result<TrunkBblinkTask, String> {
-    start_trunk_bblink_ipc_with_clock_offset(cfg, handle, Instant::now(), 0).await
+    start_trunk_bblink_ipc_inner(
+        cfg,
+        handle,
+        VehicleClockSource::HostMonotonic { offset_us: 0 },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: bblink-ipc / Optional 0600 Unix stream socket and 6-byte LE header
+    #[test]
+    fn vehicle_client_header_validator_enforces_all_phase_channel_type_length_conjunctions() {
+        // AwaitChallenge requires exact (CH_CONTROL, CTRL_CHALLENGE, 128).
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitChallenge,
+                CH_CONTROL,
+                CTRL_CHALLENGE,
+                128
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitChallenge,
+                CH_UXS,
+                CTRL_CHALLENGE,
+                128
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitChallenge,
+                CH_CONTROL,
+                CTRL_READY,
+                128
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitChallenge,
+                CH_CONTROL,
+                CTRL_CHALLENGE,
+                127
+            )
+            .is_err()
+        );
+
+        // AwaitReady requires exact (CH_CONTROL, CTRL_READY, 0).
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitReady,
+                CH_CONTROL,
+                CTRL_READY,
+                0
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vehicle_client_header(VehicleClientPhase::AwaitReady, CH_UXS, CTRL_READY, 0)
+                .is_err()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitReady,
+                CH_CONTROL,
+                CTRL_CHALLENGE,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::AwaitReady,
+                CH_CONTROL,
+                CTRL_READY,
+                1
+            )
+            .is_err()
+        );
+
+        // Established accepts only 17 B LinkState, 34 B TeleopVelocity, and 22 B SupervisoryCmd.
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::Established,
+                CH_CONTROL,
+                CTRL_LINK_STATE,
+                17
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::Established,
+                CH_UXS,
+                UXS_TELEOP_VELOCITY,
+                34
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::Established,
+                CH_UXS,
+                UXS_SUPERVISORY_CMD,
+                22
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::Established,
+                CH_CONTROL,
+                CTRL_LINK_STATE,
+                16
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::Established,
+                CH_UXS,
+                UXS_TELEOP_VELOCITY,
+                33
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vehicle_client_header(
+                VehicleClientPhase::Established,
+                CH_UXS,
+                UXS_SUPERVISORY_CMD,
+                21
+            )
+            .is_err()
+        );
+    }
 }

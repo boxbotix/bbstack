@@ -12,8 +12,9 @@ pub mod trunk;
 pub use bblink_ipc::{
     BblinkClientKey, BblinkCmdReject, BblinkRejectReason, BblinkSupervisoryCmd,
     BblinkTeleopArbiter, BblinkVelocityCmd, LeggedTeleopPosture, TrunkBblinkTask,
-    body_frd_to_local_ned_xy, load_0600_client_key, local_ned_to_body_frd_xy, parse_pubkey_hex,
-    start_trunk_bblink_ipc, start_trunk_bblink_ipc_with_clock_offset,
+    body_frd_to_local_ned_xy, host_monotonic_us, load_0600_client_key, local_ned_to_body_frd_xy,
+    parse_pubkey_hex, start_trunk_bblink_ipc, start_trunk_bblink_ipc_with_clock_offset,
+    start_trunk_bblink_ipc_with_host_offset,
 };
 pub use mavlink::{
     AttitudeObservation, BBSTACK_CUSTOM_MODE_MAGIC, BindPolicyError, CompanionModeKind, CustomMode,

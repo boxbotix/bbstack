@@ -22,21 +22,46 @@ use bblink::rf::{
 use bblink::scheduler::{GroundScheduler, RouteTable, ScheduledRfTx, VehicleRoute};
 use bbwire::VehicleDomain;
 
+static UDP_BIND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn key_from_byte(seed: u8) -> RedactedSigningKey {
     RedactedSigningKey::from_bytes(&[seed; 32])
 }
 
 fn make_mavlink_heartbeat(sysid: u8) -> Vec<u8> {
-    // Valid 21-byte unsigned MAVLink v2 frame (12 header+crc + 9 payload bytes).
-    let mut frame = vec![0u8; 21];
-    frame[0] = 0xFD;
-    frame[1] = 9;
-    frame[2] = 0x00;
-    frame[3] = 0x00;
-    frame[4] = 1;
-    frame[5] = sysid;
-    frame[6] = 1;
-    frame
+    use bbnav::mavlink::VehicleHeartbeat;
+    use bbnav::{
+        CompanionModeKind, CustomMode, HealthFlags, LinkTier, MAV_COMP_ID_AUTOPILOT1,
+        MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MavlinkFrame, MavlinkMessage, encode_frame,
+        encode_vehicle_heartbeat,
+    };
+    use bbwire::ControlAuthority;
+
+    let hb = encode_vehicle_heartbeat(VehicleHeartbeat {
+        armed: false,
+        base_mode: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        system_status: 3,
+        mavlink_version: 3,
+        custom: CustomMode {
+            link_tier: LinkTier::MeshHighRate,
+            health_flags: HealthFlags {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: false,
+                companion_trunk_healthy: true,
+            },
+            domain: VehicleDomain::Biped,
+            companion_mode: CompanionModeKind::Disarmed,
+            control_authority: ControlAuthority::CompanionAutonomous,
+        },
+    });
+    encode_frame(&MavlinkFrame {
+        sequence: 1,
+        system_id: sysid,
+        component_id: MAV_COMP_ID_AUTOPILOT1,
+        message: MavlinkMessage::Heartbeat(hb),
+    })
+    .unwrap()
 }
 
 // spec: bblink-ipc / Normative IPC wire table — Control handshake (ch=0xFF, 0x01..0x04)
@@ -218,26 +243,33 @@ fn ipc_wire_table_golden_layouts_and_structural_errors() {
         vel
     );
 
-    // Exhaustive MAVLink v2 framing checks in validate_uxs_mavlink_v2.
+    // Exhaustive MAVLink v2 framing, CRC-16/MCRF4XX, and 0xB1 subset checks in validate_uxs_mavlink_v2.
     assert!(bblink::ipc::validate_uxs_mavlink_v2(&hb, 1));
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&hb, 0));
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&hb, 255));
-    assert!(!bblink::ipc::validate_uxs_mavlink_v2(
-        &make_mavlink_heartbeat(0),
-        0
-    ));
-    assert!(!bblink::ipc::validate_uxs_mavlink_v2(
-        &make_mavlink_heartbeat(255),
-        255
-    ));
+    let mut sysid0 = hb.clone();
+    sysid0[5] = 0;
+    let crc0 = bbnav::mavlink::crc16_mcrf4xx(&sysid0[1..sysid0.len() - 2], 50);
+    let len0 = sysid0.len();
+    sysid0[len0 - 2..].copy_from_slice(&crc0.to_le_bytes());
+    assert!(!bblink::ipc::validate_uxs_mavlink_v2(&sysid0, 0));
+    let mut sysid255 = hb.clone();
+    sysid255[5] = 255;
+    let crc255 = bbnav::mavlink::crc16_mcrf4xx(&sysid255[1..sysid255.len() - 2], 50);
+    let len255 = sysid255.len();
+    sysid255[len255 - 2..].copy_from_slice(&crc255.to_le_bytes());
+    assert!(!bblink::ipc::validate_uxs_mavlink_v2(&sysid255, 255));
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&hb, 2));
-    // Signed MAVLink v2 (incompat_flags = 0x01 adds 13-byte signature).
-    let mut signed_hb = vec![0u8; 12 + 9 + 13];
-    signed_hb[0] = 0xFD;
-    signed_hb[1] = 9;
+
+    // Genuine signed MAVLink v2 (incompat_flags = 0x01 adds 13-byte signature, valid CRC).
+    let mut signed_hb = hb.clone();
     signed_hb[2] = 0x01;
-    signed_hb[5] = 1;
+    let crc_pos = signed_hb.len() - 2;
+    let scrc = bbnav::mavlink::crc16_mcrf4xx(&signed_hb[1..crc_pos], 50);
+    signed_hb[crc_pos..].copy_from_slice(&scrc.to_le_bytes());
+    signed_hb.extend_from_slice(&[0x5Au8; 13]);
     assert!(bblink::ipc::validate_uxs_mavlink_v2(&signed_hb, 1));
+
     // Unsupported incompat flag.
     let mut bad_incompat = signed_hb.clone();
     bad_incompat[2] = 0x02;
@@ -246,20 +278,334 @@ fn ipc_wire_table_golden_layouts_and_structural_errors() {
     let mut bad_magic = hb.clone();
     bad_magic[0] = 0xFE;
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&bad_magic, 1));
-    // Truncated / length mismatch / too short / too long.
+    // Truncated / length mismatch / too short / oversize payload for msg_id=0 (> 9 B).
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&hb[..11], 1));
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&hb[..12], 1));
     let mut extra = hb.clone();
     extra.push(0);
     assert!(!bblink::ipc::validate_uxs_mavlink_v2(&extra, 1));
-    let mut max_frame = vec![0u8; 280];
-    max_frame[0] = 0xFD;
-    max_frame[1] = 255;
-    max_frame[2] = 0x01;
-    max_frame[5] = 1;
-    assert!(bblink::ipc::validate_uxs_mavlink_v2(&max_frame, 1));
-    max_frame.push(0);
-    assert!(!bblink::ipc::validate_uxs_mavlink_v2(&max_frame, 1));
+    let mut oversize_hb = vec![0u8; 12 + 10];
+    oversize_hb[0] = 0xFD;
+    oversize_hb[1] = 10;
+    oversize_hb[5] = 1;
+    oversize_hb[6] = 1;
+    let ocrc = bbnav::mavlink::crc16_mcrf4xx(&oversize_hb[1..20], 50);
+    oversize_hb[20..22].copy_from_slice(&ocrc.to_le_bytes());
+    assert!(!bblink::ipc::validate_uxs_mavlink_v2(&oversize_hb, 1));
+    let mut over_max = vec![0u8; 281];
+    over_max[0] = 0xFD;
+    assert!(!bblink::ipc::validate_uxs_mavlink_v2(&over_max, 1));
+
+    // Exhaustive validate_header_for_role_phase checks across all 5 phases and 4 roles.
+    use bblink::ipc::{IpcHeader, IpcPhase, validate_header_for_role_phase};
+    let hdr = |ch, ty, len| IpcHeader {
+        version: IPC_VERSION,
+        channel: ch,
+        msg_type: ty,
+        flags: FLAG_NONE,
+        payload_len: len,
+    };
+    // AwaitHello: servers only, (0xFF, 0x01, 64).
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitHello,
+            hdr(CH_CONTROL, 0x01, 64)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::AwaitHello,
+            hdr(CH_CONTROL, 0x01, 64)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitHello,
+            hdr(CH_CONTROL, 0x01, 64)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitHello,
+            hdr(CH_UXS, 0x01, 64)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitHello,
+            hdr(CH_CONTROL, 0x02, 64)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitHello,
+            hdr(CH_CONTROL, 0x01, 63)
+        )
+        .is_err()
+    );
+    // AwaitChallenge: clients only, (0xFF, 0x02, 128).
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitChallenge,
+            hdr(CH_CONTROL, 0x02, 128)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleClient,
+            IpcPhase::AwaitChallenge,
+            hdr(CH_CONTROL, 0x02, 128)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitChallenge,
+            hdr(CH_CONTROL, 0x02, 128)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitChallenge,
+            hdr(CH_UXS, 0x02, 128)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitChallenge,
+            hdr(CH_CONTROL, 0x03, 128)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitChallenge,
+            hdr(CH_CONTROL, 0x02, 127)
+        )
+        .is_err()
+    );
+    // AwaitAuth: servers only, (0xFF, 0x03, 64).
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitAuth,
+            hdr(CH_CONTROL, 0x03, 64)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::AwaitAuth,
+            hdr(CH_CONTROL, 0x03, 64)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitAuth,
+            hdr(CH_CONTROL, 0x03, 64)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitAuth,
+            hdr(CH_UXS, 0x03, 64)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitAuth,
+            hdr(CH_CONTROL, 0x04, 64)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::AwaitAuth,
+            hdr(CH_CONTROL, 0x03, 65)
+        )
+        .is_err()
+    );
+    // AwaitReady: clients only, (0xFF, 0x04, 0).
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitReady,
+            hdr(CH_CONTROL, 0x04, 0)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleClient,
+            IpcPhase::AwaitReady,
+            hdr(CH_CONTROL, 0x04, 0)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::AwaitReady,
+            hdr(CH_CONTROL, 0x04, 0)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitReady,
+            hdr(CH_UXS, 0x04, 0)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitReady,
+            hdr(CH_CONTROL, 0x05, 0)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::AwaitReady,
+            hdr(CH_CONTROL, 0x04, 1)
+        )
+        .is_err()
+    );
+    // Established: exact role/channel/type/length table.
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_TELEOP_VELOCITY, 34)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_TELEOP_VELOCITY, 33)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleClient,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_SUPERVISORY_CMD, 22)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleClient,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_SUPERVISORY_CMD, 21)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::Established,
+            hdr(CH_CONTROL, CTRL_LINK_STATE, 17)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::Established,
+            hdr(CH_CONTROL, CTRL_LINK_STATE, 16)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::Established,
+            hdr(CH_CONTROL, CTRL_CMD_REJECT, 4)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::Established,
+            hdr(CH_CONTROL, CTRL_CMD_REJECT, 3)
+        )
+        .is_err()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::GroundClient,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_TELEMETRY, 13)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_TELEMETRY, 281)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_header_for_role_phase(
+            IpcRole::VehicleServer,
+            IpcPhase::Established,
+            hdr(CH_UXS, UXS_TELEMETRY, 12)
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::Established,
+            hdr(CH_CONTROL, 0x01, 64),
+        ),
+        Err(IpcFrameError::WrongDirection { .. })
+    ));
+    assert!(matches!(
+        validate_header_for_role_phase(
+            IpcRole::GroundServer,
+            IpcPhase::Established,
+            hdr(CH_UXS, 0x99, 10),
+        ),
+        Err(IpcFrameError::UnknownMsgType { .. })
+    ));
 }
 
 // spec: bblink-ipc / Normative IPC wire table — Control status and CmdReject (ch=0xFF, 0x05..0x06)
@@ -762,7 +1108,7 @@ async fn mutual_ed25519_handshake_0600_socket_and_rejects_bad_keys() {
     let cli_key = key_from_byte(0x41);
     let wrong_key = key_from_byte(0x99);
 
-    let listener = bind_unix_0600(&sock).unwrap();
+    let (listener, _owned_sock) = bind_unix_0600(&sock).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -866,6 +1212,7 @@ async fn ground_to_vehicle_daemon_relay_with_independent_clocks_and_delayed_expi
     // vehicle needs ground's UDP addr. Bind two temporary sockets to learn free ports or pass
     // vehicle addr via a quick probe. Let's bind two sockets, drop them? No, even cleaner: let's
     // pick two ephemeral ports via std::net::UdpSocket::bind("127.0.0.1:0").
+    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
     let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let g_addr = g_probe.local_addr().unwrap();
@@ -916,6 +1263,7 @@ async fn ground_to_vehicle_daemon_relay_with_independent_clocks_and_delayed_expi
     })
     .await
     .unwrap();
+    drop(_udp_bind_guard);
 
     assert!(vehicle.wait_clock_locked(Duration::from_secs(2)).await);
 
@@ -1045,6 +1393,7 @@ async fn delayed_after_signing_velocity_and_arm_expire_on_first_delivery() {
     let g_clock = MonotonicClock::with_offset_us(90_000_000);
     let v_clock = MonotonicClock::with_offset_us(5_000_000);
 
+    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
     let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let g_addr = g_probe.local_addr().unwrap();
@@ -1096,6 +1445,7 @@ async fn delayed_after_signing_velocity_and_arm_expire_on_first_delivery() {
     })
     .await
     .unwrap();
+    drop(_udp_bind_guard);
 
     assert!(vehicle.wait_clock_locked(Duration::from_secs(2)).await);
 
@@ -1165,5 +1515,1175 @@ async fn delayed_after_signing_velocity_and_arm_expire_on_first_delivery() {
 
     ground.stop().await;
     vehicle.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Single-slot stop cancellation and observable CmdReject refusal
+#[test]
+fn rigid_stops_purge_and_fence_older_velocity_and_reject_pending_stop_velocity() {
+    let rover = VehicleRoute {
+        sysid: 1,
+        dest_hash: [0x11; 16],
+        domain: VehicleDomain::Rover,
+    };
+    let routes = RouteTable::new(&[rover]).unwrap();
+    let mut tiers = HashMap::new();
+    tiers.insert(1, IpcLinkTier::MeshHighRate);
+    let mut sched = GroundScheduler::new(routes, &tiers, 1_000_000);
+
+    // Queue Rover velocity, then Disarm before pumping: Disarm must purge the older velocity.
+    sched
+        .enqueue_velocity(
+            1,
+            1_010_000,
+            1_210_000,
+            VEL_FRAME_LOCAL_NED,
+            1.5,
+            0.0,
+            0.0,
+            0.0,
+            1_010_000,
+        )
+        .unwrap();
+    sched
+        .enqueue_supervisory(
+            1,
+            1_020_000,
+            2_020_000,
+            SupervisoryCommand::Disarm as u8,
+            0.0,
+            1_020_000,
+        )
+        .unwrap();
+
+    // Follow-on velocity while Disarm is still queued must be rejected with PendingStop.
+    let err = sched
+        .enqueue_velocity(
+            1,
+            1_025_000,
+            1_225_000,
+            VEL_FRAME_LOCAL_NED,
+            1.2,
+            0.0,
+            0.0,
+            0.0,
+            1_025_000,
+        )
+        .unwrap_err();
+    assert_eq!(
+        *err,
+        IpcFrame::CmdReject {
+            sysid: 1,
+            rejected_type: UXS_TELEOP_VELOCITY,
+            rejected_cmd: 0x00,
+            reason: CmdRejectReason::PendingStop,
+        }
+    );
+
+    // Pump yields ONLY Disarm; older velocity was purged and never emitted after Disarm.
+    assert!(matches!(
+        sched.pop_next_tx(1_030_000),
+        Some(ScheduledRfTx::UxsSupervisory { sysid: 1, payload, .. }) if payload[3] == SupervisoryCommand::Disarm as u8
+    ));
+    assert_eq!(sched.pop_next_tx(1_030_000), None);
+
+    // Older velocity created before Disarm fence is rejected even after Disarm was pumped.
+    let pre_fence = sched
+        .enqueue_velocity(
+            1,
+            1_015_000,
+            1_250_000,
+            VEL_FRAME_LOCAL_NED,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1_035_000,
+        )
+        .unwrap_err();
+    assert_eq!(
+        *pre_fence,
+        IpcFrame::CmdReject {
+            sysid: 1,
+            rejected_type: UXS_TELEOP_VELOCITY,
+            rejected_cmd: 0x00,
+            reason: CmdRejectReason::ExpiredOrFuture,
+        }
+    );
+
+    // Same purge + fence invariant for Hold on Rover.
+    sched
+        .enqueue_velocity(
+            1,
+            1_040_000,
+            1_240_000,
+            VEL_FRAME_LOCAL_NED,
+            1.5,
+            0.0,
+            0.0,
+            0.0,
+            1_040_000,
+        )
+        .unwrap();
+    sched
+        .enqueue_supervisory(
+            1,
+            1_050_000,
+            2_050_000,
+            SupervisoryCommand::Hold as u8,
+            0.0,
+            1_050_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        sched.pop_next_tx(1_055_000),
+        Some(ScheduledRfTx::UxsSupervisory { sysid: 1, payload, .. }) if payload[3] == SupervisoryCommand::Hold as u8
+    ));
+    assert_eq!(sched.pop_next_tx(1_055_000), None);
+}
+
+// spec: bblink-ipc / Normative IPC wire table — UxsTelemetry and TeleopVelocity (ch=0x00)
+#[test]
+fn uxs_telemetry_validates_mavlink_v2_crc_0xb1_subset_and_heartbeat_custom_mode() {
+    use bblink::ipc::validate_uxs_mavlink_v2;
+    use bbnav::{
+        MAV_CMD_NAV_LOITER_UNLIM, MAV_COMP_ID_AUTOPILOT1, MavlinkFrame, MavlinkMessage,
+        decode_frame, encode_frame,
+    };
+
+    // Genuine 0xB1 HEARTBEAT passes both validate_uxs_mavlink_v2 and bbnav::decode_frame.
+    let good_hb = make_mavlink_heartbeat(1);
+    assert!(validate_uxs_mavlink_v2(&good_hb, 1));
+    assert!(decode_frame(&good_hb).is_ok());
+
+    // Zeroed-CRC heartbeat (previously accepted when only 0xFD/len/sysid were checked) MUST fail!
+    let mut fake_crc = vec![0u8; 21];
+    fake_crc[0] = 0xFD;
+    fake_crc[1] = 9;
+    fake_crc[4] = 1;
+    fake_crc[5] = 1;
+    fake_crc[6] = 1;
+    assert!(!validate_uxs_mavlink_v2(&fake_crc, 1));
+
+    // Single-bit CRC corruption fails.
+    let mut bad_crc = good_hb.clone();
+    *bad_crc.last_mut().unwrap() ^= 0x01;
+    assert!(!validate_uxs_mavlink_v2(&bad_crc, 1));
+
+    // Wrong sysid fails.
+    assert!(!validate_uxs_mavlink_v2(&good_hb, 2));
+
+    // Out-of-subset command message (#76 COMMAND_LONG) fails on telemetry ingress.
+    let cmd_long = encode_frame(&MavlinkFrame {
+        sequence: 2,
+        system_id: 1,
+        component_id: MAV_COMP_ID_AUTOPILOT1,
+        message: MavlinkMessage::CommandLong(bbnav::mavlink::CommandLongMsg {
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+            command: MAV_CMD_NAV_LOITER_UNLIM,
+            target_system: 1,
+            target_component: 1,
+            confirmation: 0,
+        }),
+    })
+    .unwrap();
+    assert!(!validate_uxs_mavlink_v2(&cmd_long, 1));
+
+    // Valid CRC heartbeat with non-0xB1 custom_mode magic fails.
+    let bad_magic_hb = encode_frame(&MavlinkFrame {
+        sequence: 3,
+        system_id: 1,
+        component_id: MAV_COMP_ID_AUTOPILOT1,
+        message: MavlinkMessage::Heartbeat(bbnav::mavlink::HeartbeatMsg {
+            custom_mode: 0xAA00_0000,
+            mav_type: 0,
+            autopilot: 0,
+            base_mode: 0x01,
+            system_status: 3,
+            mavlink_version: 3,
+        }),
+    })
+    .unwrap();
+    assert!(!validate_uxs_mavlink_v2(&bad_magic_hb, 1));
+
+    // Valid #1 SYS_STATUS inside the closed 0xB1 telemetry subset passes.
+    let sys_status = encode_frame(&MavlinkFrame {
+        sequence: 4,
+        system_id: 1,
+        component_id: MAV_COMP_ID_AUTOPILOT1,
+        message: MavlinkMessage::SysStatus(bbnav::mavlink::SysStatusMsg {
+            sensors_present: 0,
+            sensors_enabled: 0,
+            sensors_health: 0,
+            load: 250,
+            voltage_battery: 11_400,
+            current_battery: -1,
+            drop_rate_comm: 0,
+            errors_comm: 0,
+            errors_count1: 0,
+            errors_count2: 0,
+            errors_count3: 0,
+            errors_count4: 0,
+            battery_remaining: -1,
+            sensors_present_extended: 0,
+            sensors_enabled_extended: 0,
+            sensors_health_extended: 0,
+        }),
+    })
+    .unwrap();
+    assert!(validate_uxs_mavlink_v2(&sys_status, 1));
+
+    // Boundary valid & invalid 0xB1 HEARTBEAT custom_mode fields, domains, autopilot, base_mode, compid.
+    let build_hb = |custom_mode: u32, mav_type: u8, autopilot: u8, base_mode: u8, compid: u8| {
+        encode_frame(&MavlinkFrame {
+            sequence: 5,
+            system_id: 1,
+            component_id: compid,
+            message: MavlinkMessage::Heartbeat(bbnav::mavlink::HeartbeatMsg {
+                custom_mode,
+                mav_type,
+                autopilot,
+                base_mode,
+                system_status: 3,
+                mavlink_version: 3,
+            }),
+        })
+        .unwrap()
+    };
+    let word = |tier: u8, domain: u8, mode: u8, auth: u8| -> u32 {
+        u32::from_be_bytes([0xB1, tier << 4, (domain << 4) | mode, auth])
+    };
+    // All 5 valid domains + max valid nibbles (tier=3, mode=5, auth=3).
+    for (dom, expected_mav_type) in [(0u8, 2u8), (1, 10), (2, 11), (3, 0), (4, 0)] {
+        assert!(validate_uxs_mavlink_v2(
+            &build_hb(word(3, dom, 5, 3), expected_mav_type, 0, 0x01, 1),
+            1
+        ));
+        // Wrong mav_type rejected.
+        assert!(!validate_uxs_mavlink_v2(
+            &build_hb(
+                word(3, dom, 5, 3),
+                expected_mav_type.wrapping_add(1),
+                0,
+                0x01,
+                1
+            ),
+            1
+        ));
+    }
+    // Out-of-range tier (4, 5), domain (5, 6), mode (6, 7), auth (4, 5), autopilot (1), base_mode (0), compid (0).
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(4, 0, 0, 0), 2, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(5, 0, 0, 0), 2, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 5, 0, 0), 0, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 6, 0, 0), 0, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 0, 6, 0), 2, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 0, 7, 0), 2, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 0, 0, 4), 2, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 0, 0, 5), 2, 0, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 0, 0, 0), 2, 1, 0x01, 1),
+        1
+    ));
+    assert!(!validate_uxs_mavlink_v2(
+        &build_hb(word(0, 0, 0, 0), 2, 0, 0x00, 1),
+        1
+    ));
+    // Zero compid rejected (patch frame[6]=0 + recompute CRC).
+    let mut comp0 = build_hb(word(0, 0, 0, 0), 2, 0, 0x01, 1);
+    comp0[6] = 0;
+    let c0_end = comp0.len() - 2;
+    let c0 = bbnav::mavlink::crc16_mcrf4xx(&comp0[1..c0_end], 50);
+    comp0[c0_end..].copy_from_slice(&c0.to_le_bytes());
+    assert!(!validate_uxs_mavlink_v2(&comp0, 1));
+
+    // Nonzero high message-ID bytes (frame[8]=1 -> msg_id 256, frame[9]=1 -> msg_id 65536) rejected.
+    for idx in [8usize, 9usize] {
+        let mut hi_id = build_hb(word(0, 0, 0, 0), 2, 0, 0x01, 1);
+        hi_id[idx] = 1;
+        let end = hi_id.len() - 2;
+        let crc = bbnav::mavlink::crc16_mcrf4xx(&hi_id[1..end], 50);
+        hi_id[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(!validate_uxs_mavlink_v2(&hi_id, 1));
+    }
+
+    // Handshake retry pacing exact boundary on RfPeerSession::maybe_start_handshake.
+    let mut retry_sess = RfPeerSession::new([0x31; 16], [0x32; 16]);
+    assert!(
+        retry_sess
+            .maybe_start_handshake(1_000_000, 500_000)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        retry_sess
+            .maybe_start_handshake(1_499_999, 500_000)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        retry_sess
+            .maybe_start_handshake(1_500_000, 500_000)
+            .unwrap()
+            .is_some()
+    );
+}
+
+// spec: bblink-ipc / Optional 0600 Unix stream socket and 6-byte LE header
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_uds_socket_fails_closed_on_occupied_paths_and_preserves_replaced_files() {
+    let dir = std::env::temp_dir().join(format!("bblink-owned-sock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Pre-existing regular sentinel file must NEVER be unlinked or overwritten.
+    let sentinel = dir.join("sentinel.sock");
+    std::fs::write(&sentinel, b"do-not-delete").unwrap();
+    let err = bind_unix_0600(&sentinel).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-delete");
+
+    // 2. Live listener cannot be removed or stolen by a second bind.
+    let live_sock = dir.join("live.sock");
+    let (_listener1, mut owned1) = bind_unix_0600(&live_sock).unwrap();
+    let err2 = bind_unix_0600(&live_sock).unwrap_err();
+    assert_eq!(err2.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(live_sock.exists());
+    owned1.cleanup();
+    assert!(!live_sock.exists());
+
+    // 3. Path replacement while daemon runs: daemon shutdown MUST NOT unlink the new file!
+    let repl_sock = dir.join("replaced.sock");
+    let g_key = key_from_byte(0x55);
+    let v_key = key_from_byte(0x65);
+    let bbops_key = key_from_byte(0x75);
+    let route = VehicleRoute {
+        sysid: 1,
+        dest_hash: [0x25; 16],
+        domain: VehicleDomain::Rover,
+    };
+    let ground = start_ground_daemon(GroundDaemonConfig {
+        local_dest_hash: [0x15; 16],
+        local_key: g_key,
+        udp_bind: "127.0.0.1:0".parse().unwrap(),
+        ground_ipc_path: Some(repl_sock.clone()),
+        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+        vehicles: vec![route],
+        rf_peers: vec![RfPeerConfig {
+            dest_hash: [0x25; 16],
+            pubkey: v_key.verifying_key_bytes(),
+            udp_addr: "127.0.0.1:19999".parse().unwrap(),
+        }],
+        initial_vehicle_tiers: HashMap::new(),
+        clock: MonotonicClock::host_monotonic(),
+        test_tx_delay_ms: 0,
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(&repl_sock).unwrap();
+    std::fs::write(&repl_sock, b"replacement-file").unwrap();
+    ground.stop().await;
+    assert_eq!(
+        std::fs::read(&repl_sock).unwrap(),
+        b"replacement-file",
+        "shutdown must only unlink its own socket inode"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Individually unique static vehicle routes
+// spec: bblink-ipc / Full per-vehicle initial LinkState snapshot
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_rejects_duplicate_missing_or_unmapped_rf_peers_before_binding_sockets() {
+    let dir = std::env::temp_dir().join(format!("bblink-bad-peers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let g_key = key_from_byte(0x56);
+    let v1_key = key_from_byte(0x66);
+    let v2_key = key_from_byte(0x67);
+    let bbops_key = key_from_byte(0x76);
+    let r1 = VehicleRoute {
+        sysid: 1,
+        dest_hash: [0x31; 16],
+        domain: VehicleDomain::Rover,
+    };
+    let r2 = VehicleRoute {
+        sysid: 2,
+        dest_hash: [0x32; 16],
+        domain: VehicleDomain::Biped,
+    };
+
+    // Duplicate RF peer dest_hash fails before binding UDS socket.
+    let sock_dup = dir.join("dup.sock");
+    assert!(
+        start_ground_daemon(GroundDaemonConfig {
+            local_dest_hash: [0x16; 16],
+            local_key: g_key.clone(),
+            udp_bind: "127.0.0.1:0".parse().unwrap(),
+            ground_ipc_path: Some(sock_dup.clone()),
+            authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+            vehicles: vec![r1],
+            rf_peers: vec![
+                RfPeerConfig {
+                    dest_hash: r1.dest_hash,
+                    pubkey: v1_key.verifying_key_bytes(),
+                    udp_addr: "127.0.0.1:19991".parse().unwrap(),
+                },
+                RfPeerConfig {
+                    dest_hash: r1.dest_hash,
+                    pubkey: v2_key.verifying_key_bytes(),
+                    udp_addr: "127.0.0.1:19992".parse().unwrap(),
+                },
+            ],
+            initial_vehicle_tiers: HashMap::new(),
+            clock: MonotonicClock::host_monotonic(),
+            test_tx_delay_ms: 0,
+        })
+        .await
+        .is_err()
+    );
+    assert!(!sock_dup.exists());
+
+    // Mapped vehicle missing RF peer fails before binding UDS socket.
+    let sock_miss = dir.join("miss.sock");
+    assert!(
+        start_ground_daemon(GroundDaemonConfig {
+            local_dest_hash: [0x16; 16],
+            local_key: g_key.clone(),
+            udp_bind: "127.0.0.1:0".parse().unwrap(),
+            ground_ipc_path: Some(sock_miss.clone()),
+            authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+            vehicles: vec![r1, r2],
+            rf_peers: vec![RfPeerConfig {
+                dest_hash: r1.dest_hash,
+                pubkey: v1_key.verifying_key_bytes(),
+                udp_addr: "127.0.0.1:19991".parse().unwrap(),
+            }],
+            initial_vehicle_tiers: HashMap::new(),
+            clock: MonotonicClock::host_monotonic(),
+            test_tx_delay_ms: 0,
+        })
+        .await
+        .is_err()
+    );
+    assert!(!sock_miss.exists());
+
+    // Unmapped RF peer fails before binding UDS socket.
+    let sock_extra = dir.join("extra.sock");
+    assert!(
+        start_ground_daemon(GroundDaemonConfig {
+            local_dest_hash: [0x16; 16],
+            local_key: g_key,
+            udp_bind: "127.0.0.1:0".parse().unwrap(),
+            ground_ipc_path: Some(sock_extra.clone()),
+            authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+            vehicles: vec![r1],
+            rf_peers: vec![
+                RfPeerConfig {
+                    dest_hash: r1.dest_hash,
+                    pubkey: v1_key.verifying_key_bytes(),
+                    udp_addr: "127.0.0.1:19991".parse().unwrap(),
+                },
+                RfPeerConfig {
+                    dest_hash: r2.dest_hash,
+                    pubkey: v2_key.verifying_key_bytes(),
+                    udp_addr: "127.0.0.1:19992".parse().unwrap(),
+                },
+            ],
+            initial_vehicle_tiers: HashMap::new(),
+            clock: MonotonicClock::host_monotonic(),
+            test_tx_delay_ms: 0,
+        })
+        .await
+        .is_err()
+    );
+    assert!(!sock_extra.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Optional 0600 Unix stream socket and 6-byte LE header
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_header_only_closes_connection_immediately_before_body_and_allows_reconnect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("bblink-bad-hdr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("ground.sock");
+
+    let g_key = key_from_byte(0x57);
+    let v_key = key_from_byte(0x68);
+    let bbops_key = key_from_byte(0x77);
+    let route = VehicleRoute {
+        sysid: 1,
+        dest_hash: [0x37; 16],
+        domain: VehicleDomain::Rover,
+    };
+    let ground = start_ground_daemon(GroundDaemonConfig {
+        local_dest_hash: [0x17; 16],
+        local_key: g_key.clone(),
+        udp_bind: "127.0.0.1:0".parse().unwrap(),
+        ground_ipc_path: Some(sock.clone()),
+        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+        vehicles: vec![route],
+        rf_peers: vec![RfPeerConfig {
+            dest_hash: route.dest_hash,
+            pubkey: v_key.verifying_key_bytes(),
+            udp_addr: "127.0.0.1:19993".parse().unwrap(),
+        }],
+        initial_vehicle_tiers: HashMap::new(),
+        clock: MonotonicClock::host_monotonic(),
+        test_tx_delay_ms: 0,
+    })
+    .await
+    .unwrap();
+
+    // 1. Complete handshake + drain initial LinkState, then send ONLY a 6-byte header claiming
+    //    TeleopVelocity (0x02) with payload_len=33 (contradicting fixed 34 B) and NO body bytes.
+    let mut bad_cli = connect_ipc_client(
+        &sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    let _ = read_ipc_frame(&mut bad_cli, IpcRole::GroundClient)
+        .await
+        .unwrap();
+    bad_cli
+        .write_all(&[IPC_VERSION, CH_UXS, UXS_TELEOP_VELOCITY, FLAG_NONE, 33, 0])
+        .await
+        .unwrap();
+    bad_cli.flush().await.unwrap();
+
+    // Server must close IMMEDIATELY (<< 2 s handshake timeout) without waiting for 33 body bytes!
+    let mut byte = [0u8; 1];
+    let eof = tokio::time::timeout(Duration::from_millis(300), bad_cli.read(&mut byte))
+        .await
+        .expect("server must close malformed header immediately without waiting for body")
+        .unwrap();
+    assert_eq!(eof, 0, "expected immediate EOF after bad header");
+    drop(bad_cli);
+
+    // 2. Fresh client reconnects cleanly and receives the initial LinkState snapshot.
+    let mut good_cli = connect_ipc_client(
+        &sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_ipc_frame(&mut good_cli, IpcRole::GroundClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash,
+            link_tier: IpcLinkTier::Unavailable,
+        } if dest_hash == route.dest_hash
+    ));
+
+    ground.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Authenticated session-bound UDP RF envelope and peer ClockSync lifetime bound
+// spec: bblink-ipc / Individually unique static vehicle routes
+// spec: bblink-ipc / Full per-vehicle initial LinkState snapshot
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf_session_recovers_across_60ms_rtt_lost_confirm_and_ground_vehicle_restarts_with_tier_deltas()
+ {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::net::UdpSocket;
+
+    let dir = std::env::temp_dir().join(format!("bblink-rf-recov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ground_sock = dir.join("ground.sock");
+    let vehicle_sock = dir.join("vehicle.sock");
+
+    let g_key = key_from_byte(0x58);
+    let v_key = key_from_byte(0x69);
+    let bbops_key = key_from_byte(0x78);
+    let bbnav_key = key_from_byte(0x88);
+    let g_hash = [0x18; 16];
+    let v_hash = [0x28; 16];
+    let route = VehicleRoute {
+        sysid: 1,
+        dest_hash: v_hash,
+        domain: VehicleDomain::Rover,
+    };
+
+    // Reserve ports: vehicle <-> proxy_v / proxy_g <-> ground so we can inject 60 ms RTT + drop first Confirm!
+    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
+    let proxy_v = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_g = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_v_addr = proxy_v.local_addr().unwrap();
+    let proxy_g_addr = proxy_g.local_addr().unwrap();
+
+    let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let g_addr = g_probe.local_addr().unwrap();
+    let v_addr = v_probe.local_addr().unwrap();
+    drop(g_probe);
+    drop(v_probe);
+
+    let drop_next_confirm = Arc::new(AtomicBool::new(true));
+    let drop_flag = Arc::clone(&drop_next_confirm);
+    let pv1 = Arc::clone(&proxy_v);
+    let pg1 = Arc::clone(&proxy_g);
+    let fwd_v_to_g = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, _)) = pv1.recv_from(&mut buf).await {
+            let pkt = buf[..n].to_vec();
+            // Inner LinkCtrl op byte sits at offset 60; 0x05 = SessionConfirm.
+            if pkt.len() > 60
+                && pkt[1] == 0xFF
+                && pkt[60] == 0x05
+                && drop_flag.swap(false, Ordering::SeqCst)
+            {
+                continue;
+            }
+            let pg_c = Arc::clone(&pg1);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = pg_c.send_to(&pkt, g_addr).await;
+            });
+        }
+    });
+    let pv2 = Arc::clone(&proxy_v);
+    let pg2 = Arc::clone(&proxy_g);
+    let fwd_g_to_v = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, _)) = pg2.recv_from(&mut buf).await {
+            let pkt = buf[..n].to_vec();
+            let pv_c = Arc::clone(&pv2);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = pv_c.send_to(&pkt, v_addr).await;
+            });
+        }
+    });
+
+    // Ground starts with vehicle Unavailable; liveness from successful handshake must promote to MeshHighRate.
+    let ground1 = start_ground_daemon(GroundDaemonConfig {
+        local_dest_hash: g_hash,
+        local_key: g_key.clone(),
+        udp_bind: g_addr,
+        ground_ipc_path: Some(ground_sock.clone()),
+        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+        vehicles: vec![route],
+        rf_peers: vec![RfPeerConfig {
+            dest_hash: v_hash,
+            pubkey: v_key.verifying_key_bytes(),
+            udp_addr: proxy_g_addr,
+        }],
+        initial_vehicle_tiers: HashMap::new(),
+        clock: MonotonicClock::host_monotonic(),
+        test_tx_delay_ms: 0,
+    })
+    .await
+    .unwrap();
+
+    let mut bbops1 = connect_ipc_client(
+        &ground_sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ipc_frame(&mut bbops1, IpcRole::GroundClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::Unavailable,
+        }
+    );
+
+    let mut vehicle = start_vehicle_daemon(VehicleDaemonConfig {
+        vehicle_route: route,
+        local_key: v_key.clone(),
+        udp_bind: v_addr,
+        ground_peer: RfPeerConfig {
+            dest_hash: g_hash,
+            pubkey: g_key.verifying_key_bytes(),
+            udp_addr: proxy_v_addr,
+        },
+        vehicle_ipc_path: Some(vehicle_sock.clone()),
+        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+        initial_link_tier: IpcLinkTier::Unavailable,
+        clock: MonotonicClock::host_monotonic(),
+    })
+    .await
+    .unwrap();
+
+    // Even with 60 ms RTT AND the first SessionConfirm dropped, vehicle must retry and lock!
+    assert!(
+        vehicle.wait_clock_locked(Duration::from_secs(3)).await,
+        "vehicle must recover across 60 ms RTT and dropped first SessionConfirm"
+    );
+    assert!(!drop_next_confirm.load(Ordering::SeqCst));
+
+    // Ground must emit the LinkState delta Unavailable -> MeshHighRate upon liveness.
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbops1, IpcRole::GroundClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        }
+    );
+
+    // Relay vehicle CmdReject -> ground -> bbops over the recovered session.
+    let mut bbnav = connect_ipc_client(
+        &vehicle_sock,
+        IpcRole::VehicleClient,
+        &bbnav_key,
+        &v_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ipc_frame(&mut bbnav, IpcRole::VehicleClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        }
+    );
+    write_ipc_frame(
+        &mut bbnav,
+        &IpcFrame::CmdReject {
+            sysid: 1,
+            rejected_type: UXS_SUPERVISORY_CMD,
+            rejected_cmd: SupervisoryCommand::Rtl as u8,
+            reason: CmdRejectReason::InvalidFields,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbops1, IpcRole::GroundClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::CmdReject {
+            sysid: 1,
+            rejected_type: UXS_SUPERVISORY_CMD,
+            rejected_cmd: SupervisoryCommand::Rtl as u8,
+            reason: CmdRejectReason::InvalidFields,
+        }
+    );
+
+    // Stop ground for 1.3 s (tripping vehicle liveness -> Unavailable), then restart on SAME UDP addr!
+    drop(bbops1);
+    ground1.stop().await;
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbnav, IpcRole::VehicleClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::Unavailable,
+        }
+    );
+
+    let ground2 = start_ground_daemon(GroundDaemonConfig {
+        local_dest_hash: g_hash,
+        local_key: g_key.clone(),
+        udp_bind: g_addr,
+        ground_ipc_path: Some(ground_sock.clone()),
+        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+        vehicles: vec![route],
+        rf_peers: vec![RfPeerConfig {
+            dest_hash: v_hash,
+            pubkey: v_key.verifying_key_bytes(),
+            udp_addr: proxy_g_addr,
+        }],
+        initial_vehicle_tiers: HashMap::new(),
+        clock: MonotonicClock::host_monotonic(),
+        test_tx_delay_ms: 0,
+    })
+    .await
+    .unwrap();
+
+    // Vehicle must relock within 3 s and emit MeshHighRate back to bbnav!
+    assert!(
+        vehicle.wait_clock_locked(Duration::from_secs(3)).await,
+        "vehicle must relock after ground restart on same UDP address"
+    );
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbnav, IpcRole::VehicleClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        }
+    );
+
+    // Reconnecting bbops sees the live MeshHighRate snapshot unchanged.
+    let mut bbops2 = connect_ipc_client(
+        &ground_sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ipc_frame(&mut bbops2, IpcRole::GroundClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        }
+    );
+
+    // Stopping vehicle causes ground2 liveness timeout -> Unavailable delta + velocity refusal (reason=5).
+    drop(bbnav);
+    vehicle.stop().await;
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbops2, IpcRole::GroundClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::Unavailable,
+        }
+    );
+    let t_before_recovery = MonotonicClock::host_monotonic().now_us();
+    write_ipc_frame(
+        &mut bbops2,
+        &IpcFrame::TeleopVelocity {
+            sysid: 1,
+            created_mono_us: t_before_recovery,
+            deadline_mono_us: t_before_recovery + 250_000,
+            frame: VEL_FRAME_LOCAL_NED,
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbops2, IpcRole::GroundClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::CmdReject {
+            sysid: 1,
+            rejected_type: UXS_TELEOP_VELOCITY,
+            rejected_cmd: 0x00,
+            reason: CmdRejectReason::VelocityUnavailableTier,
+        }
+    );
+
+    // Restarting vehicle restores MeshHighRate with a recovery fence rejecting pre-recovery velocity.
+    let mut vehicle2 = start_vehicle_daemon(VehicleDaemonConfig {
+        vehicle_route: route,
+        local_key: v_key,
+        udp_bind: v_addr,
+        ground_peer: RfPeerConfig {
+            dest_hash: g_hash,
+            pubkey: g_key.verifying_key_bytes(),
+            udp_addr: proxy_v_addr,
+        },
+        vehicle_ipc_path: Some(vehicle_sock),
+        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+        initial_link_tier: IpcLinkTier::Unavailable,
+        clock: MonotonicClock::host_monotonic(),
+    })
+    .await
+    .unwrap();
+    assert!(vehicle2.wait_clock_locked(Duration::from_secs(3)).await);
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbops2, IpcRole::GroundClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        }
+    );
+    write_ipc_frame(
+        &mut bbops2,
+        &IpcFrame::TeleopVelocity {
+            sysid: 1,
+            created_mono_us: t_before_recovery,
+            deadline_mono_us: t_before_recovery + 290_000,
+            frame: VEL_FRAME_LOCAL_NED,
+            vx_m_s: 1.0,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ipc_frame(&mut bbops2, IpcRole::GroundClient),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        IpcFrame::CmdReject {
+            sysid: 1,
+            rejected_type: UXS_TELEOP_VELOCITY,
+            rejected_cmd: 0x00,
+            reason: CmdRejectReason::ExpiredOrFuture,
+        }
+    );
+
+    fwd_v_to_g.abort();
+    fwd_g_to_v.abort();
+    ground2.stop().await;
+    vehicle2.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Optional 0600 Unix stream socket and 6-byte LE header
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bblink_cli_binary_smoke_tests_passive_ground_ipc_and_vehicle_ipc() {
+    use std::process::Stdio;
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn write_0600_seed(path: &std::path::Path, seed: &[u8; 32]) {
+        std::fs::write(path, seed).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_bblink");
+    let dir = std::env::temp_dir().join(format!("bblink-cli-smoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Empty invocation stays passive (exits 0, opens zero sockets).
+    let passive = std::process::Command::new(bin).output().unwrap();
+    assert!(passive.status.success());
+    let stdout = String::from_utf8_lossy(&passive.stdout);
+    assert!(stdout.contains("zero sockets opened"), "stdout={stdout}");
+
+    // 2. Bad CLI args exit 2.
+    let bad = std::process::Command::new(bin)
+        .arg("--unknown-flag")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // 3. Built binary --ground-ipc and --vehicle-ipc modes handshake to Ready + 17 B LinkState.
+    let g_seed = [0x91u8; 32];
+    let v_seed = [0x92u8; 32];
+    let bbops_key = key_from_byte(0x93);
+    let bbnav_key = key_from_byte(0x94);
+    let g_key = RedactedSigningKey::from_bytes(&g_seed);
+    let v_key = RedactedSigningKey::from_bytes(&v_seed);
+    let g_key_path = dir.join("g.key");
+    let v_key_path = dir.join("v.key");
+    write_0600_seed(&g_key_path, &g_seed);
+    write_0600_seed(&v_key_path, &v_seed);
+
+    let g_sock = dir.join("ground.sock");
+    let v_sock = dir.join("vehicle.sock");
+    let g_hash = [0x41u8; 16];
+    let v_hash = [0x42u8; 16];
+
+    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
+    let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let g_addr = g_probe.local_addr().unwrap();
+    let v_addr = v_probe.local_addr().unwrap();
+    drop(g_probe);
+    drop(v_probe);
+
+    let vehicle_spec = format!(
+        "1:{}:biped:{}:{v_addr}",
+        hex_encode(&v_hash),
+        hex_encode(&v_key.verifying_key_bytes())
+    );
+    let mut g_child = std::process::Command::new(bin)
+        .args([
+            "--ground-ipc",
+            g_sock.to_str().unwrap(),
+            "--local-dest-hash",
+            &hex_encode(&g_hash),
+            "--local-key",
+            g_key_path.to_str().unwrap(),
+            "--udp-bind",
+            &g_addr.to_string(),
+            "--authorized-client-pubkey",
+            &hex_encode(&bbops_key.verifying_key_bytes()),
+            "--vehicle",
+            &vehicle_spec,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut v_child = std::process::Command::new(bin)
+        .args([
+            "--vehicle-ipc",
+            v_sock.to_str().unwrap(),
+            "--sysid",
+            "1",
+            "--domain",
+            "biped",
+            "--local-dest-hash",
+            &hex_encode(&v_hash),
+            "--local-key",
+            v_key_path.to_str().unwrap(),
+            "--udp-bind",
+            &v_addr.to_string(),
+            "--authorized-client-pubkey",
+            &hex_encode(&bbnav_key.verifying_key_bytes()),
+            "--ground-dest-hash",
+            &hex_encode(&g_hash),
+            "--ground-pubkey",
+            &hex_encode(&g_key.verifying_key_bytes()),
+            "--ground-udp",
+            &g_addr.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for both 0600 UDS sockets to appear.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (!g_sock.exists() || !v_sock.exists()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(g_sock.exists(), "ground CLI binary did not bind UDS socket");
+    assert!(
+        v_sock.exists(),
+        "vehicle CLI binary did not bind UDS socket"
+    );
+
+    let mut bbops = connect_ipc_client(
+        &g_sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut bbnav = connect_ipc_client(
+        &v_sock,
+        IpcRole::VehicleClient,
+        &bbnav_key,
+        &v_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let ls_g = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_ipc_frame(&mut bbops, IpcRole::GroundClient),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(ls_g, IpcFrame::LinkState { dest_hash, .. } if dest_hash == v_hash));
+    let ls_v = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_ipc_frame(&mut bbnav, IpcRole::VehicleClient),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(ls_v, IpcFrame::LinkState { dest_hash, .. } if dest_hash == v_hash));
+
+    drop(bbops);
+    drop(bbnav);
+    let _ = g_child.kill();
+    let _ = v_child.kill();
+    let _ = g_child.wait();
+    let _ = v_child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2306,6 +2306,19 @@ impl MavlinkEdgeAdapter {
         self.teleop_deadman_clamped
     }
 
+    /// Synchronizes externally-arbitrated command mode and teleop deadman clamp state (for
+    /// example from `BblinkTeleopArbiter`) so `0xB1` `HEARTBEAT` custom-mode reporting reflects
+    /// the actual active mode and deadman transitions rather than falling back to `HoldPosition`.
+    pub fn sync_external_command_state(
+        &mut self,
+        staged_mode: Option<CompanionMode>,
+        teleop_deadman_clamped: bool,
+    ) {
+        self.staged_mode = staged_mode;
+        self.teleop_deadman_clamped = teleop_deadman_clamped;
+        self.last_teleop_rx_us = None;
+    }
+
     /// Returns the most recent trunk-validated [`AttitudeObservation`], if fresh within
     /// `COMPANION_TIMEOUT_US` (`200_000 us`) at `now_us`, or [`AttitudeObservation::Unavailable`]
     /// otherwise.

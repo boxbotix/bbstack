@@ -22,8 +22,11 @@ use bblink::ipc::{
     IpcFrame, IpcLinkTier, IpcRole, RedactedSigningKey, SupervisoryCommand, VEL_FRAME_BODY_NED,
 };
 use bblink::scheduler::VehicleRoute;
-use bbnav::{TrunkConfig, spawn_companion_trunk_io, start_trunk_bblink_ipc_with_clock_offset};
-use bbpolicy::PolicyConfig;
+use bbnav::{
+    CompanionModeKind, MavlinkMessage, TrunkConfig, decode_frame, decode_vehicle_heartbeat,
+    spawn_companion_trunk_io, start_trunk_bblink_ipc,
+};
+use bbpolicy::{CommandedTwist, PolicyConfig, PolicyRunner};
 use bbsim::{SitlConfig, VirtualReflexNode};
 use bbwire::{
     JointTelemetry, MAX_JOINTS, MAX_WIRE_FRAME_LEN, McuFrame, VehicleDomain, encode_mcu_frame,
@@ -134,11 +137,11 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         domain: VehicleDomain::Biped,
     };
 
-    // Independent host monotonic clock origins (ground +900 s vs vehicle +12 s).
-    let shared_origin = Instant::now();
-    let ground_clock = MonotonicClock::with_origin_and_offset_us(shared_origin, 900_000_000);
-    let vehicle_offset_us = 12_000_000u64;
-    let vehicle_clock = MonotonicClock::with_origin_and_offset_us(shared_origin, vehicle_offset_us);
+    // Independent host monotonic clock origins: ground shifted by +900 s vs real host
+    // CLOCK_MONOTONIC on vehicle bblink AND production start_trunk_bblink_ipc on bbnav
+    // with staggered startup (zero shared synthetic Instant origin).
+    let ground_clock = MonotonicClock::with_offset_us(900_000_000);
+    let vehicle_clock = MonotonicClock::host_monotonic();
 
     // Reserve loopback UDP ports cleanly.
     let probe_g = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -214,16 +217,14 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
     };
     let trunk = spawn_companion_trunk_io(rx, tx, trunk_cfg.clone()).unwrap();
 
-    // Start bbnav --bblink-ipc client (including synchronous ONNX load) BEFORE starting the
-    // 1 kHz VirtualReflexNode loop so ONNX model loading never stalls ClockSync convergence.
-    let bblink_task = start_trunk_bblink_ipc_with_clock_offset(
-        &trunk_cfg,
-        &trunk,
-        shared_origin,
-        vehicle_offset_us,
-    )
-    .await
-    .unwrap();
+    // Stagger startup between vehicle bblink and bbnav to prove shared host CLOCK_MONOTONIC
+    // never skews deadlines across independent process start times.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Start production bbnav --bblink-ipc client (reading OS CLOCK_MONOTONIC directly, including
+    // synchronous ONNX load) BEFORE starting the 1 kHz VirtualReflexNode loop so ONNX model
+    // loading never stalls ClockSync convergence.
+    let bblink_task = start_trunk_bblink_ipc(&trunk_cfg, &trunk).await.unwrap();
 
     let stop_node = Arc::new(AtomicBool::new(false));
     let latest_mcu_us = Arc::new(AtomicU64::new(0));
@@ -376,14 +377,89 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 2. Walk -> Stand -> Walk transition: send an older pre-entry velocity right before Stand
-    //    and re-enter Walk, verifying fresh post-entry velocity drives CompanionActive and 0xB1
-    //    UxsTelemetry returns to bbops over RF!
-    for cmd in [
-        SupervisoryCommand::Walk,
-        SupervisoryCommand::Stand,
-        SupervisoryCommand::Walk,
-    ] {
+    // 2. Walk -> queued old velocity -> Stand -> Walk transition hygiene + independent
+    //    4-output (`active_mask = 0x000f`) vs 13-axis (`0x1fff` JointTelemetry/posture) oracle:
+    //    compute independent zero-twist vs nonzero-twist reference targets from a standalone
+    //    PolicyRunner with the exact mlp_4dof.onnx fixture.
+    let mut zero_oracle_runner =
+        PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config()).unwrap();
+    let zero_oracle_targets = zero_oracle_runner
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist::ZERO,
+            &wire_joint_telemetry(0),
+        )
+        .unwrap()
+        .targets;
+    let mut zero_steady_targets = zero_oracle_targets;
+    for _ in 0..16 {
+        zero_steady_targets = zero_oracle_runner
+            .step(
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                CommandedTwist::ZERO,
+                &wire_joint_telemetry(0),
+            )
+            .unwrap()
+            .targets;
+    }
+
+    let mut nonzero_oracle_runner =
+        PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config()).unwrap();
+    let nonzero_oracle_targets = nonzero_oracle_runner
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist {
+                vx_m_s: 0.8,
+                vy_m_s: 0.0,
+                yaw_rate_rad_s: 0.2,
+            },
+            &wire_joint_telemetry(0),
+        )
+        .unwrap()
+        .targets;
+    assert_ne!(
+        zero_steady_targets.pos_le[..4],
+        nonzero_oracle_targets.pos_le[..4],
+        "mlp_4dof.onnx fixture must distinguish nonzero twist from zero twist on active outputs 0..4"
+    );
+
+    // Enter Walk, send an old pre-exit velocity, immediately leave Walk via Stand, and re-enter Walk:
+    // the pre-exit velocity MUST be cleared so re-entered Walk supplies zero twist (not old motion).
+    let t0 = ground_clock.now_us();
+    write_ipc_frame(
+        &mut bbops,
+        &IpcFrame::SupervisoryCmd {
+            sysid: 1,
+            created_mono_us: t0,
+            deadline_mono_us: t0 + 500_000,
+            raw_cmd: SupervisoryCommand::Walk as u8,
+            param: 0.0,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let t_old = ground_clock.now_us();
+    write_ipc_frame(
+        &mut bbops,
+        &IpcFrame::TeleopVelocity {
+            sysid: 1,
+            created_mono_us: t_old,
+            deadline_mono_us: t_old + 250_000,
+            frame: VEL_FRAME_BODY_NED,
+            vx_m_s: 0.8,
+            vy_m_s: 0.0,
+            vz_m_s: 0.0,
+            yaw_rate_rad_s: 0.2,
+        },
+    )
+    .await
+    .unwrap();
+    // Immediately Stand then Walk; old velocity must not carry across re-entry.
+    for cmd in [SupervisoryCommand::Stand, SupervisoryCommand::Walk] {
         let now_g = ground_clock.now_us();
         write_ipc_frame(
             &mut bbops,
@@ -397,66 +473,115 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         )
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Send a fresh post-entry BODY_NED TeleopVelocity in Walk.
+    // Confirm zero-twist output after Walk re-entry (before sending fresh post-entry velocity).
+    let mut saw_zero_reentry = false;
+    let reentry_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < reentry_deadline {
+        if let Some(cmd) = node.lock().await.last_command()
+            && let bbwire::CompanionMode::LeggedJointTargets(t) = cmd.1.mode
+            && t.active_mask == 0x000F
+            && (t.pos_le[..4] == zero_steady_targets.pos_le[..4]
+                || t.pos_le[..4] == zero_oracle_targets.pos_le[..4])
+        {
+            saw_zero_reentry = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        saw_zero_reentry,
+        "Walk -> Stand -> Walk re-entry must emit zero-twist targets on active 4-DoF outputs before fresh input"
+    );
+
+    // Send a fresh post-entry BODY_NED TeleopVelocity in Walk with 220 ms TTL.
     let now_g = ground_clock.now_us();
     write_ipc_frame(
         &mut bbops,
         &IpcFrame::TeleopVelocity {
             sysid: 1,
             created_mono_us: now_g,
-            deadline_mono_us: now_g + 250_000,
+            deadline_mono_us: now_g + 220_000,
             frame: VEL_FRAME_BODY_NED,
-            vx_m_s: 0.4,
+            vx_m_s: 0.8,
             vy_m_s: 0.0,
             vz_m_s: 0.0,
-            yaw_rate_rad_s: 0.05,
+            yaw_rate_rad_s: 0.2,
         },
     )
     .await
     .unwrap();
 
-    // Verify Biped reaches CompanionActive and bbops receives 0xB1 UxsTelemetry back over RF!
-    let mut saw_companion_active = false;
-    let mut saw_uxs_telemetry = false;
+    // Verify Biped reaches CompanionActive with nonzero-twist 4-DoF targets (distinct from zero
+    // twist) AND bbops decodes a genuine 0xB1 HEARTBEAT reporting CompanionModeKind::LeggedJointTargets!
+    let mut saw_nonzero_targets = false;
+    let mut saw_legged_heartbeat = false;
     let poll_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < poll_deadline && !(saw_companion_active && saw_uxs_telemetry) {
-        if node
-            .lock()
-            .await
-            .last_legged_output()
-            .is_some_and(|o| o.phase == LeggedPosturePhase::CompanionActive)
+    while Instant::now() < poll_deadline && !(saw_nonzero_targets && saw_legged_heartbeat) {
         {
-            saw_companion_active = true;
+            let n = node.lock().await;
+            if n.last_legged_output()
+                .is_some_and(|o| o.phase == LeggedPosturePhase::CompanionActive)
+                && let Some(cmd) = n.last_command()
+                && let bbwire::CompanionMode::LeggedJointTargets(t) = cmd.1.mode
+                && t.active_mask == 0x000F
+                && t.pos_le[..4] != zero_steady_targets.pos_le[..4]
+                && t.pos_le[..4] != zero_oracle_targets.pos_le[..4]
+            {
+                saw_nonzero_targets = true;
+            }
         }
         if let Ok(Ok(IpcFrame::UxsTelemetry {
             sysid: 1,
             mavlink_frame,
         })) = tokio::time::timeout(
-            Duration::from_millis(50),
+            Duration::from_millis(25),
             read_ipc_frame(&mut bbops, IpcRole::GroundClient),
         )
         .await
         {
-            assert_eq!(mavlink_frame[0], 0xFD, "must be MAVLink v2 frame");
-            saw_uxs_telemetry = true;
+            let decoded = decode_frame(&mavlink_frame).expect("valid 0xB1 MAVLink v2 frame");
+            if let MavlinkMessage::Heartbeat(hb) = decoded.message {
+                let vhb = decode_vehicle_heartbeat(hb).expect("valid 0xB1 custom_mode");
+                if vhb.custom.companion_mode == CompanionModeKind::LeggedJointTargets {
+                    saw_legged_heartbeat = true;
+                }
+            }
         }
     }
-    if !saw_companion_active {
-        let n = node.lock().await;
-        panic!(
-            "13-DoF Biped must enter CompanionActive during Walk; legged={:?}, last_cmd={:?}, armed={}, trunk={:?}",
-            n.last_legged_output(),
-            n.last_command(),
-            n.mux().is_armed(),
-            trunk.observe_state().health
-        );
+    assert!(
+        saw_nonzero_targets,
+        "fresh post-entry Walk velocity must drive nonzero 4-DoF targets distinct from zero-twist oracle"
+    );
+    assert!(
+        saw_legged_heartbeat,
+        "bbops must receive decoded 0xB1 HEARTBEAT reporting CompanionModeKind::LeggedJointTargets"
+    );
+
+    // Wait past the 220 ms deadline with NO next velocity packet and verify targets return to
+    // zero-twist while remaining in CompanionActive.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let mut saw_expired_zero = false;
+    let exp_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < exp_deadline {
+        if let Some(cmd) = node.lock().await.last_command()
+            && let bbwire::CompanionMode::LeggedJointTargets(t) = cmd.1.mode
+            && t.active_mask == 0x000F
+        {
+            if t.pos_le[..4] == zero_steady_targets.pos_le[..4]
+                || t.pos_le[..4] == zero_oracle_targets.pos_le[..4]
+            {
+                saw_expired_zero = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        saw_uxs_telemetry,
-        "bbops must receive 0xB1 UxsTelemetry back over RF + UDS"
+        saw_expired_zero,
+        "Walk must return to zero-twist targets after 220 ms expiry with no next packet"
     );
 
     // 3. CrouchSafe over RF immediately triggers 700 ms P1_CROUCH_SAFE on Biped!

@@ -877,6 +877,16 @@ impl PolicyRunner {
         self.prev_action.fill(0.0);
     }
 
+    /// Restores a previously captured `prev_action` slice (used when a speculative nonzero-twist
+    /// inference expires during inference and must be suppressed before staging).
+    pub fn restore_prev_action(&mut self, saved: &[f32]) {
+        if saved.len() == self.prev_action.len() {
+            self.prev_action.copy_from_slice(saved);
+        } else {
+            self.reset();
+        }
+    }
+
     /// Runs one deterministic policy inference step. On any validation, inference, non-finite, or
     /// packing failure, zeroes `prev_action` before returning `Err`; retains clipped `prev_action`
     /// only when the full step succeeds.

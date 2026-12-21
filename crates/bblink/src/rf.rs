@@ -19,8 +19,9 @@ use bbwire::{CLOCK_DRIFT_GUARD_US, ClockSync, MAX_CLOCK_SKEW_PPM, skew_bound_us}
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
 use crate::ipc::{
-    MAX_UXS_MAVLINK_LEN, MIN_UXS_MAVLINK_LEN, UXS_SUPERVISORY_CMD, UXS_TELEOP_VELOCITY,
-    VEL_FRAME_BODY_NED, VEL_FRAME_LOCAL_NED, random_nonzero_u64, validate_uxs_mavlink_v2,
+    CmdRejectReason, MAX_UXS_MAVLINK_LEN, MIN_UXS_MAVLINK_LEN, UXS_SUPERVISORY_CMD,
+    UXS_TELEOP_VELOCITY, VEL_FRAME_BODY_NED, VEL_FRAME_LOCAL_NED, random_nonzero_u64,
+    validate_uxs_mavlink_v2,
 };
 
 /// Maximum unfragmented inner RF frame size (`383` bytes, envelope bytes excluded).
@@ -41,6 +42,8 @@ pub const RF_SIG_DOMAIN: &[u8] = b"bblink-rf-v1";
 
 /// Inner `UxsC2` RF op byte for `UxsTelemetry` (`0x04`, distinct from `0x02` velocity & `0x03` supervisory).
 pub const RF_UXS_OP_TELEMETRY: u8 = 0x04;
+/// Inner `UxsC2` RF op byte for vehicle-originated `CmdReject` relay (`0x05`, 5 B total).
+pub const RF_UXS_OP_CMD_REJECT: u8 = 0x05;
 
 /// Inner `LinkCtrl` (`traffic_class = 0xFF`) message types.
 pub const RF_CTRL_SESSION_HELLO: u8 = 0x01;
@@ -334,9 +337,33 @@ pub enum UxsRfMsg {
         sysid: u8,
         mavlink_frame: Vec<u8>,
     },
+    CmdReject {
+        sysid: u8,
+        rejected_type: u8,
+        rejected_cmd: u8,
+        reason: CmdRejectReason,
+    },
 }
 
 impl UxsRfMsg {
+    pub fn encode_cmd_reject(
+        sysid: u8,
+        rejected_type: u8,
+        rejected_cmd: u8,
+        reason: CmdRejectReason,
+    ) -> Result<Vec<u8>, RfEnvelopeError> {
+        if rejected_type != UXS_TELEOP_VELOCITY && rejected_type != UXS_SUPERVISORY_CMD {
+            return Err(RfEnvelopeError::InvalidInner("invalid cmd_reject type"));
+        }
+        Ok(vec![
+            RF_UXS_OP_CMD_REJECT,
+            sysid,
+            rejected_type,
+            rejected_cmd,
+            reason as u8,
+        ])
+    }
+
     pub fn encode_telemetry(sysid: u8, mavlink_frame: &[u8]) -> Result<Vec<u8>, RfEnvelopeError> {
         if !validate_uxs_mavlink_v2(mavlink_frame, sysid) {
             return Err(RfEnvelopeError::InvalidInner("invalid uxs telemetry"));
@@ -404,6 +431,23 @@ impl UxsRfMsg {
                 Ok(Self::UxsTelemetry {
                     sysid,
                     mavlink_frame: mavlink_frame.to_vec(),
+                })
+            }
+            RF_UXS_OP_CMD_REJECT if bytes.len() == 5 => {
+                let sysid = bytes[1];
+                let rejected_type = bytes[2];
+                let rejected_cmd = bytes[3];
+                if rejected_type != UXS_TELEOP_VELOCITY && rejected_type != UXS_SUPERVISORY_CMD {
+                    return Err(RfEnvelopeError::InvalidInner("invalid rf cmd_reject type"));
+                }
+                let reason = CmdRejectReason::from_byte(bytes[4]).ok_or(
+                    RfEnvelopeError::InvalidInner("invalid rf cmd_reject reason"),
+                )?;
+                Ok(Self::CmdReject {
+                    sysid,
+                    rejected_type,
+                    rejected_cmd,
+                    reason,
                 })
             }
             _ => Err(RfEnvelopeError::InvalidInner("unknown or bad uxs_c2")),
@@ -591,6 +635,7 @@ pub struct RfPeerSession {
     tx_seq: u64,
     last_rx_seq: u64,
     pending_init_nonce: Option<u64>,
+    pending_init_sent_us: Option<u64>,
     pending_responder: Option<(u64, u64)>,
     pub clock: PeerClockBound,
 }
@@ -616,9 +661,42 @@ impl RfPeerSession {
             tx_seq: 0,
             last_rx_seq: 0,
             pending_init_nonce: None,
+            pending_init_sent_us: None,
             pending_responder: None,
             clock: PeerClockBound::default(),
         }
+    }
+
+    /// Resets an unresponsive or failed session so the initiator can negotiate a brand-new
+    /// 3-way session without ever reopening stale sequence or clock state.
+    pub fn reset_for_rehandshake(&mut self) {
+        self.active_session_id = None;
+        self.tx_seq = 0;
+        self.last_rx_seq = 0;
+        self.pending_init_nonce = None;
+        self.pending_init_sent_us = None;
+        self.clock.reset();
+    }
+
+    /// Initiates a fresh 3-way handshake only if no session is active and either no handshake is
+    /// pending or the previous `SessionHello` has waited at least `retry_interval_us` (allowing
+    /// full round-trips across high-latency RF links without invalidating in-flight `Ack`s).
+    pub fn maybe_start_handshake(
+        &mut self,
+        now_us: u64,
+        retry_interval_us: u64,
+    ) -> Result<Option<RfEnvelope>, String> {
+        if self.active_session_id.is_some() {
+            return Ok(None);
+        }
+        if self.pending_init_nonce.is_some()
+            && self
+                .pending_init_sent_us
+                .is_some_and(|sent| now_us.saturating_sub(sent) < retry_interval_us)
+        {
+            return Ok(None);
+        }
+        self.start_handshake(now_us).map(Some)
     }
 
     #[must_use]
@@ -647,6 +725,7 @@ impl RfPeerSession {
     pub fn start_handshake_with_nonce(&mut self, init_nonce: u64, tx_mono_us: u64) -> RfEnvelope {
         assert!(init_nonce != 0, "init_nonce must be nonzero");
         self.pending_init_nonce = Some(init_nonce);
+        self.pending_init_sent_us = Some(tx_mono_us);
         RfEnvelope {
             traffic_class: TrafficClass::LinkCtrl,
             sender_dest_hash: self.local_dest_hash,
@@ -778,6 +857,7 @@ impl RfPeerSession {
                 }
                 // Commit pending initiator exchange exactly once.
                 self.pending_init_nonce = None;
+                self.pending_init_sent_us = None;
                 self.commit_session(resp_nonce);
                 let reply = RfEnvelope {
                     traffic_class: TrafficClass::LinkCtrl,

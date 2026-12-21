@@ -489,7 +489,20 @@ struct StagedCommand {
     staged_at_companion_us: u64,
     source_companion_us: u64,
     boot_session_epoch: Option<u64>,
+    expires_at_companion_us: Option<u64>,
     mode: CompanionMode,
+}
+
+#[inline]
+const fn stop_mode_rank(mode: CompanionMode) -> u8 {
+    match mode {
+        CompanionMode::Disarmed => 3,
+        CompanionMode::BellyFlopPerch => 2,
+        CompanionMode::HoldPosition => 1,
+        CompanionMode::TeleopVelocity { .. }
+        | CompanionMode::AutonomousVelocity { .. }
+        | CompanionMode::LeggedJointTargets(_) => 0,
+    }
 }
 
 /// Atomic snapshot of the locked `ClockSync` offset, causal sample offset bounds, and sync anchor
@@ -635,6 +648,7 @@ pub struct ArmRequestIntent {
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
+    arm_cancel_epoch: u64,
     expires_at_companion_us: Option<u64>,
 }
 
@@ -644,6 +658,7 @@ struct ArmWriteGuard {
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
+    arm_cancel_epoch: u64,
     expires_at_companion_us: Option<u64>,
 }
 
@@ -686,6 +701,7 @@ impl ArmRequestIntent {
             requested_at_companion_us: self.requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
+            arm_cancel_epoch: self.arm_cancel_epoch,
             expires_at_companion_us: self.expires_at_companion_us,
         }
     }
@@ -694,6 +710,7 @@ impl ArmRequestIntent {
 #[derive(Debug)]
 pub struct CompanionTrunkCore {
     core_instance_id: u64,
+    arm_cancel_epoch: u64,
     decoder: McuFrameDecoder<MAX_COBS_BODY_LEN>,
     clock_sync: ClockSync,
     clock_lock_epoch: u64,
@@ -760,6 +777,7 @@ impl CompanionTrunkCore {
     ) -> Self {
         Self {
             core_instance_id: 0,
+            arm_cancel_epoch: 0,
             decoder: McuFrameDecoder::new(),
             clock_sync: ClockSync::new(max_rtt_us, max_slew_us),
             clock_lock_epoch: 0,
@@ -1069,6 +1087,12 @@ impl CompanionTrunkCore {
         self.begin_arm_request_inner(requested_at_companion_us, Some(expires_at_companion_us))
     }
 
+    /// Invalidates all previously captured [`ArmRequestIntent`]s and active [`ArmWriteGuard`]s
+    /// (called when a superseding stop or disconnect cancels any queued or in-flight Arm).
+    pub fn cancel_arm_requests(&mut self) {
+        self.arm_cancel_epoch = self.arm_cancel_epoch.wrapping_add(1);
+    }
+
     fn begin_arm_request_inner(
         &mut self,
         requested_at_companion_us: u64,
@@ -1090,6 +1114,7 @@ impl CompanionTrunkCore {
             requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
+            arm_cancel_epoch: self.arm_cancel_epoch,
             expires_at_companion_us,
         })
     }
@@ -1109,6 +1134,7 @@ impl CompanionTrunkCore {
         }
         if guard.clock_lock_epoch != self.clock_lock_epoch
             || guard.boot_session_epoch != self.boot_session_epoch
+            || guard.arm_cancel_epoch != self.arm_cancel_epoch
         {
             return false;
         }
@@ -1849,8 +1875,11 @@ pub struct TrunkCommandHandle {
     core: Arc<Mutex<CompanionTrunkCore>>,
     next_cmd_revision: Arc<AtomicU64>,
     mode_tx: watch::Sender<Option<StagedCommand>>,
+    pending_stop: Arc<Mutex<Option<StagedCommand>>>,
+    stop_wake: Arc<Notify>,
     pending_arm: Arc<Mutex<Option<ArmRequestIntent>>>,
     arm_wake: Arc<Notify>,
+    purge_tx: watch::Sender<u64>,
     has_tap: bool,
 }
 
@@ -1941,6 +1970,46 @@ impl TrunkCommandHandle {
         self.stage_command(now_us, source_companion_us, Some(boot_session_epoch), mode)
     }
 
+    /// Stages one fresh [`CompanionMode`] update bound to `boot_session_epoch` and carrying an
+    /// absolute companion expiry timestamp `expires_at_companion_us`.
+    pub fn set_command_mode_for_boot_before(
+        &self,
+        boot_session_epoch: u64,
+        source_companion_us: u64,
+        expires_at_companion_us: u64,
+        mode: CompanionMode,
+    ) -> bool {
+        let now_us = self.now_companion_us();
+        self.stage_command_with_deadline(
+            now_us,
+            source_companion_us,
+            Some(boot_session_epoch),
+            Some(expires_at_companion_us),
+            mode,
+        )
+    }
+
+    /// Refreshes an already-active neutral hold/crouch keepalive mode without cancelling an
+    /// in-flight `ArmRequestIntent` submitted after entering that neutral posture (`Disarmed`
+    /// still always cancels any pending `Arm` and pins stop priority).
+    pub(crate) fn refresh_command_mode_for_boot(
+        &self,
+        boot_session_epoch: u64,
+        source_companion_us: u64,
+        mode: CompanionMode,
+    ) -> bool {
+        let now_us = self.now_companion_us();
+        let superseding_stop = matches!(mode, CompanionMode::Disarmed);
+        self.stage_command_inner(
+            now_us,
+            source_companion_us,
+            Some(boot_session_epoch),
+            None,
+            mode,
+            superseding_stop,
+        )
+    }
+
     pub(crate) fn stage_command(
         &self,
         now_us: u64,
@@ -1948,23 +2017,108 @@ impl TrunkCommandHandle {
         boot_session_epoch: Option<u64>,
         mode: CompanionMode,
     ) -> bool {
+        self.stage_command_with_deadline(
+            now_us,
+            source_companion_us,
+            boot_session_epoch,
+            None,
+            mode,
+        )
+    }
+
+    pub(crate) fn stage_command_with_deadline(
+        &self,
+        now_us: u64,
+        source_companion_us: u64,
+        boot_session_epoch: Option<u64>,
+        expires_at_companion_us: Option<u64>,
+        mode: CompanionMode,
+    ) -> bool {
+        let superseding_stop = stop_mode_rank(mode) > 0;
+        self.stage_command_inner(
+            now_us,
+            source_companion_us,
+            boot_session_epoch,
+            expires_at_companion_us,
+            mode,
+            superseding_stop,
+        )
+    }
+
+    fn stage_command_inner(
+        &self,
+        now_us: u64,
+        source_companion_us: u64,
+        boot_session_epoch: Option<u64>,
+        expires_at_companion_us: Option<u64>,
+        mode: CompanionMode,
+        superseding_stop: bool,
+    ) -> bool {
         if !mode_is_finite(&mode) || source_companion_us > now_us {
             return false;
         }
+        if expires_at_companion_us.is_some_and(|exp| now_us >= exp) {
+            return false;
+        }
         let revision = self.next_cmd_revision.fetch_add(1, Ordering::Relaxed);
-        let _ = self.mode_tx.send(Some(StagedCommand {
+        let staged = StagedCommand {
             revision,
             staged_at_companion_us: now_us,
             source_companion_us,
             boot_session_epoch,
+            expires_at_companion_us,
             mode,
-        }));
+        };
+        if superseding_stop {
+            let rank = stop_mode_rank(mode);
+            // Superseding stop immediately cancels any queued or in-flight Arm write and pins
+            // stop priority ahead of follow-on velocity/target updates until delivered.
+            self.cancel_pending_arm();
+            {
+                let mut slot = self
+                    .pending_stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let replace = match *slot {
+                    None => true,
+                    Some(prev) => {
+                        rank >= stop_mode_rank(prev.mode)
+                            || prev.boot_session_epoch != boot_session_epoch
+                    }
+                };
+                if replace {
+                    *slot = Some(staged);
+                }
+            }
+            self.stop_wake.notify_one();
+        }
+        let _ = self.mode_tx.send(Some(staged));
         true
     }
 
-    /// Clears any staged [`CompanionMode`] so zero `CompanionCommand` frames are emitted while
-    /// keeping `40 Hz` `Ping` `ClockSync` traffic active.
+    /// Immediately cancels any queued or currently blocked [`ArmRequestIntent`] write without
+    /// altering link health or triggering a serial purge.
+    pub fn cancel_pending_arm(&self) {
+        *self
+            .pending_arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_arm_requests();
+        self.purge_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Clears any staged [`CompanionMode`], cancels any pending or blocked Arm write, and clears
+    /// pending stops so zero `CompanionCommand` / `ArmRequest` frames are emitted while keeping
+    /// `40 Hz` `Ping` `ClockSync` traffic active.
     pub fn clear_command_mode(&self) {
+        self.cancel_pending_arm();
+        *self
+            .pending_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let _ = self.mode_tx.send(None);
     }
 
@@ -2291,12 +2445,15 @@ where
     });
 
     let (mode_tx, mode_rx) = watch::channel::<Option<StagedCommand>>(None);
+    let pending_stop: Arc<Mutex<Option<StagedCommand>>> = Arc::new(Mutex::new(None));
+    let stop_wake = Arc::new(Notify::new());
     let pending_arm: Arc<Mutex<Option<ArmRequestIntent>>> = Arc::new(Mutex::new(None));
     let arm_wake = Arc::new(Notify::new());
     let (telemetry_tx, telemetry_rx) = watch::channel(None);
     let (health_tx, health_rx) = watch::channel(initial_health);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (purge_tx, purge_rx) = watch::channel(0u64);
+    let handle_purge_tx = purge_tx.clone();
     let cmd_wake = Arc::new(Notify::new());
 
     let reader_core = Arc::clone(&core);
@@ -2390,6 +2547,8 @@ where
     let mut writer_shutdown = shutdown_rx;
     let mut writer_purge_rx = purge_rx;
     let mut writer_mode_rx = mode_rx;
+    let writer_pending_stop = Arc::clone(&pending_stop);
+    let writer_stop_wake = Arc::clone(&stop_wake);
     let writer_cmd_wake = cmd_wake;
     let writer_pending_arm = Arc::clone(&pending_arm);
     let writer_arm_wake = Arc::clone(&arm_wake);
@@ -2427,6 +2586,7 @@ where
                     }
                 }
                 Ok(()) = writer_purge_rx.changed() => {}
+                _ = writer_stop_wake.notified() => {}
                 _ = ping_ticker.tick() => {
                     send_ping = true;
                 }
@@ -2510,7 +2670,9 @@ where
                                 break;
                             }
                         }
-                        WriteOutcome::BootEpochMismatch | WriteOutcome::ArmGuardInvalidated => {}
+                        WriteOutcome::BootEpochMismatch
+                        | WriteOutcome::ArmGuardInvalidated
+                        | WriteOutcome::CommandExpired => {}
                         WriteOutcome::TimedOut => {
                             {
                                 let mut guard = writer_core
@@ -2595,7 +2757,135 @@ where
                                 break;
                             }
                         }
-                        WriteOutcome::BootEpochMismatch | WriteOutcome::ArmGuardInvalidated => {}
+                        WriteOutcome::BootEpochMismatch
+                        | WriteOutcome::ArmGuardInvalidated
+                        | WriteOutcome::CommandExpired => {}
+                        WriteOutcome::TimedOut => {
+                            writer_core
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .note_tx_write_timeout();
+                            if on_tx_discard().is_err() {
+                                fail_writer_transport(
+                                    boot,
+                                    &writer_core,
+                                    &health_tx,
+                                    &writer_stop_tx,
+                                );
+                                break;
+                            }
+                        }
+                        WriteOutcome::FatalIo => {
+                            fail_writer_transport(boot, &writer_core, &health_tx, &writer_stop_tx);
+                            break;
+                        }
+                        WriteOutcome::Shutdown => break,
+                    }
+                }
+            }
+
+            // Always drain any pending high-priority stop (Disarmed / BellyFlopPerch /
+            // HoldPosition) ahead of normal commands and Arm intents so a follow-on velocity or
+            // pending Arm can never displace an unconsumed stop while the writer is busy.
+            let pending_stop_cmd = *writer_pending_stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stop_cmd) = pending_stop_cmd {
+                let now_us = elapsed_us(boot);
+                let mut drop_stop = false;
+                let encoded = {
+                    let mut guard = writer_core
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let lock_epoch = guard.clock_lock_epoch();
+                    if stop_cmd
+                        .boot_session_epoch
+                        .is_some_and(|expected| expected != guard.boot_session_epoch())
+                        || stop_cmd
+                            .expires_at_companion_us
+                            .is_some_and(|exp| now_us >= exp)
+                        || last_delivered_cmd == Some((stop_cmd.revision, lock_epoch))
+                    {
+                        drop_stop = true;
+                        None
+                    } else {
+                        guard
+                            .encode_command_staged(
+                                now_us,
+                                stop_cmd.staged_at_companion_us,
+                                stop_cmd.source_companion_us,
+                                stop_cmd.mode,
+                                &mut wire_buf,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|slice| (slice.len(), lock_epoch))
+                    }
+                };
+                if drop_stop {
+                    let mut slot = writer_pending_stop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_some_and(|cur| cur.revision == stop_cmd.revision) {
+                        *slot = None;
+                    }
+                } else if let Some((len, lock_epoch)) = encoded {
+                    let outcome = write_frame_bounded_inner(
+                        &mut writer,
+                        &wire_buf[..len],
+                        write_timeout,
+                        boot,
+                        &writer_core,
+                        &mut writer_purge_rx,
+                        &mut writer_shutdown,
+                        &mut need_resync_delimiter,
+                        stop_cmd.boot_session_epoch,
+                        None,
+                        stop_cmd.expires_at_companion_us,
+                    )
+                    .await;
+                    match outcome {
+                        WriteOutcome::Delivered => {
+                            let sent_us = elapsed_us(boot);
+                            last_delivered_cmd = Some((stop_cmd.revision, lock_epoch));
+                            {
+                                let mut slot = writer_pending_stop
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if slot.is_some_and(|cur| cur.revision == stop_cmd.revision) {
+                                    *slot = None;
+                                }
+                            }
+                            writer_core
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .note_command_sent(sent_us);
+                            // Yield to next loop iteration so a follow-on velocity or target
+                            // command is never coalesced into the same burst right behind a stop.
+                            continue;
+                        }
+                        WriteOutcome::BootEpochMismatch
+                        | WriteOutcome::ArmGuardInvalidated
+                        | WriteOutcome::CommandExpired => {
+                            let mut slot = writer_pending_stop
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_some_and(|cur| cur.revision == stop_cmd.revision) {
+                                *slot = None;
+                            }
+                        }
+                        WriteOutcome::StalePurge => {
+                            if !drain_pending_stale_purge(
+                                boot,
+                                &writer_core,
+                                &health_tx,
+                                &writer_stop_tx,
+                                &mut need_resync_delimiter,
+                                &mut on_tx_discard,
+                            ) {
+                                break;
+                            }
+                        }
                         WriteOutcome::TimedOut => {
                             writer_core
                                 .lock()
@@ -2636,6 +2926,9 @@ where
                             if staged_cmd
                                 .boot_session_epoch
                                 .is_some_and(|expected| expected != guard.boot_session_epoch())
+                                || staged_cmd
+                                    .expires_at_companion_us
+                                    .is_some_and(|exp| now_us >= exp)
                                 || last_delivered_cmd == Some((staged_cmd.revision, lock_epoch))
                             {
                                 None
@@ -2654,7 +2947,7 @@ where
                             }
                         };
                         if let Some((len, lock_epoch)) = encoded {
-                            let outcome = write_frame_bounded(
+                            let outcome = write_frame_bounded_inner(
                                 &mut writer,
                                 &wire_buf[..len],
                                 write_timeout,
@@ -2664,6 +2957,8 @@ where
                                 &mut writer_shutdown,
                                 &mut need_resync_delimiter,
                                 staged_cmd.boot_session_epoch,
+                                None,
+                                staged_cmd.expires_at_companion_us,
                             )
                             .await;
                             match outcome {
@@ -2676,7 +2971,8 @@ where
                                         .note_command_sent(sent_us);
                                 }
                                 WriteOutcome::BootEpochMismatch
-                                | WriteOutcome::ArmGuardInvalidated => {}
+                                | WriteOutcome::ArmGuardInvalidated
+                                | WriteOutcome::CommandExpired => {}
                                 WriteOutcome::StalePurge => {
                                     if !drain_pending_stale_purge(
                                         boot,
@@ -2759,8 +3055,9 @@ where
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .note_arm_request_sent();
                             }
-                            WriteOutcome::BootEpochMismatch | WriteOutcome::ArmGuardInvalidated => {
-                            }
+                            WriteOutcome::BootEpochMismatch
+                            | WriteOutcome::ArmGuardInvalidated
+                            | WriteOutcome::CommandExpired => {}
                             WriteOutcome::StalePurge => {
                                 if !drain_pending_stale_purge(
                                     boot,
@@ -2823,8 +3120,11 @@ where
             core: handle_core,
             next_cmd_revision: Arc::new(AtomicU64::new(1)),
             mode_tx,
+            pending_stop,
+            stop_wake,
             pending_arm,
             arm_wake,
+            purge_tx: handle_purge_tx,
             has_tap: tap.is_some(),
         },
         bench_hold,
@@ -2893,6 +3193,7 @@ enum WriteOutcome {
     StalePurge,
     BootEpochMismatch,
     ArmGuardInvalidated,
+    CommandExpired,
     TimedOut,
     FatalIo,
     Shutdown,
@@ -2902,18 +3203,21 @@ enum WriteOutcome {
 ///
 /// Transport boundary: bytes already accepted by the underlying OS transport buffer before reboot
 /// detection cannot be recalled by an epoch check; any remaining bytes not yet handed to the inner
-/// writer are abandoned on epoch or arm-guard invalidation, and any aborted partial write requests
-/// bounded COBS overflow padding (`COBS_ABORT_RESYNC`) before the next frame so an in-flight COBS
-/// body cannot be completed by a bare `0x00` delimiter while keeping the trunk running.
+/// writer are abandoned on epoch, arm-guard, or command-expiry invalidation, and any aborted
+/// partial write requests bounded COBS overflow padding (`COBS_ABORT_RESYNC`) before the next
+/// frame so an in-flight COBS body cannot be completed by a bare `0x00` delimiter while keeping
+/// the trunk running.
 struct PurgeGuardedWriter<'a, W> {
     inner: &'a mut W,
     boot: Instant,
     core: &'a Mutex<CompanionTrunkCore>,
     expected_boot_epoch: Option<u64>,
     arm_guard: Option<ArmWriteGuard>,
+    cmd_deadline_us: Option<u64>,
     aborted_for_stale_purge: bool,
     aborted_for_boot_epoch: bool,
     aborted_for_arm_guard: bool,
+    aborted_for_cmd_expired: bool,
     wrote_any_bytes: bool,
 }
 
@@ -2948,6 +3252,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PurgeGuardedWriter<'_, W> {
             drop(guard);
             self.aborted_for_arm_guard = true;
             return Poll::Ready(Err(std::io::Error::other("arm request guard invalidated")));
+        }
+        if self.cmd_deadline_us.is_some_and(|exp| now_us >= exp) {
+            drop(guard);
+            self.aborted_for_cmd_expired = true;
+            return Poll::Ready(Err(std::io::Error::other(
+                "staged command deadline expired",
+            )));
         }
         // Keep `core` locked across the synchronous nonblocking `poll_write` (released before
         // returning `Poll`, never held across an `.await`) so a concurrent reader boot or lock
@@ -3011,6 +3322,36 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
     expected_boot_epoch: Option<u64>,
     arm_guard: Option<ArmWriteGuard>,
 ) -> WriteOutcome {
+    write_frame_bounded_inner(
+        writer,
+        wire,
+        write_timeout,
+        boot,
+        core,
+        purge_rx,
+        shutdown_rx,
+        need_resync_delimiter,
+        expected_boot_epoch,
+        arm_guard,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_frame_bounded_inner<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    wire: &[u8],
+    write_timeout: Duration,
+    boot: Instant,
+    core: &Mutex<CompanionTrunkCore>,
+    purge_rx: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    need_resync_delimiter: &mut bool,
+    expected_boot_epoch: Option<u64>,
+    arm_guard: Option<ArmWriteGuard>,
+    cmd_deadline_us: Option<u64>,
+) -> WriteOutcome {
     if *shutdown_rx.borrow_and_update() {
         return WriteOutcome::Shutdown;
     }
@@ -3021,9 +3362,11 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
         core,
         expected_boot_epoch,
         arm_guard,
+        cmd_deadline_us,
         aborted_for_stale_purge: false,
         aborted_for_boot_epoch: false,
         aborted_for_arm_guard: false,
+        aborted_for_cmd_expired: false,
         wrote_any_bytes: false,
     };
     let stale_or_arm_guard = async {
@@ -3043,14 +3386,15 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
                 {
                     return WriteOutcome::ArmGuardInvalidated;
                 }
+                if cmd_deadline_us.is_some_and(|exp| now_us >= exp) {
+                    return WriteOutcome::CommandExpired;
+                }
                 let stale_dl = guard.next_stale_deadline_us();
                 let arm_dl = arm_guard.and_then(|g| guard.arm_write_guard_deadline_us(g));
-                match (stale_dl, arm_dl) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                }
+                [stale_dl, arm_dl, cmd_deadline_us]
+                    .into_iter()
+                    .flatten()
+                    .min()
             };
             match next_deadline_us {
                 Some(us) => {
@@ -3085,6 +3429,9 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
                     Ok(Err(_)) if guarded.aborted_for_arm_guard => {
                         WriteOutcome::ArmGuardInvalidated
                     }
+                    Ok(Err(_)) if guarded.aborted_for_cmd_expired => {
+                        WriteOutcome::CommandExpired
+                    }
                     Ok(Err(_)) if guarded.aborted_for_boot_epoch => {
                         WriteOutcome::BootEpochMismatch
                     }
@@ -3107,6 +3454,7 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
         WriteOutcome::TimedOut => *need_resync_delimiter = true,
         WriteOutcome::BootEpochMismatch
         | WriteOutcome::ArmGuardInvalidated
+        | WriteOutcome::CommandExpired
         | WriteOutcome::StalePurge
         | WriteOutcome::FatalIo
         | WriteOutcome::Shutdown => {
@@ -11198,9 +11546,11 @@ mod tests {
                 core: &shared_core,
                 expected_boot_epoch: None,
                 arm_guard: None,
+                cmd_deadline_us: None,
                 aborted_for_stale_purge: false,
                 aborted_for_boot_epoch: false,
                 aborted_for_arm_guard: false,
+                aborted_for_cmd_expired: false,
                 wrote_any_bytes: false,
             };
             guarded.flush().await.unwrap();
