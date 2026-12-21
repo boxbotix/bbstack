@@ -1437,3 +1437,217 @@ fn closed_loop_network_arm_task_4_2_precondition_matrix_restart_and_in_flight() 
         "AlreadyArmed must never cut propulsion: {air_mix:?}"
     );
 }
+
+// spec: wire-link / Intent-preserving companion one-shot ArmRequest encoding and restart recovery
+// spec: crsf-mux / Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
+#[test]
+fn closed_loop_cross_core_intent_and_resident_pong_mcu_expiry() {
+    use bbcore::{DomainMixOutput, NetworkArmReject, RcPolicy};
+    use bbwire::{McuTrunkEndpoint, decode_companion_frame};
+
+    let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut mcu_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+    // 1. Finding 3 closed-loop: Core A (MCU nonce 8888, epochs (1, 1)) captures an intent at
+    //    510_000 and closes; Core B (MCU nonce 1, first lock 515_200, ALSO epochs (1, 1)) wired
+    //    to a stationary physics-backed optional-RC quad MUST reject Core A's intent (both before
+    //    and after B creates its own intent), leaving the vehicle disarmed with nine zeros.
+    let mut core_a = CompanionTrunkCore::with_session_nonce(
+        COMPANION_TIMEOUT_US,
+        DEFAULT_MAX_RTT_US,
+        DEFAULT_MAX_SLEW_US,
+        0xCAFE_AA01,
+    );
+    let mut ep_a = McuTrunkEndpoint::<4>::with_session_nonce(8888);
+    let ha = ep_a.encode_hello(500_000, &mut mcu_buf).unwrap().to_vec();
+    let _ = core_a.ingest_rx_bytes(500_000, &ha);
+    let pa = core_a.encode_ping(500_100, &mut wire_buf).unwrap().to_vec();
+    let _ = ep_a.ingest_rx_bytes(500_140, &pa);
+    let ponga = ep_a
+        .encode_next_pong(500_160, &mut mcu_buf)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let _ = core_a.ingest_rx_bytes(500_200, &ponga);
+    let intent_a = core_a.begin_arm_request(510_000).unwrap();
+    assert_eq!(intent_a.clock_lock_epoch(), 1);
+    assert_eq!(intent_a.boot_session_epoch(), 1);
+    core_a.note_stream_closed();
+
+    let mut node_b =
+        VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
+    node_b.mux_mut().set_rc_policy(RcPolicy::Optional);
+    dwell_stationary_510ms(&mut node_b);
+    let mut core_b = CompanionTrunkCore::with_session_nonce(
+        COMPANION_TIMEOUT_US,
+        DEFAULT_MAX_RTT_US,
+        DEFAULT_MAX_SLEW_US,
+        0xCAFE_BB01,
+    );
+    exchange_hello_and_pong(&mut core_b, &mut node_b, 515_000, 515_000);
+    send_companion_cmd(
+        &mut core_b,
+        &mut node_b,
+        517_000,
+        517_000,
+        CompanionMode::Disarmed,
+    );
+    let _ = node_b.step_1khz(518_000);
+    send_companion_cmd(
+        &mut core_b,
+        &mut node_b,
+        518_500,
+        518_500,
+        CompanionMode::HoldPosition,
+    );
+    let _ = node_b.step_1khz(519_000);
+
+    assert!(!core_b.is_arm_intent_valid(519_400, &intent_a));
+    assert_eq!(
+        core_b.encode_arm_request(519_400, intent_a, &mut wire_buf),
+        Ok(None),
+        "Core B must reject Core A's intent despite equal (1, 1) epochs"
+    );
+    let (out_b0, env_b0) = node_b.step_1khz(520_000);
+    assert!(!out_b0.armed);
+    assert_eq!(mix_node(&node_b, &env_b0), DomainMixOutput::disarmed());
+
+    // Single-use & superseded intent on Core B: one intent arms at 520_500 -> Disarmed +
+    // HoldPosition -> superseded earlier intent cannot re-arm without a fresh submission.
+    let stale_superseded = core_b.begin_arm_request(520_100).unwrap();
+    let valid_b1 = core_b.begin_arm_request(520_200).unwrap();
+    assert!(!core_b.is_arm_intent_valid(520_300, &stale_superseded));
+    assert_eq!(
+        core_b.encode_arm_request(520_300, stale_superseded, &mut wire_buf),
+        Ok(None)
+    );
+    let w_b1 = core_b
+        .encode_arm_request(520_300, valid_b1, &mut wire_buf)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    node_b.feed_companion_bytes(520_400, &w_b1);
+    let (out_b1, env_b1) = node_b.step_1khz(520_500);
+    assert_eq!(node_b.take_last_arm_outcome(), Some(Ok(())));
+    assert!(out_b1.armed);
+    assert_eq!(mix_node(&node_b, &env_b1), DomainMixOutput::armed_idle());
+
+    send_companion_cmd(
+        &mut core_b,
+        &mut node_b,
+        521_000,
+        521_000,
+        CompanionMode::Disarmed,
+    );
+    let (out_dis, _) = node_b.step_1khz(521_500);
+    assert!(!out_dis.armed);
+    send_companion_cmd(
+        &mut core_b,
+        &mut node_b,
+        522_000,
+        522_000,
+        CompanionMode::HoldPosition,
+    );
+    let _ = node_b.step_1khz(522_500);
+    // A brand-new submission succeeds with seq 2 (continuous-lock newer-Pong control).
+    exchange_hello_and_pong(&mut core_b, &mut node_b, 522_600, 522_600);
+    let valid_b2 = core_b.begin_arm_request(522_900).unwrap();
+    let w_b2 = core_b
+        .encode_arm_request(522_900, valid_b2, &mut wire_buf)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let CompanionFrame::ArmRequest(a_b2) = decode_companion_frame(&w_b2).unwrap() else {
+        panic!("expected ArmRequest");
+    };
+    assert_eq!(a_b2.seq, 2);
+    node_b.feed_companion_bytes(523_000, &w_b2);
+    let (out_b2, env_b2) = node_b.step_1khz(523_100);
+    assert_eq!(node_b.take_last_arm_outcome(), Some(Ok(())));
+    assert!(out_b2.armed);
+    assert_eq!(mix_node(&node_b, &env_b2), DomainMixOutput::armed_idle());
+
+    // 2. Finding 5 closed-loop: Resident-Pong MCU expiry boundary on TWO separate runs!
+    //    Keep Pong A (t3_mcu_us = 520_170, t4_comp_us = 520_200) resident in McuTrunkEndpoint
+    //    with NO additional Pings/Pongs while keeping IMU stationary, companion Disarmed +
+    //    HoldPosition fresh, and ArmRequest intent fresh. Assert armed idle at exact
+    //    1_000_000 us MCU Pong age (1_520_170) and CompanionUnhealthyOrUnlocked with nine zeros
+    //    at 1_000_001 us MCU Pong age (1_520_171).
+    let mut run_resident_pong_age = |mcu_pong_age_us: u64| {
+        let mut node =
+            VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
+        node.mux_mut().set_rc_policy(RcPolicy::Optional);
+        dwell_stationary_510ms(&mut node);
+
+        let mut core = CompanionTrunkCore::with_session_nonce(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+            0xCAFE_EE01,
+        );
+        // Single Hello + single Pong A -> t3_mcu_us = 520_170, t4_comp_us = 520_200.
+        exchange_hello_and_pong(&mut core, &mut node, 520_000, 520_000);
+        let t3_mcu_us = 520_170u64;
+        let target_step_mcu_us = t3_mcu_us + mcu_pong_age_us;
+
+        // Keep transport RX alive via MCU telemetry only (NO extra Pings/Pongs, so Pong A stays
+        // resident in McuTrunkEndpoint's sent-Pong ring) and keep physics IMU stepped at 1 kHz.
+        let mut mcu_tx = Vec::new();
+        for ms in 521..=1_520u64 {
+            let t_us = ms * 1_000;
+            if ms == 1_517 {
+                send_companion_cmd(&mut core, &mut node, t_us, t_us, CompanionMode::Disarmed);
+            } else if ms == 1_519 {
+                send_companion_cmd(
+                    &mut core,
+                    &mut node,
+                    t_us,
+                    t_us,
+                    CompanionMode::HoldPosition,
+                );
+            }
+            let _ = node.step_1khz(t_us);
+            if ms % 50 == 0 {
+                mcu_tx.clear();
+                node.poll_companion_tx(t_us, &mut mcu_tx);
+                let _ = core.ingest_rx_bytes(t_us + 50, &mcu_tx);
+            }
+        }
+        assert!(node.is_stationary(1_520_000));
+
+        // At comp_t = 1_519_900 (< t4_comp_us + 1_000_000 = 1_520_200), companion is still locked
+        // on Pong A and encodes a real ArmRequestFrame echoing (ping_seq=1, t3_mcu_us=520_170).
+        let intent = core
+            .begin_arm_request(1_519_900)
+            .expect("companion must still be locked on resident Pong A at 1_519_900");
+        let arm_wire = core
+            .encode_arm_request(1_519_900, intent, &mut wire_buf)
+            .unwrap()
+            .expect("ArmRequestFrame must encode from resident Pong A")
+            .to_vec();
+        let CompanionFrame::ArmRequest(decoded_arm) = decode_companion_frame(&arm_wire).unwrap()
+        else {
+            panic!("expected ArmRequest");
+        };
+        assert_eq!(decoded_arm.sync_t3_mcu_us, t3_mcu_us);
+
+        node.feed_companion_bytes(target_step_mcu_us - 50, &arm_wire);
+        let (out, env) = node.step_1khz(target_step_mcu_us);
+        let outcome = node.take_last_arm_outcome();
+        let mix = mix_node(&node, &env);
+        (outcome, out.armed, mix)
+    };
+
+    let (ok_outcome, ok_armed, ok_mix) = run_resident_pong_age(1_000_000);
+    assert_eq!(ok_outcome, Some(Ok(())));
+    assert!(ok_armed);
+    assert_eq!(ok_mix, DomainMixOutput::armed_idle());
+
+    let (exp_outcome, exp_armed, exp_mix) = run_resident_pong_age(1_000_001);
+    assert_eq!(
+        exp_outcome,
+        Some(Err(NetworkArmReject::CompanionUnhealthyOrUnlocked))
+    );
+    assert!(!exp_armed);
+    assert_eq!(exp_mix, DomainMixOutput::disarmed());
+}
