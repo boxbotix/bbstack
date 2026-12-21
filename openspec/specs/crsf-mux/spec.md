@@ -2,7 +2,9 @@
 
 ## Purpose
 Defines the deterministic, zero-allocation 420,000-baud CRSF streaming packet parser, 16-channel 11-bit RC unpacking, return telemetry packing (`bbcrsf`), and stateful 1 kHz 4-state `CommandMux` safety arbitration (`bbcore`).
+
 ## Requirements
+
 ### Requirement: Zero-allocation CRSF streaming decode, channel unpacking, and telemetry encoding
 `bbcrsf` SHALL decode standard CRSF frames (`0x00`, `0xC8`, `0xEA`, `0xEC`, `0xEE`) for `RC_CHANNELS_PACKED` (`0x16`) and `LINK_STATISTICS` (`0x14`) with DVB-S2 CRC-8 (`0xD5`), accept in-frame extension bytes while rejecting truncated payloads, resynchronize by sliding one byte on error, unpack 16x 11-bit channels (`172..=1811`, center `992`) with clamped `f32` helpers, and encode `BATTERY_SENSOR` (`0x08`), `GPS` (`0x02`), and `FLIGHT_MODE` (`0x21`) with zero heap allocation.
 
@@ -128,7 +130,6 @@ When `CommandMux::update_crsf` evaluates a clean RC-switch arm transition with `
 - **THEN** `override_switch_active == false` arms cleanly at `<= 200_000 us` (emitting `DomainMixOutput::armed_idle()` with `[0.0; 9]` actuators on the arming step) and rejects arming at `200_001 us`
 - **AND** `override_switch_active == true` still arms cleanly into `DirectCrsfOverride` gated by idle RC propulsion
 
-
 ### Requirement: `aux_posture_stand` RC switch projection in `RcChannelMap` and `CrsfInput`
 `bbcrsf::RcChannelMap` SHALL map a third validated base-bank switch (`aux_posture_stand`, default `Ch 7` / index `6` in `4..8`, threshold `1500` in `993..=1811`, distinct from `arm` and `override_sw`), expose `RcMuxSnapshot::aux_posture_stand(&self, map)`, and project `aux_posture_stand: bool` in `RcMuxSnapshot::to_crsf_input` onto `bbcore::CrsfInput::aux_posture_stand`, failing closed to `false` when `link_quality == 0`.
 
@@ -136,24 +137,28 @@ When `CommandMux::update_crsf` evaluates a clean RC-switch arm transition with `
 - **WHEN** `CRSF` (`0x16`) and `GHST` (`0x10` `Ch5To8`) snapshots with default (`Ch 7`) and custom (`Ch 8` in `4..8`) `RcChannelMap` configurations cross the inclusive threshold, drop to `link_quality == 0` with the last switch channel sample still high, and invalid maps with duplicate or out-of-bank `aux_posture_stand` are constructed
 - **THEN** `aux_posture_stand(&map)` and `to_crsf_input(&map)` set `aux_posture_stand` inclusively at threshold, force `false` whenever `link_quality == 0` even with the last switch sample high, and invalid maps fail construction with `RcChannelMapError`
 
-### Requirement: Fail-closed legged domain disarm and legged-mode rejection in `CommandMux`
-In `#163` (before `#164` introduces `JointBus` and `LeggedPostureSupervisor`), `bbcore::CommandMux` SHALL classify `CompanionMode::LeggedJointTargets` and `CompanionMode::BellyFlopPerch` as invalid on every domain before neutral-arming or authority selection (taking the existing invalid-command failsafe path on rigid domains), and SHALL keep `VehicleDomain::{Biped, Quadruped}` strictly disarmed (`McuFailsafe(FailsafeAction::Disarm)`, `DomainMixOutput::disarmed()`) across RC and network arming.
-
-#### Scenario: Legged modes are rejected on all domains without disarming launched rigid vehicles, and legged domains never arm
-- **WHEN** `CommandMux` for `Quadcopter`, `Rover`, and `SurfaceBoat` receives `LeggedJointTargets` or `BellyFlopPerch` during override-off RC arming, optional network arming, and post-launch flight/motion, and `CommandMux` for `Biped` and `Quadruped` receives clean RC arm cycles (with or without override) and valid `RcPolicy::Optional` network arm requests
-- **THEN** rigid domains reject both legged modes on both arming routes and enter their existing domain post-launch failsafe (`LevelDescent`, `SurfaceBrake`, `ZeroThrust`) while staying armed and launched, and `Biped` and `Quadruped` refuse both RC and network arming (`armed == false`, `McuFailsafe(Disarm)`, `DomainMixOutput::disarmed()`)
-
 ### Requirement: MCU-side IMU stationary proxy for network arming
-`bbcore::imu` SHALL provide a `#![no_std]` zero-`libm` `StationaryDetector` (IMU stillness proxy) fed every `1 kHz` `(now_mcu_us, Option<ImuSample>)` poll, returning `true` only after `>= 500 ms` of finite samples (`<= 20 ms` old, `|gyro| <= 0.08 rad/s`, `||a||` within `±0.5 m/s²` of `g`, per-axis accel spread `<= 0.5 m/s²`), failing closed on faults or absent IMU (`#164` adds zero-joint-velocity gating with its own tolerance when `JointBus` becomes active).
+`bbcore::imu::StationaryDetector` (`#![no_std]`, zero-`libm`) SHALL gate network arming on `>= 500 ms` quiet IMU dwell (`<= 20 ms` age, `|gyro| <= 0.08 rad/s`, `||a||` within `±0.5 m/s²` of `g`, spread `<= 0.5 m/s²`), failing closed on faults or absent IMU. When `JointBus` is active (`Biped` `DxlUartBus`), `JointBusTelemetry::is_stationary` SHALL also require fresh (`<= 20 ms`) finite joint velocities `<= 0.08 rad/s` on all configured joints.
 
 #### Scenario: StationaryDetector enforces dwell, freshness, slope-agnostic gravity norm, and fault resets
-- **WHEN** `StationaryDetector` runs across `499_999` vs `500_000 us` dwell, `20_000` vs `20_001 us` age, `0.08` vs `0.081 rad/s` gyro, level and statically tilted `1 g` rest, freefall, launch acceleration, slow tilt, vibration (`> 0.5 m/s²` spread), `None`, `NaN`, and timestamp rollback
-- **THEN** it returns `true` only for continuous `>= 500_000 us` quiet finite IMU streams (including static slopes) within `<= 20_000 us` freshness, and resets immediately to `false` on every violation, rollback, gap, or absent IMU
+- **WHEN** `StationaryDetector` runs across `499_999` vs `500_000 us` dwell, `20_000` vs `20_001 us` age, `0.08` vs `0.081 rad/s` gyro, level and statically tilted `1 g` rest, freefall, launch acceleration, slow tilt, vibration (`> 0.5 m/s²` spread), `None`, `NaN`, and rollback
+- **AND** `JointBusTelemetry::is_stationary` runs across `0.08` vs `0.081 rad/s` joint velocity, `20_000` vs `20_001 us` telemetry age, missing joint mask bits, and `NaN` velocity
+- **THEN** `StationaryDetector` returns `true` only for continuous `>= 500_000 us` quiet finite IMU streams within `<= 20_000 us` freshness and resets immediately on violations or absent IMU
+- **AND** `JointBusTelemetry::is_stationary` returns `true` only when every configured joint is present, fresh (`<= 20_000 us`), finite, and `|vel_rad_s| <= 0.08 rad/s`, failing closed otherwise
 
 ### Requirement: Shared 4-step network-arm tick ordering in `bbcore::reflex::step_inputs`
-`bbcore::reflex::step_inputs` SHALL run RC snapshots in order, newest `CompanionCommand`, at most one `NetworkArmRequest` via `request_network_arm_at(rx_us, now_us, req)`, then `step(now_us)`. Fresh active RC override (`override_switch_active == true`, even centered) SHALL veto network arming (`SetpointNotNeutral`, `[0.0; 9]` disarmed) while keeping RC arming and armed `P1` takeover intact. Rejected requests never change arming state; `AlreadyArmed` never cuts propulsion.
+`bbcore::reflex::step_inputs` SHALL run RC snapshots, newest `CompanionCommand`, at most one `NetworkArmRequest` via `request_network_arm_at`, then `step(now_us)` across all five domains (rigid and legged). Fresh active RC override (even centered) SHALL veto network arming (`SetpointNotNeutral`) while preserving RC arming and `P1` takeover; rejected requests never alter arming and `AlreadyArmed` never cuts propulsion.
 
 #### Scenario: End-to-end precondition enforcement, same-tick veto ordering, active-override refusal, and AlreadyArmed propulsion preservation
-- **WHEN** `step_inputs` and `VirtualReflexNode` evaluate `ArmRequest` across every `NetworkArmReject` (`RcPolicy::Required`, unloaded params, legged `UnsupportedDomain`, wrong nonce, replay, consumption-time stale, `#88` `+2_000` vs `+2_001 us` future skew from `rx_us`, missing/evicted/expired `1_000_000` vs `1_000_001 us` resident `Pong`, missing `Disarmed`, same-tick non-neutral command, moving/absent IMU, and `AlreadyArmed` in motion)
-- **AND** evaluate fresh active RC override (deflected or centered sticks across `Quadcopter`, `Rover`, and `SurfaceBoat`) and same-tick RC arm-low veto alongside independent RC arming and armed `P1` takeover
-- **THEN** an `RcPolicy::Optional` rigid vehicle arms into idle (`[0.0; 9]`) only when all `#31` preconditions hold with no fresh active RC override, rejected requests leave arming state unchanged (disarmed stays `[0.0; 9]` absent RC arming), and `AlreadyArmed` never cuts propulsion
+- **WHEN** `step_inputs` and `VirtualReflexNode` evaluate `ArmRequest` across every active `NetworkArmReject` (`RcPolicy::Required`, unloaded params, wrong nonce, replay, consumption-time stale, `#88` `+2_000` vs `+2_001 us` future skew from `rx_us`, missing/evicted/expired `1_000_000` vs `1_000_001 us` resident `Pong`, missing `Disarmed`, same-tick non-neutral command, moving/absent IMU, and `AlreadyArmed` in motion)
+- **AND** evaluate fresh active RC override (deflected or centered sticks across rigid and legged domains), legged `Biped`/`Quadruped` `RcPolicy::Optional` arming with neutral `BellyFlopPerch`/`HoldPosition`/zero-mask targets, and same-tick RC arm-low veto alongside independent RC arming and armed `P1` takeover
+- **THEN** an `RcPolicy::Optional` rigid or legged vehicle arms into idle (`[0.0; 9]` PWM; `ArmedIdle` `TorqueOff` on legged) only when all `#31` preconditions hold with no fresh active RC override, rejected requests leave arming state unchanged, and `AlreadyArmed` never cuts propulsion
+
+### Requirement: Legged `CommandMux` arming, `CrouchSafe` failsafe, single `10 s` idle disarm, and rigid-domain rejection
+`bbcore::CommandMux` SHALL preserve rigid-domain rejection of `LeggedJointTargets` and `BellyFlopPerch` as `Invalid`, and SHALL activate `Biped`/`Quadruped` arming, `FailsafeAction::CrouchSafe`, `LeggedJointTargets`, and `BellyFlopPerch` while rejecting rigid velocity modes on legged domains, enforcing neutral pre-arm gates, applying one `10 s` idle auto-disarm pre/post-walk (no legged `has_launched`), and disarming via `note_legged_crouch_disarm()` when a fault crouch finishes.
+
+#### Scenario: Legged arming, single 10 s pre/post-walk idle disarm, CrouchSafe fault disarm, and rigid-domain rejection parity
+- **WHEN** `CommandMux` exercises rigid domains with `LeggedJointTargets` and `BellyFlopPerch` across arming and post-launch motion, and exercises `Biped`/`Quadruped` across RC (`|roll|,|pitch|,|yaw| <= 0.05`) and optional network arming with neutral vs non-zero `active_mask` targets and rigid velocity modes
+- **AND** exercises active walking followed by `BellyFlopPerch` / zero-mask past `10_000_000 us`, plus companion blackout or companion `Disarm` followed by `note_legged_crouch_disarm()` and returning targets
+- **THEN** rigid domains reject both legged modes at pre-arm and keep their post-launch failsafes (`LevelDescent`, `SurfaceBrake`, `ZeroThrust`) without disarming, while legged domains reject non-zero `active_mask` targets and rigid velocity modes at pre-arm
+- **AND** both pre-walk and post-walk `BellyFlopPerch` / zero-mask idle auto-disarm at `10_000_001 us`, and armed legged faults/disarms emit `FailsafeAction::CrouchSafe` and require a fresh arm cycle after `note_legged_crouch_disarm()`

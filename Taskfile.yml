@@ -30,7 +30,7 @@ tasks:
   check:nostd:
     desc: Check the no_std crates on the Cortex-M target
     cmds:
-      - cargo check -p bbcore -p bbwire -p bbcrsf --target {{.NOSTD_TARGET}}
+      - cargo check -p bbcore -p bbwire -p bbcrsf -p bbdxl --target {{.NOSTD_TARGET}}
 
   check:firmware:
     desc: Check and link dev + release bbpilot ELFs (verifying HardFault MSP pivot, 32 KB stack guard, defmt-rtt non-blocking & DBGMCU) for ARK H7

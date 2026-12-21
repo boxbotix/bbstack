@@ -97,3 +97,14 @@ Portions of `bbcore`, `bbdrv`, `bbcrsf`, and `bbnav` incorporate mathematical de
      `message_definitions/v1.0/common.xml`
      @ `ecb6b2cb2e3cd6b257731709a6f7f643a847bde5` (MIT, item 4) and is not
      implemented.
+
+6. ROBOTIS DynamixelSDK (`ROBOTIS-GIT/DynamixelSDK`) — Apache License 2.0
+   Copyright 2017 ROBOTIS CO., LTD.
+   - Clean-room `#![no_std]` DYNAMIXEL Protocol 2.0 byte-stuffing, `CRC-16`
+     (`0x8005`), `Sync Write (0x83)`, and `Sync Read (0x82)` wire rules
+     (`crates/bbdxl/src/lib.rs`) cross-checked against
+     `c++/src/dynamixel_sdk/protocol2_packet_handler.cpp`
+     @ `1710dbd784d0ccf59ce1cdb3ac85a811e6726b06`.
+   Licensed under the Apache License, Version 2.0 (the "License"); you may not
+   use this file except in compliance with the License. You may obtain a copy
+   of the License at http://www.apache.org/licenses/LICENSE-2.0.

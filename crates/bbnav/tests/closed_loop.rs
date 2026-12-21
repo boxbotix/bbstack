@@ -806,7 +806,8 @@ fn closed_loop_network_arm_task_4_2_precondition_matrix_restart_and_in_flight() 
     let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
     let mut mcu_tx = Vec::new();
 
-    // 1. RcPolicy::Required and legged domains (Biped, Quadruped) refuse network arming.
+    // 1. RcPolicy::Required refuses network arming across rigid and legged domains, while
+    //    Biped/Quadruped with RcPolicy::Optional enforce full preconditions (no UnsupportedDomain).
     for (domain, policy, expected_reject) in [
         (
             VehicleDomain::Rover,
@@ -815,13 +816,23 @@ fn closed_loop_network_arm_task_4_2_precondition_matrix_restart_and_in_flight() 
         ),
         (
             VehicleDomain::Biped,
+            RcPolicy::Required,
+            NetworkArmReject::RcPolicyRequired,
+        ),
+        (
+            VehicleDomain::Quadruped,
+            RcPolicy::Required,
+            NetworkArmReject::RcPolicyRequired,
+        ),
+        (
+            VehicleDomain::Biped,
             RcPolicy::Optional,
-            NetworkArmReject::UnsupportedDomain,
+            NetworkArmReject::CompanionUnhealthyOrUnlocked,
         ),
         (
             VehicleDomain::Quadruped,
             RcPolicy::Optional,
-            NetworkArmReject::UnsupportedDomain,
+            NetworkArmReject::CompanionUnhealthyOrUnlocked,
         ),
     ] {
         let mut node = VirtualReflexNode::with_rc_policy(domain, policy);
@@ -842,6 +853,49 @@ fn closed_loop_network_arm_task_4_2_precondition_matrix_restart_and_in_flight() 
         assert_eq!(node.take_last_arm_outcome(), Some(Err(expected_reject)));
         assert!(!out.armed);
         assert_eq!(mix_node(&node, &env), DomainMixOutput::disarmed());
+    }
+
+    // 1b. Biped and Quadruped with RcPolicy::Optional arm cleanly when stationary + Disarmed + BellyFlopPerch.
+    for domain in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+        let mut lnode = VirtualReflexNode::with_physics_and_rc_policy(
+            domain,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
+        let mut lcore = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        dwell_stationary_510ms(&mut lnode);
+        exchange_hello_and_pong(&mut lcore, &mut lnode, 515_000, 515_000);
+        send_companion_cmd(
+            &mut lcore,
+            &mut lnode,
+            516_000,
+            516_000,
+            CompanionMode::Disarmed,
+        );
+        let _ = lnode.step_1khz(516_000);
+        send_companion_cmd(
+            &mut lcore,
+            &mut lnode,
+            517_000,
+            517_000,
+            CompanionMode::BellyFlopPerch,
+        );
+        let _ = lnode.step_1khz(517_000);
+        let intent = lcore.begin_arm_request(518_000).unwrap();
+        let arm_w = lcore
+            .encode_arm_request(518_000, intent, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        lnode.feed_companion_bytes(518_100, &arm_w);
+        let (out, env) = lnode.step_1khz(519_000);
+        assert_eq!(lnode.take_last_arm_outcome(), Some(Ok(())));
+        assert!(out.armed);
+        assert_eq!(mix_node(&lnode, &env), DomainMixOutput::disarmed());
     }
 
     // 2. Absent IMU (no physics) and stale IMU (> 20 ms gap) both fail closed with VehicleNotStationary.

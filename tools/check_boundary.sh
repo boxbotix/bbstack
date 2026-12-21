@@ -4,7 +4,7 @@
 # After removing some, lower the baseline with: tools/check_boundary.sh --update
 set -eu
 PATTERN='[Ss][Tt][Mm]32|(USART|UART|SPI|TIM|FDCAN|I2C)[0-9]+|\bP[A-K][0-9]{1,2}\b|FLASH_SR|CFSR|\bARK\b|[Aa]rk[-_ ]?([Ff][Pp][Vv]|[Hh]7)|[Ll]ucid|\b[Bb]sp[-_]|Pc[0-9]'
-DIRS='crates/bbcore/src crates/bbcrsf/src crates/bbwire/src'
+DIRS='crates/bbcore/src crates/bbcrsf/src crates/bbwire/src crates/bbdxl/src'
 BASELINE=tools/boundary-baseline.txt
 
 # grep exits 1 for "no matching line" and 2 or more for a read error; only the first is a result.
