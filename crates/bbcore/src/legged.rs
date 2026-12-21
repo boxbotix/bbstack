@@ -406,8 +406,9 @@ pub struct LeggedReflexStep {
 
 /// Single-owner-timed legged posture and failsafe crouch supervisor obeying rows `T0..T9`.
 ///
-/// Unchecked transition stepping is private; external callers MUST pass the live mux domain via
-/// [`Self::step_for_domain`] or [`step_legged_reflex`] / [`crate::reflex::step_inputs_with_legged`].
+/// Stepping is private. Joint output is produced only by [`step_legged_reflex`] and
+/// [`crate::reflex::step_inputs_with_legged`], which consume the RC arm-low latch, apply
+/// the effective-idle timer and reconcile mux disarm before returning.
 ///
 /// ```compile_fail
 /// use bbcore::{CommandMux, JointBusTelemetry, LeggedPostureSupervisor, LeggedSupervisorConfig};
@@ -415,6 +416,14 @@ pub struct LeggedReflexStep {
 /// let mut sup = LeggedPostureSupervisor::new(LeggedSupervisorConfig::quadruped_default());
 /// let out = mux.step(10_000);
 /// let _ = sup.step(&out, false, &JointBusTelemetry::empty(), 10_000);
+/// ```
+///
+/// ```compile_fail
+/// use bbcore::{CommandMux, JointBusTelemetry, LeggedPostureSupervisor, LeggedSupervisorConfig};
+/// let mut mux = CommandMux::for_domain(bbwire::VehicleDomain::Biped);
+/// let mut sup = LeggedPostureSupervisor::new(LeggedSupervisorConfig::phonebot_biped_default());
+/// let out = mux.step(10_000);
+/// let _ = sup.step_for_domain(mux.domain(), &out, false, &JointBusTelemetry::empty(), 10_000);
 /// ```
 #[derive(Debug, Clone)]
 pub struct LeggedPostureSupervisor {
@@ -591,8 +600,9 @@ impl LeggedPostureSupervisor {
     ///
     /// On any domain mismatch (e.g. a `Quadruped` supervisor paired with a reconfigured `Biped` or
     /// rigid `CommandMux`), fails closed before generating joint outputs: clears `stand_continuity`,
-    /// emits `TorqueOff (0 W)`, and requests mux disarm when armed.
-    pub fn step_for_domain(
+    /// emits `TorqueOff (0 W)`, and requests mux disarm whenever `mux_out.armed` is true (even when
+    /// `rc_arm_low` is also set by a latched burst).
+    fn step_for_domain(
         &mut self,
         mux_domain: Option<VehicleDomain>,
         mux_out: &MuxOutput,
@@ -602,7 +612,7 @@ impl LeggedPostureSupervisor {
     ) -> LeggedSupervisorOutput {
         if mux_domain != Some(self.config.domain) {
             self.stand_continuity = false;
-            if rc_arm_low || !mux_out.armed {
+            if !mux_out.armed {
                 self.phase = LeggedPosturePhase::Disarmed;
                 self.vbus_cutoff_latched = self.active_rail_fault(telemetry);
                 return self.torque_off_output(false);
@@ -1711,7 +1721,8 @@ mod tests {
         assert!(!q_sup2.stand_continuity());
         assert!(bad_step.request_mux_disarm);
 
-        // Domain mismatch with rc_arm_low == true on an armed MuxOutput still obeys T0 -> Disarmed.
+        // Domain mismatch on an armed MuxOutput MUST request disarm AND emit TorqueOff even
+        // when `rc_arm_low == true` (e.g. a latched arm-low burst followed by rearm).
         let rc_low_mismatch = q_sup2.step_for_domain(
             Some(VehicleDomain::Biped),
             &st2.mux_out,
@@ -1719,10 +1730,35 @@ mod tests {
             &q_ok,
             22_000,
         );
-        assert_eq!(rc_low_mismatch.phase, LeggedPosturePhase::Disarmed);
-        assert!(!rc_low_mismatch.request_mux_disarm);
+        assert_eq!(rc_low_mismatch.command.mode, JointOutputMode::TorqueOff);
+        assert_eq!(
+            rc_low_mismatch.phase,
+            LeggedPosturePhase::FaultLatchedTorqueOff
+        );
+        assert!(rc_low_mismatch.request_mux_disarm);
 
-        // 2. Reverse direction: Biped supervisor paired with Quadruped mux (and rigid Quadcopter mux).
+        // 2. Cross-legged batched [low, high] and double-burst [low, high, low, high] through
+        //    step_legged_reflex MUST emit TorqueOff and disarm mux (!mux_out.armed && !mux_armed_after).
+        for (sup_cfg, mux_domain) in [
+            (biped_cfg(), VehicleDomain::Quadruped),
+            (quad_cfg(), VehicleDomain::Biped),
+        ] {
+            for bursts in [1usize, 2] {
+                let mut m_sup = LeggedPostureSupervisor::new(sup_cfg);
+                let mut m_mux = CommandMux::for_domain(mux_domain);
+                for _ in 0..bursts {
+                    m_mux.update_crsf(rc(10_000, false, true, false, 0.0, 0.0, 0.0));
+                    m_mux.update_crsf(rc(10_000, true, true, false, 0.0, 0.0, 0.0));
+                }
+                let res = step_legged_reflex(&mut m_mux, &mut m_sup, &q_ok, 10_000);
+                assert_eq!(res.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+                assert!(!res.mux_out.armed);
+                assert!(!res.mux_armed_after);
+                assert!(!m_mux.is_armed());
+            }
+        }
+
+        // 3. Reverse direction: Biped supervisor paired with Quadruped mux (and rigid Quadcopter mux).
         for other in [VehicleDomain::Quadruped, VehicleDomain::Quadcopter] {
             let mut b_sup = LeggedPostureSupervisor::new(biped_cfg());
             let mut o_mux = CommandMux::for_domain(other);

@@ -325,16 +325,9 @@ impl VirtualReflexNode {
             legged_pair,
             now_us,
         );
-        let mut out = step.mux_out;
+        let out = step.mux_out;
         let arm_outcome = step.arm_outcome;
         self.last_legged_output = step.legged;
-        // Defense-in-depth: if `mux_mut().set_domain(...)` mutated the mux away from this
-        // `VirtualReflexNode`'s configured domain (e.g. Rover -> Quadcopter/Biped/Quadruped),
-        // fail closed so no armed output can ever run with a missing or mismatched supervisor.
-        if self.mux.domain() != Some(self.domain) && out.armed {
-            out.armed = false;
-            out.has_launched = false;
-        }
         if arm_outcome.is_some() {
             self.last_arm_outcome = arm_outcome;
         }
@@ -3050,73 +3043,78 @@ mod tests {
             );
         }
 
-        // 2. Rigid-to-legged (`Rover` -> `mux_mut().set_domain(Biped | Quadruped)`) and
-        //    legged-to-rigid / cross-legged domain changes MUST fail closed (never run a bare
-        //    armed legged mux without a matching supervisor).
-        for target_legged in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
-            let mut rover =
-                VirtualReflexNode::with_rc_policy(VehicleDomain::Rover, RcPolicy::Optional);
-            rover.mux_mut().set_domain(target_legged);
-            let mut seq = 1u32;
-            feed_stats(&mut rover, 1_000, &mut rc_buf);
-            let low = encode_rc_frame(false, false, false, CRSF_TICKS_MID, &mut rc_buf);
-            rover.feed_rc_bytes(1_000, &low);
-            send_cmd(
-                &mut rover,
-                1_000,
-                &mut seq,
-                CompanionMode::HoldPosition,
-                &mut wire_buf,
-            );
-            let _ = rover.step_1khz(1_000);
+        // 2. Domain reconfiguration matrix (1 and 2 batched [low, high] bursts before tick 4 ms):
+        //    assert exact agreement among live `node.mux().is_armed()`, returned `out.armed`,
+        //    `env.is_armed()`, and decoded wire `McuTelemetry.armed` (plus `TorqueOff` on legged
+        //    supervisors) across cross-legged, rigid-to-legged, legged-to-rigid, and rigid-to-rigid
+        //    agreeing controls!
+        let low_ovr_frame = encode_rc_frame(false, true, false, CRSF_TICKS_MID, &mut rc_buf);
+        let hi_ovr_frame = encode_rc_frame(true, true, false, CRSF_TICKS_MID, &mut rc_buf);
+        let mut single_burst = Vec::with_capacity(52);
+        single_burst.extend_from_slice(&low_ovr_frame);
+        single_burst.extend_from_slice(&hi_ovr_frame);
 
-            feed_stats(&mut rover, 2_000, &mut rc_buf);
-            let hi = encode_rc_frame(true, false, false, CRSF_TICKS_MID, &mut rc_buf);
-            rover.feed_rc_bytes(2_000, &hi);
-            send_cmd(
-                &mut rover,
-                2_000,
-                &mut seq,
-                CompanionMode::HoldPosition,
-                &mut wire_buf,
-            );
-            let (out2, _) = rover.step_1khz(2_000);
-            assert!(
-                !out2.armed,
-                "Rover->legged({target_legged:?}) must fail closed"
-            );
-            assert!(!rover.mux().is_armed());
-        }
-
-        for (start_d, end_d) in [
-            (VehicleDomain::Biped, VehicleDomain::Quadruped),
-            (VehicleDomain::Quadruped, VehicleDomain::Biped),
-            (VehicleDomain::Biped, VehicleDomain::Rover),
+        for (start_d, target_d, expected_armed, expect_legged_out) in [
+            (VehicleDomain::Biped, VehicleDomain::Quadruped, false, true),
+            (VehicleDomain::Quadruped, VehicleDomain::Biped, false, true),
+            (VehicleDomain::Rover, VehicleDomain::Biped, false, false),
+            (VehicleDomain::Rover, VehicleDomain::Quadruped, false, false),
+            (VehicleDomain::Biped, VehicleDomain::Rover, false, true),
+            (VehicleDomain::Quadruped, VehicleDomain::Rover, false, true),
+            // Rigid-to-rigid agreeing control (matches base `adf3c1f`: armed and agreeing everywhere).
+            (VehicleDomain::Rover, VehicleDomain::Quadcopter, true, false),
         ] {
-            let mut node = VirtualReflexNode::with_rc_policy(start_d, RcPolicy::Optional);
-            node.mux_mut().set_domain(end_d);
-            let mut seq = 1u32;
-            feed_stats(&mut node, 1_000, &mut rc_buf);
-            let low = encode_rc_frame(false, true, false, CRSF_TICKS_MID, &mut rc_buf);
-            node.feed_rc_bytes(1_000, &low);
-            send_cmd(
-                &mut node,
-                1_000,
-                &mut seq,
-                CompanionMode::HoldPosition,
-                &mut wire_buf,
-            );
-            let _ = node.step_1khz(1_000);
+            for bursts in [1usize, 2] {
+                let mut node = VirtualReflexNode::with_rc_policy(start_d, RcPolicy::Optional);
+                node.mux_mut().set_domain(target_d);
+                feed_stats(&mut node, 1_000, &mut rc_buf);
+                let _ = node.step_1khz(1_000);
+                let _ = node.step_1khz(2_000);
+                let _ = node.step_1khz(3_000);
 
-            feed_stats(&mut node, 2_000, &mut rc_buf);
-            let hi = encode_rc_frame(true, true, true, CRSF_TICKS_MID, &mut rc_buf);
-            node.feed_rc_bytes(2_000, &hi);
-            let (out2, _) = node.step_1khz(2_000);
-            assert!(!out2.armed && !node.mux().is_armed());
-            assert_eq!(
-                node.last_legged_output().unwrap().command.mode,
-                JointOutputMode::TorqueOff
-            );
+                feed_stats(&mut node, 4_000, &mut rc_buf);
+                for _ in 0..bursts {
+                    node.feed_rc_bytes(4_000, &single_burst);
+                }
+                let (out4, env4) = node.step_1khz(4_000);
+
+                let mut mcu_tx = Vec::new();
+                node.poll_companion_tx(4_050, &mut mcu_tx);
+                let mut dec = bbwire::McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut wire_armed = None;
+                for &b in &mcu_tx {
+                    if let Some(Ok(bbwire::McuFrame::Telemetry(t))) = dec.push_byte(b) {
+                        wire_armed = Some(t.armed);
+                    }
+                }
+                let wire_armed = wire_armed.expect("4th tick emits 250 Hz McuTelemetry");
+                assert_eq!(
+                    out4.armed, expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: out.armed"
+                );
+                assert_eq!(
+                    env4.is_armed(),
+                    expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: env.is_armed()"
+                );
+                assert_eq!(
+                    node.mux().is_armed(),
+                    expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: mux.is_armed()"
+                );
+                assert_eq!(
+                    wire_armed, expected_armed,
+                    "{start_d:?}->{target_d:?} bursts={bursts}: wire telemetry armed"
+                );
+                if expect_legged_out {
+                    assert_eq!(
+                        node.last_legged_output().unwrap().command.mode,
+                        JointOutputMode::TorqueOff
+                    );
+                } else {
+                    assert_eq!(node.last_legged_output(), None);
+                }
+            }
         }
     }
 
