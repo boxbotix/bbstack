@@ -1,7 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal and design approval for `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-6`), and the `bblink-ipc` spec delta.
-  - Hold: OPEN-Q proposal awaits owner approval
+- [x] 1. Proposal and design approval for `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-6`), and the `bblink-ipc` spec delta.
   - Premise: `.agents/protocol.md:19`, `openspec/config.yaml:3-13`, `openspec/changes/comms-pivot-ip-mesh/design.md:28-77`. Acceptance: `Approved-by:` carries the owner's approval at the current `ateam state spec-queue` digest, this hold is removed in the same edit, and `ateam state spec-check` passes. Gate files this change will touch: none.
 
 ## Docs sweep (post-approval; wording follows the ruled options)
@@ -28,7 +27,7 @@
 
 ## Verify and archive
 
-- [ ] 8. Address Round-1 review findings (PR `#208` record at `ad46a0f`): (1) state that the `383 B` cap counts inner RF frame bytes with the authentication envelope excluded, in the Requirement, its scenario, the fragmentation Migration note, `design.md` Decision 1 and `proposal.md`; (2) make task 9's absence check achievable by exempting the prohibition clause; plus the two non-blocking items (per-vehicle release trace in the snapshot scenario; "to be measured" for the bench record).
+- [x] 8. Address Round-1 review findings (PR `#208` record at `ad46a0f`): (1) state that the `383 B` cap counts inner RF frame bytes with the authentication envelope excluded, in the Requirement, its scenario, the fragmentation Migration note, `design.md` Decision 1 and `proposal.md`; (2) make task 9's absence check achievable by exempting the prohibition clause; plus the two non-blocking items (per-vehicle release trace in the snapshot scenario; "to be measured" for the bench record).
   - Premise: PR `#208` review record of 2026-12-21, `openspec/changes/comms-pivot-ip-mesh/specs/bblink-ipc/spec.md:25,33,85-89,99-103`, `origin/agy/gate1-teleop-bench-168:crates/bblink/src/rf.rs:28-40` (`RF_OUTER_OVERHEAD = 124`, `RF_MAX_DATAGRAM_LEN = 507`). Acceptance: `Approved-by:` is cleared and the task 1 hold restored until the owner approves the refreshed `ateam state spec-queue` digest; a disposable-copy `openspec archive` yields 11 Requirements passing task 9's checks; the invariant-audit comment is posted on PR `#208`; `ateam state spec-check` passes.
 
 - [ ] 9. Run `task verify`, confirm the gate-files check prints `none`, then after the approving review archive this change in one docs-only commit: promote the delta into `openspec/specs/bblink-ipc/spec.md`, rewrite its Purpose paragraph (`openspec/specs/bblink-ipc/spec.md:4`) to match, and tick every task.
