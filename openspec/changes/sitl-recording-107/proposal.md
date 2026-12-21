@@ -19,10 +19,10 @@ Approving accepts the recommended option of each decision unless you name anothe
 
 ## What Changes
 
-- Extend `SitlRunConfig` and `parse_sitl_args` (`crates/bbnav/src/sitl.rs`) with opt-in `--mcap-out <path>` and `--foxglove-listen <ip:port>` flags, preserving existing default behavior when neither flag is set and failing atomically before leaving any partial file.
-- Add `SimTruthPoseRecord` (`bbnav.SimTruthPoseRecord`), multi-vehicle sysid-prefixed (`/sysid/<n>/...`) `.mcap` recording, and single-server read-only Foxglove streaming in `crates/bbnav/src/mcap_log.rs`, removing the `#107` `// shortcut:` at `crates/bbnav/src/mcap_log.rs:15` and leaving single-vehicle `bbnav trunk` channels and APIs unchanged.
-- Publish scheduled `50 Hz` (`20 ms`) ground-truth samples from `SimMcu::tick` on a non-blocking bounded drop-oldest path (never stalling physics or trunk ticks) with counted drop accounting on `/sysid/<n>/bbnav/recorder_drops`, aligned onto the shared `bbnav sitl` monotonic clock.
-- Add independent-reader `.mcap` (`mcap` + `jsonschema`), Foxglove WebSocket read-only, stalled-consumer drop-accounting, blackout ground-truth continuity, and atomic-startup tests; update `openspec/specs/sitl-runner/spec.md` and `openspec/specs/telemetry-mcap/spec.md`.
+- Extend `SitlRunConfig` and `parse_sitl_args` (`crates/bbnav/src/sitl.rs`) with opt-in `--mcap-out <path>` and `--foxglove-listen <ip:port>` flags, preserving default behavior when off and failing atomically before leaving any partial file.
+- Reuse each vehicle's existing bounded trunk tap and add a per-vehicle bounded truth broadcast when recording or live viewing is enabled; each enabled sink (`.mcap` writer and read-only Foxglove forwarder) drains its own per-vehicle subscriptions directly into shared encoding, metadata, and server helpers in `crates/bbnav/src/mcap_log.rs` under `/sysid/<n>/...` prefixes, preserving existing `bbnav trunk` APIs and removing the `#107` `// shortcut:` at `crates/bbnav/src/mcap_log.rs:15`.
+- Emit `50 Hz` (`20 ms`) `SimTruthPoseRecord` (`bbnav.SimTruthPoseRecord`) samples from `SimMcu::tick` on the shared SITL clock, attributing `RecvError::Lagged` directly at each source receiver to `(sysid, sink)` so source events produced during subscription equal data events written/forwarded plus that sink's loss increments (excluding generated drop reports from data counts).
+- Add independent-reader `.mcap` (`mcap` + `jsonschema`), read-only Foxglove WebSocket, interleaved multi-vehicle independent-sink stall, blackout continuity, and atomic-startup tests; update `openspec/specs/sitl-runner/spec.md` and `openspec/specs/telemetry-mcap/spec.md`.
 
 Out of scope: modifying `crates/bbnav/src/trunk.rs` or any safety-path file, changing `bbnav trunk`'s unprefixed channel names, adding `Biped`/`Quadruped` or MuJoCo vehicles to `bbnav sitl`, or adding Foxglove `PoseInFrame`/`LocationFix` standard-schema adapters.
 
