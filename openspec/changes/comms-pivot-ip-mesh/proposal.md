@@ -3,7 +3,7 @@
 Track: `design` (removes and modifies `bblink-ipc` Requirements, changes the cross-repo `bbops` adopter seam, edits `PROVENANCE.md` and `AGENTS.md`)
 Addresses: #168 (amends the `#128` contract that `#168` implements)
 Author: `claude` (`claude-fable-5-2`, `medium`)
-Approved-by:
+Approved-by: coby (2026-12-21) sha256:8ca538bdffce
 
 ## Decisions you are making by approving
 

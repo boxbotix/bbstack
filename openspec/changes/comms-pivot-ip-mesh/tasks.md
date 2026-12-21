@@ -1,7 +1,6 @@
 ## Approval
 
-- [ ] 1. Proposal and design approval for `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-6`), and the `bblink-ipc` spec delta.
-  - Hold: OPEN-Q proposal awaits owner approval
+- [x] 1. Proposal and design approval for `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-6`), and the `bblink-ipc` spec delta.
   - Premise: `.agents/protocol.md:19`, `openspec/config.yaml:3-13`, `openspec/changes/comms-pivot-ip-mesh/design.md:28-77`. Acceptance: `Approved-by:` carries the owner's approval at the current `ateam state spec-queue` digest, this hold is removed in the same edit, and `ateam state spec-check` passes. Gate files this change will touch: none.
 
 ## Docs sweep (post-approval; wording follows the ruled options)
