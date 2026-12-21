@@ -51,5 +51,5 @@
 
 ## 8. Verification, Review, and Archive
 
-- [ ] 8.1 Run scoped non-destructive `cargo mutants` and full `task verify` (`gate-files: none`), confirm CI runs on the pushed head, pass refreshed proposal judging and independent cross-provider review, and archive `openspec/changes/companion-arm-request-90/` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when released by the coordinator.
+- [x] 8.1 Run scoped non-destructive `cargo mutants` and full `task verify` (`gate-files: none`), confirm CI runs on the pushed head, pass refreshed proposal judging and independent cross-provider review, and archive `openspec/changes/companion-arm-request-90/` in one docs-only commit after `Verdict: APPROVE` before arming auto-merge when released by the coordinator.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `task verify` exits `0`, required CI checks pass, approving `reviewed-by:` record is posted, and the archive commit passes `ateam state spec-check`.
