@@ -4,6 +4,7 @@ Track: `design` (modifies safety-path `crates/bbnav/src/trunk.rs` per `.agents/r
 Addresses: #168
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:e967cd1bc7a6
 
 ## Decisions you are making by approving
 
