@@ -1,6 +1,6 @@
 # bbstack — Agent Engineering Contract
 
-Multi-domain (Quad / Rover / USV Boat) deterministic autopilot and Reticulum mesh telemetry stack in pure Rust.
+Multi-domain (Quad / Rover / USV Boat) deterministic autopilot and IP mesh telemetry stack in pure Rust.
 Zero ROS 2. Hard split between bare-metal STM32 reflex (`firmware/bbpilot` + `bbcore`) and Linux companion (`bbnav` + `bblink`).
 
 ## Workspace Crate Boundaries
@@ -10,7 +10,7 @@ Zero ROS 2. Hard split between bare-metal STM32 reflex (`firmware/bbpilot` + `bb
 - `crates/bbcrsf`: `#![no_std]`, zero-allocation 420k baud CRSF parser and telemetry packer.
 - `firmware/bbpilot`: `#![no_std]` Embassy MCU firmware (`embassy-executor` `executor-thread` today; Embassy `InterruptExecutor` planned for the 4 kHz rate loop per #50; RTIC not adopted; excluded from host workspace default build). Target: `bsp-ark-h7` (`stm32h743ii`, ARK FPV).
 - `crates/bbnav`: Linux `std` (`tokio`) mission orchestrator, trajectory generator, `.mcap` logger, Foxglove WebSocket server.
-- `crates/bblink`: Linux `std` Reticulum (Wi-Fi / 900MHz HaLow / LoRa) transport daemon & adaptive CRSF teleop rate-limiter.
+- `crates/bblink`: Linux `std` authenticated IP/UDP C2 transport daemon behind the node's HaLow mesh router & adaptive CRSF teleop rate-limiter.
 - `crates/bbsim`: Host `std` 6-DOF Quad/Rover/Boat SITL physics harness feeding `bbcore`.
 
 ## Verification Gates (Run Before Completing Any Task)

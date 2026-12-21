@@ -1,6 +1,6 @@
 # BoxBotix (`bbstack`) Execution Roadmap
 
-Standardizes bench bring-up, legged QDD locomotion, and multi-domain field deployment on the NDAA-compliant **Unified BrainBox** (**`ARK FPV` `STM32H743II` + `ARK Just A Pi` Raspberry Pi CM5 + `Gateworks GW16170` 925 MHz HaLow**), scaling cleanly across legged (`PhoneBot` Biped & 12-DoF DeWalt 20V QDD Quadruped), marine (`BlueBoat` + `moteus-c1` Smart Winch), ground rover, and multirotor rigs.
+Standardizes bench bring-up, legged QDD locomotion, and multi-domain field deployment on the NDAA-compliant **Unified BrainBox** (**`ARK FPV` `STM32H743II` + `ARK Just A Pi` Raspberry Pi CM5**) paired with a `planned` per-node IP mesh router (`Gateworks GW7200` + `GW16167` 925 MHz HaLow under consideration; not covered by the NDAA statement), scaling cleanly across legged (`PhoneBot` Biped & 12-DoF DeWalt 20V QDD Quadruped), marine (`BlueBoat` + `moteus-c1` Smart Winch), ground rover, and multirotor rigs.
 
 ---
 
@@ -12,7 +12,7 @@ Standardizes bench bring-up, legged QDD locomotion, and multi-domain field deplo
 ---
 
 ## Gate 1 (`M2`): `PhoneBot` 13-DoF Biped, Indoor Rover, `50 Hz bbpolicy` & HaLow UX (Dec '26 – Feb '27)
-**Hardware:** Unified BrainBox (`ARK Just A Pi` CM5 + `ARK FPV` + `GW16170` 925 MHz HaLow) + `13x ROBOTIS DYNAMIXEL XL430-W250-T` (`11.1V 3S` + `TI SN74LV125AN` buffer on `GPS` header) + Indoor Rover
+**Hardware:** Unified BrainBox (`ARK Just A Pi` CM5 + `ARK FPV`) + `planned` node mesh router (`GW7200` + `GW16167` 925 MHz HaLow) + `13x ROBOTIS DYNAMIXEL XL430-W250-T` (`11.1V 3S` + `TI SN74LV125AN` buffer on `GPS` header) + Indoor Rover
 * **M2.1 — `bbwire` v6 `16`-Axis `JointBus` Framing, `3 Mbps` Trunk & `aux_posture_stand` (`bbwire`, `bbcore`, `bbcrsf`):** Upgrade companion trunk provisioning to `3,000,000` bps (`CTS`/`RTS`), add `MAX_JOINTS = 16` fixed-LE `i16` true-joint-space command and `200 Hz` telemetry frames (`<= 244 B` payload), add legged domain IDs (kept disarmed until `M2.2`) and `aux_posture_stand` (`#52`), and add `#31` companion `ArmRequest` (`#90`).
 * **M2.2 — `bbdxl`, `ARK FPV` `USART1` `2 Mbps` `DxlUartBus` & Legged `P1_CROUCH_SAFE` (`bbdxl`, `bbcore`, `bbpilot`):** `#![no_std]` DYNAMIXEL Protocol 2.0 `Sync Write (0x83)` / `Sync Read (0x82)` codec, `200 Hz` (`~1.90 ms`) `PB6`/`PB7` DMA + `PB8`/`PB9` break-before-make tri-state driver across 13 `XL430` joints, and the `JointBus` trait + `~0.7 s` cosine-damped `P1_CROUCH_SAFE` → `0 W` posture supervisor (transferred from `#163` to `#164` per Option R1).
 * **M2.3 — `50 Hz` `bbpolicy` (`tract-onnx`) & `MuJoCo` SITL Bridge (`bbpolicy`, `bbnav`, `bbsim`):** Pure-Rust `50 Hz` true-joint-space ONNX policy runner + lockstep `MuJoCo` multibody `JointBus` bridge onto `VirtualReflexNode`.
@@ -38,7 +38,7 @@ Standardizes bench bring-up, legged QDD locomotion, and multi-domain field deplo
 ## Gate 4 (`M5`): Full 12-DoF QDD Quadruped Sim-to-Real, US Stairs & Overwatch (Mid 2027)
 **Hardware:** Complete 12-DoF QDD Chassis (`12x GIM8108-9` + `moteus-r5` + `2x mjpower-ss` + `2x DeWalt DCBP520` + Unified BrainBox + optional `IDs 13..16` EO/Seek Thermal Turret or Micro-Arm)
 * **M5.1 — 12+4 Axis `250 Hz` `FDCAN1` Scheduler & Dual-Bank Squat (`bbpilot`, `bbcore`):** `~2.0–2.65 ms` 12-leg cycle (`IDs 1..12`) + top-deck pass-through (`IDs 13..16`) inside `4.0 ms`, with coordinated 4-leg `P1_CROUCH_SAFE` whenever Front (`1..6`) or Rear (`7..12`) `VBUS <= 15.3 V`.
-* **M5.2 — Proprioceptive Contact Estimator & `BellyFlopPerch` (`bbcore`, `bbnav`):** Torque-residual foot-contact + leg-kinematic velocity estimator (zero foot sensors) and `0 W`-motor `BellyFlopPerch` (`9.5–15 hr` EO/IR overwatch at `12–17 W`).
+* **M5.2 — Proprioceptive Contact Estimator & `BellyFlopPerch` (`bbcore`, `bbnav`):** Torque-residual foot-contact + leg-kinematic velocity estimator (zero foot sensors) and `0 W`-motor `BellyFlopPerch` (`9.5–15 hr` EO/IR overwatch at `12–17 W`, excluding the `planned` node router).
 * **M5.3 — Sim-to-Real Gait, `194 mm` US Stairs & Fault Sign-Off (`bbpolicy`, `bbsim`):** `MuJoCo MJX` -> `50 Hz` `bbpolicy` walk, `7.0–7.75 in` (`194 mm`) US IBC stair climb, and mid-stride `kill -9 bbnav` → `P1_CROUCH_SAFE` survivability sign-off.
 
 ---

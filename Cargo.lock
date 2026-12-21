@@ -181,7 +181,9 @@ version = "0.1.0"
 dependencies = [
  "bbcore",
  "bbcrsf",
+ "bbdxl",
  "bbwire",
+ "crc",
  "mio-serial",
 ]
 
