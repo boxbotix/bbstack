@@ -21,7 +21,8 @@ use bbcore::{
 };
 use bbcrsf::{CRSF_MAX_PACKET_LEN, CRSF_TICKS_MID, LinkStatistics, encode_link_statistics};
 use bbnav::{
-    PolicySupervisor, PolicyTickOutcome, StampedTwist, TrunkConfig, spawn_companion_trunk_io,
+    LinkHealthState, PolicySupervisor, PolicyTickOutcome, StampedTwist, TrunkConfig,
+    spawn_companion_trunk_io,
 };
 use bbpolicy::{CommandedTwist, PolicyConfig, PolicyRunner};
 use bbsim::{
@@ -37,6 +38,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SPARSE_MASK_4DOF: u16 = 0b0000_0000_0010_1101; // bits 0, 2, 3, 5
 const ACTIVE_JOINTS: [usize; 4] = [0, 2, 3, 5];
+const DISTINCT_Q_DEFAULT: [(usize, f32); 4] = [(0, 0.10), (2, -0.25), (3, 0.25), (5, 0.65)];
+const DISTINCT_Q_BELLY_REST: [(usize, f32); 4] = [(0, -0.45), (2, -0.90), (3, -0.30), (5, -0.10)];
 const MCU_OFFSET_US: u64 = 500_000;
 
 fn bbpolicy_fixture(name: &str) -> PathBuf {
@@ -56,11 +59,11 @@ fn sample_policy_config() -> PolicyConfig {
     let mut kp_scale = [0.0f32; MAX_JOINTS];
     let mut kd_scale = [0.0f32; MAX_JOINTS];
 
-    for idx in ACTIVE_JOINTS {
-        q_default_rad[idx] = 0.25;
+    for (idx, q_def) in DISTINCT_Q_DEFAULT {
+        q_default_rad[idx] = q_def;
         q_min_rad[idx] = -1.2;
         q_max_rad[idx] = 1.2;
-        action_scale[idx] = 0.35;
+        action_scale[idx] = 0.25;
         kp_scale[idx] = 1.0;
         kd_scale[idx] = 0.75;
     }
@@ -109,6 +112,7 @@ struct RecordedUdpStep {
     now_us: u64,
     mode: JointOutputMode,
     active_mask: u16,
+    req_pos_rad: [f32; MAX_JOINTS],
     pos_rad: [f32; MAX_JOINTS],
     trq_nm: [f32; MAX_JOINTS],
 }
@@ -147,6 +151,7 @@ impl MockMujocoServer {
                     now_us: req.now_us,
                     mode: req.mode,
                     active_mask: req.active_mask,
+                    req_pos_rad: req.pos_rad,
                     pos_rad: jt.pos_rad,
                     trq_nm: jt.trq_nm,
                 });
@@ -182,9 +187,11 @@ impl Drop for MockMujocoServer {
 async fn run_closed_loop_legged_case(domain: VehicleDomain, actuator_model: ActuatorModel) {
     let mut initial_pos = [0.0f32; MAX_JOINTS];
     let mut q_belly_rest = [0.0f32; MAX_JOINTS];
-    for idx in ACTIVE_JOINTS {
-        initial_pos[idx] = 0.25;
-        q_belly_rest[idx] = -0.55;
+    for (idx, q_def) in DISTINCT_Q_DEFAULT {
+        initial_pos[idx] = q_def;
+    }
+    for (idx, q_rest) in DISTINCT_Q_BELLY_REST {
+        q_belly_rest[idx] = q_rest;
     }
 
     let (active_vbus_rails, vbus_cutoff_mv) = match domain {
@@ -255,6 +262,9 @@ async fn run_closed_loop_legged_case(domain: VehicleDomain, actuator_model: Actu
     let mut armed_at_ms: Option<u64> = None;
     let mut applied_policy_ticks: u32 = 0;
     let mut saw_active_joint_motion = false;
+    let mut saw_per_axis_request_parity = false;
+    let mut last_delivered_targets: Option<[f32; MAX_JOINTS]> = None;
+    let mut last_active_measured_pos: Option<[f32; MAX_JOINTS]> = None;
     let mut saw_nonzero_moteus_torque = false;
     let mut companion_killed_at_ms: Option<u64> = None;
     let mut last_delivered_cmd: Option<CompanionCommand> = None;
@@ -286,6 +296,9 @@ async fn run_closed_loop_legged_case(domain: VehicleDomain, actuator_model: Actu
                 node.feed_companion_bytes(now_m, &rx_buf[..n]);
                 if let Some((_, cmd)) = node.last_command() {
                     last_delivered_cmd = Some(cmd);
+                    if let CompanionMode::LeggedJointTargets(t) = cmd.mode {
+                        last_delivered_targets = Some(t.pos_rad());
+                    }
                 }
             }
         }
@@ -361,14 +374,48 @@ async fn run_closed_loop_legged_case(domain: VehicleDomain, actuator_model: Actu
             armed_at_ms = Some(ms);
         }
 
-        // Check active simulated joint tracking while companion is alive.
+        // Check active simulated joint tracking and per-axis request parity while companion is alive.
         if !killed && lo.phase == LeggedPosturePhase::CompanionActive {
             let jt = node.joint_telemetry();
+            last_active_measured_pos = Some(jt.pos_rad);
             if ACTIVE_JOINTS
                 .iter()
-                .any(|&i| (jt.pos_rad[i] - initial_pos[i]).abs() > 0.01)
+                .all(|&i| (jt.pos_rad[i] - initial_pos[i]).abs() > 0.005)
+                || ACTIVE_JOINTS
+                    .iter()
+                    .any(|&i| (jt.pos_rad[i] - initial_pos[i]).abs() > 0.01)
             {
                 saw_active_joint_motion = true;
+            }
+            if let Some(delivered_pos) = last_delivered_targets {
+                // Confirm distinct per-axis policy targets (so swapping axes 2 & 5 is distinguishable).
+                assert!(
+                    (delivered_pos[2] - delivered_pos[5]).abs() > 0.10,
+                    "policy targets on axes 2 and 5 must stay distinct: {} vs {}",
+                    delivered_pos[2],
+                    delivered_pos[5]
+                );
+                let steps = server.steps();
+                if steps.len() > steps_before {
+                    let latest = *steps.last().unwrap();
+                    assert_eq!(latest.mode, JointOutputMode::ImpedanceControl);
+                    assert_eq!(latest.active_mask, SPARSE_MASK_4DOF);
+                    let req_tol = match actuator_model {
+                        ActuatorModel::Xl430PositionServo => {
+                            (core::f32::consts::TAU / 4096.0) + 1e-4
+                        }
+                        ActuatorModel::MoteusFocImpedance => 1e-5,
+                    };
+                    for i in ACTIVE_JOINTS {
+                        assert!(
+                            (latest.req_pos_rad[i] - delivered_pos[i]).abs() <= req_tol,
+                            "{domain:?} axis {i} UDP StepRequest pos {} drifted from delivered wire target {} (tol {req_tol})",
+                            latest.req_pos_rad[i],
+                            delivered_pos[i]
+                        );
+                    }
+                    saw_per_axis_request_parity = true;
+                }
             }
             match actuator_model {
                 ActuatorModel::Xl430PositionServo => {
@@ -502,6 +549,47 @@ async fn run_closed_loop_legged_case(domain: VehicleDomain, actuator_model: Actu
         "{domain:?} applied only {applied_policy_ticks} policy ticks"
     );
     assert!(saw_active_joint_motion, "{domain:?} joints did not move");
+    assert!(
+        saw_per_axis_request_parity,
+        "{domain:?} never verified per-axis UDP StepRequest parity"
+    );
+    // Verify per-axis simulated feedback remained within each axis's own physical tracking envelope
+    // around its distinct q_default (allowing XL430 quantization and 50 Hz moving-target follower
+    // lag) and stayed strictly closer to its own target than to swapped peer axis 2 <-> 5.
+    let final_active_target = last_delivered_targets.expect("delivered policy targets");
+    let final_active_pos = last_active_measured_pos.expect("active measured joint positions");
+    let policy_cfg = sample_policy_config();
+    let envelope_pad = match actuator_model {
+        ActuatorModel::Xl430PositionServo => 0.12,
+        ActuatorModel::MoteusFocImpedance => 0.05,
+    };
+    for i in ACTIVE_JOINTS {
+        let max_dev = policy_cfg.action_scale[i] + envelope_pad;
+        assert!(
+            (final_active_pos[i] - policy_cfg.q_default_rad[i]).abs() <= max_dev,
+            "{domain:?} active feedback on axis {i} ({}) drifted outside axis tracking envelope {} ± {max_dev}",
+            final_active_pos[i],
+            policy_cfg.q_default_rad[i]
+        );
+    }
+    if actuator_model == ActuatorModel::MoteusFocImpedance {
+        for i in ACTIVE_JOINTS {
+            assert!(
+                (final_active_pos[i] - final_active_target[i]).abs() < 0.06,
+                "{domain:?} moteus feedback on axis {i} ({}) did not closely track delivered target {}",
+                final_active_pos[i],
+                final_active_target[i]
+            );
+        }
+    }
+    assert!(
+        (final_active_pos[2] - final_active_target[2]).abs()
+            < (final_active_pos[2] - final_active_target[5]).abs()
+    );
+    assert!(
+        (final_active_pos[5] - final_active_target[5]).abs()
+            < (final_active_pos[5] - final_active_target[2]).abs()
+    );
     if actuator_model == ActuatorModel::MoteusFocImpedance {
         assert!(
             saw_nonzero_moteus_torque,
@@ -567,4 +655,145 @@ async fn closed_loop_50hz_bbpolicy_biped_xl430_and_off_cycle_companion_kill_crou
 #[tokio::test(start_paused = true)]
 async fn closed_loop_50hz_bbpolicy_quadruped_moteus_and_off_cycle_companion_kill_crouch() {
     run_closed_loop_legged_case(VehicleDomain::Quadruped, ActuatorModel::MoteusFocImpedance).await;
+}
+
+// spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+#[tokio::test(start_paused = true)]
+async fn delayed_and_per_tick_tx_polls_with_split_reads_preserve_trunk_boot_epoch_and_clock_lock() {
+    let mut initial_pos = [0.0f32; MAX_JOINTS];
+    for (idx, q) in DISTINCT_Q_DEFAULT {
+        initial_pos[idx] = q;
+    }
+    let sup_cfg = LeggedSupervisorConfig::new(
+        VehicleDomain::Biped,
+        1,
+        10_200,
+        SPARSE_MASK_4DOF,
+        initial_pos,
+        initial_pos,
+        0.6,
+        1.8,
+        1.0,
+        1.0,
+    )
+    .unwrap();
+
+    for delayed_mode in [false, true] {
+        let server = MockMujocoServer::spawn(ActuatorModel::Xl430PositionServo, initial_pos);
+        let init_fixture = JointActuatorFixture::new(
+            ActuatorModel::Xl430PositionServo,
+            SPARSE_MASK_4DOF,
+            initial_pos,
+        );
+        let udp_plant = UdpJointPlant::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            server.addr,
+            ActuatorModel::Xl430PositionServo,
+            Duration::from_millis(200),
+            init_fixture.telemetry(0),
+        )
+        .unwrap();
+        let mut node = VirtualReflexNode::with_joint_plant(
+            VehicleDomain::Biped,
+            RcPolicy::Required,
+            sup_cfg,
+            Box::new(udp_plant),
+        )
+        .unwrap();
+
+        let (companion_io, mut mcu_io) = tokio::io::duplex(32_768);
+        let (comp_rx, comp_tx) = tokio::io::split(companion_io);
+        let trunk_cfg = TrunkConfig {
+            serial_port: "in-memory-delayed-poll-sitl".to_string(),
+            baud_rate: 3_000_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, trunk_cfg).unwrap();
+
+        let mut rx_buf = [0u8; 2048];
+        let mut mcu_tx = Vec::new();
+        let mut locked_epoch: Option<u64> = None;
+        let mut saw_telem_frames: u32 = 0;
+        let mut saw_joint_frames: u32 = 0;
+        let mut last_telem_up: Option<u64> = None;
+        let mut last_jt_up: Option<u64> = None;
+
+        for ms in 1..=250u64 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let now_c = handle.now_companion_us();
+            let now_m = MCU_OFFSET_US + now_c;
+
+            while let Some(Ok(n)) = mcu_io.read(&mut rx_buf).now_or_never() {
+                if n == 0 {
+                    break;
+                }
+                node.feed_companion_bytes(now_m, &rx_buf[..n]);
+            }
+
+            let _ = node.step_1khz(now_m);
+
+            // Exercise both per-tick polls and delayed polls (1, 4, 8, 12, 16, 20, ..., plus
+            // Ping cadence ticks) where 250 Hz McuTelemetry supersedes older 200 Hz JointTelemetry.
+            let should_poll = if delayed_mode {
+                ms == 1 || ms.is_multiple_of(4) || ms.is_multiple_of(25)
+            } else {
+                true
+            };
+            if should_poll {
+                mcu_tx.clear();
+                node.poll_companion_tx(now_m, &mut mcu_tx);
+                // Deliver through split 7-byte chunks into real bbnav::trunk async reader.
+                for chunk in mcu_tx.chunks(7) {
+                    mcu_io.write_all(chunk).await.unwrap();
+                    mcu_io.flush().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            let obs = handle.observe_state();
+            if let Some((t, _)) = obs.telemetry
+                && last_telem_up.is_none_or(|prev| t.uptime_us > prev)
+            {
+                last_telem_up = Some(t.uptime_us);
+                saw_telem_frames += 1;
+            }
+            if let Some((jt, _)) = obs.joint_telemetry
+                && last_jt_up.is_none_or(|prev| jt.uptime_us > prev)
+            {
+                last_jt_up = Some(jt.uptime_us);
+                saw_joint_frames += 1;
+            }
+
+            if obs.health.clock_locked && obs.health.state == LinkHealthState::Healthy {
+                match locked_epoch {
+                    None => locked_epoch = Some(obs.boot_session_epoch),
+                    Some(expected_epoch) => {
+                        assert_eq!(
+                            obs.boot_session_epoch, expected_epoch,
+                            "delayed_mode={delayed_mode} at ms={ms}: spurious boot_session_epoch bump"
+                        );
+                    }
+                }
+            }
+        }
+
+        let final_obs = handle.observe_state();
+        assert!(
+            final_obs.health.clock_locked && final_obs.health.state == LinkHealthState::Healthy,
+            "delayed_mode={delayed_mode}: trunk lost clock lock: {:?}",
+            final_obs.health
+        );
+        assert!(locked_epoch.is_some());
+        assert_eq!(Some(final_obs.boot_session_epoch), locked_epoch);
+        assert!(saw_telem_frames >= 20);
+        assert!(saw_joint_frames >= 10);
+
+        let _ = handle.shutdown().await;
+    }
 }

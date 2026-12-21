@@ -3,13 +3,13 @@
 //! The workspace's one simulated MCU: the firmware's `no_std` endpoints, its per-tick input step
 //! and 6-DOF physics behind raw byte streams.
 
-use crate::joint_plant::{JOINT_BUS_PERIOD_US, JointPlant, JointPlantError, PlantImuState};
+use crate::joint_plant::{JOINT_BUS_PERIOD_US, JointPlant, JointPlantError};
 use crate::physics::{MAX_TOTAL_STEP_US, SitlConfig, SitlVehicle};
 use bbcore::{
-    CommandMux, ImuSample, JointBusCommand, JointBusTelemetry, JointOutputMode,
-    LEGGED_STATIONARY_JOINT_VEL_RAD_S, LEGGED_STATIONARY_MAX_AGE_US, LeggedPostureSupervisor,
-    LeggedSupervisorConfig, LeggedSupervisorOutput, MuxOutput, NetworkArmReject, NetworkArmRequest,
-    RcPolicy, SafeEnvelope, StationaryDetector,
+    CommandMux, ImuSample, ImuTelemetryTracker, JointBusCommand, JointBusTelemetry,
+    JointOutputMode, LEGGED_STATIONARY_JOINT_VEL_RAD_S, LEGGED_STATIONARY_MAX_AGE_US,
+    LeggedPostureSupervisor, LeggedSupervisorConfig, LeggedSupervisorOutput, MuxOutput,
+    NetworkArmReject, NetworkArmRequest, RcPolicy, SafeEnvelope, StationaryDetector,
 };
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_NUM_CHANNELS, CRSF_TICKS_MID, McuRcEndpoint, RcChannelMap,
@@ -67,12 +67,17 @@ pub struct VirtualReflexNode {
     pending_telemetry: Option<McuTelemetry>,
     /// Newest unsent `200 Hz` wire [`JointTelemetry`] queued from an attached [`JointPlant`].
     pending_joint_telemetry: Option<JointTelemetry>,
+    /// Highest MCU uptime timestamp emitted in `McuTelemetry` or `JointTelemetry`, used to discard
+    /// superseded joint snapshots on delayed TX polls without mutating original timestamps.
+    last_emitted_telem_uptime_us: Option<u64>,
     mux: CommandMux,
     legged_supervisor: Option<LeggedPostureSupervisor>,
     joint_plant: Option<Box<dyn JointPlant>>,
     joint_telemetry: JointBusTelemetry,
     custom_joint_telemetry: bool,
-    last_plant_imu: Option<PlantImuState>,
+    plant_imu_tracker: ImuTelemetryTracker,
+    plant_last_valid_quat: Option<[f32; 4]>,
+    last_valid_plant_imu_us: Option<u64>,
     last_joint_bus_us: Option<u64>,
     imu_fault_count: u32,
     last_legged_output: Option<LeggedSupervisorOutput>,
@@ -116,12 +121,15 @@ impl VirtualReflexNode {
             last_command: None,
             pending_telemetry: None,
             pending_joint_telemetry: None,
+            last_emitted_telem_uptime_us: None,
             mux: CommandMux::with_rc_policy(domain, rc_policy),
             legged_supervisor,
             joint_plant: None,
             joint_telemetry,
             custom_joint_telemetry: false,
-            last_plant_imu: None,
+            plant_imu_tracker: ImuTelemetryTracker::new(),
+            plant_last_valid_quat: None,
+            last_valid_plant_imu_us: None,
             last_joint_bus_us: None,
             imu_fault_count: 0,
             last_legged_output: None,
@@ -319,25 +327,19 @@ impl VirtualReflexNode {
         self.last_loop_dt_us = dt_u16;
         self.max_loop_dt_us = self.max_loop_dt_us.max(dt_u16);
 
-        let pre_step_imu = if let Some(sim) = self.physics.as_ref() {
+        if let Some(sim) = self.physics.as_ref() {
             let s = sim.state();
-            Some(ImuSample {
-                gyro_rad_s: s.body_rates_rad_s,
-                accel_m_s2: s.accel_body_m_s2,
-                temp_c: 25.0,
-            })
-        } else if self.joint_plant.is_some() {
-            self.last_plant_imu.and_then(|imu| {
-                imu.is_valid_sample().then_some(ImuSample {
-                    gyro_rad_s: imu.body_rates_rad_s,
-                    accel_m_s2: imu.accel_body_m_s2,
-                    temp_c: imu.temp_c,
-                })
-            })
-        } else {
-            None
-        };
-        self.stationary.record_poll(now_us, pre_step_imu);
+            self.stationary.record_poll(
+                now_us,
+                Some(ImuSample {
+                    gyro_rad_s: s.body_rates_rad_s,
+                    accel_m_s2: s.accel_body_m_s2,
+                    temp_c: 25.0,
+                }),
+            );
+        } else if self.joint_plant.is_none() {
+            self.stationary.record_poll(now_us, None);
+        }
 
         if self.legged_supervisor.is_some() && !self.custom_joint_telemetry {
             self.joint_telemetry.uptime_us = now_us;
@@ -435,11 +437,28 @@ impl VirtualReflexNode {
                         jt.fault,
                     ) {
                         self.joint_telemetry = jt;
-                        self.last_plant_imu = Some(imu);
-                        if !imu.read_ok {
+                        self.pending_joint_telemetry = Some(wire_jt);
+                        let imu_monotonic_non_future = imu.sample_mcu_us <= now_us
+                            && self
+                                .last_valid_plant_imu_us
+                                .is_none_or(|prev| imu.sample_mcu_us >= prev);
+                        if imu.is_valid_sample() && imu_monotonic_non_future {
+                            let sample = ImuSample {
+                                gyro_rad_s: imu.body_rates_rad_s,
+                                accel_m_s2: imu.accel_body_m_s2,
+                                temp_c: imu.temp_c,
+                            };
+                            self.last_valid_plant_imu_us = Some(imu.sample_mcu_us);
+                            self.plant_last_valid_quat = Some(imu.quat_wxyz);
+                            let _ = self
+                                .plant_imu_tracker
+                                .record_poll(imu.sample_mcu_us, Some(sample));
+                            self.stationary.record_poll(imu.sample_mcu_us, Some(sample));
+                        } else {
+                            let _ = self.plant_imu_tracker.record_poll(now_us, None);
+                            self.stationary.record_poll(now_us, None);
                             self.imu_fault_count = self.imu_fault_count.saturating_add(1);
                         }
-                        self.pending_joint_telemetry = Some(wire_jt);
                     } else {
                         failed = true;
                     }
@@ -451,13 +470,8 @@ impl VirtualReflexNode {
             if failed {
                 self.pending_joint_telemetry = None;
                 self.joint_telemetry = JointBusTelemetry::empty();
-                let prev = self
-                    .last_plant_imu
-                    .unwrap_or_else(|| PlantImuState::level_stationary(now_us));
-                self.last_plant_imu = Some(PlantImuState {
-                    read_ok: false,
-                    ..prev
-                });
+                let _ = self.plant_imu_tracker.record_poll(now_us, None);
+                self.stationary.record_poll(now_us, None);
                 self.imu_fault_count = self.imu_fault_count.saturating_add(1);
             }
         }
@@ -481,19 +495,10 @@ impl VirtualReflexNode {
                 },
             )
         } else if self.joint_plant.is_some() {
-            match self.last_plant_imu {
-                Some(plant_imu) => (
-                    plant_imu.quat_wxyz,
-                    bbwire::ImuTelemetry::Sample {
-                        sample_mcu_us: plant_imu.sample_mcu_us,
-                        latest_read_ok: plant_imu.read_ok,
-                        body_rates_rad_s: plant_imu.body_rates_rad_s,
-                        accel_body_m_s2: plant_imu.accel_body_m_s2,
-                        temp_c: plant_imu.temp_c,
-                    },
-                ),
-                None => ([1.0, 0.0, 0.0, 0.0], bbwire::ImuTelemetry::Unavailable),
-            }
+            (
+                self.plant_last_valid_quat.unwrap_or([1.0, 0.0, 0.0, 0.0]),
+                self.plant_imu_tracker.snapshot(),
+            )
         } else {
             ([1.0, 0.0, 0.0, 0.0], bbwire::ImuTelemetry::Unavailable)
         };
@@ -522,7 +527,8 @@ impl VirtualReflexNode {
 
     /// Appends every outbound frame the firmware's TX task would send at MCU time `tx_us`
     /// (`Pong` first, then a due `Hello`, then the newest `McuTelemetry`, then any queued `200 Hz`
-    /// `JointTelemetry`), each stamped at `tx_us`.
+    /// `JointTelemetry` whose timestamp is not superseded by emitted telemetry), each stamped at
+    /// `tx_us`.
     pub fn poll_companion_tx(&mut self, tx_us: u64, dest: &mut Vec<u8>) {
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
         loop {
@@ -532,8 +538,11 @@ impl VirtualReflexNode {
             {
                 Ok((Some(wire), used_telemetry)) => {
                     dest.extend_from_slice(wire);
-                    if used_telemetry {
-                        self.pending_telemetry = None;
+                    if used_telemetry && let Some(emitted) = self.pending_telemetry.take() {
+                        self.last_emitted_telem_uptime_us = Some(
+                            self.last_emitted_telem_uptime_us
+                                .map_or(emitted.uptime_us, |prev| prev.max(emitted.uptime_us)),
+                        );
                     }
                 }
                 Ok((None, _)) => break,
@@ -546,9 +555,16 @@ impl VirtualReflexNode {
             }
         }
         if let Some(jt) = self.pending_joint_telemetry.take()
+            && self
+                .last_emitted_telem_uptime_us
+                .is_none_or(|last_up| jt.uptime_us >= last_up)
             && let Ok(wire) = self.wire_trunk.encode_joint_telemetry(jt, &mut buf)
         {
             dest.extend_from_slice(wire);
+            self.last_emitted_telem_uptime_us = Some(
+                self.last_emitted_telem_uptime_us
+                    .map_or(jt.uptime_us, |prev| prev.max(jt.uptime_us)),
+            );
         }
     }
 }
@@ -578,6 +594,7 @@ pub fn crsf_rc_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::joint_plant::PlantImuState;
     use bbcore::{
         COMPANION_TIMEOUT_US, FailsafeAction, MuxCommand, NetworkArmReject, NetworkArmRequest,
         SafeAutonomousDemand, SafeDemand,
@@ -3793,5 +3810,574 @@ mod tests {
             idle_node.last_legged_output().unwrap().phase,
             LeggedPosturePhase::FaultLatchedTorqueOff
         );
+    }
+
+    #[derive(Debug)]
+    struct FaultableImuPlant {
+        active_mask: u16,
+        vbus_mv: [u16; 2],
+        fail_write: bool,
+        fail_step: bool,
+        fail_read: bool,
+        nan_joint_pos: bool,
+        next_imu: PlantImuState,
+        follow_now_us: bool,
+        telemetry: JointBusTelemetry,
+    }
+
+    impl FaultableImuPlant {
+        fn new(active_mask: u16, vbus_mv: [u16; 2]) -> Self {
+            Self {
+                active_mask,
+                vbus_mv,
+                fail_write: false,
+                fail_step: false,
+                fail_read: false,
+                nan_joint_pos: false,
+                next_imu: PlantImuState::level_stationary(0),
+                follow_now_us: true,
+                telemetry: JointBusTelemetry {
+                    uptime_us: 0,
+                    active_mask,
+                    vbus_mv,
+                    ..JointBusTelemetry::empty()
+                },
+            }
+        }
+    }
+
+    impl bbcore::JointBus for FaultableImuPlant {
+        type Error = JointPlantError;
+
+        fn write_command(&mut self, _cmd: &JointBusCommand) -> Result<(), Self::Error> {
+            if self.fail_write {
+                Err(JointPlantError::Transport("write fault".to_string()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn read_telemetry(&mut self) -> Result<JointBusTelemetry, Self::Error> {
+            if self.fail_read {
+                Err(JointPlantError::Transport("read fault".to_string()))
+            } else {
+                Ok(self.telemetry)
+            }
+        }
+    }
+
+    impl JointPlant for FaultableImuPlant {
+        fn step_plant(
+            &mut self,
+            now_us: u64,
+            _dt_us: u64,
+        ) -> Result<PlantImuState, JointPlantError> {
+            if self.fail_step {
+                return Err(JointPlantError::Timeout);
+            }
+            let mut pos = [0.0f32; MAX_JOINTS];
+            if self.nan_joint_pos {
+                pos[0] = f32::NAN;
+            }
+            self.telemetry = JointBusTelemetry {
+                uptime_us: now_us,
+                active_mask: self.active_mask,
+                pos_rad: pos,
+                vel_rad_s: [0.0; MAX_JOINTS],
+                trq_nm: [0.0; MAX_JOINTS],
+                vbus_mv: self.vbus_mv,
+                temp_c: [30; MAX_JOINTS],
+                fault: [0; MAX_JOINTS],
+            };
+            let mut imu = self.next_imu;
+            if self.follow_now_us {
+                imu.sample_mcu_us = now_us;
+            }
+            Ok(imu)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SharedFaultablePlant(std::sync::Arc<std::sync::Mutex<FaultableImuPlant>>);
+
+    impl bbcore::JointBus for SharedFaultablePlant {
+        type Error = JointPlantError;
+
+        fn write_command(&mut self, cmd: &JointBusCommand) -> Result<(), Self::Error> {
+            self.0.lock().unwrap().write_command(cmd)
+        }
+
+        fn read_telemetry(&mut self) -> Result<JointBusTelemetry, Self::Error> {
+            self.0.lock().unwrap().read_telemetry()
+        }
+    }
+
+    impl JointPlant for SharedFaultablePlant {
+        fn step_plant(
+            &mut self,
+            now_us: u64,
+            dt_us: u64,
+        ) -> Result<PlantImuState, JointPlantError> {
+            self.0.lock().unwrap().step_plant(now_us, dt_us)
+        }
+    }
+
+    // spec: crsf-mux / MCU-side IMU stationary proxy for network arming
+    // spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+    #[test]
+    fn joint_plant_stationary_detector_rejects_frozen_rollback_future_and_stale_imu_histories() {
+        use bbwire::ArmRequestFrame;
+
+        let biped_cfg = LeggedSupervisorConfig::phonebot_biped_default();
+        let make_node = || {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            let node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Optional,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner.clone())),
+            )
+            .unwrap();
+            (node, inner)
+        };
+
+        let attempt_network_arm = |node: &mut VirtualReflexNode, base_us: u64| {
+            let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            let nonce = node.wire_trunk().session_nonce();
+
+            // Ping -> Pong at base_us so ClockSync proof is fresh and resident.
+            let ping = CompanionFrame::Ping(PingFrame {
+                ping_seq: 11,
+                t1_companion_tx_us: base_us,
+            });
+            node.feed_companion_bytes(base_us, encode_companion_frame(&ping, &mut wire).unwrap());
+            let _ = node.step_1khz(base_us);
+            node.poll_companion_tx(base_us, &mut tx);
+            let mut pong_t3 = None;
+            for &b in &tx {
+                if let Some(Ok(McuFrame::Pong(p))) = dec.push_byte(b) {
+                    pong_t3 = Some(p.t3_mcu_tx_us);
+                }
+            }
+            let t3 = pong_t3.expect("Pong response");
+
+            // Disarmed at base_us + 1_000, then BellyFlopPerch at base_us + 2_000, then ArmRequest at base_us + 3_000.
+            let dis = CompanionFrame::Command(CompanionCommand {
+                seq: 1,
+                mcu_session_nonce: nonce,
+                producer_mcu_us: base_us + 1_000,
+                source_age_us: 0,
+                mode: CompanionMode::Disarmed,
+            });
+            node.feed_companion_bytes(
+                base_us + 1_000,
+                encode_companion_frame(&dis, &mut wire).unwrap(),
+            );
+            let _ = node.step_1khz(base_us + 1_000);
+
+            let perch = CompanionFrame::Command(CompanionCommand {
+                seq: 2,
+                mcu_session_nonce: nonce,
+                producer_mcu_us: base_us + 2_000,
+                source_age_us: 0,
+                mode: CompanionMode::BellyFlopPerch,
+            });
+            node.feed_companion_bytes(
+                base_us + 2_000,
+                encode_companion_frame(&perch, &mut wire).unwrap(),
+            );
+            let _ = node.step_1khz(base_us + 2_000);
+
+            let arm = CompanionFrame::ArmRequest(ArmRequestFrame {
+                seq: 1,
+                mcu_session_nonce: nonce,
+                timestamp_us: base_us + 3_000,
+                sync_ping_seq: 11,
+                sync_t3_mcu_us: t3,
+            });
+            node.feed_companion_bytes(
+                base_us + 3_000,
+                encode_companion_frame(&arm, &mut wire).unwrap(),
+            );
+            let (out, _) = node.step_1khz(base_us + 3_000);
+            (node.take_last_arm_outcome(), out.armed)
+        };
+
+        // 1. Fresh advancing 200 Hz IMU history for >= 500 ms arms cleanly.
+        {
+            let (mut node, _) = make_node();
+            for ms in 1..=509u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let (res, armed) = attempt_network_arm(&mut node, 510_000);
+            assert_eq!(res, Some(Ok(())));
+            assert!(armed);
+        }
+
+        // 2. Frozen IMU stamped 1_000 us continuously while joints stay fresh -> rejected!
+        {
+            let (mut node, plant) = make_node();
+            {
+                let mut g = plant.lock().unwrap();
+                g.follow_now_us = false;
+                g.next_imu = PlantImuState::level_stationary(1_000);
+            }
+            for ms in 1..=509u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let (res, armed) = attempt_network_arm(&mut node, 510_000);
+            assert_eq!(res, Some(Err(NetworkArmReject::VehicleNotStationary)));
+            assert!(!armed);
+        }
+
+        // 3. Exact 20_000 us vs 20_001 us staleness boundary after >= 500 ms valid quiet dwell.
+        {
+            let (mut node, plant) = make_node();
+            for ms in 1..=501u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            // Freeze IMU sample timestamp at 501_000 us (last valid 200 Hz sample was at ms=501, tick 500).
+            {
+                let mut g = plant.lock().unwrap();
+                g.follow_now_us = false;
+                g.next_imu = PlantImuState::level_stationary(501_000);
+            }
+            for ms in 502..=517u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            // base_us = 518_000 -> ArmRequest at 521_000 (age = 521_000 - 501_000 = 20_000 us <= 20_000 -> OK).
+            let (res_ok, armed_ok) = attempt_network_arm(&mut node, 518_000);
+            assert_eq!(res_ok, Some(Ok(())));
+            assert!(armed_ok);
+        }
+        {
+            let (mut node, plant) = make_node();
+            for ms in 1..=501u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            {
+                let mut g = plant.lock().unwrap();
+                g.follow_now_us = false;
+                g.next_imu = PlantImuState::level_stationary(501_000);
+            }
+            for ms in 502..=518u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            // base_us = 518_001 -> ArmRequest at 521_001 (age = 20_001 us > 20_000 -> rejected).
+            let (res_stale, armed_stale) = attempt_network_arm(&mut node, 518_001);
+            assert_eq!(res_stale, Some(Err(NetworkArmReject::VehicleNotStationary)));
+            assert!(!armed_stale);
+        }
+
+        // 4. Timestamp rollback after >= 500 ms valid dwell resets detector -> rejected!
+        {
+            let (mut node, plant) = make_node();
+            for ms in 1..=505u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            {
+                let mut g = plant.lock().unwrap();
+                g.follow_now_us = false;
+                g.next_imu = PlantImuState::level_stationary(500_000); // rolls back from 501_000
+            }
+            for ms in 506..=509u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let (res_rb, armed_rb) = attempt_network_arm(&mut node, 510_000);
+            assert_eq!(res_rb, Some(Err(NetworkArmReject::VehicleNotStationary)));
+            assert!(!armed_rb);
+        }
+
+        // 5. Future IMU timestamp (now_us + 1) after >= 500 ms valid dwell resets detector -> rejected!
+        {
+            let (mut node, plant) = make_node();
+            for ms in 1..=505u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            {
+                let mut g = plant.lock().unwrap();
+                g.follow_now_us = false;
+                g.next_imu = PlantImuState::level_stationary(506_001); // future at ms=506 (tick 505)
+            }
+            let _ = node.step_1khz(506_000);
+            {
+                let mut g = plant.lock().unwrap();
+                g.follow_now_us = true;
+            }
+            for ms in 507..=509u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let (res_fut, armed_fut) = attempt_network_arm(&mut node, 510_000);
+            assert_eq!(res_fut, Some(Err(NetworkArmReject::VehicleNotStationary)));
+            assert!(!armed_fut);
+        }
+    }
+
+    // spec: wire-link / Explicit IMU measurement availability, sample age, and fault count in McuTelemetry
+    // spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+    #[test]
+    fn joint_plant_imu_tracker_emits_unavailable_before_first_valid_preserves_last_good_on_all_faults_and_recovers()
+     {
+        let biped_cfg = LeggedSupervisorConfig::phonebot_biped_default();
+        let decode_latest_telem = |node: &mut VirtualReflexNode, now_us: u64| {
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            node.poll_companion_tx(now_us, &mut tx);
+            let mut out = None;
+            for &b in &tx {
+                if let Some(Ok(McuFrame::Telemetry(t))) = dec.push_byte(b) {
+                    out = Some(t);
+                }
+            }
+            out
+        };
+
+        // 1. Initial write, step, read, quantization, unreadable, and invalid-IMU failures MUST
+        //    emit ImuTelemetry::Unavailable (never fabricated stationary zeros!).
+        for initial_fault in 0..6 {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            {
+                let mut g = inner.lock().unwrap();
+                match initial_fault {
+                    0 => g.fail_write = true,
+                    1 => g.fail_step = true,
+                    2 => g.fail_read = true,
+                    3 => g.nan_joint_pos = true,
+                    4 => {
+                        g.next_imu = PlantImuState {
+                            sample_mcu_us: 1_000,
+                            read_ok: false,
+                            quat_wxyz: [0.0, 1.0, 0.0, 0.0],
+                            body_rates_rad_s: [9.0, 0.0, 0.0],
+                            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                            temp_c: 40.0,
+                        };
+                    }
+                    _ => {
+                        g.next_imu = PlantImuState {
+                            sample_mcu_us: 1_000,
+                            read_ok: true,
+                            quat_wxyz: [0.0; 4], // degenerate quaternion
+                            body_rates_rad_s: [0.0; 3],
+                            accel_body_m_s2: [0.0, 0.0, -9.806_65],
+                            temp_c: 25.0,
+                        };
+                    }
+                }
+            }
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner)),
+            )
+            .unwrap();
+            for ms in 1..=4u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let t = decode_latest_telem(&mut node, 4_000).expect("McuTelemetry at 4 ms");
+            assert_eq!(
+                t.imu,
+                bbwire::ImuTelemetry::Unavailable,
+                "initial fault case {initial_fault} must stay Unavailable"
+            );
+            assert_eq!(t.fresh_body_rates(50_000), None);
+        }
+
+        // 2. After a valid sample at 1_000 us with distinctive values & quaternion, subsequent
+        //    write/step/read/quantization failures and unreadable (9 rad/s) / invalid IMU payloads
+        //    must preserve the last good sample's original values, quat, and timestamp with
+        //    latest_read_ok=false, then recover cleanly on a new valid read.
+        let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+            biped_cfg.joint_mask(),
+            [11_400, 0],
+        )));
+        let good_quat = [0.968_912_4, 0.0, 0.247_403_96, 0.0];
+        let good_gyro = [0.02, -0.03, 0.04];
+        let good_accel = [0.2, -0.1, -9.8];
+        {
+            let mut g = inner.lock().unwrap();
+            g.next_imu = PlantImuState {
+                sample_mcu_us: 1_000,
+                read_ok: true,
+                quat_wxyz: good_quat,
+                body_rates_rad_s: good_gyro,
+                accel_body_m_s2: good_accel,
+                temp_c: 29.5,
+            };
+        }
+        let mut node = VirtualReflexNode::with_joint_plant(
+            VehicleDomain::Biped,
+            RcPolicy::Required,
+            biped_cfg,
+            Box::new(SharedFaultablePlant(inner.clone())),
+        )
+        .unwrap();
+        for ms in 1..=4u64 {
+            let _ = node.step_1khz(ms * 1_000);
+        }
+        let t_good = decode_latest_telem(&mut node, 4_000).unwrap();
+        assert_eq!(t_good.quat_wxyz, good_quat);
+        assert_eq!(
+            t_good.imu,
+            bbwire::ImuTelemetry::Sample {
+                sample_mcu_us: 1_000,
+                latest_read_ok: true,
+                body_rates_rad_s: good_gyro,
+                accel_body_m_s2: good_accel,
+                temp_c: 29.5,
+            }
+        );
+
+        // Inject each subsequent fault on successive 200 Hz cycles (ticks 5, 10, 15, 20, 25, 30):
+        let mut tick_ms = 5u64;
+        for fault_case in 0..6 {
+            {
+                let mut g = inner.lock().unwrap();
+                g.fail_write = false;
+                g.fail_step = false;
+                g.fail_read = false;
+                g.nan_joint_pos = false;
+                g.follow_now_us = true;
+                g.next_imu = PlantImuState {
+                    sample_mcu_us: 0,
+                    read_ok: true,
+                    quat_wxyz: [0.0, 0.0, 0.0, 1.0],
+                    body_rates_rad_s: [9.0, 9.0, 9.0],
+                    accel_body_m_s2: [5.0, 5.0, 5.0],
+                    temp_c: 99.0,
+                };
+                match fault_case {
+                    0 => g.fail_write = true,
+                    1 => g.fail_step = true,
+                    2 => g.fail_read = true,
+                    3 => g.nan_joint_pos = true,
+                    4 => g.next_imu.read_ok = false, // unreadable read with 9 rad/s payload
+                    _ => g.next_imu.body_rates_rad_s[0] = f32::NAN,
+                }
+            }
+            for _ in 0..5 {
+                let _ = node.step_1khz(tick_ms * 1_000);
+                tick_ms += 1;
+            }
+            let poll_us = (tick_ms - 1) * 1_000;
+            let t_miss = decode_latest_telem(&mut node, poll_us).expect("McuTelemetry");
+            assert_eq!(
+                t_miss.quat_wxyz, good_quat,
+                "fault case {fault_case} overwrote last good quaternion"
+            );
+            assert_eq!(
+                t_miss.imu,
+                bbwire::ImuTelemetry::Sample {
+                    sample_mcu_us: 1_000,
+                    latest_read_ok: false,
+                    body_rates_rad_s: good_gyro,
+                    accel_body_m_s2: good_accel,
+                    temp_c: 29.5,
+                },
+                "fault case {fault_case} must preserve last good sample with latest_read_ok=false"
+            );
+        }
+
+        // Recovery on the next 200 Hz cycle restores latest_read_ok = true with new payload & timestamp.
+        let rec_quat = [1.0, 0.0, 0.0, 0.0];
+        let rec_gyro = [-0.01, 0.01, 0.0];
+        let rec_accel = [0.0, 0.0, -9.806_65];
+        {
+            let mut g = inner.lock().unwrap();
+            g.fail_write = false;
+            g.fail_step = false;
+            g.fail_read = false;
+            g.nan_joint_pos = false;
+            g.follow_now_us = true;
+            g.next_imu = PlantImuState {
+                sample_mcu_us: 0,
+                read_ok: true,
+                quat_wxyz: rec_quat,
+                body_rates_rad_s: rec_gyro,
+                accel_body_m_s2: rec_accel,
+                temp_c: 26.0,
+            };
+        }
+        // Step through next 200 Hz tick (tick 35 -> ms 36) and 250 Hz telemetry tick (ms 36).
+        for _ in 0..5 {
+            let _ = node.step_1khz(tick_ms * 1_000);
+            tick_ms += 1;
+        }
+        let poll_us = (tick_ms - 1) * 1_000;
+        let t_rec = decode_latest_telem(&mut node, poll_us).expect("recovered McuTelemetry");
+        assert_eq!(t_rec.quat_wxyz, rec_quat);
+        assert_eq!(
+            t_rec.imu,
+            bbwire::ImuTelemetry::Sample {
+                sample_mcu_us: 36_000,
+                latest_read_ok: true,
+                body_rates_rad_s: rec_gyro,
+                accel_body_m_s2: rec_accel,
+                temp_c: 26.0,
+            }
+        );
+    }
+
+    // spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+    #[test]
+    fn delayed_tx_polls_discard_superseded_joint_telemetry_and_preserve_equal_time_pairs() {
+        let biped_cfg = LeggedSupervisorConfig::phonebot_biped_default();
+        let (plant, _) = ScriptedJointPlant::new(biped_cfg.joint_mask(), [11_400, 0]);
+        let mut node = VirtualReflexNode::with_joint_plant(
+            VehicleDomain::Biped,
+            RcPolicy::Required,
+            biped_cfg,
+            Box::new(plant),
+        )
+        .unwrap();
+        let mut tx = Vec::new();
+        let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut emitted: Vec<(&'static str, u64)> = Vec::new();
+
+        // Delayed polls at 1, 4, 8 ms (matching reviewer repro where 8_000 MCU supersedes 6_000 JT),
+        // then step to tick 20 (equal-time pair at 20_000? Wait: 200 Hz ticks are 0,5,10,15,20 ->
+        // ms 1,6,11,16,21; 250 Hz ticks are 3,7,11,15,19,23 -> ms 4,8,12,16,20,24 -> equal-time pair at ms 16!).
+        for ms in 1..=20u64 {
+            let now_us = ms * 1_000;
+            let _ = node.step_1khz(now_us);
+            if matches!(ms, 1 | 4 | 8 | 11 | 16 | 20) {
+                tx.clear();
+                node.poll_companion_tx(now_us, &mut tx);
+                for &b in &tx {
+                    if let Some(Ok(frame)) = dec.push_byte(b) {
+                        match frame {
+                            McuFrame::Telemetry(t) => emitted.push(("mcu", t.uptime_us)),
+                            McuFrame::JointTelemetry(jt) => emitted.push(("jt", jt.uptime_us)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify strictly non-decreasing timestamps across ALL emitted Telemetry & JointTelemetry!
+        for pair in emitted.windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].1,
+                "out-of-order telemetry emitted: {:?} -> {:?} (full={emitted:?})",
+                pair[0],
+                pair[1]
+            );
+        }
+        // At 8 ms delayed poll: mcu 8_000 went out and superseded jt 6_000 was discarded.
+        assert!(emitted.contains(&("mcu", 8_000)));
+        assert!(!emitted.contains(&("jt", 6_000)));
+        // At 16 ms (tick 15: 15 % 5 == 0 and (15+1) % 4 == 0): equal-time pair BOTH emitted!
+        assert!(emitted.contains(&("mcu", 16_000)));
+        assert!(emitted.contains(&("jt", 16_000)));
     }
 }

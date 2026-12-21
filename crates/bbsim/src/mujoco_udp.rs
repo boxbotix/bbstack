@@ -438,11 +438,17 @@ impl UdpJointPlant {
         if !bind_addr.ip().is_loopback() || !peer_addr.ip().is_loopback() {
             return Err(JointPlantError::NonLoopbackAddress);
         }
-        if step_timeout.is_zero() {
+        if step_timeout.is_zero() || Instant::now().checked_add(step_timeout).is_none() {
             return Err(JointPlantError::InvalidFeedback);
         }
         let socket =
             UdpSocket::bind(bind_addr).map_err(|e| JointPlantError::Transport(e.to_string()))?;
+        socket
+            .set_write_timeout(Some(step_timeout))
+            .map_err(|_| JointPlantError::InvalidFeedback)?;
+        socket
+            .set_read_timeout(Some(step_timeout))
+            .map_err(|_| JointPlantError::InvalidFeedback)?;
         Ok(Self {
             socket,
             peer_addr,
@@ -499,6 +505,9 @@ impl JointBus for UdpJointPlant {
 
 impl JointPlant for UdpJointPlant {
     fn step_plant(&mut self, now_us: u64, dt_us: u64) -> Result<PlantImuState, JointPlantError> {
+        let deadline = Instant::now()
+            .checked_add(self.step_timeout)
+            .ok_or(JointPlantError::InvalidFeedback)?;
         let expected_sim_time_us = self
             .confirmed_sim_time_us
             .checked_add(dt_us)
@@ -512,15 +521,37 @@ impl JointPlant for UdpJointPlant {
         let req =
             StepRequest::from_command(self.actuator_model, seq, now_us, dt_us, &self.staged_cmd);
         let wire_req = req.encode();
-        self.socket
-            .send_to(&wire_req, self.peer_addr)
-            .map_err(|e| JointPlantError::Transport(e.to_string()))?;
 
-        let deadline = Instant::now() + self.step_timeout;
+        let Some(send_remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(JointPlantError::Timeout);
+        };
+        if send_remaining.is_zero() {
+            return Err(JointPlantError::Timeout);
+        }
+        self.socket
+            .set_write_timeout(Some(send_remaining))
+            .map_err(|e| JointPlantError::Transport(e.to_string()))?;
+        match self.socket.send_to(&wire_req, self.peer_addr) {
+            Ok(n) if n == wire_req.len() => {}
+            Ok(_) => {
+                return Err(JointPlantError::Transport(
+                    "short UDP step request send".to_string(),
+                ));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(JointPlantError::Timeout);
+            }
+            Err(e) => return Err(JointPlantError::Transport(e.to_string())),
+        }
+
         let mut rx_buf = [0u8; STEP_RESPONSE_LEN + 16];
         loop {
-            let now = Instant::now();
-            let Some(remaining) = deadline.checked_duration_since(now) else {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(JointPlantError::Timeout);
             };
             if remaining.is_zero() {
@@ -543,6 +574,10 @@ impl JointPlant for UdpJointPlant {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(JointPlantError::Transport(e.to_string())),
             };
+
+            if Instant::now() > deadline {
+                return Err(JointPlantError::Timeout);
+            }
 
             if src != self.peer_addr {
                 return Err(JointPlantError::InvalidFrame);
@@ -1014,5 +1049,263 @@ mod tests {
         assert_eq!(jt2.vbus_mv, XL430_FIXTURE_VBUS_MV);
         assert!(jt2.pos_rad[0] > 0.0);
         assert_eq!(jt2.trq_nm[0], 0.0);
+    }
+
+    // spec: sitl-physics / Packed lockstep loopback-UDP external `MuJoCo` stepper contract and closed-loop `bbpolicy` verification
+    #[test]
+    fn udp_joint_plant_enforces_strict_exchange_deadline_and_unrepresentable_timeout_rejection() {
+        // Zero and unrepresentable timeouts fail cleanly without panicking.
+        assert_eq!(
+            UdpJointPlant::new(
+                loopback(0),
+                loopback(9101),
+                ActuatorModel::MoteusFocImpedance,
+                Duration::ZERO,
+                JointBusTelemetry::empty(),
+            )
+            .unwrap_err(),
+            JointPlantError::InvalidFeedback
+        );
+        assert_eq!(
+            UdpJointPlant::new(
+                loopback(0),
+                loopback(9101),
+                ActuatorModel::MoteusFocImpedance,
+                Duration::MAX,
+                JointBusTelemetry::empty(),
+            )
+            .unwrap_err(),
+            JointPlantError::InvalidFeedback
+        );
+
+        let peer = UdpSocket::bind(loopback(0)).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let mut plant = UdpJointPlant::new(
+            loopback(0),
+            peer_addr,
+            ActuatorModel::MoteusFocImpedance,
+            Duration::from_millis(12),
+            JointBusTelemetry::empty(),
+        )
+        .unwrap();
+        let plant_addr = plant.local_addr().unwrap();
+
+        // 1. On-time matching reply advances confirmed_sim_time_us to 5_000.
+        let peer_clone = peer.try_clone().unwrap();
+        let h1 = std::thread::spawn(move || {
+            let mut buf = [0u8; STEP_REQUEST_LEN];
+            let (n, src) = peer_clone.recv_from(&mut buf).unwrap();
+            let req = StepRequest::decode(&buf[..n]).unwrap();
+            let resp = sample_response(req.step_seq, 5_000, 0x0001);
+            peer_clone.send_to(&resp.encode(), src).unwrap();
+        });
+        let imu1 = plant.step_plant(5_000, JOINT_BUS_PERIOD_US).unwrap();
+        h1.join().unwrap();
+        assert!(imu1.is_valid_sample());
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        let committed_jt = plant.read_telemetry().unwrap();
+        assert_eq!(committed_jt.pos_rad[0], 0.25);
+
+        // 2. Late matching reply arriving right past the 12 ms deadline must time out and leave
+        // confirmed_sim_time_us and telemetry unchanged even if OS timeout granularity delivered it.
+        let peer_clone = peer.try_clone().unwrap();
+        let h2 = std::thread::spawn(move || {
+            let mut buf = [0u8; STEP_REQUEST_LEN];
+            let (n, src) = peer_clone.recv_from(&mut buf).unwrap();
+            let req = StepRequest::decode(&buf[..n]).unwrap();
+            std::thread::sleep(Duration::from_millis(16));
+            let mut resp = sample_response(req.step_seq, 10_000, 0x0001);
+            resp.pos_rad[0] = 0.99;
+            peer_clone.send_to(&resp.encode(), src).unwrap();
+        });
+        let err_late = plant.step_plant(10_000, JOINT_BUS_PERIOD_US).unwrap_err();
+        h2.join().unwrap();
+        assert_eq!(err_late, JointPlantError::Timeout);
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), committed_jt);
+
+        // 3. Stale traffic followed by a late matching reply also times out with state unchanged.
+        // Wait briefly so step 2's late packet is already sitting in the socket buffer as stale seq 2.
+        std::thread::sleep(Duration::from_millis(5));
+        peer.send_to(&sample_response(1, 5_000, 0x0001).encode(), plant_addr)
+            .unwrap();
+        let peer_clone = peer.try_clone().unwrap();
+        let h3 = std::thread::spawn(move || {
+            let mut buf = [0u8; STEP_REQUEST_LEN];
+            let (n, src) = peer_clone.recv_from(&mut buf).unwrap();
+            let req = StepRequest::decode(&buf[..n]).unwrap();
+            std::thread::sleep(Duration::from_millis(16));
+            let mut resp = sample_response(req.step_seq, 10_000, 0x0001);
+            resp.pos_rad[0] = -0.88;
+            peer_clone.send_to(&resp.encode(), src).unwrap();
+        });
+        let err_stale_late = plant.step_plant(15_000, JOINT_BUS_PERIOD_US).unwrap_err();
+        h3.join().unwrap();
+        assert_eq!(err_stale_late, JointPlantError::Timeout);
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), committed_jt);
+    }
+
+    // spec: sitl-physics / Packed lockstep loopback-UDP external `MuJoCo` stepper contract and closed-loop `bbpolicy` verification
+    #[test]
+    fn udp_joint_plant_rejects_malformed_socket_replies_and_recovers_on_next_valid_step() {
+        let peer = UdpSocket::bind(loopback(0)).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let mut plant = UdpJointPlant::new(
+            loopback(0),
+            peer_addr,
+            ActuatorModel::MoteusFocImpedance,
+            Duration::from_millis(100),
+            JointBusTelemetry::empty(),
+        )
+        .unwrap();
+
+        let exchange = |plant: &mut UdpJointPlant,
+                        now_us: u64,
+                        make_reply: Box<dyn FnOnce(u64) -> Vec<u8> + Send>| {
+            let peer_clone = peer.try_clone().unwrap();
+            let h = std::thread::spawn(move || {
+                let mut buf = [0u8; STEP_REQUEST_LEN];
+                let (n, src) = peer_clone.recv_from(&mut buf).unwrap();
+                let req = StepRequest::decode(&buf[..n]).unwrap();
+                let reply = make_reply(req.step_seq);
+                peer_clone.send_to(&reply, src).unwrap();
+            });
+            let res = plant.step_plant(now_us, JOINT_BUS_PERIOD_US);
+            h.join().unwrap();
+            res
+        };
+
+        // Baseline valid step (seq 1, sim_time_us = 5_000).
+        let imu0 = exchange(
+            &mut plant,
+            5_000,
+            Box::new(|seq| sample_response(seq, 5_000, 0x0001).encode().to_vec()),
+        )
+        .unwrap();
+        assert!(imu0.is_valid_sample());
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        let baseline_jt = plant.read_telemetry().unwrap();
+
+        // Inject each malformed reply class with matching step_seq & sim_time_us = 10_000 over UDP:
+        // 1. Bad CRC (1-bit flip in CRC trailer)
+        let r_crc = exchange(
+            &mut plant,
+            10_000,
+            Box::new(|seq| {
+                let mut b = sample_response(seq, 10_000, 0x0001).encode();
+                b[299] ^= 0x01;
+                b.to_vec()
+            }),
+        );
+        assert_eq!(r_crc, Err(JointPlantError::InvalidFrame));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        // 2. Short length (299 B)
+        let r_short = exchange(
+            &mut plant,
+            15_000,
+            Box::new(|seq| sample_response(seq, 10_000, 0x0001).encode()[..299].to_vec()),
+        );
+        assert_eq!(r_short, Err(JointPlantError::InvalidFrame));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        // 3. Oversized length (301 B)
+        let r_over = exchange(
+            &mut plant,
+            20_000,
+            Box::new(|seq| {
+                let mut v = sample_response(seq, 10_000, 0x0001).encode().to_vec();
+                v.push(0xAA);
+                v
+            }),
+        );
+        assert_eq!(r_over, Err(JointPlantError::InvalidFrame));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        // 4. Invalid imu_read_ok enum (2, valid CRC)
+        let r_enum = exchange(
+            &mut plant,
+            25_000,
+            Box::new(|seq| {
+                let mut b = sample_response(seq, 10_000, 0x0001).encode();
+                b[5] = 2;
+                let crc = oracle_crc32c_bitwise(&b[..296]);
+                b[296..300].copy_from_slice(&crc.to_le_bytes());
+                b.to_vec()
+            }),
+        );
+        assert_eq!(r_enum, Err(JointPlantError::InvalidFrame));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        // 5. Bad IMU (degenerate quat with imu_read_ok == 1, valid CRC)
+        let r_imu = exchange(
+            &mut plant,
+            30_000,
+            Box::new(|seq| {
+                let mut resp = sample_response(seq, 10_000, 0x0001);
+                resp.quat_wxyz = [0.0; 4];
+                resp.encode().to_vec()
+            }),
+        );
+        assert_eq!(r_imu, Err(JointPlantError::InvalidFeedback));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        // 6. Invalid joint fields (NaN pos and over-range torque, valid CRC)
+        let r_nan = exchange(
+            &mut plant,
+            35_000,
+            Box::new(|seq| {
+                let mut resp = sample_response(seq, 10_000, 0x0001);
+                resp.pos_rad[0] = f32::NAN;
+                resp.encode().to_vec()
+            }),
+        );
+        assert_eq!(r_nan, Err(JointPlantError::InvalidFeedback));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        let r_oor = exchange(
+            &mut plant,
+            40_000,
+            Box::new(|seq| {
+                let mut resp = sample_response(seq, 10_000, 0x0001);
+                resp.trq_nm[0] = 61.0;
+                resp.encode().to_vec()
+            }),
+        );
+        assert_eq!(r_oor, Err(JointPlantError::InvalidFeedback));
+        assert_eq!(plant.confirmed_sim_time_us(), 5_000);
+        assert_eq!(plant.read_telemetry().unwrap(), baseline_jt);
+
+        // 7. Recovery on the next valid step advances confirmed_sim_time_us to 10_000 and updates telemetry.
+        let imu_ok = exchange(
+            &mut plant,
+            45_000,
+            Box::new(|seq| {
+                let mut resp = sample_response(seq, 10_000, 0x0001);
+                resp.pos_rad[0] = 0.77;
+                resp.trq_nm[0] = 6.5;
+                resp.encode().to_vec()
+            }),
+        )
+        .unwrap();
+        assert!(imu_ok.is_valid_sample());
+        assert_eq!(plant.confirmed_sim_time_us(), 10_000);
+        let jt_ok = plant.read_telemetry().unwrap();
+        assert_eq!(jt_ok.uptime_us, 45_000);
+        assert_eq!(jt_ok.pos_rad[0], 0.77);
+        assert_eq!(jt_ok.trq_nm[0], 6.5);
     }
 }

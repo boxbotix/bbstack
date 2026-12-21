@@ -656,5 +656,109 @@ mod tests {
         // TorqueOff drops applied torque to exact 0.0 across all axes.
         let (_, jt_off, _) = fix.step(&JointBusCommand::torque_off(), 305_000, JOINT_BUS_PERIOD_US);
         assert_eq!(jt_off.trq_nm, [0.0; MAX_JOINTS]);
+
+        // Mask intersection & per-field non-finite fail-closed checks on moteus:
+        // Bit 1 is inactive in fixture; bit 5 is active in fixture but omitted from cmd.active_mask;
+        // bit 2 gets each individual field set to NaN -> exact 0.0 torque.
+        let mut mask_fix =
+            JointActuatorFixture::new(ActuatorModel::MoteusFocImpedance, MASK_4DOF, [0.0; 16]);
+        let mut partial_cmd = JointBusCommand {
+            mode: JointOutputMode::ImpedanceControl,
+            active_mask: (1u16 << 1) | (1u16 << 2),
+            targets: [JointAxisTarget::ZERO; MAX_JOINTS],
+        };
+        partial_cmd.targets[1].tau_ff_nm = 5.0; // outside fixture mask -> ignored
+        partial_cmd.targets[5].tau_ff_nm = 5.0; // outside cmd.active_mask -> ignored
+        partial_cmd.targets[2].tau_ff_nm = 3.5;
+        let (_, jt_mask, _) = mask_fix.step(&partial_cmd, 5_000, JOINT_BUS_PERIOD_US);
+        assert_eq!(mask_fix.pos_rad[1], 0.0);
+        assert_eq!(jt_mask.trq_nm[1], 0.0);
+        assert_eq!(jt_mask.trq_nm[5], 0.0);
+        assert!((jt_mask.trq_nm[2] - 3.5).abs() < 1e-4);
+
+        for field_idx in 0..5 {
+            let mut bad = partial_cmd;
+            match field_idx {
+                0 => bad.targets[2].pos_rad = f32::NAN,
+                1 => bad.targets[2].vel_rad_s = f32::NAN,
+                2 => bad.targets[2].tau_ff_nm = f32::NAN,
+                3 => bad.targets[2].kp_scale = f32::NAN,
+                _ => bad.targets[2].kd_scale = f32::NAN,
+            }
+            let (_, jt_bad, _) = mask_fix.step(&bad, 10_000, JOINT_BUS_PERIOD_US);
+            assert_eq!(
+                jt_bad.trq_nm[2], 0.0,
+                "NaN field {field_idx} must zero torque"
+            );
+        }
+    }
+
+    // spec: sitl-physics / Fixed `XL430` and `moteus` `30 kHz` actuator model conventions and runner fixture (`bbsim::joint_plant`)
+    #[test]
+    fn moteus_5ms_constant_torque_transient_matches_closed_form_30khz_oracle_and_rejects_200hz() {
+        // Independent closed-form analytical ODE and N=150 geometric-series recurrence for
+        // J * ddq + b * dq = tau (constant tau = 3.5 N·m, J = 0.025, b = 0.06, T = 5 ms from rest):
+        //   a = b / J = 2.4 s^-1, v_inf = tau / b = 58.333333... rad/s
+        //   Continuous ODE: dq(T) = v_inf * (1 - exp(-a * T)) = 0.695816745 rad/s
+        //                   q(T)  = v_inf * (T - (1 - exp(-a * T)) / a) = 0.001743025 rad
+        //   1-substep (200 Hz) semi-implicit Euler yields dq = 0.700000 (+4.18e-3 err) and
+        //   q = 0.003500 (+1.757e-3 err, 2x too large), failing both tight bounds below.
+        let tau = 3.5f64;
+        let j = MOTEUS_FIXTURE_INERTIA_KG_M2;
+        let b = MOTEUS_FIXTURE_VISCOUS_NM_S_PER_RAD;
+        let t_s = 0.005f64;
+        let a = b / j;
+        let v_inf = tau / b;
+
+        let dq_ode = v_inf * (1.0 - (-a * t_s).exp());
+        let q_ode = v_inf * (t_s - (1.0 - (-a * t_s).exp()) / a);
+
+        // Exact closed-form geometric series for N = 150 substeps (30 kHz) of semi-implicit Euler:
+        //   dq_k = v_inf * (1 - r^k), where r = 1 - a * dt
+        //   q_N  = dt * sum_{k=1..=N} dq_k = dt * v_inf * (N - r * (1 - r^N) / (1 - r))
+        let n = 150.0f64;
+        let dt = t_s / n;
+        let r = 1.0 - a * dt;
+        let r_n = r.powi(150);
+        let dq_30khz = v_inf * (1.0 - r_n);
+        let q_30khz = dt * v_inf * (n - r * (1.0 - r_n) / (1.0 - r));
+
+        let mut fix =
+            JointActuatorFixture::new(ActuatorModel::MoteusFocImpedance, 0x0004, [0.0; 16]);
+        let mut cmd = JointBusCommand {
+            mode: JointOutputMode::ImpedanceControl,
+            active_mask: 0x0004,
+            targets: [JointAxisTarget::ZERO; MAX_JOINTS],
+        };
+        cmd.targets[2] = JointAxisTarget {
+            pos_rad: 0.0,
+            vel_rad_s: 0.0,
+            tau_ff_nm: tau as f32,
+            kp_scale: 0.0,
+            kd_scale: 0.0,
+        };
+
+        let (_, jt, _) = fix.step(&cmd, JOINT_BUS_PERIOD_US, JOINT_BUS_PERIOD_US);
+        let got_dq = f64::from(jt.vel_rad_s[2]);
+        let got_q = f64::from(jt.pos_rad[2]);
+
+        // Continuous ODE bounds (rejects 200 Hz by ~80x on velocity and ~100x on position).
+        assert!(
+            (got_dq - dq_ode).abs() < 5e-5,
+            "5 ms transient velocity must match 30 kHz ODE ({dq_ode:.8}), got {got_dq:.8}"
+        );
+        assert!(
+            (got_q - q_ode).abs() < 2e-5,
+            "5 ms transient position must match 30 kHz ODE ({q_ode:.8}), got {got_q:.8}"
+        );
+        // Exact closed-form N=150 geometric-series recurrence parity (within f32 precision).
+        assert!(
+            (got_dq - dq_30khz).abs() < 1e-6,
+            "velocity mismatch vs closed-form N=150 oracle ({dq_30khz:.8}): got {got_dq:.8}"
+        );
+        assert!(
+            (got_q - q_30khz).abs() < 1e-6,
+            "position mismatch vs closed-form N=150 oracle ({q_30khz:.8}): got {got_q:.8}"
+        );
     }
 }
