@@ -13,9 +13,9 @@
 //! recorded `clock_offset_us` in the payload).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{self, Seek, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
@@ -64,6 +64,24 @@ pub const TOPIC_TRUTH_POSE: &str = "/sim/truth_pose";
 /// Returns the underlying [`std::io::Error`] if the file already exists or cannot be created.
 pub fn create_recording(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+fn invalid_input_mcap(msg: impl Into<String>) -> McapError {
+    McapError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg.into()))
+}
+
+fn invalid_input_foxglove(msg: impl Into<String>) -> FoxgloveError {
+    FoxgloveError::IoError(io::Error::new(io::ErrorKind::InvalidInput, msg.into()))
+}
+
+fn ensure_unique_sysids(sysids: &[u8]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for &sysid in sysids {
+        if !seen.insert(sysid) {
+            return Err(format!("duplicate SITL sysid {sysid}"));
+        }
+    }
+    Ok(())
 }
 
 /// Returns the uniform multi-vehicle SITL topic prefix `/sysid/<n>`.
@@ -967,14 +985,15 @@ impl<W: Write + Seek> McapRecorder<W> {
     /// across uniform `/sysid/<n>/...` channels and one shared SITL monotonic `base` clock.
     ///
     /// # Errors
-    /// Returns the underlying [`McapError`] if the header, schemas, channels or metadata cannot
-    /// be written.
+    /// Returns [`McapError`] if `sysids` contains duplicate vehicle IDs or if the header,
+    /// schemas, channels or metadata cannot be written.
     pub fn new_sitl(
         w: W,
         sysids: &[u8],
         wall_clock_unix_ns: u64,
         start_base_us: u64,
     ) -> Result<Self, McapError> {
+        ensure_unique_sysids(sysids).map_err(invalid_input_mcap)?;
         let mut writer = Self::create_writer(
             w,
             wall_clock_unix_ns,
@@ -1018,8 +1037,18 @@ impl<W: Write + Seek> McapRecorder<W> {
         msg: &EncodedMessage,
         is_drop_report: bool,
     ) -> Result<(), McapError> {
-        let v = &mut self.vehicles[vehicle_idx];
-        debug_assert!(msg.channel < CH_TRUTH_POSE || v.has_truth_channel);
+        let Some(v) = self.vehicles.get_mut(vehicle_idx) else {
+            return Err(invalid_input_mcap(format!(
+                "recorder vehicle slot {vehicle_idx} out of range (len {})",
+                self.vehicles.len()
+            )));
+        };
+        if msg.channel >= CH_TRUTH_POSE && !v.has_truth_channel {
+            return Err(invalid_input_mcap(format!(
+                "recorder vehicle slot {vehicle_idx} (sysid {}) has no /sim/truth_pose channel",
+                v.sysid
+            )));
+        }
         let log_time_ns = msg.log_time_ns.max(v.last_channel_log_time_ns[msg.channel]);
         self.sequence = self.sequence.wrapping_add(1);
         self.writer.write_to_known_channel(
@@ -1054,14 +1083,19 @@ impl<W: Write + Seek> McapRecorder<W> {
     /// `base` clock by `trunk_boot_offset_us`.
     ///
     /// # Errors
-    /// Returns the underlying [`McapError`] on a write failure.
+    /// Returns [`McapError`] if `vehicle_idx` is out of range or on a write failure.
     pub fn record_for(
         &mut self,
         vehicle_idx: usize,
         trunk_boot_offset_us: u64,
         event: &TrunkTapEvent,
     ) -> Result<(), McapError> {
-        let v = &mut self.vehicles[vehicle_idx];
+        let Some(v) = self.vehicles.get_mut(vehicle_idx) else {
+            return Err(invalid_input_mcap(format!(
+                "recorder vehicle slot {vehicle_idx} out of range (len {})",
+                self.vehicles.len()
+            )));
+        };
         match event {
             TrunkTapEvent::Telemetry { telemetry, .. } => {
                 if telemetry.param_status == ParamLoadStatus::Loaded
@@ -1086,13 +1120,32 @@ impl<W: Write + Seek> McapRecorder<W> {
     /// Records one scheduled `/sim/truth_pose` sample for `vehicle_idx`.
     ///
     /// # Errors
-    /// Returns the underlying [`McapError`] on a write failure.
+    /// Returns [`McapError`] if `vehicle_idx` is out of range, the slot has no `/sim/truth_pose`
+    /// channel, `tap.sysid` does not match the slot's `sysid`, or on a write failure.
     pub fn record_truth_for(
         &mut self,
         vehicle_idx: usize,
         tap: &SimTruthPoseTap,
     ) -> Result<(), McapError> {
-        self.vehicles[vehicle_idx].domain.get_or_insert(tap.domain);
+        let Some(v) = self.vehicles.get_mut(vehicle_idx) else {
+            return Err(invalid_input_mcap(format!(
+                "recorder vehicle slot {vehicle_idx} out of range (len {})",
+                self.vehicles.len()
+            )));
+        };
+        if !v.has_truth_channel {
+            return Err(invalid_input_mcap(format!(
+                "recorder vehicle slot {vehicle_idx} (sysid {}) has no /sim/truth_pose channel",
+                v.sysid
+            )));
+        }
+        if tap.sysid != v.sysid {
+            return Err(invalid_input_mcap(format!(
+                "truth pose sysid {} does not match recorder slot sysid {}",
+                tap.sysid, v.sysid
+            )));
+        }
+        v.domain.get_or_insert(tap.domain);
         let msg = encode_truth_pose(tap);
         self.write_encoded_for(vehicle_idx, &msg, false)
     }
@@ -1110,18 +1163,21 @@ impl<W: Write + Seek> McapRecorder<W> {
     /// vehicle's latest `log_time` seen so its drops channel stays monotonic.
     ///
     /// # Errors
-    /// Returns the underlying [`McapError`] on a write failure.
+    /// Returns [`McapError`] if `vehicle_idx` is out of range or on a write failure.
     pub fn record_dropped_for(
         &mut self,
         vehicle_idx: usize,
         dropped: u64,
     ) -> Result<(), McapError> {
-        self.summary.dropped += dropped;
-        let (log_time_ns, dropped_total) = {
-            let v = &mut self.vehicles[vehicle_idx];
-            v.dropped += dropped;
-            (v.last_log_time_ns, v.dropped)
+        let Some(v) = self.vehicles.get_mut(vehicle_idx) else {
+            return Err(invalid_input_mcap(format!(
+                "recorder vehicle slot {vehicle_idx} out of range (len {})",
+                self.vehicles.len()
+            )));
         };
+        v.dropped += dropped;
+        let (log_time_ns, dropped_total) = (v.last_log_time_ns, v.dropped);
+        self.summary.dropped += dropped;
         let msg = encode_drops("mcap", log_time_ns, dropped, dropped_total);
         self.write_encoded_for(vehicle_idx, &msg, true)
     }
@@ -1204,12 +1260,31 @@ trait MultiVehicleSink: 'static {
     fn on_lag(&mut self, vehicle_idx: usize, dropped: u64) -> bool;
 }
 
+struct AbortOnPanicGuard<S> {
+    state: Rc<RefCell<(S, bool)>>,
+    abort: Rc<Notify>,
+    armed: bool,
+}
+
+impl<S> Drop for AbortOnPanicGuard<S> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut guard) = self.state.try_borrow_mut() {
+                guard.1 = true;
+            }
+            self.abort.notify_waiters();
+        }
+    }
+}
+
 /// Directly drains every vehicle's trunk and truth `broadcast::Receiver`s on the current OS
-/// thread with zero intermediate ring buffer. Blocking inside any callback stalls only this
-/// thread, letting each source `broadcast` overflow independently and report exact
-/// `RecvError::Lagged(n)` counts attributed to its `(vehicle_idx, sink)`.
+/// thread with zero intermediate ring buffer, routing each subscription to its validated
+/// `slot_idx`. Blocking inside any callback stalls only this thread, letting each source
+/// `broadcast` overflow independently and report exact `RecvError::Lagged(n)` counts attributed
+/// to its `(slot_idx, sink)`. Any panic inside a local drain task wakes sibling tasks and is
+/// propagated to the caller rather than swallowed.
 fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
-    subscriptions: Vec<VehicleTapSubscription>,
+    slot_subscriptions: Vec<(usize, VehicleTapSubscription)>,
     sink: S,
 ) -> S {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1218,13 +1293,19 @@ fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
     let state = Rc::new(RefCell::new((sink, false)));
     let abort = Rc::new(Notify::new());
     let local = tokio::task::LocalSet::new();
+    let mut handles = Vec::with_capacity(slot_subscriptions.len() * 2);
 
-    for (idx, sub) in subscriptions.into_iter().enumerate() {
+    for (slot_idx, sub) in slot_subscriptions {
         let mut trunk_rx = sub.trunk_rx;
         let offset = sub.trunk_boot_offset_us;
         let trunk_state = Rc::clone(&state);
         let trunk_abort = Rc::clone(&abort);
-        local.spawn_local(async move {
+        handles.push(local.spawn_local(async move {
+            let mut panic_guard = AbortOnPanicGuard {
+                state: Rc::clone(&trunk_state),
+                abort: Rc::clone(&trunk_abort),
+                armed: true,
+            };
             loop {
                 if trunk_state.borrow().1 {
                     break;
@@ -1240,8 +1321,8 @@ fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
                         false
                     } else {
                         let ok = match item {
-                            Ok(ev) => s.0.on_trunk(idx, offset, &ev),
-                            Err(RecvError::Lagged(n)) => s.0.on_lag(idx, n),
+                            Ok(ev) => s.0.on_trunk(slot_idx, offset, &ev),
+                            Err(RecvError::Lagged(n)) => s.0.on_lag(slot_idx, n),
                             Err(RecvError::Closed) => break,
                         };
                         if !ok {
@@ -1255,12 +1336,18 @@ fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
                     break;
                 }
             }
-        });
+            panic_guard.armed = false;
+        }));
 
         let mut truth_rx = sub.truth_rx;
         let truth_state = Rc::clone(&state);
         let truth_abort = Rc::clone(&abort);
-        local.spawn_local(async move {
+        handles.push(local.spawn_local(async move {
+            let mut panic_guard = AbortOnPanicGuard {
+                state: Rc::clone(&truth_state),
+                abort: Rc::clone(&truth_abort),
+                armed: true,
+            };
             loop {
                 if truth_state.borrow().1 {
                     break;
@@ -1276,8 +1363,8 @@ fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
                         false
                     } else {
                         let ok = match item {
-                            Ok(tap) => s.0.on_truth(idx, &tap),
-                            Err(RecvError::Lagged(n)) => s.0.on_lag(idx, n),
+                            Ok(tap) => s.0.on_truth(slot_idx, &tap),
+                            Err(RecvError::Lagged(n)) => s.0.on_lag(slot_idx, n),
                             Err(RecvError::Closed) => break,
                         };
                         if !ok {
@@ -1291,15 +1378,74 @@ fn drain_vehicle_subscriptions<S: MultiVehicleSink>(
                     break;
                 }
             }
-        });
+            panic_guard.armed = false;
+        }));
     }
 
-    rt.block_on(local);
+    rt.block_on(local.run_until(async move {
+        for handle in handles {
+            if let Err(err) = handle.await {
+                if err.is_panic() {
+                    std::panic::resume_unwind(err.into_panic());
+                }
+                panic!("SITL sink drain task cancelled unexpectedly: {err}");
+            }
+        }
+    }));
     Rc::try_unwrap(state)
         .ok()
         .expect("all local drain tasks completed")
         .into_inner()
         .0
+}
+
+/// Validates a strict 1-to-1 bijection between `subscriptions` and `recorder`'s SITL vehicle
+/// slots by `sysid`, rejecting cardinality mismatches, duplicate `sysid`s, unknown `sysid`s, or
+/// non-SITL recorders before any message is drained or written.
+fn resolve_mcap_subscriptions<W: Write + Seek>(
+    recorder: &McapRecorder<W>,
+    subscriptions: Vec<VehicleTapSubscription>,
+) -> Result<Vec<(usize, VehicleTapSubscription)>, McapError> {
+    if subscriptions.len() != recorder.vehicles.len() {
+        return Err(invalid_input_mcap(format!(
+            "subscription count {} does not match recorder vehicle count {}",
+            subscriptions.len(),
+            recorder.vehicles.len()
+        )));
+    }
+    let mut sysid_to_slot = BTreeMap::new();
+    for (slot_idx, v) in recorder.vehicles.iter().enumerate() {
+        if !v.has_truth_channel {
+            return Err(invalid_input_mcap(format!(
+                "recorder slot {slot_idx} (sysid {}) was not initialized for SITL recording",
+                v.sysid
+            )));
+        }
+        if sysid_to_slot.insert(v.sysid, slot_idx).is_some() {
+            return Err(invalid_input_mcap(format!(
+                "duplicate recorder sysid {}",
+                v.sysid
+            )));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(subscriptions.len());
+    for sub in subscriptions {
+        if !seen.insert(sub.sysid) {
+            return Err(invalid_input_mcap(format!(
+                "duplicate subscription sysid {}",
+                sub.sysid
+            )));
+        }
+        let Some(&slot_idx) = sysid_to_slot.get(&sub.sysid) else {
+            return Err(invalid_input_mcap(format!(
+                "subscription sysid {} has no matching recorder slot",
+                sub.sysid
+            )));
+        };
+        resolved.push((slot_idx, sub));
+    }
+    Ok(resolved)
 }
 
 struct McapSink<W: Write + Seek> {
@@ -1343,14 +1489,20 @@ impl<W: Write + Seek + 'static> MultiVehicleSink for McapSink<W> {
 /// drops, then finishes the `.mcap` file. Must run on a dedicated OS thread (not inside a tokio
 /// runtime worker thread).
 ///
+/// Validates a strict 1-to-1 `sysid` bijection between `subscriptions` and `recorder` before
+/// draining, routing each subscription to its matching recorder slot regardless of ordering.
+///
 /// # Errors
-/// Returns the first [`McapError`]; vehicle trunks and physics continue unaffected.
+/// Returns [`McapError`] if `subscriptions` do not form a 1-to-1 `sysid` match with `recorder`,
+/// if any truth sample carries a mismatched `sysid`, or on the first write failure; vehicle
+/// trunks and physics continue unaffected.
 pub fn run_sitl_mcap_recorder<W: Write + Seek + 'static>(
     subscriptions: Vec<VehicleTapSubscription>,
     recorder: McapRecorder<W>,
 ) -> Result<(W, MultiSinkSummary), McapError> {
+    let slot_subscriptions = resolve_mcap_subscriptions(&recorder, subscriptions)?;
     let sink = drain_vehicle_subscriptions(
-        subscriptions,
+        slot_subscriptions,
         McapSink {
             recorder,
             error: None,
@@ -1473,7 +1625,7 @@ where
 
 enum LiveForwarderJoin {
     Single(std::thread::JoinHandle<RecorderSummary>),
-    Multi(std::thread::JoinHandle<MultiSinkSummary>),
+    Multi(std::thread::JoinHandle<Result<MultiSinkSummary, FoxgloveError>>),
 }
 
 /// A bound read-only Foxglove WebSocket server awaiting channel registration and forwarder start.
@@ -1543,29 +1695,38 @@ impl FoxgloveLive {
 
     /// Stops the server and returns detailed per-vehicle and aggregate forwarder accounting. The
     /// forwarder ends when every tap sender is dropped, so shut the trunk(s) down first.
-    pub async fn stop_detailed(self) -> MultiSinkSummary {
+    ///
+    /// # Errors
+    /// Returns an error string if the multi-vehicle forwarder rejected an inconsistent payload or
+    /// its OS thread panicked.
+    pub async fn stop_detailed(self) -> Result<MultiSinkSummary, String> {
         let forwarder = self.forwarder;
-        let summary = tokio::task::spawn_blocking(move || match forwarder {
-            LiveForwarderJoin::Single(handle) => {
-                let total = handle.join().ok().unwrap_or_default();
-                MultiSinkSummary {
+        let result = tokio::task::spawn_blocking(move || match forwarder {
+            LiveForwarderJoin::Single(handle) => handle
+                .join()
+                .map(|total| MultiSinkSummary {
                     total,
                     vehicles: Vec::new(),
-                }
-            }
-            LiveForwarderJoin::Multi(handle) => handle.join().ok().unwrap_or_default(),
+                })
+                .map_err(|_| "bbnav foxglove live forwarder thread panicked".to_string()),
+            LiveForwarderJoin::Multi(handle) => match handle.join() {
+                Ok(Ok(summary)) => Ok(summary),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err("bbnav sitl foxglove live forwarder thread panicked".to_string()),
+            },
         })
         .await
-        .ok()
-        .unwrap_or_default();
+        .map_err(|_| "bbnav foxglove join task cancelled".to_string())?;
         self.server.stop().wait().await;
-        summary
+        result
     }
 
     /// Stops the server and returns what the forwarder sent and lost. The forwarder ends when
     /// every tap sender is dropped, so shut the trunk down first.
     pub async fn stop(self) -> RecorderSummary {
-        self.stop_detailed().await.total
+        self.stop_detailed()
+            .await
+            .map_or_else(|_| RecorderSummary::default(), |s| s.total)
     }
 }
 
@@ -1640,6 +1801,7 @@ pub fn spawn_live_forwarder(
 
 struct FoxgloveMultiSink {
     vehicles: Vec<VehicleLiveState>,
+    error: Option<FoxgloveError>,
 }
 
 impl MultiVehicleSink for FoxgloveMultiSink {
@@ -1650,8 +1812,16 @@ impl MultiVehicleSink for FoxgloveMultiSink {
     }
 
     fn on_truth(&mut self, vehicle_idx: usize, tap: &SimTruthPoseTap) -> bool {
+        let v = &mut self.vehicles[vehicle_idx];
+        if tap.sysid != v.sysid {
+            self.error = Some(invalid_input_foxglove(format!(
+                "truth pose sysid {} does not match Foxglove slot sysid {}",
+                tap.sysid, v.sysid
+            )));
+            return false;
+        }
         let msg = encode_truth_pose(tap);
-        self.vehicles[vehicle_idx].log_msg(&msg, false);
+        v.log_msg(&msg, false);
         true
     }
 
@@ -1670,11 +1840,15 @@ impl MultiVehicleSink for FoxgloveMultiSink {
 /// "foxglove")` on `/sysid/<n>/bbnav/recorder_drops` and excluded from `data_messages`.
 ///
 /// # Errors
-/// Returns [`FoxgloveError`] if a channel cannot be created.
+/// Returns [`FoxgloveError`] if `subscriptions` contains duplicate `sysid`s or if a channel
+/// cannot be created. The spawned thread returns [`Err`] if a truth sample carries a `sysid`
+/// that does not match its slot (without forwarding that message).
 pub fn spawn_sitl_live_forwarder(
     ctx: &Arc<Context>,
     subscriptions: Vec<VehicleTapSubscription>,
-) -> Result<std::thread::JoinHandle<MultiSinkSummary>, FoxgloveError> {
+) -> Result<std::thread::JoinHandle<Result<MultiSinkSummary, FoxgloveError>>, FoxgloveError> {
+    let sysids: Vec<u8> = subscriptions.iter().map(|s| s.sysid).collect();
+    ensure_unique_sysids(&sysids).map_err(invalid_input_foxglove)?;
     let mut vehicles = Vec::with_capacity(subscriptions.len());
     for sub in &subscriptions {
         let prefix = sitl_topic_prefix(sub.sysid);
@@ -1689,11 +1863,22 @@ pub fn spawn_sitl_live_forwarder(
             dropped: 0,
         });
     }
+    let slot_subscriptions: Vec<(usize, VehicleTapSubscription)> =
+        subscriptions.into_iter().enumerate().collect();
     let ctx = Arc::clone(ctx);
     Ok(std::thread::spawn(move || {
-        let sink = drain_vehicle_subscriptions(subscriptions, FoxgloveMultiSink { vehicles });
+        let sink = drain_vehicle_subscriptions(
+            slot_subscriptions,
+            FoxgloveMultiSink {
+                vehicles,
+                error: None,
+            },
+        );
         // Keep the context (and its channels) alive until every tap closes.
         drop(ctx);
+        if let Some(err) = sink.error {
+            return Err(err);
+        }
         let mut total = RecorderSummary::default();
         let mut summaries = Vec::with_capacity(sink.vehicles.len());
         for v in sink.vehicles {
@@ -1702,10 +1887,10 @@ pub fn spawn_sitl_live_forwarder(
             total.dropped += s.dropped;
             summaries.push(s);
         }
-        MultiSinkSummary {
+        Ok(MultiSinkSummary {
             total,
             vehicles: summaries,
-        }
+        })
     }))
 }
 
@@ -2535,7 +2720,7 @@ mod tests {
                 live_sink.open();
             }
 
-            let fg_summary = fg_thread.join().unwrap();
+            let fg_summary = fg_thread.join().unwrap().unwrap();
             let (mcap_cursor, mcap_summary) = match (mcap_thread, deferred_mcap) {
                 (Some(h), None) => h.join().unwrap().unwrap(),
                 (None, Some((subs, rec))) => {
@@ -2614,5 +2799,207 @@ mod tests {
                 assert_eq!(mcap_summary.vehicles[1].data_messages, produced[&2]);
             }
         }
+    }
+
+    // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+    #[test]
+    fn sitl_sinks_validate_sysid_bijection_duplicates_truth_sysid_and_propagate_panics() {
+        // 1. Reversed subscription order [8, 7] against recorder [7, 8] routes every payload,
+        //    metadata record, and capacity-1 lag drop to its true sysid.
+        let (t7_tx, _) = broadcast::channel::<TrunkTapEvent>(4);
+        let (p7_tx, _) = broadcast::channel::<SimTruthPoseTap>(4);
+        let (t8_tx, _) = broadcast::channel::<TrunkTapEvent>(4);
+        let (p8_tx, _) = broadcast::channel::<SimTruthPoseTap>(1);
+
+        let subs_reversed = vec![
+            VehicleTapSubscription {
+                sysid: 8,
+                trunk_boot_offset_us: 0,
+                trunk_rx: t8_tx.subscribe(),
+                truth_rx: p8_tx.subscribe(),
+            },
+            VehicleTapSubscription {
+                sysid: 7,
+                trunk_boot_offset_us: 0,
+                trunk_rx: t7_tx.subscribe(),
+                truth_rx: p7_tx.subscribe(),
+            },
+        ];
+
+        // Overflow sysid 8's capacity-1 truth broadcast by 1 drop; send 1 truth + 1 telemetry for 7.
+        let _ = p8_tx.send(truth_tap(8, VehicleDomain::Rover, 2_020_000, 2_000_000));
+        let _ = p8_tx.send(truth_tap(8, VehicleDomain::Rover, 2_040_000, 2_000_000));
+        let _ = p7_tx.send(truth_tap(
+            7,
+            VehicleDomain::Quadcopter,
+            1_020_000,
+            1_000_000,
+        ));
+        let _ = t7_tx.send(TrunkTapEvent::Telemetry {
+            rx_companion_us: 20_000,
+            clock_offset_us: Some(1_000_000),
+            telemetry: telemetry(1_020_000, VehicleDomain::Quadcopter),
+        });
+        drop((t7_tx, p7_tx, t8_tx, p8_tx));
+
+        let rec = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7, 8], 0, 0).unwrap();
+        let (cursor, summary) = run_sitl_mcap_recorder(subs_reversed, rec).unwrap();
+        assert_eq!(
+            summary.vehicles,
+            vec![
+                VehicleSinkSummary {
+                    sysid: 7,
+                    data_messages: 2,
+                    drop_reports: 0,
+                    dropped: 0,
+                },
+                VehicleSinkSummary {
+                    sysid: 8,
+                    data_messages: 1,
+                    drop_reports: 1,
+                    dropped: 1,
+                },
+            ]
+        );
+        let buf = cursor.into_inner();
+        let msgs = recorded(&buf);
+        let truth_8: Vec<_> = msgs
+            .iter()
+            .filter(|(t, ..)| t == "/sysid/8/sim/truth_pose")
+            .collect();
+        assert_eq!(truth_8.len(), 1);
+        assert_eq!(truth_8[0].3["sysid"], 8);
+        let drops_8: Vec<_> = msgs
+            .iter()
+            .filter(|(t, ..)| t == "/sysid/8/bbnav/recorder_drops")
+            .collect();
+        assert_eq!(drops_8.len(), 1);
+        assert_eq!(drops_8[0].3["dropped"], 1);
+        let truth_7: Vec<_> = msgs
+            .iter()
+            .filter(|(t, ..)| t == "/sysid/7/sim/truth_pose")
+            .collect();
+        assert_eq!(truth_7.len(), 1);
+        assert_eq!(truth_7[0].3["sysid"], 7);
+        assert!(
+            !msgs
+                .iter()
+                .any(|(t, ..)| t == "/sysid/7/bbnav/recorder_drops")
+        );
+        assert_eq!(metadata(&buf, "vehicle:7")["domain"], "Quadcopter");
+        assert_eq!(metadata(&buf, "vehicle:8")["domain"], "Rover");
+
+        // 2. Duplicate sysids in McapRecorder::new_sitl are rejected before writing.
+        assert!(McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7, 7], 0, 0).is_err());
+
+        // Helper to make a closed empty subscription for a sysid.
+        let empty_sub = |sysid: u8| {
+            let (ttx, trx) = broadcast::channel::<TrunkTapEvent>(2);
+            let (ptx, prx) = broadcast::channel::<SimTruthPoseTap>(2);
+            drop((ttx, ptx));
+            VehicleTapSubscription {
+                sysid,
+                trunk_boot_offset_us: 0,
+                trunk_rx: trx,
+                truth_rx: prx,
+            }
+        };
+
+        // 3. Wrong cardinality ([7] vs [7, 8] and [7, 8] vs [7]), disjoint IDs ([7, 8] vs [7, 9]),
+        //    and duplicate subscription IDs ([7, 7]) are rejected upfront.
+        let rec_one = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7], 0, 0).unwrap();
+        assert!(run_sitl_mcap_recorder(vec![empty_sub(7), empty_sub(8)], rec_one).is_err());
+
+        let rec_two = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7, 8], 0, 0).unwrap();
+        assert!(run_sitl_mcap_recorder(vec![empty_sub(7)], rec_two).is_err());
+
+        let rec_disjoint = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7, 8], 0, 0).unwrap();
+        assert!(run_sitl_mcap_recorder(vec![empty_sub(7), empty_sub(9)], rec_disjoint).is_err());
+
+        let rec_dup_sub = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[7, 8], 0, 0).unwrap();
+        assert!(run_sitl_mcap_recorder(vec![empty_sub(7), empty_sub(7)], rec_dup_sub).is_err());
+
+        let fg_ctx = Context::new();
+        assert!(spawn_sitl_live_forwarder(&fg_ctx, vec![empty_sub(7), empty_sub(7)]).is_err());
+
+        // 4. Inconsistent SimTruthPoseTap.sysid (sysid 7 sent on slot 8) fails both MCAP and
+        //    Foxglove without forwarding the corrupt frame or reporting Ok.
+        let (t8_tx, _) = broadcast::channel::<TrunkTapEvent>(4);
+        let (p8_tx, _) = broadcast::channel::<SimTruthPoseTap>(4);
+        let mcap_bad_sub = vec![VehicleTapSubscription {
+            sysid: 8,
+            trunk_boot_offset_us: 0,
+            trunk_rx: t8_tx.subscribe(),
+            truth_rx: p8_tx.subscribe(),
+        }];
+        let fg_bad_sub = vec![VehicleTapSubscription {
+            sysid: 8,
+            trunk_boot_offset_us: 0,
+            trunk_rx: t8_tx.subscribe(),
+            truth_rx: p8_tx.subscribe(),
+        }];
+        let _ = p8_tx.send(truth_tap(7, VehicleDomain::Rover, 2_020_000, 2_000_000));
+        drop((t8_tx, p8_tx));
+
+        let rec_bad = McapRecorder::new_sitl(Cursor::new(Vec::new()), &[8], 0, 0).unwrap();
+        assert!(run_sitl_mcap_recorder(mcap_bad_sub, rec_bad).is_err());
+
+        let bad_ctx = Context::new();
+        let bad_sink = LiveTestSink::new(true);
+        bad_ctx.add_sink(bad_sink.clone());
+        let fg_handle = spawn_sitl_live_forwarder(&bad_ctx, fg_bad_sub).unwrap();
+        assert!(fg_handle.join().unwrap().is_err());
+        assert!(bad_sink.gate.lock().unwrap().data_by_sysid.is_empty());
+
+        // 5. A panic inside a local drain task wakes idle sibling tasks and propagates instead of
+        //    being swallowed as success.
+        struct PanickingSink;
+        impl MultiVehicleSink for PanickingSink {
+            fn on_trunk(&mut self, _: usize, _: u64, _: &TrunkTapEvent) -> bool {
+                panic!("synthetic sink panic");
+            }
+            fn on_truth(&mut self, _: usize, _: &SimTruthPoseTap) -> bool {
+                true
+            }
+            fn on_lag(&mut self, _: usize, _: u64) -> bool {
+                true
+            }
+        }
+        let (idle_ttx, idle_trx) = broadcast::channel::<TrunkTapEvent>(2);
+        let (idle_ptx, idle_prx) = broadcast::channel::<SimTruthPoseTap>(2);
+        let (panic_ttx, panic_trx) = broadcast::channel::<TrunkTapEvent>(2);
+        let (panic_ptx, panic_prx) = broadcast::channel::<SimTruthPoseTap>(2);
+        let _ = panic_ttx.send(TrunkTapEvent::Telemetry {
+            rx_companion_us: 1_000,
+            clock_offset_us: None,
+            telemetry: telemetry(1_000, VehicleDomain::Rover),
+        });
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drain_vehicle_subscriptions(
+                vec![
+                    (
+                        0,
+                        VehicleTapSubscription {
+                            sysid: 1,
+                            trunk_boot_offset_us: 0,
+                            trunk_rx: idle_trx,
+                            truth_rx: idle_prx,
+                        },
+                    ),
+                    (
+                        1,
+                        VehicleTapSubscription {
+                            sysid: 2,
+                            trunk_boot_offset_us: 0,
+                            trunk_rx: panic_trx,
+                            truth_rx: panic_prx,
+                        },
+                    ),
+                ],
+                PanickingSink,
+            );
+        }));
+        drop((idle_ttx, idle_ptx, panic_ttx, panic_ptx));
+        assert!(panic_result.is_err(), "local task panic must propagate");
     }
 }

@@ -405,6 +405,7 @@ async fn multi_vehicle_sitl_records_mcap_truth_pose_across_blackout_and_streams_
     let _ = ws.close(None).await;
     let report = runner.shutdown_with_report().await;
     assert_eq!(report.mcap_error, None);
+    assert_eq!(report.foxglove_error, None);
     let mcap_summary = report.mcap.expect("mcap summary present");
     let fg_summary = report.foxglove.expect("foxglove summary present");
     assert_eq!(mcap_summary.total.dropped, 0);
@@ -858,7 +859,7 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
             live_sink.open();
         }
 
-        let fg_summary = fg_thread.join().unwrap();
+        let fg_summary = fg_thread.join().unwrap().unwrap();
         let (cursor, mcap_summary) = match (mcap_thread, deferred_mcap) {
             (Some(h), None) => h.join().unwrap().unwrap(),
             (None, Some((subs, rec))) => {
@@ -932,4 +933,169 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
         // Check TOPIC_HEALTH was recorded too.
         assert!(rb.by_topic.contains_key(&format!("/sysid/1{TOPIC_HEALTH}")));
     }
+}
+
+/// Recording writer that succeeds until `fail` is set, then fails every write (simulating disk
+/// full mid-run, mirroring `telemetry_mcap::FailingFile`).
+struct FailingFile {
+    inner: Cursor<Vec<u8>>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::io::Write for FailingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        std::io::Write::write(&mut self.inner, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for FailingFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+// spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+#[test]
+fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps_foxglove_live() {
+    let (v1_trunk_tx, _) = broadcast::channel::<TrunkTapEvent>(4096);
+    let (v1_truth_tx, _) = broadcast::channel::<SimTruthPoseTap>(4096);
+    let (v2_trunk_tx, _) = broadcast::channel::<TrunkTapEvent>(4096);
+    let (v2_truth_tx, _) = broadcast::channel::<SimTruthPoseTap>(4096);
+
+    let mcap_subs = vec![
+        VehicleTapSubscription {
+            sysid: 1,
+            trunk_boot_offset_us: 0,
+            trunk_rx: v1_trunk_tx.subscribe(),
+            truth_rx: v1_truth_tx.subscribe(),
+        },
+        VehicleTapSubscription {
+            sysid: 2,
+            trunk_boot_offset_us: 0,
+            trunk_rx: v2_trunk_tx.subscribe(),
+            truth_rx: v2_truth_tx.subscribe(),
+        },
+    ];
+    let fg_subs = vec![
+        VehicleTapSubscription {
+            sysid: 1,
+            trunk_boot_offset_us: 0,
+            trunk_rx: v1_trunk_tx.subscribe(),
+            truth_rx: v1_truth_tx.subscribe(),
+        },
+        VehicleTapSubscription {
+            sysid: 2,
+            trunk_boot_offset_us: 0,
+            trunk_rx: v2_trunk_tx.subscribe(),
+            truth_rx: v2_truth_tx.subscribe(),
+        },
+    ];
+
+    let live_ctx = foxglove::Context::new();
+    let live_sink = BlockingLiveSink::new(true);
+    live_ctx.add_sink(live_sink.clone());
+    let fg_thread = spawn_sitl_live_forwarder(&live_ctx, fg_subs).unwrap();
+
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = FailingFile {
+        inner: Cursor::new(Vec::new()),
+        fail: Arc::clone(&fail),
+    };
+    let recorder = McapRecorder::new_sitl(sink, &[1, 2], 1_700_000_000_000, 0).unwrap();
+    // Header, schemas, channels and clock metadata are written; the first > 64 KiB chunk flush
+    // will now fail with "disk full".
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let mcap_thread = spawn_sitl_mcap_recorder(mcap_subs, recorder, move |err| {
+        let _ = err_tx.send(err.to_string());
+    });
+
+    // Keep vehicle 2's senders completely open and idle while vehicle 1 overflows the 64 KiB
+    // chunk buffer to force a chunk write failure.
+    let mut v1_sent = 0u64;
+    for seq in 0..400u64 {
+        let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
+            rx_companion_us: 1_000 + seq * 4_000,
+            clock_offset_us: Some(1_000_000),
+            telemetry: make_telem(1_001_000 + seq * 4_000, VehicleDomain::Quadcopter),
+        });
+        v1_sent += 1;
+    }
+
+    // Callback and error result must arrive promptly BEFORE closing either vehicle's senders,
+    // proving abort.notify_waiters() woke vehicle 2's idle trunk and truth drain tasks.
+    let reported = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mid-run MCAP write failure callback did not fire while vehicle 2 stayed idle");
+    assert!(reported.contains("I/O error"), "{reported}");
+
+    let (join_tx, join_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = join_tx.send(mcap_thread.join().unwrap().is_err());
+    });
+    assert!(
+        join_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "MCAP thread did not exit promptly after write error while senders stayed open"
+        ),
+        "MCAP thread must return Err on write failure"
+    );
+
+    // After MCAP has failed and exited, the independent Foxglove live sink must continue
+    // receiving subsequent events from both vehicle 1 and vehicle 2 with zero drops.
+    let mut v2_sent = 0u64;
+    for seq in 400..410u64 {
+        let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
+            rx_companion_us: 1_000 + seq * 4_000,
+            clock_offset_us: Some(1_000_000),
+            telemetry: make_telem(1_001_000 + seq * 4_000, VehicleDomain::Quadcopter),
+        });
+        v1_sent += 1;
+    }
+    for seq in 0..8u64 {
+        let _ = v2_trunk_tx.send(TrunkTapEvent::Telemetry {
+            rx_companion_us: 2_000 + seq * 4_000,
+            clock_offset_us: Some(2_000_000),
+            telemetry: make_telem(2_002_000 + seq * 4_000, VehicleDomain::Rover),
+        });
+        v2_sent += 1;
+        let _ = v2_truth_tx.send(SimTruthPoseTap {
+            companion_us: 2_500 + (seq + 1) * 20_000,
+            mcu_us: 2_000_000 + (seq + 1) * 20_000,
+            mcu_offset_us: 2_000_000,
+            sysid: 2,
+            domain: VehicleDomain::Rover,
+            armed: true,
+            active_authority: ControlAuthority::CompanionTeleop,
+            state: VehicleState::at_origin_rest(),
+            pose: Wgs84Pose {
+                lat_deg_e7: 302_672_000,
+                lon_deg_e7: -977_431_000,
+                alt_mm: 150_000,
+                relative_alt_mm: 0,
+                hdg_cdeg: 0,
+            },
+        });
+        v2_sent += 1;
+    }
+
+    drop((v1_trunk_tx, v1_truth_tx, v2_trunk_tx, v2_truth_tx));
+    let fg_summary = fg_thread.join().unwrap().unwrap();
+    assert_eq!(fg_summary.total.dropped, 0);
+    assert_eq!(fg_summary.vehicles[0].sysid, 1);
+    assert_eq!(fg_summary.vehicles[0].data_messages, v1_sent);
+    assert_eq!(fg_summary.vehicles[1].sysid, 2);
+    assert_eq!(fg_summary.vehicles[1].data_messages, v2_sent);
+
+    let live_state = live_sink.state.lock().unwrap();
+    assert_eq!(live_state.data_by_sysid[&1], v1_sent);
+    assert_eq!(live_state.data_by_sysid[&2], v2_sent);
+    assert!(live_state.drops_by_sysid.is_empty());
 }

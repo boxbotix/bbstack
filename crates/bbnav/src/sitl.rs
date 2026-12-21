@@ -679,6 +679,7 @@ pub struct SitlShutdownReport {
     pub mcap: Option<MultiSinkSummary>,
     pub mcap_error: Option<String>,
     pub foxglove: Option<MultiSinkSummary>,
+    pub foxglove_error: Option<String>,
     /// Exact count of scheduled `50 Hz` `/sim/truth_pose` samples published per vehicle index.
     pub truth_published: Vec<u64>,
 }
@@ -750,14 +751,19 @@ impl SitlRunner {
                 }
             }
         }
-        let foxglove = match self.foxglove {
-            Some(live) => Some(live.stop_detailed().await),
-            None => None,
-        };
+        let mut foxglove = None;
+        let mut foxglove_error = None;
+        if let Some(live) = self.foxglove {
+            match live.stop_detailed().await {
+                Ok(summary) => foxglove = Some(summary),
+                Err(err) => foxglove_error = Some(err),
+            }
+        }
         SitlShutdownReport {
             mcap,
             mcap_error,
             foxglove,
+            foxglove_error,
             truth_published,
         }
     }

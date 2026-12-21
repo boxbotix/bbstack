@@ -307,8 +307,16 @@ fn run_sitl_cli(cfg: &SitlRunConfig) -> ExitCode {
                 summary.total.messages, summary.total.dropped
             );
         }
+        let mut failed = false;
         if let Some(err) = report.mcap_error {
             eprintln!("bbnav sitl mcap recording failed: {err}");
+            failed = true;
+        }
+        if let Some(err) = report.foxglove_error {
+            eprintln!("bbnav sitl foxglove live server failed: {err}");
+            failed = true;
+        }
+        if failed {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS

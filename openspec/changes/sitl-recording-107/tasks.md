@@ -19,3 +19,11 @@
 
 - [ ] 6. Mark PR ready once pushed and CI runs exist, confirm required checks pass, obtain cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/sitl-recording-107/` (applying both spec deltas into `openspec/specs/sitl-runner/spec.md` and `openspec/specs/telemetry-mcap/spec.md` and ticking all tasks) in one docs-only commit, and hold for coordinator merge release.
   - Premise: `.agents/protocol.md:23-24`, `.agents/contracts/developer.md:13-19`. Acceptance: `ateam review gate` passes, archived change passes `ateam state spec-check` and `ateam test-spec`, and handoff reports `holding`.
+
+## Round-1 review fixes (PR #209)
+
+- [x] 7. Validate strict 1-to-1 `sysid` bijection, duplicate `sysid`s, out-of-range slots, and inconsistent `SimTruthPoseTap.sysid` before writing/forwarding across `McapRecorder::new_sitl`, `record_for`/`record_truth_for`/`record_dropped_for`, `run_sitl_mcap_recorder`, `spawn_sitl_live_forwarder`, `FoxgloveMultiSink`, `FoxgloveLive::stop_detailed`, and `SitlRunner::shutdown_with_report`; await and propagate `LocalSet` drain task panics (never swallowing panics/errors as success); add tests for reversed subscription order, wrong cardinality, disjoint/duplicate IDs, wrong-slot truth `sysid`, and drain panic propagation.
+  - Premise: `crates/bbnav/src/mcap_log.rs:972-1012,1222-1281,1348-1362,1572-1715`, `crates/bbnav/src/sitl.rs:640-725`. Acceptance: `cargo test -p bbnav --lib mcap_log` and scoped `cargo mutants` pass with 0 survivors.
+
+- [x] 8. Add automated multi-vehicle mid-run write-failure regression test in `crates/bbnav/tests/sitl_recording.rs` reusing the `FailingFile` fixture with `spawn_sitl_mcap_recorder` (second vehicle senders open and idle, chunk flush failure on first vehicle wakes idle tasks and triggers error callback and `Err` join within bounded wait before closing senders, while independent Foxglove live sink continues receiving subsequent data from both vehicles with zero drops).
+  - Premise: `crates/bbnav/tests/telemetry_mcap.rs:856-917`, `crates/bbnav/src/mcap_log.rs:1227-1382`. Acceptance: `cargo test -p bbnav --test sitl_recording` and full `task verify` pass.
