@@ -67,8 +67,14 @@ pub struct VirtualReflexNode {
     pending_telemetry: Option<McuTelemetry>,
     /// Newest unsent `200 Hz` wire [`JointTelemetry`] queued from an attached [`JointPlant`].
     pending_joint_telemetry: Option<JointTelemetry>,
-    /// Highest MCU uptime timestamp emitted in `McuTelemetry` or `JointTelemetry`, used to discard
-    /// superseded joint snapshots on delayed TX polls without mutating original timestamps.
+    /// Compatible `(McuTelemetry, JointTelemetry)` pair (`mcu.uptime_us <= jt.uptime_us`) saved
+    /// when a newer `250 Hz` `McuTelemetry` overwrites an unsent `McuTelemetry` on a delayed poll,
+    /// preventing `JointTelemetry` starvation across `5/10/20 ms` poll schedules.
+    pending_compatible_pair: Option<(McuTelemetry, JointTelemetry)>,
+    /// Highest accepted `JointBusTelemetry::uptime_us` from an attached [`JointPlant`].
+    last_valid_jt_uptime_us: Option<u64>,
+    /// Highest MCU uptime timestamp emitted in `McuTelemetry` or `JointTelemetry`, used to keep
+    /// outbound telemetry monotonic on delayed TX polls without mutating original timestamps.
     last_emitted_telem_uptime_us: Option<u64>,
     mux: CommandMux,
     legged_supervisor: Option<LeggedPostureSupervisor>,
@@ -121,6 +127,8 @@ impl VirtualReflexNode {
             last_command: None,
             pending_telemetry: None,
             pending_joint_telemetry: None,
+            pending_compatible_pair: None,
+            last_valid_jt_uptime_us: None,
             last_emitted_telem_uptime_us: None,
             mux: CommandMux::with_rc_policy(domain, rc_policy),
             legged_supervisor,
@@ -270,7 +278,13 @@ impl VirtualReflexNode {
 
     /// The newest `200 Hz` [`JointTelemetry`] sample queued for the companion and not yet sent.
     pub const fn pending_joint_telemetry(&self) -> Option<JointTelemetry> {
-        self.pending_joint_telemetry
+        match self.pending_joint_telemetry {
+            Some(jt) => Some(jt),
+            None => match self.pending_compatible_pair {
+                Some((_, jt)) => Some(jt),
+                None => None,
+            },
+        }
     }
 
     /// Latest [`JointBusTelemetry`] snapshot visible to the legged posture supervisor.
@@ -424,20 +438,36 @@ impl VirtualReflexNode {
                             }
                         }
                     }
-                    if let Some(wire_jt) = JointTelemetry::from_physical(
-                        jt.uptime_us,
-                        jt.active_mask,
-                        &jt.pos_rad,
-                        &jt.vel_rad_s,
-                        &jt.trq_nm,
-                        &kp_scale,
-                        &kd_scale,
-                        jt.vbus_mv,
-                        jt.temp_c,
-                        jt.fault,
-                    ) {
+                    let jt_monotonic_non_future = jt.uptime_us <= now_us
+                        && self
+                            .last_valid_jt_uptime_us
+                            .is_none_or(|prev| jt.uptime_us >= prev)
+                        && self
+                            .last_emitted_telem_uptime_us
+                            .is_none_or(|last| jt.uptime_us >= last);
+                    if jt_monotonic_non_future
+                        && let Some(wire_jt) = JointTelemetry::from_physical(
+                            jt.uptime_us,
+                            jt.active_mask,
+                            &jt.pos_rad,
+                            &jt.vel_rad_s,
+                            &jt.trq_nm,
+                            &kp_scale,
+                            &kd_scale,
+                            jt.vbus_mv,
+                            jt.temp_c,
+                            jt.fault,
+                        )
+                    {
+                        self.last_valid_jt_uptime_us = Some(jt.uptime_us);
                         self.joint_telemetry = jt;
                         self.pending_joint_telemetry = Some(wire_jt);
+                        if self
+                            .pending_telemetry
+                            .is_none_or(|m| wire_jt.uptime_us >= m.uptime_us)
+                        {
+                            self.pending_compatible_pair = None;
+                        }
                         let imu_monotonic_non_future = imu.sample_mcu_us <= now_us
                             && self
                                 .last_valid_plant_imu_us
@@ -469,6 +499,7 @@ impl VirtualReflexNode {
             }
             if failed {
                 self.pending_joint_telemetry = None;
+                self.pending_compatible_pair = None;
                 self.joint_telemetry = JointBusTelemetry::empty();
                 let _ = self.plant_imu_tracker.record_poll(now_us, None);
                 self.stationary.record_poll(now_us, None);
@@ -505,7 +536,7 @@ impl VirtualReflexNode {
 
         self.tick = self.tick.wrapping_add(1);
         if self.tick.is_multiple_of(4) {
-            self.pending_telemetry = Some(McuTelemetry {
+            let new_telem = McuTelemetry {
                 uptime_us: now_us,
                 domain: Some(self.domain),
                 param_status: bbwire::ParamLoadStatus::Loaded,
@@ -519,52 +550,83 @@ impl VirtualReflexNode {
                 failsafe_count: self.mux.transitions().to_mcu_failsafe,
                 crc_error_count: self.crc_error_count(),
                 schema_mismatch_count: self.schema_mismatch_count(),
-            });
+            };
+            if let (Some(old_mcu), Some(old_jt)) =
+                (self.pending_telemetry, self.pending_joint_telemetry)
+                && old_mcu.uptime_us <= old_jt.uptime_us
+                && old_jt.uptime_us < new_telem.uptime_us
+            {
+                self.pending_compatible_pair = Some((old_mcu, old_jt));
+                self.pending_joint_telemetry = None;
+            }
+            self.pending_telemetry = Some(new_telem);
         }
 
         (out, env)
     }
 
+    fn emit_telemetry_if_monotonic(
+        &mut self,
+        telem: McuTelemetry,
+        buf: &mut [u8; MAX_WIRE_FRAME_LEN],
+        dest: &mut Vec<u8>,
+    ) {
+        if self
+            .last_emitted_telem_uptime_us
+            .is_none_or(|last_up| telem.uptime_us >= last_up)
+            && let Ok(wire) = self.wire_trunk.encode_telemetry(telem, buf)
+        {
+            dest.extend_from_slice(wire);
+            self.last_emitted_telem_uptime_us = Some(telem.uptime_us);
+        }
+    }
+
+    fn emit_joint_telemetry_if_monotonic(
+        &mut self,
+        jt: JointTelemetry,
+        buf: &mut [u8; MAX_WIRE_FRAME_LEN],
+        dest: &mut Vec<u8>,
+    ) {
+        if self
+            .last_emitted_telem_uptime_us
+            .is_none_or(|last_up| jt.uptime_us >= last_up)
+            && let Ok(wire) = self.wire_trunk.encode_joint_telemetry(jt, buf)
+        {
+            dest.extend_from_slice(wire);
+            self.last_emitted_telem_uptime_us = Some(jt.uptime_us);
+        }
+    }
+
     /// Appends every outbound frame the firmware's TX task would send at MCU time `tx_us`
-    /// (`Pong` first, then a due `Hello`, then the newest `McuTelemetry`, then any queued `200 Hz`
-    /// `JointTelemetry` whose timestamp is not superseded by emitted telemetry), each stamped at
-    /// `tx_us`.
+    /// (`Pong` first, then a due `Hello`, then any preserved compatible `(McuTelemetry,
+    /// JointTelemetry)` pair from a delayed poll, then the newest `McuTelemetry`, then any queued
+    /// `200 Hz` `JointTelemetry` whose timestamp is not superseded by emitted telemetry), each
+    /// stamped at `tx_us`.
     pub fn poll_companion_tx(&mut self, tx_us: u64, dest: &mut Vec<u8>) {
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
         loop {
-            match self
-                .wire_trunk
-                .encode_next_outbound(tx_us, self.pending_telemetry, &mut buf)
-            {
-                Ok((Some(wire), used_telemetry)) => {
-                    dest.extend_from_slice(wire);
-                    if used_telemetry && let Some(emitted) = self.pending_telemetry.take() {
-                        self.last_emitted_telem_uptime_us = Some(
-                            self.last_emitted_telem_uptime_us
-                                .map_or(emitted.uptime_us, |prev| prev.max(emitted.uptime_us)),
-                        );
-                    }
-                }
+            match self.wire_trunk.encode_next_outbound(tx_us, None, &mut buf) {
+                Ok((Some(wire), _)) => dest.extend_from_slice(wire),
                 Ok((None, _)) => break,
                 // An unencodable frame is dropped, as the firmware TX task does; stop this poll so
                 // a frame that keeps failing cannot spin it.
                 Err(_) => {
+                    self.pending_compatible_pair = None;
                     self.pending_telemetry = None;
-                    break;
+                    self.pending_joint_telemetry = None;
+                    return;
                 }
             }
         }
-        if let Some(jt) = self.pending_joint_telemetry.take()
-            && self
-                .last_emitted_telem_uptime_us
-                .is_none_or(|last_up| jt.uptime_us >= last_up)
-            && let Ok(wire) = self.wire_trunk.encode_joint_telemetry(jt, &mut buf)
-        {
-            dest.extend_from_slice(wire);
-            self.last_emitted_telem_uptime_us = Some(
-                self.last_emitted_telem_uptime_us
-                    .map_or(jt.uptime_us, |prev| prev.max(jt.uptime_us)),
-            );
+        if let Some((pair_mcu, pair_jt)) = self.pending_compatible_pair.take() {
+            self.emit_telemetry_if_monotonic(pair_mcu, &mut buf, dest);
+            self.emit_joint_telemetry_if_monotonic(pair_jt, &mut buf, dest);
+        }
+        if let Some(telem) = self.pending_telemetry.take() {
+            self.emit_telemetry_if_monotonic(telem, &mut buf, dest);
+        }
+        if let Some(jt) = self.pending_joint_telemetry.take() {
+            self.emit_joint_telemetry_if_monotonic(jt, &mut buf, dest);
         }
     }
 }
@@ -3594,11 +3656,12 @@ mod tests {
         // 1. Healthy 200 Hz bus cadence, Pong/Hello priority ahead of JointTelemetry, and live plant IMU.
         let mut q_rest = [0.0f32; MAX_JOINTS];
         q_rest[0] = -0.3;
+        q_rest[2] = -0.2;
         let cfg = LeggedSupervisorConfig::new(
             VehicleDomain::Biped,
             1,
             10_200,
-            0x0001,
+            0x0005,
             q_rest,
             [0.0; MAX_JOINTS],
             0.6,
@@ -3607,7 +3670,7 @@ mod tests {
             1.0,
         )
         .unwrap();
-        let (mut plant, step_calls) = ScriptedJointPlant::new(0x0001, [11_400, 0]);
+        let (mut plant, step_calls) = ScriptedJointPlant::new(0x0005, [11_400, 0]);
         plant.fail_after_steps = Some(10); // fail on 11th 200 Hz step (tick 50 -> now_us = 51_000)
         let mut node = VirtualReflexNode::with_joint_plant(
             VehicleDomain::Biped,
@@ -3638,7 +3701,11 @@ mod tests {
                     McuFrame::Pong(_) => "pong",
                     McuFrame::Hello(_) => "hello",
                     McuFrame::Telemetry(_) => "telem",
-                    McuFrame::JointTelemetry(_) => "jt",
+                    McuFrame::JointTelemetry(jt) => {
+                        assert_eq!(jt.kp_scale_f32()[0], 0.0);
+                        assert_eq!(jt.kp_scale_f32()[2], 0.0);
+                        "jt"
+                    }
                 };
                 kinds.push(tag);
             }
@@ -3668,8 +3735,9 @@ mod tests {
 
         let mut target_pos = [0.0f32; MAX_JOINTS];
         target_pos[0] = 0.4;
+        target_pos[2] = 0.25;
         let leg_targets = LeggedJointTargets::from_physical(
-            0x0001,
+            0x0005,
             &target_pos,
             &[0.0; MAX_JOINTS],
             &[0.0; MAX_JOINTS],
@@ -3716,7 +3784,14 @@ mod tests {
                                 saw_live_imu_telem = true;
                             }
                         }
-                        McuFrame::JointTelemetry(_) => jt_count += 1,
+                        McuFrame::JointTelemetry(jt) => {
+                            assert!((jt.kp_scale_f32()[0] - 1.0).abs() < 0.02);
+                            assert!((jt.kp_scale_f32()[2] - 1.0).abs() < 0.02);
+                            assert!((jt.kd_scale_f32()[2] - 0.5).abs() < 0.02);
+                            assert_eq!(jt.kp_scale_f32()[1], 0.0);
+                            assert_eq!(jt.kd_scale_f32()[1], 0.0);
+                            jt_count += 1;
+                        }
                         _ => {}
                     }
                 }
@@ -3774,7 +3849,7 @@ mod tests {
         assert!(saw_unreadable_imu);
 
         // 2. Plant error while ArmedIdle disarms on the next tick (Row T2).
-        let (mut idle_plant, _) = ScriptedJointPlant::new(0x0001, [11_400, 0]);
+        let (mut idle_plant, _) = ScriptedJointPlant::new(0x0005, [11_400, 0]);
         idle_plant.return_nan_after_steps = Some(1); // quantization fails on 2nd 200 Hz step (tick 5)
         let mut idle_node = VirtualReflexNode::with_joint_plant(
             VehicleDomain::Biped,
@@ -3822,6 +3897,7 @@ mod tests {
         nan_joint_pos: bool,
         next_imu: PlantImuState,
         follow_now_us: bool,
+        jt_uptime_override: Option<u64>,
         telemetry: JointBusTelemetry,
     }
 
@@ -3836,6 +3912,7 @@ mod tests {
                 nan_joint_pos: false,
                 next_imu: PlantImuState::level_stationary(0),
                 follow_now_us: true,
+                jt_uptime_override: None,
                 telemetry: JointBusTelemetry {
                     uptime_us: 0,
                     active_mask,
@@ -3880,7 +3957,7 @@ mod tests {
                 pos[0] = f32::NAN;
             }
             self.telemetry = JointBusTelemetry {
-                uptime_us: now_us,
+                uptime_us: self.jt_uptime_override.unwrap_or(now_us),
                 active_mask: self.active_mask,
                 pos_rad: pos,
                 vel_rad_s: [0.0; MAX_JOINTS],
@@ -4379,5 +4456,419 @@ mod tests {
         // At 16 ms (tick 15: 15 % 5 == 0 and (15+1) % 4 == 0): equal-time pair BOTH emitted!
         assert!(emitted.contains(&("mcu", 16_000)));
         assert!(emitted.contains(&("jt", 16_000)));
+    }
+
+    // spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+    #[test]
+    fn delayed_5_10_20ms_tx_polls_avoid_joint_starvation_preserve_priority_and_clear_on_fault() {
+        let biped_cfg = LeggedSupervisorConfig::phonebot_biped_default();
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. All phases of 5 ms, 10 ms, and 20 ms poll schedules across 400 ms deliver bounded
+        //    monotonic McuTelemetry and JointTelemetry (never starving JointTelemetry).
+        for period in [5u64, 10, 20] {
+            for phase in 0..period {
+                let (plant, _) = ScriptedJointPlant::new(biped_cfg.joint_mask(), [11_400, 0]);
+                let mut node = VirtualReflexNode::with_joint_plant(
+                    VehicleDomain::Biped,
+                    RcPolicy::Required,
+                    biped_cfg,
+                    Box::new(plant),
+                )
+                .unwrap();
+                let mut tx = Vec::new();
+                let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut emitted: Vec<(&'static str, u64)> = Vec::new();
+
+                for ms in 1..=400u64 {
+                    let now_us = ms * 1_000;
+                    let _ = node.step_1khz(now_us);
+                    if ms % period == phase {
+                        tx.clear();
+                        node.poll_companion_tx(now_us, &mut tx);
+                        for &b in &tx {
+                            if let Some(Ok(frame)) = dec.push_byte(b) {
+                                match frame {
+                                    McuFrame::Telemetry(t) => {
+                                        assert_eq!(t.uptime_us % 4_000, 0);
+                                        emitted.push(("mcu", t.uptime_us));
+                                    }
+                                    McuFrame::JointTelemetry(jt) => {
+                                        assert_eq!((jt.uptime_us - 1_000) % 5_000, 0);
+                                        emitted.push(("jt", jt.uptime_us));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for pair in emitted.windows(2) {
+                    assert!(
+                        pair[1].1 >= pair[0].1,
+                        "period={period} phase={phase}: backward jump {:?} -> {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                let mcu_times: Vec<u64> = emitted
+                    .iter()
+                    .filter(|(k, _)| *k == "mcu")
+                    .map(|(_, t)| *t)
+                    .collect();
+                let jt_times: Vec<u64> = emitted
+                    .iter()
+                    .filter(|(k, _)| *k == "jt")
+                    .map(|(_, t)| *t)
+                    .collect();
+                assert!(
+                    mcu_times.len() >= 19,
+                    "period={period} phase={phase}: too few MCU frames ({})",
+                    mcu_times.len()
+                );
+                assert!(
+                    jt_times.len() >= 18,
+                    "period={period} phase={phase}: JointTelemetry starved ({})",
+                    jt_times.len()
+                );
+                let max_mcu_gap = mcu_times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+                let max_jt_gap = jt_times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+                assert!(
+                    max_mcu_gap <= 24_000,
+                    "period={period} phase={phase}: MCU gap {max_mcu_gap} us > 24 ms"
+                );
+                assert!(
+                    max_jt_gap <= 25_000,
+                    "period={period} phase={phase}: JT gap {max_jt_gap} us > 25 ms"
+                );
+            }
+        }
+
+        // 2. Under ms.is_multiple_of(5), at ms=20 the preserved (16, 16) pair drains strictly after
+        //    Pong and before MCU(20), and pending_joint_telemetry() exposes the preserved snapshot.
+        {
+            let (plant, _) = ScriptedJointPlant::new(biped_cfg.joint_mask(), [11_400, 0]);
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(plant),
+            )
+            .unwrap();
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            for ms in 1..=20u64 {
+                let now_us = ms * 1_000;
+                if ms == 20 {
+                    let ping = CompanionFrame::Ping(PingFrame {
+                        ping_seq: 9,
+                        t1_companion_tx_us: now_us,
+                    });
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_companion_frame(&ping, &mut wire_buf).unwrap(),
+                    );
+                }
+                let _ = node.step_1khz(now_us);
+                if ms == 20 {
+                    assert_eq!(
+                        node.pending_joint_telemetry().map(|j| j.uptime_us),
+                        Some(16_000)
+                    );
+                }
+                if ms.is_multiple_of(5) {
+                    tx.clear();
+                    node.poll_companion_tx(now_us, &mut tx);
+                    if ms == 20 {
+                        let mut frames = Vec::new();
+                        for &b in &tx {
+                            if let Some(Ok(f)) = dec.push_byte(b) {
+                                match f {
+                                    McuFrame::Pong(_) => frames.push(("pong", 0)),
+                                    McuFrame::Hello(_) => frames.push(("hello", 0)),
+                                    McuFrame::Telemetry(t) => frames.push(("mcu", t.uptime_us)),
+                                    McuFrame::JointTelemetry(jt) => {
+                                        frames.push(("jt", jt.uptime_us))
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            frames,
+                            vec![
+                                ("pong", 0),
+                                ("mcu", 16_000),
+                                ("jt", 16_000),
+                                ("mcu", 20_000),
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Exact non-duplication checks:
+        //    - Unpolled through ms=16 emits only (MCU 16, JT 16), NOT stale (MCU 12, JT 16, MCU 16).
+        //    - Unpolled through ms=22 (after ms=20 stashed (16, 16) and ms=21 produced JT 21)
+        //      replaces the stale pair and emits only (MCU 20, JT 21).
+        for (stop_ms, expected) in [
+            (16u64, vec![("mcu", 16_000), ("jt", 16_000)]),
+            (22u64, vec![("mcu", 20_000), ("jt", 21_000)]),
+        ] {
+            let (plant, _) = ScriptedJointPlant::new(biped_cfg.joint_mask(), [11_400, 0]);
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(plant),
+            )
+            .unwrap();
+            for ms in 1..=stop_ms {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            node.poll_companion_tx(stop_ms * 1_000, &mut tx);
+            let mut got = Vec::new();
+            for &b in &tx {
+                if let Some(Ok(frame)) = dec.push_byte(b) {
+                    match frame {
+                        McuFrame::Telemetry(t) => got.push(("mcu", t.uptime_us)),
+                        McuFrame::JointTelemetry(jt) => got.push(("jt", jt.uptime_us)),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(got, expected, "stop_ms={stop_ms}");
+        }
+
+        // 4. Per-tick polling preserves exact 250 Hz McuTelemetry and 200 Hz JointTelemetry cadence.
+        {
+            let (plant, _) = ScriptedJointPlant::new(biped_cfg.joint_mask(), [11_400, 0]);
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(plant),
+            )
+            .unwrap();
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            let mut mcu_count = 0u32;
+            let mut jt_count = 0u32;
+            for ms in 1..=100u64 {
+                let now_us = ms * 1_000;
+                let _ = node.step_1khz(now_us);
+                tx.clear();
+                node.poll_companion_tx(now_us, &mut tx);
+                for &b in &tx {
+                    if let Some(Ok(frame)) = dec.push_byte(b) {
+                        match frame {
+                            McuFrame::Telemetry(_) => mcu_count += 1,
+                            McuFrame::JointTelemetry(_) => jt_count += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!(mcu_count, 25);
+            assert_eq!(jt_count, 20);
+        }
+
+        // 5. Plant fault at ms=21 clears a preserved (16, 16) pair so no pre-fault JointTelemetry
+        //    leaks on subsequent polls.
+        {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner.clone())),
+            )
+            .unwrap();
+            for ms in 1..=20u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            assert_eq!(
+                node.pending_joint_telemetry().map(|j| j.uptime_us),
+                Some(16_000)
+            );
+            inner.lock().unwrap().fail_step = true;
+            let _ = node.step_1khz(21_000);
+            assert!(node.pending_joint_telemetry().is_none());
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            node.poll_companion_tx(21_000, &mut tx);
+            for &b in &tx {
+                if let Some(Ok(McuFrame::JointTelemetry(jt))) = dec.push_byte(b) {
+                    panic!("faulted plant must not emit preserved JointTelemetry: {jt:?}");
+                }
+            }
+        }
+    }
+
+    // spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+    #[test]
+    fn joint_plant_rejects_future_and_rolled_back_joint_uptime_without_poisoning_watermarks() {
+        let biped_cfg = LeggedSupervisorConfig::phonebot_biped_default();
+        let drain_frames = |node: &mut VirtualReflexNode, now_us: u64| {
+            let mut tx = Vec::new();
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            let mut frames = Vec::new();
+            node.poll_companion_tx(now_us, &mut tx);
+            for &b in &tx {
+                if let Some(Ok(frame)) = dec.push_byte(b) {
+                    match frame {
+                        McuFrame::Telemetry(t) => frames.push(("mcu", t.uptime_us)),
+                        McuFrame::JointTelemetry(jt) => frames.push(("jt", jt.uptime_us)),
+                        _ => {}
+                    }
+                }
+            }
+            frames
+        };
+
+        // 1. Future jt.uptime_us = 1_006_000 at 6 ms fails closed without poisoning watermarks;
+        //    8 ms McuTelemetry and 11 ms valid JointTelemetry both deliver cleanly.
+        {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner.clone())),
+            )
+            .unwrap();
+            let mut emitted = Vec::new();
+            for ms in 1..=11u64 {
+                inner.lock().unwrap().jt_uptime_override = (ms == 6).then_some(1_006_000);
+                let _ = node.step_1khz(ms * 1_000);
+                if ms == 6 {
+                    assert!(node.pending_joint_telemetry().is_none());
+                    assert_eq!(*node.joint_telemetry(), JointBusTelemetry::empty());
+                }
+                emitted.extend(drain_frames(&mut node, ms * 1_000));
+            }
+            assert_eq!(
+                emitted,
+                vec![
+                    ("jt", 1_000),
+                    ("mcu", 4_000),
+                    ("mcu", 8_000),
+                    ("jt", 11_000),
+                ]
+            );
+        }
+
+        // 2. Rollback below last_valid_jt_uptime_us (999 < 1_000 at 6 ms, with no poll yet so
+        //    last_emitted is None) fails closed and recovers at 11 ms.
+        {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner.clone())),
+            )
+            .unwrap();
+            for ms in 1..=5u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            inner.lock().unwrap().jt_uptime_override = Some(999);
+            let _ = node.step_1khz(6_000);
+            assert!(node.pending_joint_telemetry().is_none());
+            assert_eq!(*node.joint_telemetry(), JointBusTelemetry::empty());
+            inner.lock().unwrap().jt_uptime_override = None;
+            for ms in 7..=11u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let emitted = drain_frames(&mut node, 11_000);
+            assert!(emitted.contains(&("jt", 11_000)));
+        }
+
+        // 3. Timestamp below last_emitted_telem_uptime_us (3_999 < 4_000 at 6 ms, while >= prev
+        //    1_000 and <= now_us 6_000) fails closed and recovers at 11 ms.
+        {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner.clone())),
+            )
+            .unwrap();
+            for ms in 1..=4u64 {
+                let _ = node.step_1khz(ms * 1_000);
+                let _ = drain_frames(&mut node, ms * 1_000);
+            }
+            let _ = node.step_1khz(5_000);
+            inner.lock().unwrap().jt_uptime_override = Some(3_999);
+            let _ = node.step_1khz(6_000);
+            assert!(node.pending_joint_telemetry().is_none());
+            assert_eq!(*node.joint_telemetry(), JointBusTelemetry::empty());
+            inner.lock().unwrap().jt_uptime_override = None;
+            for ms in 7..=11u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            let emitted = drain_frames(&mut node, 11_000);
+            assert!(emitted.contains(&("jt", 11_000)));
+        }
+
+        // 4. Exact equal-timestamp acceptance (jt.uptime_us == prev == last_emitted == 1_000, and
+        //    jt.uptime_us == pending_telemetry.uptime_us == 8_000 clearing a stashed (4, 6) pair).
+        {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(FaultableImuPlant::new(
+                biped_cfg.joint_mask(),
+                [11_400, 0],
+            )));
+            let mut node = VirtualReflexNode::with_joint_plant(
+                VehicleDomain::Biped,
+                RcPolicy::Required,
+                biped_cfg,
+                Box::new(SharedFaultablePlant(inner.clone())),
+            )
+            .unwrap();
+            let _ = node.step_1khz(1_000);
+            assert_eq!(drain_frames(&mut node, 1_000), vec![("jt", 1_000)]);
+            for ms in 2..=5u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            // No poll at 4 ms, so last_emitted = 1_000, prev = 1_000, pending_telemetry = MCU(4).
+            // Equal jt.uptime_us == 1_000 is accepted by the monotonic guard (though 4 ms MCU wins
+            // on poll); then at 11 ms, jt.uptime_us == 8_000 matches pending_telemetry = MCU(8)
+            // and replaces the stashed (4, 6) pair cleanly!
+            inner.lock().unwrap().jt_uptime_override = Some(1_000);
+            let _ = node.step_1khz(6_000);
+            assert_eq!(node.joint_telemetry().uptime_us, 1_000);
+            assert_eq!(
+                node.pending_joint_telemetry().map(|j| j.uptime_us),
+                Some(1_000)
+            );
+            inner.lock().unwrap().jt_uptime_override = None;
+            for ms in 7..=10u64 {
+                let _ = node.step_1khz(ms * 1_000);
+            }
+            // At ms=11, pending_telemetry is MCU(8); returning jt.uptime_us = 8_000 (equal to
+            // pending_telemetry) clears any prior pair and emits only (MCU 8, JT 8).
+            inner.lock().unwrap().jt_uptime_override = Some(8_000);
+            let _ = node.step_1khz(11_000);
+            assert_eq!(
+                drain_frames(&mut node, 11_000),
+                vec![("mcu", 8_000), ("jt", 8_000)]
+            );
+        }
     }
 }
