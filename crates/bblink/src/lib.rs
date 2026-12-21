@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 #![forbid(unsafe_code)]
 
-//! Gate-1 Wi-Fi / 925 MHz HaLow radio transport daemon and normative `#128` + `#168` local IPC
-//! (`openspec/specs/bblink-ipc/spec.md`).
+//! Gate-1 plain IP/UDP C2+telemetry daemon and normative `#128` + `#168` local IPC
+//! (`openspec/specs/bblink-ipc/spec.md`, amended by `comms-pivot-ip-mesh`).
 
 pub mod daemon;
-pub mod fragment;
 pub mod ipc;
 pub mod rf;
 pub mod scheduler;

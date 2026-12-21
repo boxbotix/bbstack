@@ -8,27 +8,18 @@ use bblink::daemon::{
     connect_ipc_client, read_ipc_frame, server_handshake, start_ground_daemon,
     start_vehicle_daemon, write_ipc_frame,
 };
-use bblink::fragment::{
-    CopReassembler, DecodedCopRf, ENCRYPTED_MDU, FRAG_CHUNK_LEN, FRAG_HEADER_LEN, FragmentError,
-    MAX_GLOBAL_REASSEMBLIES, REASSEMBLY_TIMEOUT_US, RF_KIND_FRAG_P1, RF_KIND_FRAG_P2,
-    RF_KIND_SINGLE_P2, decode_cop_rf_frame, encode_cop_rf_frames_with_id,
-};
 use bblink::ipc::{
-    CH_CONTROL, CH_COP_SYNC, CH_UXS, COP_ENVELOPE, COP_LINK_STATE_KEY, CTRL_CMD_REJECT,
-    CTRL_LINK_STATE, CmdRejectReason, CopPriority, FLAG_COP_P1, FLAG_COP_P2, FLAG_NONE,
+    CH_CONTROL, CH_UXS, CTRL_CMD_REJECT, CTRL_LINK_STATE, CmdRejectReason, FLAG_NONE,
     IPC_HEADER_LEN, IPC_VERSION, IpcFrame, IpcFrameError, IpcLinkTier, IpcRole, RedactedSigningKey,
     SupervisoryCommand, UXS_SUPERVISORY_CMD, UXS_TELEMETRY, UXS_TELEOP_VELOCITY,
-    VEL_FRAME_BODY_NED, VEL_FRAME_LOCAL_NED, decode_ipc_frame, encode_ipc_frame, sign_client_auth,
-    sign_server_challenge, verify_client_auth, verify_server_challenge,
+    VEL_FRAME_BODY_NED, VEL_FRAME_LOCAL_NED, ZERO_DEST_HASH, decode_ipc_frame, encode_ipc_frame,
+    sign_client_auth, sign_server_challenge, verify_client_auth, verify_server_challenge,
 };
 use bblink::rf::{
-    PeerClockBound, RF_COMPLETE_DATAGRAM_OVERHEAD, RF_OUTER_OVERHEAD, RfEnvelopeError,
-    RfPeerSession, TrafficClass, UxsRfMsg, decode_rf_envelope, encode_rf_envelope,
+    PeerClockBound, RF_MAX_INNER_LEN, RF_OUTER_OVERHEAD, RfEnvelopeError, RfPeerSession,
+    TrafficClass, UxsRfMsg, decode_rf_envelope, encode_rf_envelope,
 };
-use bblink::scheduler::{
-    GroundScheduler, P1_MAX_GLOBAL, P1_MAX_PER_PEER, P2_MAX_GLOBAL, RadioAdmission, RouteTable,
-    ScheduledRfTx, VehicleRoute,
-};
+use bblink::scheduler::{GroundScheduler, RouteTable, ScheduledRfTx, VehicleRoute};
 use bbwire::VehicleDomain;
 
 fn key_from_byte(seed: u8) -> RedactedSigningKey {
@@ -51,7 +42,6 @@ fn make_mavlink_heartbeat(sysid: u8) -> Vec<u8> {
 // spec: bblink-ipc / Normative IPC wire table — Control handshake (ch=0xFF, 0x01..0x04)
 // spec: bblink-ipc / Normative IPC wire table — Control status and CmdReject (ch=0xFF, 0x05..0x06)
 // spec: bblink-ipc / Normative IPC wire table — UxsTelemetry and TeleopVelocity (ch=0x00)
-// spec: bblink-ipc / Normative IPC wire table — Channel 1 CopEnvelope (ch=0x01, type=0x01)
 #[test]
 fn ipc_wire_table_golden_layouts_and_structural_errors() {
     // Independent literal wire assertions: 6-byte LE header + exact payload widths.
@@ -74,27 +64,19 @@ fn ipc_wire_table_golden_layouts_and_structural_errors() {
         Err(IpcFrameError::WrongDirection { .. })
     ));
 
+    // 17 B LinkState: dest_hash[16] (nonzero) + link_tier in {2, 0xFF}.
     let ls = IpcFrame::LinkState {
         dest_hash: [0xAB; 16],
         link_tier: IpcLinkTier::MeshHighRate,
-        pli_suppressed: false,
-        max_cop_payload: 4096,
-        cop_budget_bps: 120_000,
     };
     let ls_bytes = encode_ipc_frame(&ls).unwrap();
-    assert_eq!(ls_bytes.len(), IPC_HEADER_LEN + 24);
+    assert_eq!(ls_bytes.len(), IPC_HEADER_LEN + 17);
     assert_eq!(
         &ls_bytes[0..6],
-        &[1, CH_CONTROL, CTRL_LINK_STATE, FLAG_NONE, 24, 0]
+        &[1, CH_CONTROL, CTRL_LINK_STATE, FLAG_NONE, 17, 0]
     );
     assert_eq!(&ls_bytes[6..22], &[0xAB; 16]);
     assert_eq!(ls_bytes[22], 2);
-    assert_eq!(ls_bytes[23], 0);
-    assert_eq!(u16::from_le_bytes([ls_bytes[24], ls_bytes[25]]), 4096);
-    assert_eq!(
-        u32::from_le_bytes(ls_bytes[26..30].try_into().unwrap()),
-        120_000
-    );
     // Vehicle bblink -> bbnav LinkState direction allowed; bbnav -> vehicle bblink forbidden.
     assert_eq!(
         decode_ipc_frame(IpcRole::VehicleClient, &ls_bytes).unwrap(),
@@ -103,6 +85,39 @@ fn ipc_wire_table_golden_layouts_and_structural_errors() {
     assert!(matches!(
         decode_ipc_frame(IpcRole::VehicleServer, &ls_bytes),
         Err(IpcFrameError::WrongDirection { .. })
+    ));
+
+    let ls_unavail = IpcFrame::LinkState {
+        dest_hash: [0xCD; 16],
+        link_tier: IpcLinkTier::Unavailable,
+    };
+    let ls_u_bytes = encode_ipc_frame(&ls_unavail).unwrap();
+    assert_eq!(ls_u_bytes.len(), IPC_HEADER_LEN + 17);
+    assert_eq!(ls_u_bytes[22], 0xFF);
+    assert_eq!(
+        decode_ipc_frame(IpcRole::GroundClient, &ls_u_bytes).unwrap(),
+        ls_unavail
+    );
+
+    // Zero dest_hash and retired link_tier = 3 are rejected on encode/decode.
+    assert!(matches!(
+        encode_ipc_frame(&IpcFrame::LinkState {
+            dest_hash: ZERO_DEST_HASH,
+            link_tier: IpcLinkTier::MeshHighRate,
+        }),
+        Err(IpcFrameError::InvalidFieldValue("dest_hash"))
+    ));
+    let mut bad_zero_ls = ls_bytes.clone();
+    bad_zero_ls[6..22].fill(0);
+    assert!(matches!(
+        decode_ipc_frame(IpcRole::GroundClient, &bad_zero_ls),
+        Err(IpcFrameError::InvalidFieldValue("dest_hash"))
+    ));
+    let mut bad_tier_ls = ls_bytes.clone();
+    bad_tier_ls[22] = 3;
+    assert!(matches!(
+        decode_ipc_frame(IpcRole::GroundClient, &bad_tier_ls),
+        Err(IpcFrameError::InvalidFieldValue("link_tier"))
     ));
 
     // CmdReject: ground bblink->bbops and vehicle bbnav->bblink allowed; reverse forbidden.
@@ -141,41 +156,30 @@ fn ipc_wire_table_golden_layouts_and_structural_errors() {
         Err(IpcFrameError::WrongDirection { .. })
     ));
 
-    // COP envelope P1/P2 flags byte 3 parity.
-    let cop = IpcFrame::CopEnvelope {
-        priority: CopPriority::P2,
-        peer_dest_hash: [0x55; 16],
-        payload: vec![1, 2, 3, 4],
-    };
-    let cop_bytes = encode_ipc_frame(&cop).unwrap();
-    assert_eq!(
-        &cop_bytes[0..6],
-        &[1, CH_COP_SYNC, COP_ENVELOPE, FLAG_COP_P2, 20, 0]
-    );
-    assert_eq!(
-        decode_ipc_frame(IpcRole::GroundServer, &cop_bytes).unwrap(),
-        cop
-    );
-
-    // Structural errors: bad version, bad flags, payload > 4112.
+    // Structural errors: bad version, retired ch=0x01, nonzero flags, payload > 281.
     let mut bad_ver = ls_bytes.clone();
     bad_ver[0] = 2;
     assert!(matches!(
         decode_ipc_frame(IpcRole::GroundClient, &bad_ver),
         Err(IpcFrameError::UnsupportedVersion(2))
     ));
+    let retired_ch = [1, 0x01, 0x01, FLAG_NONE, 20, 0];
+    assert!(matches!(
+        bblink::ipc::decode_header(&retired_ch),
+        Err(IpcFrameError::UnknownChannel(0x01))
+    ));
     let mut bad_flags = ls_bytes.clone();
-    bad_flags[3] = FLAG_COP_P1;
+    bad_flags[3] = 0x01;
     assert!(matches!(
         decode_ipc_frame(IpcRole::GroundClient, &bad_flags),
         Err(IpcFrameError::InvalidFlags { .. })
     ));
-    let mut too_big = [1, CH_COP_SYNC, COP_ENVELOPE, FLAG_COP_P1, 0x11, 0x10]; // 4113
+    let mut too_big = [1, CH_UXS, UXS_TELEMETRY, FLAG_NONE, 0x1A, 0x01]; // 282
     assert!(matches!(
         bblink::ipc::decode_header(&too_big),
-        Err(IpcFrameError::PayloadTooLarge(4113))
+        Err(IpcFrameError::PayloadTooLarge(282))
     ));
-    too_big[4] = 0x10; // 4112 exact cap
+    too_big[4] = 0x19; // 281 exact cap
     assert!(bblink::ipc::decode_header(&too_big).is_ok());
 
     // UxsTelemetry & TeleopVelocity widths.
@@ -261,87 +265,65 @@ fn ipc_wire_table_golden_layouts_and_structural_errors() {
 // spec: bblink-ipc / Normative IPC wire table — Control status and CmdReject (ch=0xFF, 0x05..0x06)
 // spec: bblink-ipc / Normative IPC wire table — SupervisoryCmd (ch=0x00, type=0x03, rigid and legged commands)
 // spec: bblink-ipc / Single-slot stop cancellation and observable CmdReject refusal
-// spec: bblink-ipc / Individually unique static vehicle routes and explicit COP peers
+// spec: bblink-ipc / Individually unique static vehicle routes
 // spec: bblink-ipc / Creation-time monotonic deadlines and total RF lifetime conversion
-// spec: bblink-ipc / Full per-key initial LinkState snapshot and two-sided COP suppression
+// spec: bblink-ipc / Full per-vehicle initial LinkState snapshot
 #[test]
 fn scheduler_literal_cmd_rejects_domain_gating_stop_cancellation_and_deadlines() {
     // Route uniqueness fails closed.
-    let dup_sysid = RouteTable::new(
-        &[
-            VehicleRoute {
-                sysid: 1,
-                dest_hash: [1; 16],
-                domain: VehicleDomain::Rover,
-            },
-            VehicleRoute {
-                sysid: 1,
-                dest_hash: [2; 16],
-                domain: VehicleDomain::Biped,
-            },
-        ],
-        &[],
-    );
-    assert!(dup_sysid.is_err());
-    let zero_route = RouteTable::new(
-        &[VehicleRoute {
+    let dup_sysid = RouteTable::new(&[
+        VehicleRoute {
             sysid: 1,
-            dest_hash: COP_LINK_STATE_KEY,
+            dest_hash: [1; 16],
             domain: VehicleDomain::Rover,
-        }],
-        &[],
-    );
+        },
+        VehicleRoute {
+            sysid: 1,
+            dest_hash: [2; 16],
+            domain: VehicleDomain::Biped,
+        },
+    ]);
+    assert!(dup_sysid.is_err());
+    let zero_route = RouteTable::new(&[VehicleRoute {
+        sysid: 1,
+        dest_hash: ZERO_DEST_HASH,
+        domain: VehicleDomain::Rover,
+    }]);
     assert!(zero_route.is_err());
 
-    let routes = RouteTable::new(
-        &[
-            VehicleRoute {
-                sysid: 1,
-                dest_hash: [0x11; 16],
-                domain: VehicleDomain::Rover,
-            },
-            VehicleRoute {
-                sysid: 2,
-                dest_hash: [0x22; 16],
-                domain: VehicleDomain::Biped,
-            },
-        ],
-        &[[0xAA; 16]],
-    )
+    let routes = RouteTable::new(&[
+        VehicleRoute {
+            sysid: 1,
+            dest_hash: [0x11; 16],
+            domain: VehicleDomain::Rover,
+        },
+        VehicleRoute {
+            sysid: 2,
+            dest_hash: [0x22; 16],
+            domain: VehicleDomain::Biped,
+        },
+    ])
     .unwrap();
     let mut init_tiers = HashMap::new();
     init_tiers.insert(1, IpcLinkTier::MeshHighRate);
     init_tiers.insert(2, IpcLinkTier::MeshHighRate);
-    let mut sched = GroundScheduler::new(routes, IpcLinkTier::MeshSupervisory, &init_tiers, 1_000);
+    let mut sched = GroundScheduler::new(routes, &init_tiers, 1_000);
 
-    // Initial snapshot ordering: [0;16] first (LoRa -> pli_suppressed=1), then sysid=1, sysid=2.
+    // Initial snapshot ordering: per-vehicle ascending by sysid (no [0;16] COP key).
     let snap = sched.initial_link_state_snapshot();
-    assert_eq!(snap.len(), 3);
+    assert_eq!(snap.len(), 2);
     assert!(matches!(
         snap[0],
         IpcFrame::LinkState {
-            dest_hash: COP_LINK_STATE_KEY,
-            link_tier: IpcLinkTier::MeshSupervisory,
-            pli_suppressed: true,
-            max_cop_payload: 382,
-            ..
-        }
+            dest_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        } if dest_hash == [0x11; 16]
     ));
     assert!(matches!(
         snap[1],
         IpcFrame::LinkState {
             dest_hash,
             link_tier: IpcLinkTier::MeshHighRate,
-            pli_suppressed: false,
-            max_cop_payload: 0,
-            cop_budget_bps: 0,
-        } if dest_hash == [0x11; 16]
-    ));
-    assert!(matches!(
-        snap[2],
-        IpcFrame::LinkState {
-            dest_hash,
-            ..
         } if dest_hash == [0x22; 16]
     ));
 
@@ -446,23 +428,12 @@ fn scheduler_literal_cmd_rejects_domain_gating_stop_cancellation_and_deadlines()
     assert_eq!(extract_payload(cs_err), [0x02, 0x03, 0x09, 0x02]);
 
     // Total deadline flooring: 999 us remaining floors to 0 and drops; 1000 us encodes remaining_ttl_ms=1.
-    let adm = RadioAdmission {
-        t_next_p0_us: Some(5_000_000),
-        bitrate_bps: Some(1_000_000),
-        per_packet_overhead_us: Some(100),
-    };
-    let tx1 = sched
-        .pop_next_tx(1_001_000, adm, RF_COMPLETE_DATAGRAM_OVERHEAD)
-        .unwrap();
+    let tx1 = sched.pop_next_tx(1_001_000).unwrap();
     assert!(
         matches!(tx1, ScheduledRfTx::UxsSupervisory { sysid: 1, payload, .. } if u16::from_le_bytes([payload[1], payload[2]]) == 1)
     );
     // Pop sysid=2 Disarm at 1_001_401 -> 999 us left -> floored to 0 -> dropped!
-    assert!(
-        sched
-            .pop_next_tx(1_001_401, adm, RF_COMPLETE_DATAGRAM_OVERHEAD)
-            .is_none()
-    );
+    assert!(sched.pop_next_tx(1_001_401).is_none());
 
     // Ground Walk transition invalidates queued pre-entry velocity across Walk -> Stand -> Walk!
     assert!(
@@ -470,7 +441,7 @@ fn scheduler_literal_cmd_rejects_domain_gating_stop_cancellation_and_deadlines()
             .enqueue_supervisory(2, 10_000, 1_010_000, 8, 0.0, 10_000)
             .is_ok()
     );
-    let _ = sched.pop_next_tx(10_000, adm, RF_COMPLETE_DATAGRAM_OVERHEAD);
+    let _ = sched.pop_next_tx(10_000);
     assert!(
         sched
             .enqueue_velocity(
@@ -492,14 +463,14 @@ fn scheduler_literal_cmd_rejects_domain_gating_stop_cancellation_and_deadlines()
             .enqueue_supervisory(2, 11_000, 1_011_000, 7, 0.0, 11_000)
             .is_ok()
     );
-    let _ = sched.pop_next_tx(11_000, adm, RF_COMPLETE_DATAGRAM_OVERHEAD);
+    let _ = sched.pop_next_tx(11_000);
     // Re-enter Walk at 12_000.
     assert!(
         sched
             .enqueue_supervisory(2, 12_000, 1_012_000, 8, 0.0, 12_000)
             .is_ok()
     );
-    let _ = sched.pop_next_tx(12_000, adm, RF_COMPLETE_DATAGRAM_OVERHEAD);
+    let _ = sched.pop_next_tx(12_000);
     // Old velocity created at 10_500 (< 12_000) is rejected even though deadline 310_500 > 12_100!
     let stale_vel_err = sched
         .enqueue_velocity(
@@ -531,217 +502,60 @@ fn scheduler_literal_cmd_rejects_domain_gating_stop_cancellation_and_deadlines()
             )
             .is_ok()
     );
-}
 
-// spec: bblink-ipc / Bounded P1/P2 queues with silent COP eviction
-// spec: bblink-ipc / Reserved P0 service admission across shared radios
-// spec: bblink-ipc / Distinct RF kind bytes and HaLow 370 B restart-safe fragmentation
-// spec: bblink-ipc / Restart-safe sender+ID reassembly, session invalidation, and cutover discard
-#[test]
-fn cop_queues_reserved_p0_full_datagram_admission_and_restart_safe_fragmentation() {
-    let mut peers = Vec::new();
-    for i in 1u8..=20 {
-        peers.push([i; 16]);
-    }
-    let routes = RouteTable::new(
-        &[VehicleRoute {
-            sysid: 1,
-            dest_hash: [0xF1; 16],
-            domain: VehicleDomain::Biped,
-        }],
-        &peers,
-    )
-    .unwrap();
-    let mut sched = GroundScheduler::new(routes, IpcLinkTier::MeshHighRate, &HashMap::new(), 0);
-
-    // P1 per-peer cap (4) and global cap (16).
-    for k in 0..6u8 {
-        sched.enqueue_cop(CopPriority::P1, [1; 16], vec![k; 10], u64::from(k));
-    }
-    assert_eq!(sched.p1_len(), P1_MAX_PER_PEER);
-    for p in 2u8..=18 {
-        sched.enqueue_cop(CopPriority::P1, [p; 16], vec![p; 10], 100 + u64::from(p));
-    }
-    assert_eq!(sched.p1_len(), P1_MAX_GLOBAL);
-
-    // P2 global cap (16), latest-wins per peer.
-    for p in 1u8..=19 {
-        sched.enqueue_cop(CopPriority::P2, [p; 16], vec![p; 10], 200 + u64::from(p));
-    }
-    assert_eq!(sched.p2_len(), P2_MAX_GLOBAL);
-
-    // Empty-P0 900 ms LoRa reservation accounting for COMPLETE datagram bytes!
-    // Suppose 10_000 bps radio, 0 overhead: 100 B inner + 152 B outer = 252 B -> 201_600 us!
-    // At 900_000 us with t_next_p0 = 1_000_000 us, 900_000 + 201_600 > 1_000_000 -> deferred!
-    // Even if inner 100 B alone (80_000 us) would fit, complete datagram (201_600 us) does NOT!
-    let routes2 = RouteTable::new(
-        &[VehicleRoute {
-            sysid: 1,
-            dest_hash: [0xF1; 16],
-            domain: VehicleDomain::Rover,
-        }],
-        &[[0xAA; 16]],
-    )
-    .unwrap();
-    let mut s2 = GroundScheduler::new(routes2, IpcLinkTier::MeshSupervisory, &HashMap::new(), 0);
-    s2.enqueue_cop(CopPriority::P1, [0xAA; 16], vec![0x42; 100], 0);
-    let tight_adm = RadioAdmission {
-        t_next_p0_us: Some(1_000_000),
-        bitrate_bps: Some(10_000),
-        per_packet_overhead_us: Some(0),
-    };
-    assert!(
-        s2.pop_next_tx(900_000, tight_adm, RF_COMPLETE_DATAGRAM_OVERHEAD)
-            .is_none()
+    // Dropping sysid=1 to Unavailable emits single delta LinkState and rejects velocity with reason=5.
+    let delta = sched.set_vehicle_tier(1, IpcLinkTier::Unavailable, 15_000);
+    assert_eq!(
+        delta,
+        Some(IpcFrame::LinkState {
+            dest_hash: [0x11; 16],
+            link_tier: IpcLinkTier::Unavailable,
+        })
     );
-    // Unknown reservation or bitrate also refuses admission.
-    assert!(
-        s2.pop_next_tx(
-            0,
-            RadioAdmission {
-                t_next_p0_us: None,
-                bitrate_bps: Some(10_000),
-                per_packet_overhead_us: Some(0),
-            },
-            RF_COMPLETE_DATAGRAM_OVERHEAD,
+    assert_eq!(
+        sched.set_vehicle_tier(1, IpcLinkTier::Unavailable, 16_000),
+        None
+    );
+    let unavail_err = sched
+        .enqueue_velocity(
+            1,
+            16_000,
+            316_000,
+            VEL_FRAME_LOCAL_NED,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            16_000,
         )
-        .is_none()
+        .unwrap_err();
+    assert_eq!(extract_payload(unavail_err), [0x01, 0x02, 0x00, 0x05]);
+    // Recovery to MeshHighRate discards velocity created before recovery!
+    assert!(
+        sched
+            .set_vehicle_tier(1, IpcLinkTier::MeshHighRate, 20_000)
+            .is_some()
     );
-    // At 700_000 us, 700_000 + 202_400 <= 1_000_000 -> admitted!
-    let tx = s2.pop_next_tx(700_000, tight_adm, RF_COMPLETE_DATAGRAM_OVERHEAD);
-    assert!(matches!(tx, Some(ScheduledRfTx::CopFrame { .. })));
-
-    // 4096 B splits into 12 fragments (11x370 + 26) all <= 383 B ENCRYPTED_MDU; 383 B -> 2 (370 + 13).
-    let obj_4096: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-    let frags_4096 = encode_cop_rf_frames_with_id(
-        CopPriority::P1,
-        IpcLinkTier::MeshHighRate,
-        &obj_4096,
-        0xDEAD_BEEF_CAFE_0001,
-    )
-    .unwrap();
-    assert_eq!(frags_4096.len(), 12);
-    for (idx, f) in frags_4096.iter().enumerate() {
-        assert!(f.len() <= ENCRYPTED_MDU);
-        if idx < 11 {
-            assert_eq!(f.len(), FRAG_HEADER_LEN + FRAG_CHUNK_LEN);
-        } else {
-            assert_eq!(f.len(), FRAG_HEADER_LEN + 26);
-        }
-    }
-    assert!(matches!(
-        encode_cop_rf_frames_with_id(CopPriority::P1, IpcLinkTier::MeshSupervisory, &[1; 383], 1),
-        Err(FragmentError::LoRaPayloadExceedsSinglePacket(383))
-    ));
-    assert!(matches!(
-        decode_cop_rf_frame(&[RF_KIND_FRAG_P1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x7F, 0x01, 1]),
-        Err(FragmentError::ZeroMsgId)
-    ));
-    // Single COP boundary: len=1 empty fails, len=2 (1 B payload) succeeds.
-    assert!(matches!(
-        decode_cop_rf_frame(&[bblink::fragment::RF_KIND_SINGLE_P1]),
-        Err(FragmentError::EmptyPayload)
-    ));
-    assert!(matches!(
-        decode_cop_rf_frame(&[bblink::fragment::RF_KIND_SINGLE_P1, 0xAB]),
-        Ok(DecodedCopRf::Single {
-            priority: CopPriority::P1,
-            payload: &[0xAB]
-        })
-    ));
-    // Fragment total_len boundaries: <= 382 rejected; < (frag_total-1)*370+1 rejected;
-    // > frag_total*370 rejected; exact min and exact max accepted.
-    let mk_frag = |frag_idx: u8, frag_total: u8, total_len: u16, chunk_len: usize| {
-        let mut f = vec![0u8; FRAG_HEADER_LEN + chunk_len];
-        f[0] = RF_KIND_FRAG_P1;
-        f[1..9].copy_from_slice(&1u64.to_le_bytes());
-        f[9] = frag_idx;
-        f[10] = frag_total;
-        f[11..13].copy_from_slice(&total_len.to_le_bytes());
-        f
-    };
-    assert!(matches!(
-        decode_cop_rf_frame(&mk_frag(0, 2, 382, 370)),
-        Err(FragmentError::InvalidTotalLen {
-            total_len: 382,
-            frag_total: 2
-        })
-    ));
-    assert!(decode_cop_rf_frame(&mk_frag(0, 2, 383, 370)).is_ok());
-    assert!(decode_cop_rf_frame(&mk_frag(1, 2, 740, 370)).is_ok());
-    assert!(matches!(
-        decode_cop_rf_frame(&mk_frag(0, 2, 741, 370)),
-        Err(FragmentError::InvalidTotalLen {
-            total_len: 741,
-            frag_total: 2
-        })
-    ));
-    assert!(matches!(
-        decode_cop_rf_frame(&mk_frag(0, 3, 740, 370)),
-        Err(FragmentError::InvalidTotalLen {
-            total_len: 740,
-            frag_total: 3
-        })
-    ));
-    assert!(decode_cop_rf_frame(&mk_frag(0, 3, 741, 370)).is_ok());
-    assert!(decode_cop_rf_frame(&mk_frag(2, 3, 741, 1)).is_ok());
-    assert!(matches!(
-        decode_cop_rf_frame(&mk_frag(2, 3, 741, 2)),
-        Err(FragmentError::InvalidChunkLen {
-            got: 2,
-            expected: 1
-        })
-    ));
-
-    // Restart after cutover never stitches fragments of two 383 B objects for 0x11 or 0x12.
-    for (prio, kind) in [
-        (CopPriority::P1, RF_KIND_FRAG_P1),
-        (CopPriority::P2, RF_KIND_FRAG_P2),
-    ] {
-        let mut reasm = CopReassembler::new();
-        let sender = [0x77; 16];
-        let a: Vec<u8> = vec![0xAA; 383];
-        let b: Vec<u8> = vec![0xBB; 383];
-        let c: Vec<u8> = vec![0xCC; 383];
-        let fa = encode_cop_rf_frames_with_id(prio, IpcLinkTier::MeshHighRate, &a, 101).unwrap();
-        let fb = encode_cop_rf_frames_with_id(prio, IpcLinkTier::MeshHighRate, &b, 202).unwrap();
-        let fc = encode_cop_rf_frames_with_id(prio, IpcLinkTier::MeshHighRate, &c, 303).unwrap();
-        assert_eq!(fa[0][0], kind);
-        assert_eq!(fa.len(), 2);
-        assert!(reasm.ingest(sender, &fa[0], 1_000).unwrap().is_none());
-        // Competing B[1] before expiry drops without stitching!
-        assert!(reasm.ingest(sender, &fb[1], 2_000).unwrap().is_none());
-        // Session invalidation clears A; B[1] alone never completes; intact C completes bit-exact.
-        reasm.invalidate_sender(&sender);
-        assert!(reasm.ingest(sender, &fb[1], 3_000).unwrap().is_none());
-        // Expiry at 10_000 ms clears stalled B[1].
-        assert!(
-            reasm
-                .ingest(sender, &fc[0], 3_000 + REASSEMBLY_TIMEOUT_US)
-                .unwrap()
-                .is_none()
-        );
-        let done = reasm
-            .ingest(sender, &fc[1], 3_000 + REASSEMBLY_TIMEOUT_US + 10)
-            .unwrap()
-            .unwrap();
-        assert_eq!(done.payload, c);
-        assert_eq!(done.priority, prio);
-    }
-
-    // 9th concurrent sender drops at global cap (8).
-    let mut reasm = CopReassembler::new();
-    let f = encode_cop_rf_frames_with_id(CopPriority::P1, IpcLinkTier::MeshHighRate, &[1; 383], 99)
-        .unwrap();
-    for s in 1u8..=9 {
-        let _ = reasm.ingest([s; 16], &f[0], 100);
-    }
-    assert_eq!(reasm.active_count(), MAX_GLOBAL_REASSEMBLIES);
+    let pre_rec_err = sched
+        .enqueue_velocity(
+            1,
+            19_000,
+            319_000,
+            VEL_FRAME_LOCAL_NED,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            20_500,
+        )
+        .unwrap_err();
+    assert_eq!(extract_payload(pre_rec_err), [0x01, 0x02, 0x00, 0x04]);
 }
 
+// spec: bblink-ipc / Authenticated IP/UDP C2 transport ownership in bblink
 // spec: bblink-ipc / Authenticated session-bound UDP RF envelope and peer ClockSync lifetime bound
 #[test]
-fn rf_envelope_both_0x02_classes_responder_nonce_session_and_causal_clock_bounds() {
+fn rf_envelope_ip_udp_cap_responder_nonce_session_and_causal_clock_bounds() {
     let g_key = key_from_byte(0x11);
     let v_key = key_from_byte(0x22);
     let g_hash = [0xA1; 16];
@@ -793,7 +607,21 @@ fn rf_envelope_both_0x02_classes_responder_nonce_session_and_causal_clock_bounds
     assert_eq!(ground.active_session_id(), Some(0x9999));
     assert_eq!(ground.last_rx_seq(), 1);
 
-    // Both 0x02 traffic classes dispatch unambiguously BEFORE decoding!
+    // Plain IP/UDP inner cap: 383 B fits in one unfragmented datagram (507 B); 384 B rejected!
+    let max_env = ground
+        .build_active_envelope(TrafficClass::UxsC2, 9_900, vec![0x5A; RF_MAX_INNER_LEN])
+        .unwrap();
+    let max_wire = encode_rf_envelope(g_key.inner(), &max_env).unwrap();
+    assert_eq!(max_wire.len(), RF_OUTER_OVERHEAD + RF_MAX_INNER_LEN);
+    let over_env = ground
+        .build_active_envelope(TrafficClass::UxsC2, 9_950, vec![0x5A; RF_MAX_INNER_LEN + 1])
+        .unwrap();
+    assert_eq!(
+        encode_rf_envelope(g_key.inner(), &over_env),
+        Err(RfEnvelopeError::InnerTooLarge(RF_MAX_INNER_LEN + 1))
+    );
+
+    // UxsC2 velocity dispatches cleanly; retired traffic_class=0x01 and tampered class fail BEFORE decoding!
     let mut vel_inner = [0u8; 20];
     vel_inner[0] = UXS_TELEOP_VELOCITY;
     vel_inner[1..3].copy_from_slice(&200u16.to_le_bytes());
@@ -801,15 +629,9 @@ fn rf_envelope_both_0x02_classes_responder_nonce_session_and_causal_clock_bounds
     let vel_env = ground
         .build_active_envelope(TrafficClass::UxsC2, 10_000, vel_inner.to_vec())
         .unwrap();
-    let cop_p2_inner = vec![RF_KIND_SINGLE_P2, 0xDE, 0xAD, 0xBE, 0xEF];
-    let cop_env = ground
-        .build_active_envelope(TrafficClass::CopSync, 10_100, cop_p2_inner.clone())
-        .unwrap();
     assert_eq!(vel_env.inner_payload[0], 0x02);
-    assert_eq!(cop_env.inner_payload[0], 0x02);
 
     let vel_wire = encode_rf_envelope(g_key.inner(), &vel_env).unwrap();
-    let cop_wire = encode_rf_envelope(g_key.inner(), &cop_env).unwrap();
     assert_eq!(vel_wire.len(), RF_OUTER_OVERHEAD + 20);
 
     let vel_rx = decode_rf_envelope(&vel_wire, |_| Some(g_key.verifying_key_bytes())).unwrap();
@@ -823,17 +645,15 @@ fn rf_envelope_both_0x02_classes_responder_nonce_session_and_causal_clock_bounds
         })
     ));
 
-    let cop_rx = decode_rf_envelope(&cop_wire, |_| Some(g_key.verifying_key_bytes())).unwrap();
-    assert_eq!(cop_rx.traffic_class, TrafficClass::CopSync);
-    assert!(vehicle.accept_data_envelope(&cop_rx));
-    assert!(matches!(
-        decode_cop_rf_frame(&cop_rx.inner_payload),
-        Ok(DecodedCopRf::Single { priority: CopPriority::P2, payload }) if payload == [0xDE, 0xAD, 0xBE, 0xEF]
-    ));
-
-    // Tampered traffic_class fails Ed25519 verification before decoding!
+    // Retired traffic_class=0x01 rejected as UnknownTrafficClass before decode; tampered LinkCtrl fails Ed25519!
+    let mut retired_class = vel_wire.clone();
+    retired_class[1] = 0x01;
+    assert_eq!(
+        decode_rf_envelope(&retired_class, |_| Some(g_key.verifying_key_bytes())),
+        Err(RfEnvelopeError::UnknownTrafficClass(0x01))
+    );
     let mut tampered = vel_wire.clone();
-    tampered[1] = TrafficClass::CopSync as u8;
+    tampered[1] = TrafficClass::LinkCtrl as u8;
     assert_eq!(
         decode_rf_envelope(&tampered, |_| Some(g_key.verifying_key_bytes())),
         Err(RfEnvelopeError::BadSignature)
@@ -1068,13 +888,11 @@ async fn ground_to_vehicle_daemon_relay_with_independent_clocks_and_delayed_expi
         ground_ipc_path: Some(ground_sock.clone()),
         authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
         vehicles: vec![route],
-        cop_peers: vec![v_hash],
         rf_peers: vec![RfPeerConfig {
             dest_hash: v_hash,
             pubkey: v_key.verifying_key_bytes(),
             udp_addr: v_addr,
         }],
-        initial_cop_tier: IpcLinkTier::MeshHighRate,
         initial_vehicle_tiers: init_tiers,
         clock: g_clock,
         test_tx_delay_ms: 0,
@@ -1118,21 +936,25 @@ async fn ground_to_vehicle_daemon_relay_with_independent_clocks_and_delayed_expi
     .await
     .unwrap();
 
-    // Drain initial 2-record LinkState snapshot on both sides.
-    for _ in 0..2 {
-        assert!(matches!(
-            read_ipc_frame(&mut bbops, IpcRole::GroundClient)
-                .await
-                .unwrap(),
-            IpcFrame::LinkState { .. }
-        ));
-        assert!(matches!(
-            read_ipc_frame(&mut bbnav, IpcRole::VehicleClient)
-                .await
-                .unwrap(),
-            IpcFrame::LinkState { .. }
-        ));
-    }
+    // Drain initial 1-record per-vehicle 17 B LinkState snapshot on both sides.
+    assert!(matches!(
+        read_ipc_frame(&mut bbops, IpcRole::GroundClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        } if dest_hash == v_hash
+    ));
+    assert!(matches!(
+        read_ipc_frame(&mut bbnav, IpcRole::VehicleClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash,
+            link_tier: IpcLinkTier::MeshHighRate,
+        } if dest_hash == v_hash
+    ));
 
     // Send Walk supervisory command from bbops -> ground -> RF -> vehicle -> bbnav.
     let g_now = g_clock.now_us();
@@ -1246,13 +1068,11 @@ async fn delayed_after_signing_velocity_and_arm_expire_on_first_delivery() {
         ground_ipc_path: Some(ground_sock.clone()),
         authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
         vehicles: vec![route],
-        cop_peers: vec![],
         rf_peers: vec![RfPeerConfig {
             dest_hash: v_hash,
             pubkey: v_key.verifying_key_bytes(),
             udp_addr: v_addr,
         }],
-        initial_cop_tier: IpcLinkTier::MeshHighRate,
         initial_vehicle_tiers: init_tiers,
         clock: g_clock,
         test_tx_delay_ms: 250,
@@ -1295,14 +1115,12 @@ async fn delayed_after_signing_velocity_and_arm_expire_on_first_delivery() {
     )
     .await
     .unwrap();
-    for _ in 0..2 {
-        let _ = read_ipc_frame(&mut bbops, IpcRole::GroundClient)
-            .await
-            .unwrap();
-        let _ = read_ipc_frame(&mut bbnav, IpcRole::VehicleClient)
-            .await
-            .unwrap();
-    }
+    let _ = read_ipc_frame(&mut bbops, IpcRole::GroundClient)
+        .await
+        .unwrap();
+    let _ = read_ipc_frame(&mut bbnav, IpcRole::VehicleClient)
+        .await
+        .unwrap();
 
     // Send a 120 ms velocity and a 120 ms Arm; both suffer 250 ms post-signing delay -> MUST drop on first delivery!
     let g_now = g_clock.now_us();

@@ -31,7 +31,7 @@ use crate::trunk::{
 
 const IPC_VERSION: u8 = 1;
 const IPC_HEADER_LEN: usize = 6;
-const IPC_MAX_PAYLOAD_LEN: usize = 4112;
+const IPC_MAX_PAYLOAD_LEN: usize = 281;
 const IPC_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
 
 const CH_UXS: u8 = 0x00;
@@ -55,7 +55,7 @@ const VEL_FRAME_BODY_NED: u8 = 8;
 const HANDSHAKE_SRV_DOMAIN: &[u8] = b"bblink-ipc-v1-srv";
 const HANDSHAKE_CLI_DOMAIN: &[u8] = b"bblink-ipc-v1-cli";
 
-const COP_KEY: [u8; 16] = [0u8; 16];
+const ZERO_DEST_HASH: [u8; 16] = [0u8; 16];
 
 /// `CmdReject` reason codes (`1..=6`, matching `openspec/specs/bblink-ipc/spec.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,21 +313,25 @@ impl BblinkTeleopArbiter {
         (obs, loaded_domain)
     }
 
-    /// Processes an inbound `0x05 LinkState` frame from vehicle `bblink`.
-    pub fn handle_link_state(&mut self, dest_hash: [u8; 16], raw_tier: u8) {
-        if dest_hash == COP_KEY {
-            return;
+    /// Processes an inbound `17 B` `0x05 LinkState` frame from vehicle `bblink`
+    /// (`dest_hash != [0; 16]`, `raw_tier` in `{2=MeshHighRate, 0xFF=Unavailable}`).
+    /// Returns `false` on structural violation (`dest_hash == [0; 16]` or unknown/retired tier
+    /// such as `3`), signaling the caller to close the IPC stream.
+    pub fn handle_link_state(&mut self, dest_hash: [u8; 16], raw_tier: u8) -> bool {
+        if dest_hash == ZERO_DEST_HASH {
+            return false;
         }
         let new_tier = match raw_tier {
             2 => Some(LinkTier::MeshHighRate),
-            3 => Some(LinkTier::MeshSupervisory),
-            _ => None,
+            0xFF => None,
+            _ => return false,
         };
         self.link_tier = new_tier;
         if new_tier != Some(LinkTier::MeshHighRate) {
             self.active_twist = None;
             self.active_rover_vel = None;
         }
+        true
     }
 
     /// Processes an inbound `0x02 TeleopVelocity` carrying vehicle-domain absolute
@@ -869,11 +873,17 @@ async fn read_raw_frame(
             "invalid IPC header version/flags",
         ));
     }
+    if hdr[1] != CH_UXS && hdr[1] != CH_CONTROL {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unknown or retired IPC channel",
+        ));
+    }
     let len = usize::from(u16::from_le_bytes([hdr[4], hdr[5]]));
     if len > IPC_MAX_PAYLOAD_LEN {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "IPC payload exceeds 4112 bytes",
+            "IPC payload exceeds 281 bytes",
         ));
     }
     let mut payload = vec![0u8; len];
@@ -1049,10 +1059,12 @@ pub async fn start_trunk_bblink_ipc_with_clock_offset(
                     };
                     let t_now = now_v();
                     let reject = match (ch, ty) {
-                        (CH_CONTROL, CTRL_LINK_STATE) if payload.len() == 24 => {
+                        (CH_CONTROL, CTRL_LINK_STATE) if payload.len() == 17 => {
                             let mut dest = [0u8; 16];
                             dest.copy_from_slice(&payload[0..16]);
-                            arbiter.handle_link_state(dest, payload[16]);
+                            if !arbiter.handle_link_state(dest, payload[16]) {
+                                break;
+                            }
                             None
                         }
                         (CH_UXS, UXS_TELEOP_VELOCITY) if payload.len() == 34 => {

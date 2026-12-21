@@ -1,29 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Authenticated UDP Wi-Fi / 925 MHz HaLow RF envelope, 3-way responder-nonce session handshake,
+//! Authenticated plain IP/UDP C2+telemetry envelope, 3-way responder-nonce session handshake,
 //! and four-timestamp `LinkPing`/`LinkPong` causal `ClockSync` lifetime bound (`#168`).
 //!
-//! Outer UDP datagram layout (`60 B` header + `<= 383 B` inner + `64 B` Ed25519 signature):
+//! Outer UDP datagram layout (`60 B` header + `<= 383 B` unfragmented inner + `64 B` Ed25519 sig):
 //! - `[0]`: `version = 1`
-//! - `[1]`: `traffic_class` (`0x00 = UxsC2`, `0x01 = CopSync`, `0xFF = LinkCtrl`)
+//! - `[1]`: `traffic_class` (`0x00 = UxsC2`, `0xFF = LinkCtrl`; retired `0x01` rejected before decode)
 //! - `[2..18]`: `sender_dest_hash[16]`
 //! - `[18..34]`: `target_dest_hash[16]`
 //! - `[34..42]`: `session_id: u64` (LE; fresh nonzero responder nonce for active session)
 //! - `[42..50]`: `seq: u64` (LE; strictly advancing per `(sender, session_id)`)
 //! - `[50..58]`: `tx_mono_us: u64` (LE; sender monotonic clock at transmission)
-//! - `[58..60]`: `inner_len: u16` (LE; strictly `<= 383` = `ENCRYPTED_MDU`)
+//! - `[58..60]`: `inner_len: u16` (LE; strictly `<= 383`)
 //! - `[60..60+inner_len]`: `inner_payload`
 //! - `[60+inner_len..124+inner_len]`: `ed25519_sig[64]` over `b"bblink-rf-v1" || datagram[0..60+inner_len]`
 
 use bbwire::{CLOCK_DRIFT_GUARD_US, ClockSync, MAX_CLOCK_SKEW_PPM, skew_bound_us};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
-use crate::fragment::ENCRYPTED_MDU;
 use crate::ipc::{
     MAX_UXS_MAVLINK_LEN, MIN_UXS_MAVLINK_LEN, UXS_SUPERVISORY_CMD, UXS_TELEOP_VELOCITY,
     VEL_FRAME_BODY_NED, VEL_FRAME_LOCAL_NED, random_nonzero_u64, validate_uxs_mavlink_v2,
 };
 
+/// Maximum unfragmented inner RF frame size (`383` bytes, envelope bytes excluded).
+pub const RF_MAX_INNER_LEN: usize = 383;
 /// Authenticated RF envelope version (`1`).
 pub const RF_VERSION: u8 = 1;
 /// Outer RF header width (`60` bytes).
@@ -32,12 +33,8 @@ pub const RF_HEADER_LEN: usize = 60;
 pub const RF_SIG_LEN: usize = 64;
 /// Total outer envelope bytes around `inner_payload` (`124` bytes).
 pub const RF_OUTER_OVERHEAD: usize = RF_HEADER_LEN + RF_SIG_LEN;
-/// Nominal IPv4 + UDP header bytes (`20 + 8 = 28` bytes) accounted in full-datagram admission.
-pub const RF_IP_UDP_OVERHEAD: usize = 28;
-/// Total complete datagram framing overhead (`152` bytes) added to `inner_len` for `t_next_p0`.
-pub const RF_COMPLETE_DATAGRAM_OVERHEAD: usize = RF_OUTER_OVERHEAD + RF_IP_UDP_OVERHEAD;
 /// Maximum complete UDP datagram payload size (`124 + 383 = 507` bytes).
-pub const RF_MAX_DATAGRAM_LEN: usize = RF_OUTER_OVERHEAD + ENCRYPTED_MDU;
+pub const RF_MAX_DATAGRAM_LEN: usize = RF_OUTER_OVERHEAD + RF_MAX_INNER_LEN;
 
 /// Domain-separation prefix signed by `Ed25519`.
 pub const RF_SIG_DOMAIN: &[u8] = b"bblink-rf-v1";
@@ -57,12 +54,11 @@ pub const RF_MAX_RTT_US: u64 = 100_000;
 pub const RF_MAX_SLEW_US: u64 = 1_000;
 pub const RF_MAX_SYNC_AGE_US: u64 = 2_000_000;
 
-/// Unambiguous outer traffic class byte distinguishing `UxsC2`, `CopSync`, and `LinkCtrl` BEFORE decoding.
+/// Outer traffic class byte (`0x00 = UxsC2`, `0xFF = LinkCtrl`; retired `0x01` rejected).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TrafficClass {
     UxsC2 = 0x00,
-    CopSync = 0x01,
     LinkCtrl = 0xFF,
 }
 
@@ -71,7 +67,6 @@ impl TrafficClass {
     pub const fn from_byte(raw: u8) -> Option<Self> {
         match raw {
             0x00 => Some(Self::UxsC2),
-            0x01 => Some(Self::CopSync),
             0xFF => Some(Self::LinkCtrl),
             _ => None,
         }
@@ -108,7 +103,7 @@ pub fn encode_rf_envelope(
     signing_key: &SigningKey,
     env: &RfEnvelope,
 ) -> Result<Vec<u8>, RfEnvelopeError> {
-    if env.inner_payload.len() > ENCRYPTED_MDU {
+    if env.inner_payload.len() > RF_MAX_INNER_LEN {
         return Err(RfEnvelopeError::InnerTooLarge(env.inner_payload.len()));
     }
     let inner_len = u16::try_from(env.inner_payload.len())
@@ -158,7 +153,7 @@ where
     let seq = u64::from_le_bytes(datagram[42..50].try_into().unwrap());
     let tx_mono_us = u64::from_le_bytes(datagram[50..58].try_into().unwrap());
     let inner_len = usize::from(u16::from_le_bytes([datagram[58], datagram[59]]));
-    if inner_len > ENCRYPTED_MDU {
+    if inner_len > RF_MAX_INNER_LEN {
         return Err(RfEnvelopeError::InnerTooLarge(inner_len));
     }
     if datagram.len() != RF_HEADER_LEN + inner_len + RF_SIG_LEN {

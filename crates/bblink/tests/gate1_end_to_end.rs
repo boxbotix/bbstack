@@ -19,8 +19,7 @@ use bblink::daemon::{
     read_ipc_frame, start_ground_daemon, start_vehicle_daemon, write_ipc_frame,
 };
 use bblink::ipc::{
-    COP_LINK_STATE_KEY, IpcFrame, IpcLinkTier, IpcRole, RedactedSigningKey, SupervisoryCommand,
-    VEL_FRAME_BODY_NED,
+    IpcFrame, IpcLinkTier, IpcRole, RedactedSigningKey, SupervisoryCommand, VEL_FRAME_BODY_NED,
 };
 use bblink::scheduler::VehicleRoute;
 use bbnav::{TrunkConfig, spawn_companion_trunk_io, start_trunk_bblink_ipc_with_clock_offset};
@@ -159,13 +158,11 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         ground_ipc_path: Some(ground_sock.clone()),
         authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
         vehicles: vec![route],
-        cop_peers: vec![],
         rf_peers: vec![RfPeerConfig {
             dest_hash: vehicle_dest,
             pubkey: vehicle_key.verifying_key_bytes(),
             udp_addr: v_addr,
         }],
-        initial_cop_tier: IpcLinkTier::MeshHighRate,
         initial_vehicle_tiers: vehicle_tiers,
         clock: ground_clock,
         test_tx_delay_ms: 0,
@@ -316,7 +313,7 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Connect bbops client to ground bblink 0600 UDS and verify initial LinkState snapshot.
+    // Connect bbops client to ground bblink 0600 UDS and verify per-vehicle 17 B LinkState snapshot.
     let mut bbops = UnixStream::connect(&ground_sock).await.unwrap();
     client_handshake(
         &mut bbops,
@@ -334,18 +331,6 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         IpcFrame::LinkState {
             dest_hash,
             link_tier: IpcLinkTier::MeshHighRate,
-            ..
-        } if dest_hash == COP_LINK_STATE_KEY
-    ));
-    let ls1 = read_ipc_frame(&mut bbops, IpcRole::GroundClient)
-        .await
-        .unwrap();
-    assert!(matches!(
-        ls1,
-        IpcFrame::LinkState {
-            dest_hash,
-            link_tier: IpcLinkTier::MeshHighRate,
-            ..
         } if dest_hash == vehicle_dest
     ));
 

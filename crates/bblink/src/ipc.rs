@@ -14,20 +14,17 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 pub const IPC_VERSION: u8 = 1;
 /// Fixed little-endian IPC frame header width (`6` bytes).
 pub const IPC_HEADER_LEN: usize = 6;
-/// Maximum IPC payload length (`16 B` peer hash + `4096 B` COP body = `4112` bytes).
-pub const IPC_MAX_PAYLOAD_LEN: usize = 4112;
+/// Maximum IPC payload length (`1 B` sysid + `280 B` MAVLink v2 `UxsTelemetry` = `281` bytes).
+pub const IPC_MAX_PAYLOAD_LEN: usize = 281;
 /// Mutual `Ed25519` handshake completion timeout (`2_000 ms`).
 pub const IPC_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
 
-/// Channel IDs in IPC header byte `1`.
+/// Channel IDs in IPC header byte `1` (`0x00=uxs`, `0xFF=control`; retired `0x01` rejected).
 pub const CH_UXS: u8 = 0x00;
-pub const CH_COP_SYNC: u8 = 0x01;
 pub const CH_CONTROL: u8 = 0xFF;
 
-/// Flags in IPC header byte `3`.
+/// Flags in IPC header byte `3` (`0x00` required on all channels).
 pub const FLAG_NONE: u8 = 0x00;
-pub const FLAG_COP_P1: u8 = 0x01;
-pub const FLAG_COP_P2: u8 = 0x02;
 
 /// Control message types (`CH_CONTROL = 0xFF`).
 pub const CTRL_HELLO: u8 = 0x01;
@@ -42,9 +39,6 @@ pub const UXS_TELEMETRY: u8 = 0x01;
 pub const UXS_TELEOP_VELOCITY: u8 = 0x02;
 pub const UXS_SUPERVISORY_CMD: u8 = 0x03;
 
-/// Channel 1 COP sync message type (`CH_COP_SYNC = 0x01`).
-pub const COP_ENVELOPE: u8 = 0x01;
-
 /// Velocity coordinate frames (`MAV_FRAME_LOCAL_NED = 1`, `MAV_FRAME_BODY_NED = 8`).
 pub const VEL_FRAME_LOCAL_NED: u8 = 1;
 pub const VEL_FRAME_BODY_NED: u8 = 8;
@@ -58,19 +52,18 @@ pub const MAX_SUPERVISORY_TTL_US: u64 = 2_000_000;
 pub const MIN_UXS_MAVLINK_LEN: usize = 12;
 pub const MAX_UXS_MAVLINK_LEN: usize = 280;
 
-/// Reserved COP `LinkState` destination hash (`[0; 16]`).
-pub const COP_LINK_STATE_KEY: [u8; 16] = [0u8; 16];
+/// Zero destination hash (forbidden in all vehicle routes and `LinkState` frames).
+pub const ZERO_DEST_HASH: [u8; 16] = [0u8; 16];
 
 /// Handshake domain-separation prefixes.
 pub const HANDSHAKE_SRV_DOMAIN: &[u8] = b"bblink-ipc-v1-srv";
 pub const HANDSHAKE_CLI_DOMAIN: &[u8] = b"bblink-ipc-v1-cli";
 
-/// Link tier byte encoded in `0x05 LinkState`.
+/// Link tier byte encoded in `17 B` `0x05 LinkState` (`2=MeshHighRate`, `0xFF=Unavailable`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum IpcLinkTier {
     MeshHighRate = 2,
-    MeshSupervisory = 3,
     Unavailable = 0xFF,
 }
 
@@ -79,23 +72,8 @@ impl IpcLinkTier {
     pub const fn from_byte(raw: u8) -> Option<Self> {
         match raw {
             2 => Some(Self::MeshHighRate),
-            3 => Some(Self::MeshSupervisory),
             0xFF => Some(Self::Unavailable),
             _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn pli_suppressed(self) -> bool {
-        !matches!(self, Self::MeshHighRate)
-    }
-
-    #[must_use]
-    pub const fn max_cop_payload(self) -> u16 {
-        match self {
-            Self::MeshHighRate => 4096,
-            Self::MeshSupervisory => 382,
-            Self::Unavailable => 0,
         }
     }
 }
@@ -122,25 +100,6 @@ impl CmdRejectReason {
             4 => Some(Self::ExpiredOrFuture),
             5 => Some(Self::VelocityUnavailableTier),
             6 => Some(Self::UnmappedSysid),
-            _ => None,
-        }
-    }
-}
-
-/// COP priority flag on `CH_COP_SYNC`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CopPriority {
-    P1 = FLAG_COP_P1,
-    P2 = FLAG_COP_P2,
-}
-
-impl CopPriority {
-    #[must_use]
-    pub const fn from_flags(flags: u8) -> Option<Self> {
-        match flags {
-            FLAG_COP_P1 => Some(Self::P1),
-            FLAG_COP_P2 => Some(Self::P2),
             _ => None,
         }
     }
@@ -246,9 +205,6 @@ pub enum IpcFrame {
     LinkState {
         dest_hash: [u8; 16],
         link_tier: IpcLinkTier,
-        pli_suppressed: bool,
-        max_cop_payload: u16,
-        cop_budget_bps: u32,
     },
     CmdReject {
         sysid: u8,
@@ -276,11 +232,6 @@ pub enum IpcFrame {
         deadline_mono_us: u64,
         raw_cmd: u8,
         param: f32,
-    },
-    CopEnvelope {
-        priority: CopPriority,
-        peer_dest_hash: [u8; 16],
-        payload: Vec<u8>,
     },
 }
 
@@ -348,11 +299,6 @@ pub fn decode_header(buf: &[u8; IPC_HEADER_LEN]) -> Result<IpcHeader, IpcFrameEr
                 return Err(IpcFrameError::InvalidFlags { channel, flags });
             }
         }
-        CH_COP_SYNC => {
-            if CopPriority::from_flags(flags).is_none() {
-                return Err(IpcFrameError::InvalidFlags { channel, flags });
-            }
-        }
         _ => return Err(IpcFrameError::UnknownChannel(channel)),
     }
     Ok(IpcHeader {
@@ -372,7 +318,6 @@ pub const fn is_inbound_allowed(receiver_role: IpcRole, channel: u8, msg_type: u
             (channel, msg_type),
             (CH_CONTROL, CTRL_HELLO | CTRL_AUTH)
                 | (CH_UXS, UXS_TELEOP_VELOCITY | UXS_SUPERVISORY_CMD)
-                | (CH_COP_SYNC, COP_ENVELOPE)
         ),
         IpcRole::GroundClient => matches!(
             (channel, msg_type),
@@ -380,7 +325,6 @@ pub const fn is_inbound_allowed(receiver_role: IpcRole, channel: u8, msg_type: u
                 CH_CONTROL,
                 CTRL_CHALLENGE | CTRL_READY | CTRL_LINK_STATE | CTRL_CMD_REJECT
             ) | (CH_UXS, UXS_TELEMETRY)
-                | (CH_COP_SYNC, COP_ENVELOPE)
         ),
         IpcRole::VehicleServer => matches!(
             (channel, msg_type),
@@ -424,15 +368,12 @@ pub fn encode_ipc_frame(frame: &IpcFrame) -> Result<Vec<u8>, IpcFrameError> {
         IpcFrame::LinkState {
             dest_hash,
             link_tier,
-            pli_suppressed,
-            max_cop_payload,
-            cop_budget_bps,
         } => {
+            if *dest_hash == ZERO_DEST_HASH {
+                return Err(IpcFrameError::InvalidFieldValue("dest_hash"));
+            }
             payload.extend_from_slice(dest_hash);
             payload.push(*link_tier as u8);
-            payload.push(u8::from(*pli_suppressed));
-            payload.extend_from_slice(&max_cop_payload.to_le_bytes());
-            payload.extend_from_slice(&cop_budget_bps.to_le_bytes());
             (CH_CONTROL, CTRL_LINK_STATE, FLAG_NONE)
         }
         IpcFrame::CmdReject {
@@ -499,22 +440,6 @@ pub fn encode_ipc_frame(frame: &IpcFrame) -> Result<Vec<u8>, IpcFrameError> {
             payload.extend_from_slice(&param.to_le_bytes());
             (CH_UXS, UXS_SUPERVISORY_CMD, FLAG_NONE)
         }
-        IpcFrame::CopEnvelope {
-            priority,
-            peer_dest_hash,
-            payload: body,
-        } => {
-            if body.is_empty() || body.len() > 4096 {
-                return Err(IpcFrameError::InvalidPayloadLength {
-                    channel: CH_COP_SYNC,
-                    msg_type: COP_ENVELOPE,
-                    len: 16 + body.len(),
-                });
-            }
-            payload.extend_from_slice(peer_dest_hash);
-            payload.extend_from_slice(body);
-            (CH_COP_SYNC, COP_ENVELOPE, *priority as u8)
-        }
     };
 
     if payload.len() > IPC_MAX_PAYLOAD_LEN {
@@ -555,7 +480,7 @@ pub fn decode_ipc_payload(
             ) | (
                 CH_UXS,
                 UXS_TELEMETRY | UXS_TELEOP_VELOCITY | UXS_SUPERVISORY_CMD
-            ) | (CH_COP_SYNC, COP_ENVELOPE)
+            )
         );
         if known {
             return Err(IpcFrameError::WrongDirection {
@@ -620,27 +545,19 @@ pub fn decode_ipc_payload(
             Ok(IpcFrame::Ready)
         }
         (CH_CONTROL, CTRL_LINK_STATE) => {
-            if payload.len() != 24 {
+            if payload.len() != 17 {
                 return Err(len_err());
             }
             let mut dest_hash = [0u8; 16];
             dest_hash.copy_from_slice(&payload[0..16]);
+            if dest_hash == ZERO_DEST_HASH {
+                return Err(IpcFrameError::InvalidFieldValue("dest_hash"));
+            }
             let link_tier = IpcLinkTier::from_byte(payload[16])
                 .ok_or(IpcFrameError::InvalidFieldValue("link_tier"))?;
-            let pli_suppressed = match payload[17] {
-                0 => false,
-                1 => true,
-                _ => return Err(IpcFrameError::InvalidFieldValue("pli_suppressed")),
-            };
-            let max_cop_payload = u16::from_le_bytes([payload[18], payload[19]]);
-            let cop_budget_bps =
-                u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
             Ok(IpcFrame::LinkState {
                 dest_hash,
                 link_tier,
-                pli_suppressed,
-                max_cop_payload,
-                cop_budget_bps,
             })
         }
         (CH_CONTROL, CTRL_CMD_REJECT) => {
@@ -700,23 +617,6 @@ pub fn decode_ipc_payload(
                 deadline_mono_us: u64::from_le_bytes(payload[9..17].try_into().unwrap()),
                 raw_cmd: payload[17],
                 param: f32::from_le_bytes(payload[18..22].try_into().unwrap()),
-            })
-        }
-        (CH_COP_SYNC, COP_ENVELOPE) => {
-            if payload.len() < 17 || payload.len() > 16 + 4096 {
-                return Err(len_err());
-            }
-            let priority =
-                CopPriority::from_flags(hdr.flags).ok_or(IpcFrameError::InvalidFlags {
-                    channel: hdr.channel,
-                    flags: hdr.flags,
-                })?;
-            let mut peer_dest_hash = [0u8; 16];
-            peer_dest_hash.copy_from_slice(&payload[0..16]);
-            Ok(IpcFrame::CopEnvelope {
-                priority,
-                peer_dest_hash,
-                payload: payload[16..].to_vec(),
             })
         }
         _ => Err(IpcFrameError::UnknownMsgType {

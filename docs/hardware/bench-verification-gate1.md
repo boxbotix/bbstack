@@ -1,6 +1,6 @@
 # `bbstack` Gate-1 Hardware Bench Verification Runbook & Evidence Record (#168)
 
-Records the reproducible Gate-1 Unified BrainBox (`ARK Just A Pi` CM5 + `ARK FPV` `STM32H743IIK6` + `Gateworks GW16170` `925 MHz` HaLow) bench verification procedure, pass/fail bounds, host `modelled` / `compile-checked` baselines, and pending physical `measured` evidence slots for issue [#168](https://github.com/boxbotix/bbstack/issues/168) (`M2: Gate 1`).
+Records the reproducible Gate-1 Unified BrainBox (`ARK Just A Pi` CM5 + `ARK FPV` `STM32H743IIK6`) bench verification procedure, pass/fail bounds, host `modelled` / `compile-checked` baselines, and pending physical `measured` evidence slots for issue [#168](https://github.com/boxbotix/bbstack/issues/168) (`M2: Gate 1`). Planned per-node router: GW7200 with GW16167, running batman-adv on OpenWrt, unverified pending a three-node bench check.
 
 Evidence labels strictly follow [`.agents/rules/safety-path.md`](../../.agents/rules/safety-path.md):
 - **`measured`**: executed on physical bench hardware with exact commit SHA, binary SHA-256, and captured log/oscilloscope artifact recorded below.
@@ -15,7 +15,7 @@ Evidence labels strictly follow [`.agents/rules/safety-path.md`](../../.agents/r
 ## 1. Gate-1 Bench Hardware & Safety Prerequisites
 
 - **FMU (`bbpilot`):** `ARK Electronics FPV` (`STM32H743IIK6`, Rev V, `IIM-42653` `SPI1` IMU, `UART7` `3,000,000` bps `RTS`/`CTS`, `USART1` `2,000,000` bps `PB6`/`PB7` DMA + `PB8`/`PB9` tri-state turnaround via `TI SN74LV125AN` on `GPS` header, `USART6` `420,000` bps `GHST` 1-wire RC).
-- **Companion (`bbnav` + `bblink`):** `ARK Just A Pi` + Raspberry Pi CM5 (`aarch64` Linux, `/dev/ttyAMA3` @ `3,000,000` bps `8N1` `RTS`/`CTS`, `GW16170` `925 MHz` HaLow / bench Wi-Fi).
+- **Companion (`bbnav` + `bblink`):** `ARK Just A Pi` + Raspberry Pi CM5 (`aarch64` Linux, `/dev/ttyAMA3` @ `3,000,000` bps `8N1` `RTS`/`CTS`, plain IP/UDP over the node mesh router). Planned per-node router: GW7200 with GW16167, running batman-adv on OpenWrt, unverified pending a three-node bench check.
 - **Actuators:** `13x ROBOTIS DYNAMIXEL XL430-W250-T` (`IDs 1..=13`, `Return Delay Time = 5` / `10 us`, `11.1 V` 3S rail) for `PhoneBot` Biped; Indoor Rover chassis for rigid-body parity.
 - **Bench Power Isolation:** Keep board-side `TELEM` Pin 1 (`+5 V`) unpopulated (5-wire crossover `TX`/`RX`/`CTS`/`RTS`/`GND` only per [`docs/hardware/bench-wiring.md`](bench-wiring.md)). On stock bench firmware, `board.enforce_disarmed()` (`firmware/bbpilot/src/main.rs:346`) keeps physical `PE6` high-Z and `Torque Enable = 0` until hardware arming is explicitly enabled for tethered stand/walk trials.
 

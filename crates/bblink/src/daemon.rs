@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Async `0600` Unix stream IPC servers (`--ground-ipc`, `--vehicle-ipc`, off by default) and
-//! authenticated UDP Wi-Fi / 925 MHz HaLow ground/vehicle daemons (`#168`).
-//!
-//! // shortcut: Gate-1 `bblink` runs clean-room authenticated UDP Wi-Fi/HaLow links without `RNodeInterface` LoRa serial or `Reticulum-rs` wire announce/path-table interop, upgrade in Phase 4 when physical RNode serial or external RNS nodes join.
+//! authenticated plain IP/UDP C2+telemetry ground/vehicle daemons (`#168`, amended by
+//! `comms-pivot-ip-mesh`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,18 +15,17 @@ use tokio::net::{UdpSocket, UnixListener, UnixStream};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::fragment::CopReassembler;
 use crate::ipc::{
-    COP_LINK_STATE_KEY, IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEADER_LEN, IpcFrame, IpcFrameError,
-    IpcLinkTier, IpcRole, RedactedSigningKey, decode_header, decode_ipc_payload, encode_ipc_frame,
+    IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEADER_LEN, IpcFrame, IpcFrameError, IpcLinkTier, IpcRole,
+    RedactedSigningKey, ZERO_DEST_HASH, decode_header, decode_ipc_payload, encode_ipc_frame,
     random_nonce32, sign_client_auth, sign_server_challenge, validate_uxs_mavlink_v2,
     verify_client_auth, verify_server_challenge,
 };
 use crate::rf::{
-    RF_COMPLETE_DATAGRAM_OVERHEAD, RF_MAX_DATAGRAM_LEN, RfPeerSession, TrafficClass, UxsRfMsg,
-    decode_rf_envelope, encode_rf_envelope,
+    RF_MAX_DATAGRAM_LEN, RfPeerSession, TrafficClass, UxsRfMsg, decode_rf_envelope,
+    encode_rf_envelope,
 };
-use crate::scheduler::{GroundScheduler, RadioAdmission, RouteTable, ScheduledRfTx, VehicleRoute};
+use crate::scheduler::{GroundScheduler, RouteTable, ScheduledRfTx, VehicleRoute};
 
 /// Monotonic clock helper returning microseconds since `origin` plus an optional constant offset
 /// (used in tests to verify independent host clock origins across ground and vehicle nodes).
@@ -271,9 +269,7 @@ pub struct GroundDaemonConfig {
     pub ground_ipc_path: Option<PathBuf>,
     pub authorized_bbops_pubkey: Option<[u8; 32]>,
     pub vehicles: Vec<VehicleRoute>,
-    pub cop_peers: Vec<[u8; 16]>,
     pub rf_peers: Vec<RfPeerConfig>,
-    pub initial_cop_tier: IpcLinkTier,
     pub initial_vehicle_tiers: HashMap<u8, IpcLinkTier>,
     pub clock: MonotonicClock,
     /// Optional artificial post-signing RF transmit delay (`0` in production; used in tests to
@@ -306,7 +302,7 @@ impl GroundDaemonHandle {
 
 /// Starts a ground `bblink` node. When `ground_ipc_path` is `None`, opens ZERO Unix sockets.
 pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemonHandle, String> {
-    let routes = RouteTable::new(&cfg.vehicles, &cfg.cop_peers)?;
+    let routes = RouteTable::new(&cfg.vehicles)?;
     if cfg.ground_ipc_path.is_some() != cfg.authorized_bbops_pubkey.is_some() {
         return Err("ground_ipc_path and authorized_bbops_pubkey must be paired".to_string());
     }
@@ -326,7 +322,6 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
     let now_us = cfg.clock.now_us();
     let scheduler = Arc::new(Mutex::new(GroundScheduler::new(
         routes,
-        cfg.initial_cop_tier,
         &cfg.initial_vehicle_tiers,
         now_us,
     )));
@@ -341,7 +336,6 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
     }
     let peer_map = Arc::new(peer_map);
     let sessions = Arc::new(Mutex::new(sessions));
-    let reassembler = Arc::new(Mutex::new(CopReassembler::new()));
     let (ipc_tx, mut ipc_rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
     let (stop, mut stop_rx) = watch::channel(false);
 
@@ -433,20 +427,6 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                                                 param,
                                                 read_us,
                                             ).err(),
-                                            IpcFrame::CopEnvelope {
-                                                priority,
-                                                peer_dest_hash,
-                                                payload,
-                                            } => {
-                                                // Drain and drop excess/suppressed bulk immediately without blocking P0.
-                                                sched.lock().await.enqueue_cop(
-                                                    priority,
-                                                    peer_dest_hash,
-                                                    payload,
-                                                    read_us,
-                                                );
-                                                None
-                                            }
                                             _ => break,
                                         };
                                         if let Some(rej) = reject {
@@ -496,15 +476,9 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                             let reply = {
                                 let mut map = sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&env.sender_dest_hash) {
-                                    match sess.handle_link_ctrl(&env, rx_us, None) {
-                                        Ok(outcome) => {
-                                            if outcome.session_committed {
-                                                reassembler.lock().await.invalidate_sender(&env.sender_dest_hash);
-                                            }
-                                            outcome.reply
-                                        }
-                                        Err(_) => None,
-                                    }
+                                    sess.handle_link_ctrl(&env, rx_us, None)
+                                        .ok()
+                                        .and_then(|outcome| outcome.reply)
                                 } else {
                                     None
                                 }
@@ -541,43 +515,12 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                                 }
                             }
                         }
-                        TrafficClass::CopSync => {
-                            let accepted = {
-                                let mut map = sessions.lock().await;
-                                map.get_mut(&env.sender_dest_hash)
-                                    .is_some_and(|s| s.accept_data_envelope(&env))
-                            };
-                            if !accepted {
-                                continue;
-                            }
-                            if let Ok(Some(done)) = reassembler.lock().await.ingest(
-                                env.sender_dest_hash,
-                                &env.inner_payload,
-                                rx_us,
-                            ) {
-                                let _ = ipc_tx.try_send(IpcFrame::CopEnvelope {
-                                    priority: done.priority,
-                                    peer_dest_hash: done.sender,
-                                    payload: done.payload,
-                                });
-                            }
-                        }
                     }
                 }
                 _ = pump.tick() => {
                     let tx_us = cfg.clock.now_us();
-                    // Nominal HaLow reservation: reserve next 30 Hz (33 ms) P0 slot.
-                    let admission = RadioAdmission {
-                        t_next_p0_us: Some(tx_us.saturating_add(33_333)),
-                        bitrate_bps: Some(2_000_000),
-                        per_packet_overhead_us: Some(500),
-                    };
                     loop {
-                        let next = scheduler.lock().await.pop_next_tx(
-                            tx_us,
-                            admission,
-                            RF_COMPLETE_DATAGRAM_OVERHEAD,
-                        );
+                        let next = scheduler.lock().await.pop_next_tx(tx_us);
                         let Some(item) = next else { break };
                         let (target, class, inner) = match item {
                             ScheduledRfTx::UxsVelocity { dest_hash, payload, .. } => {
@@ -585,9 +528,6 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                             }
                             ScheduledRfTx::UxsSupervisory { dest_hash, payload, .. } => {
                                 (dest_hash, TrafficClass::UxsC2, payload.to_vec())
-                            }
-                            ScheduledRfTx::CopFrame { peer_dest_hash, payload, .. } => {
-                                (peer_dest_hash, TrafficClass::CopSync, payload)
                             }
                         };
                         let env = {
@@ -696,7 +636,7 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
     if cfg.vehicle_route.sysid == 0 || cfg.vehicle_route.sysid == u8::MAX {
         return Err("vehicle sysid must be in 1..=254".to_string());
     }
-    if cfg.vehicle_route.dest_hash == COP_LINK_STATE_KEY {
+    if cfg.vehicle_route.dest_hash == ZERO_DEST_HASH {
         return Err("vehicle dest_hash must be non-zero".to_string());
     }
     if cfg.vehicle_ipc_path.is_some() != cfg.authorized_bbnav_pubkey.is_some() {
@@ -747,30 +687,11 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                                 continue;
                             }
                             let tier = *tier_watch.borrow();
-                            let initial_frames = [
-                                IpcFrame::LinkState {
-                                    dest_hash: COP_LINK_STATE_KEY,
-                                    link_tier: tier,
-                                    pli_suppressed: tier.pli_suppressed(),
-                                    max_cop_payload: tier.max_cop_payload(),
-                                    cop_budget_bps: 0,
-                                },
-                                IpcFrame::LinkState {
-                                    dest_hash: route.dest_hash,
-                                    link_tier: tier,
-                                    pli_suppressed: false,
-                                    max_cop_payload: 0,
-                                    cop_budget_bps: 0,
-                                },
-                            ];
-                            let mut ok = true;
-                            for f in initial_frames {
-                                if write_ipc_frame(&mut stream, &f).await.is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if !ok {
+                            let initial_frame = IpcFrame::LinkState {
+                                dest_hash: route.dest_hash,
+                                link_tier: tier,
+                            };
+                            if write_ipc_frame(&mut stream, &initial_frame).await.is_err() {
                                 continue;
                             }
                             let (tx, mut rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
@@ -805,7 +726,6 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
     let task = tokio::spawn(async move {
         let mut session =
             RfPeerSession::new(cfg.vehicle_route.dest_hash, cfg.ground_peer.dest_hash);
-        let mut reassembler = CopReassembler::new();
         let mut buf = [0u8; RF_MAX_DATAGRAM_LEN + 64];
         let mut ctrl_tick = tokio::time::interval(Duration::from_millis(25));
         ctrl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -824,18 +744,8 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                     let tier = *tier_rx.borrow_and_update();
                     if let Some(tx) = active_bbnav_tx.lock().await.as_ref() {
                         let _ = tx.try_send(IpcFrame::LinkState {
-                            dest_hash: COP_LINK_STATE_KEY,
-                            link_tier: tier,
-                            pli_suppressed: tier.pli_suppressed(),
-                            max_cop_payload: tier.max_cop_payload(),
-                            cop_budget_bps: 0,
-                        });
-                        let _ = tx.try_send(IpcFrame::LinkState {
                             dest_hash: cfg.vehicle_route.dest_hash,
                             link_tier: tier,
-                            pli_suppressed: false,
-                            max_cop_payload: 0,
-                            cop_budget_bps: 0,
                         });
                     }
                 }
@@ -868,7 +778,6 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                         TrafficClass::LinkCtrl => {
                             if let Ok(outcome) = session.handle_link_ctrl(&env, rx_v, None) {
                                 if outcome.session_committed {
-                                    reassembler.invalidate_sender(&env.sender_dest_hash);
                                     let _ = clock_locked_tx.send(false);
                                 }
                                 if let Some(rep) = outcome.reply
@@ -959,16 +868,6 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                             {
                                 let _ = tx.try_send(frame);
                             }
-                        }
-                        TrafficClass::CopSync => {
-                            if !session.accept_data_envelope(&env) {
-                                continue;
-                            }
-                            let _ = reassembler.ingest(
-                                env.sender_dest_hash,
-                                &env.inner_payload,
-                                rx_v,
-                            );
                         }
                     }
                 }

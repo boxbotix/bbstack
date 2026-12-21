@@ -412,7 +412,10 @@ async fn rover_end_to_end_exact_300ms_zero_velocity_with_no_next_packet_and_sche
         establish_healthy_node_trunk(VehicleDomain::Rover).await;
 
     let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
-    arbiter.handle_link_state([0xAA; 16], 2); // MeshHighRate
+    // Structural LinkState guards: zero dest_hash and retired tier 3 fail closed.
+    assert!(!arbiter.handle_link_state([0x00; 16], 2));
+    assert!(!arbiter.handle_link_state([0xAA; 16], 3));
+    assert!(arbiter.handle_link_state([0xAA; 16], 2)); // MeshHighRate
     assert_eq!(arbiter.link_tier(), Some(LinkTier::MeshHighRate));
 
     // Explicit two-step Arm hygiene: Disarm -> Hold -> Arm (RcPolicy::Optional).
@@ -758,8 +761,9 @@ async fn rover_end_to_end_exact_300ms_zero_velocity_with_no_next_packet_and_sche
         );
     }
 
-    arbiter.handle_link_state([0xAA; 16], 3);
-    assert_eq!(arbiter.link_tier(), Some(LinkTier::MeshSupervisory));
+    // Unavailable tier (0xFF) rejects velocity with reason=5 and clears active state.
+    assert!(arbiter.handle_link_state([0xAA; 16], 0xFF));
+    assert_eq!(arbiter.link_tier(), None);
     assert_eq!(
         arbiter
             .handle_teleop_velocity(
@@ -791,7 +795,7 @@ async fn biped_13dof_posture_walk_exit_hygiene_300ms_zero_twist_crouch_and_mid_w
 
     let policy = PolicySupervisor::new(make_policy_runner(), handle.command_handle());
     let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), Some(policy)).unwrap();
-    arbiter.handle_link_state([0xBB; 16], 2); // MeshHighRate
+    assert!(arbiter.handle_link_state([0xBB; 16], 2)); // MeshHighRate
     let mut now_v = 20_000_000u64;
 
     // 1. Disarm -> CrouchSafe -> Arm on 13-DoF Biped.
@@ -921,12 +925,12 @@ async fn biped_13dof_posture_walk_exit_hygiene_300ms_zero_twist_crouch_and_mid_w
             BblinkRejectReason::InvalidFields
         );
     }
-    // Re-delivering MeshHighRate (2) preserves active twist; downgrading to LoRa (3) clears it!
-    arbiter.handle_link_state([0xBB; 16], 2);
+    // Re-delivering MeshHighRate (2) preserves active twist; dropping to Unavailable (0xFF) clears it!
+    assert!(arbiter.handle_link_state([0xBB; 16], 2));
     assert!(arbiter.has_active_twist());
-    arbiter.handle_link_state([0xBB; 16], 3);
+    assert!(arbiter.handle_link_state([0xBB; 16], 0xFF));
     assert!(!arbiter.has_active_twist());
-    arbiter.handle_link_state([0xBB; 16], 2);
+    assert!(arbiter.handle_link_state([0xBB; 16], 2));
     assert_eq!(
         arbiter.handle_teleop_velocity(
             BblinkVelocityCmd {
