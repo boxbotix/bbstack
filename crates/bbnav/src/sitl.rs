@@ -14,6 +14,10 @@ use crate::mavlink::{
     MavlinkUdpBind, SitlFaultDirective, bind_mavlink_udp,
 };
 use crate::mavlink_udp::{EdgeVehicle, MAVLINK_EDGE_PERIOD_US, run_mavlink_udp_edge};
+use crate::mcap_log::{
+    BoundFoxgloveServer, FoxgloveLive, McapRecorder, MultiSinkSummary, SimTruthPoseTap,
+    VehicleTapSubscription, create_recording, spawn_sitl_mcap_recorder,
+};
 use crate::trunk::{
     DEFAULT_TAP_CAPACITY, LinkHealthState, TrunkConfig, TrunkHealthSnapshot,
     spawn_companion_trunk_io,
@@ -24,11 +28,14 @@ use bbcrsf::{
 use bbsim::{SitlConfig, SitlVehicle, VehicleState, VirtualReflexNode, Wgs84Pose, crsf_rc_frame};
 use bbwire::{ControlAuthority, McuTelemetry, VehicleDomain};
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -36,6 +43,9 @@ use tokio::time::{Instant, MissedTickBehavior};
 pub const SITL_RC_PERIOD_US: u64 = 2_000;
 /// Edge loop period: adapter modes are restaged and telemetry scheduled every `20 ms`.
 pub const SITL_EDGE_PERIOD_US: u64 = MAVLINK_EDGE_PERIOD_US;
+/// Scheduled `/sim/truth_pose` publication period (`20_000 us` = `50 Hz`, aligning with every
+/// fifth `250 Hz` `McuTelemetry` tick and the `20 ms` edge loop).
+pub const SITL_TRUTH_POSE_PERIOD_US: u64 = 20_000;
 /// MCU clock offset step: vehicle `i` runs its MCU clock `(i + 1) s` ahead of the companion.
 pub const SITL_MCU_OFFSET_STEP_US: u64 = 1_000_000;
 
@@ -47,6 +57,11 @@ pub struct SitlRunConfig {
     pub mavlink_udp: String,
     pub allow_network_bind: bool,
     pub duration_ms: Option<u64>,
+    /// `--mcap-out`: optional path to write one multi-vehicle `.mcap` recording (atomic create-new).
+    pub mcap_out: Option<PathBuf>,
+    /// `--foxglove-listen`: optional local bind `ip:port` for one read-only Foxglove WebSocket
+    /// server serving every simulated vehicle under `/sysid/<n>/...`.
+    pub foxglove_listen: Option<SocketAddr>,
 }
 
 impl Default for SitlRunConfig {
@@ -57,6 +72,8 @@ impl Default for SitlRunConfig {
             mavlink_udp: crate::mavlink::DEFAULT_MAVLINK_UDP_BIND.to_string(),
             allow_network_bind: false,
             duration_ms: None,
+            mcap_out: None,
+            foxglove_listen: None,
         }
     }
 }
@@ -73,7 +90,8 @@ fn parse_domain(name: &str) -> Result<VehicleDomain, String> {
 }
 
 /// Parses `bbnav sitl --vehicles <quad|rover|boat>[,..] [--sysid-base <1..=254>]
-/// [--mavlink-udp <ip:port>] [--mavlink-allow-network-bind] [--duration-ms <N>]`.
+/// [--mavlink-udp <ip:port>] [--mavlink-allow-network-bind] [--duration-ms <N>]
+/// [--mcap-out <path>] [--foxglove-listen <ip:port>]`.
 pub fn parse_sitl_args(args: &[String]) -> Result<SitlRunConfig, String> {
     let mut cfg = SitlRunConfig::default();
     let mut iter = args.iter();
@@ -107,6 +125,16 @@ pub fn parse_sitl_args(args: &[String]) -> Result<SitlRunConfig, String> {
                 }
                 cfg.duration_ms = Some(ms);
             }
+            "--mcap-out" => {
+                cfg.mcap_out = Some(PathBuf::from(value()?));
+            }
+            "--foxglove-listen" => {
+                let val = value()?;
+                cfg.foxglove_listen = Some(
+                    val.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --foxglove-listen '{val}': {e}"))?,
+                );
+            }
             unknown => return Err(format!("unknown argument '{unknown}'")),
         }
     }
@@ -114,8 +142,8 @@ pub fn parse_sitl_args(args: &[String]) -> Result<SitlRunConfig, String> {
     Ok(cfg)
 }
 
-/// Rejects an empty vehicle list and system ids outside `1..=254`; shared by the CLI parser and
-/// [`start_sitl`], which checks before binding any socket.
+/// Rejects an empty vehicle list, system ids outside `1..=254`, and an empty `--mcap-out` path;
+/// shared by the CLI parser and [`start_sitl`], which checks before binding any socket.
 pub fn validate_sitl_config(cfg: &SitlRunConfig) -> Result<(), String> {
     if cfg.vehicles.is_empty() {
         return Err("--vehicles needs at least one of quad, rover, boat".to_string());
@@ -126,6 +154,13 @@ pub fn validate_sitl_config(cfg: &SitlRunConfig) -> Result<(), String> {
             "system ids {}..={last} must lie in 1..=254",
             cfg.sysid_base
         ));
+    }
+    if cfg
+        .mcap_out
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return Err("--mcap-out must not be empty".to_string());
     }
     Ok(())
 }
@@ -353,28 +388,49 @@ pub const SITL_MAX_TICKS_PER_BATCH: u64 = 100;
 /// in, so a host that wakes the node late delays the work, never the simulated timeline.
 struct SimMcu {
     domain: VehicleDomain,
+    sysid: u8,
+    mcu_offset_us: u64,
     node: VirtualReflexNode,
     faults: FaultState,
     transitions: Transitions,
     next_rc_us: u64,
+    next_truth_us: u64,
     last_tick_us: u64,
     directives: VecDeque<(u64, SitlFaultDirective)>,
     chunks: VecDeque<(u64, Vec<u8>)>,
+    truth_tx: Option<broadcast::Sender<SimTruthPoseTap>>,
+    truth_published: u64,
 }
 
 impl SimMcu {
+    #[cfg(test)]
     fn new(domain: VehicleDomain, start_us: u64) -> Self {
+        Self::with_truth(domain, 1, 0, start_us, None)
+    }
+
+    fn with_truth(
+        domain: VehicleDomain,
+        sysid: u8,
+        mcu_offset_us: u64,
+        start_us: u64,
+        truth_tx: Option<broadcast::Sender<SimTruthPoseTap>>,
+    ) -> Self {
         let node = VirtualReflexNode::with_physics(domain, SitlConfig::default());
         let transitions = Transitions::new(start_us, node.mux().active_authority());
         Self {
             domain,
+            sysid,
+            mcu_offset_us,
             node,
             faults: FaultState::default(),
             transitions,
             next_rc_us: 0,
+            next_truth_us: start_us,
             last_tick_us: start_us,
             directives: VecDeque::new(),
             chunks: VecDeque::new(),
+            truth_tx,
+            truth_published: 0,
         }
     }
 
@@ -390,11 +446,18 @@ impl SimMcu {
 
     /// Steps the due 1 ms ticks up to `now_us` in order, at most `max` of them, and returns how
     /// many ran; the rest stay due for the next call.
+    #[cfg(test)]
     fn run_due(&mut self, now_us: u64, max: u64) -> u64 {
+        self.run_due_at(now_us, max, 0)
+    }
+
+    /// Steps due 1 ms ticks up to `now_us` in order, stamping any scheduled `/sim/truth_pose`
+    /// emissions with companion monotonic time `companion_us` (us since SITL `base`).
+    fn run_due_at(&mut self, now_us: u64, max: u64, companion_us: u64) -> u64 {
         let due = now_us.saturating_sub(self.last_tick_us) / 1_000;
         let ran = due.min(max);
         for _ in 0..ran {
-            self.tick(self.last_tick_us + 1_000);
+            self.tick_at(self.last_tick_us + 1_000, companion_us);
         }
         ran
     }
@@ -404,7 +467,7 @@ impl SimMcu {
     /// blackout covers their arrival time, so bytes that arrived in a slot that had already run
     /// are still judged by when they arrived; then the synthetic receiver sends on its own 2 ms
     /// schedule and the reflex loop steps.
-    fn tick(&mut self, t: u64) {
+    fn tick_at(&mut self, t: u64, companion_us: u64) {
         let due = |arrive_us: u64| arrive_us < t + 1_000;
         loop {
             let directive_us = self.directives.front().map(|&(a, _)| a).filter(|&a| due(a));
@@ -445,6 +508,25 @@ impl SimMcu {
             env.is_zero_motion(),
             command_source_mcu_us(&self.node),
         );
+        if let Some(truth_tx) = &self.truth_tx
+            && t >= self.next_truth_us
+        {
+            let physics = self.node.physics().expect("SITL nodes carry physics");
+            let mux = self.node.mux();
+            let _ = truth_tx.send(SimTruthPoseTap {
+                companion_us,
+                mcu_us: t,
+                mcu_offset_us: self.mcu_offset_us,
+                sysid: self.sysid,
+                domain: self.domain,
+                armed: mux.is_armed(),
+                active_authority: mux.active_authority(),
+                state: *physics.state(),
+                pose: physics.wgs84_pose(),
+            });
+            self.truth_published += 1;
+            self.next_truth_us = t + SITL_TRUTH_POSE_PERIOD_US;
+        }
         self.last_tick_us = t;
     }
 
@@ -458,21 +540,31 @@ impl SimMcu {
     }
 }
 
-/// The simulated MCU of one vehicle: a 1 ms loop over its end of the trunk duplex.
+/// The simulated MCU of one vehicle: a 1 ms loop over its end of the trunk duplex. Returns the
+/// exact number of scheduled `50 Hz` `/sim/truth_pose` samples published during the run.
+#[allow(clippy::too_many_arguments)]
 async fn run_vehicle_node(
     domain: VehicleDomain,
+    sysid: u8,
     base: Instant,
     mcu_offset_us: u64,
     mcu_io: DuplexStream,
     mut faults_rx: mpsc::UnboundedReceiver<(Instant, SitlFaultDirective)>,
     obs_tx: watch::Sender<SimObservation>,
+    truth_tx: Option<broadcast::Sender<SimTruthPoseTap>>,
     mut stop: watch::Receiver<bool>,
-) {
-    let mcu_at = |at: Instant| {
-        mcu_offset_us
-            + u64::try_from(at.saturating_duration_since(base).as_micros()).unwrap_or(u64::MAX)
+) -> u64 {
+    let base_us_at = |at: Instant| {
+        u64::try_from(at.saturating_duration_since(base).as_micros()).unwrap_or(u64::MAX)
     };
-    let mut mcu = SimMcu::new(domain, mcu_at(Instant::now()));
+    let mcu_at = |at: Instant| mcu_offset_us + base_us_at(at);
+    let mut mcu = SimMcu::with_truth(
+        domain,
+        sysid,
+        mcu_offset_us,
+        mcu_at(Instant::now()),
+        truth_tx,
+    );
     let (mut rd, mut wr) = tokio::io::split(mcu_io);
     // Bytes carry the instant the read returned, so a late MCU wake still delivers them on the
     // tick their arrival falls in.
@@ -494,7 +586,9 @@ async fn run_vehicle_node(
             _ = stop.changed() => break,
             _ = tick.tick() => {}
         }
-        let now = mcu_at(Instant::now());
+        let wake_at = Instant::now();
+        let companion_us = base_us_at(wake_at);
+        let now = mcu_offset_us + companion_us;
         while let Ok((at, directive)) = faults_rx.try_recv() {
             mcu.queue_directive(mcu_at(at), directive);
         }
@@ -502,7 +596,9 @@ async fn run_vehicle_node(
             mcu.queue_bytes(mcu_at(at), chunk);
         }
         // Catch up in bounded batches, yielding between them, until every due tick has run.
-        while mcu.run_due(now, SITL_MAX_TICKS_PER_BATCH) == SITL_MAX_TICKS_PER_BATCH {
+        while mcu.run_due_at(now, SITL_MAX_TICKS_PER_BATCH, companion_us)
+            == SITL_MAX_TICKS_PER_BATCH
+        {
             tokio::task::yield_now().await;
             if *stop.borrow() {
                 break 'wakes;
@@ -517,6 +613,7 @@ async fn run_vehicle_node(
         let _ = obs_tx.send(mcu.observe());
     }
     reader.abort();
+    mcu.truth_published
 }
 
 /// Ground contact from simulator ground truth: only a quad above the `z == 0` plane is airborne.
@@ -576,20 +673,44 @@ pub(crate) fn sitl_edge_state_input(
     }
 }
 
+/// Recording and live-view summary returned by [`SitlRunner::shutdown_with_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SitlShutdownReport {
+    pub mcap: Option<MultiSinkSummary>,
+    pub mcap_error: Option<String>,
+    pub foxglove: Option<MultiSinkSummary>,
+    pub foxglove_error: Option<String>,
+    /// Exact count of scheduled `50 Hz` `/sim/truth_pose` samples published per vehicle index.
+    pub truth_published: Vec<u64>,
+}
+
+type SitlMcapTask =
+    std::thread::JoinHandle<Result<(BufWriter<File>, MultiSinkSummary), mcap::McapError>>;
+
 /// A running `bbnav sitl`.
 pub struct SitlRunner {
     local_addr: SocketAddr,
+    foxglove_port: Option<u16>,
     sysids: Vec<u8>,
     observations: Vec<watch::Receiver<SimObservation>>,
     health: Vec<watch::Receiver<TrunkHealthSnapshot>>,
     stop: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    vehicle_tasks: Vec<JoinHandle<u64>>,
+    edge_task: JoinHandle<()>,
+    mcap_task: Option<SitlMcapTask>,
+    foxglove: Option<FoxgloveLive>,
 }
 
 impl SitlRunner {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Bound TCP port of the optional `--foxglove-listen` server, if enabled.
+    #[must_use]
+    pub const fn foxglove_port(&self) -> Option<u16> {
+        self.foxglove_port
     }
 
     #[must_use]
@@ -609,17 +730,53 @@ impl SitlRunner {
         self.health[index].clone()
     }
 
-    /// Stops every task and closes every trunk.
-    pub async fn shutdown(self) {
+    /// Stops every vehicle and trunk, drains and finalizes any active `.mcap` recording and
+    /// Foxglove live server, and returns the detailed shutdown report.
+    pub async fn shutdown_with_report(self) -> SitlShutdownReport {
         let _ = self.stop.send(true);
-        for task in self.tasks {
-            let _ = task.await;
+        let mut truth_published = Vec::with_capacity(self.vehicle_tasks.len());
+        for task in self.vehicle_tasks {
+            truth_published.push(task.await.unwrap_or(0));
         }
+        let _ = self.edge_task.await;
+
+        let mut mcap = None;
+        let mut mcap_error = None;
+        if let Some(thread) = self.mcap_task {
+            match tokio::task::spawn_blocking(move || thread.join()).await {
+                Ok(Ok(Ok((_, summary)))) => mcap = Some(summary),
+                Ok(Ok(Err(err))) => mcap_error = Some(err.to_string()),
+                Ok(Err(_)) | Err(_) => {
+                    mcap_error = Some("bbnav sitl mcap recorder thread panicked".to_string());
+                }
+            }
+        }
+        let mut foxglove = None;
+        let mut foxglove_error = None;
+        if let Some(live) = self.foxglove {
+            match live.stop_detailed().await {
+                Ok(summary) => foxglove = Some(summary),
+                Err(err) => foxglove_error = Some(err),
+            }
+        }
+        SitlShutdownReport {
+            mcap,
+            mcap_error,
+            foxglove,
+            foxglove_error,
+            truth_published,
+        }
+    }
+
+    /// Stops every task, closes every trunk, and drains/finalizes any active recording or live
+    /// server.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_with_report().await;
     }
 }
 
-/// Resolves and binds the MAVLink socket (`#41` policy), prints a network bind's warning to
-/// stderr, and starts every vehicle.
+/// Validates config, binds `--mavlink-udp` (`#41` policy) and optional `--foxglove-listen`,
+/// creates any `--mcap-out` file atomically (`create_new`), and starts every vehicle.
 pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
     validate_sitl_config(cfg)?;
     let bind = MavlinkUdpBind::resolve(&cfg.mavlink_udp, cfg.allow_network_bind)
@@ -631,19 +788,68 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         eprintln!("{warning}");
     }
     let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
-    let (stop, stop_rx) = watch::channel(false);
-    let base = Instant::now();
-    let mut runner = SitlRunner {
-        local_addr,
-        sysids: Vec::new(),
-        observations: Vec::new(),
-        health: Vec::new(),
-        stop,
-        tasks: Vec::new(),
+
+    let bound_foxglove = match cfg.foxglove_listen {
+        None => None,
+        Some(addr) => match BoundFoxgloveServer::bind(addr).await {
+            Ok(server) => Some(server),
+            Err(err) => return Err(format!("--foxglove-listen {addr} error: {err}")),
+        },
     };
-    let mut edge_vehicles = Vec::new();
-    for (i, &domain) in cfg.vehicles.iter().enumerate() {
-        let sysid = cfg.sysid_base + u8::try_from(i).map_err(|e| e.to_string())?;
+    let foxglove_port = bound_foxglove.as_ref().map(BoundFoxgloveServer::port);
+
+    let sysids: Vec<u8> = (0..cfg.vehicles.len())
+        .map(|i| cfg.sysid_base + u8::try_from(i).expect("validated sysid range"))
+        .collect();
+
+    let base = Instant::now();
+    let wall_clock_unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+
+    let mcap_recorder = match &cfg.mcap_out {
+        None => None,
+        Some(path) => {
+            let file = match create_recording(path) {
+                Ok(f) => BufWriter::new(f),
+                Err(err) => {
+                    if let Some(fg) = bound_foxglove {
+                        fg.stop().await;
+                    }
+                    return Err(format!("--mcap-out {} error: {err}", path.display()));
+                }
+            };
+            match McapRecorder::new_sitl(file, &sysids, wall_clock_unix_ns, 0) {
+                Ok(recorder) => Some(recorder),
+                Err(err) => {
+                    let _ = std::fs::remove_file(path);
+                    if let Some(fg) = bound_foxglove {
+                        fg.stop().await;
+                    }
+                    return Err(format!("--mcap-out {} error: {err}", path.display()));
+                }
+            }
+        }
+    };
+
+    let (stop, stop_rx) = watch::channel(false);
+    let recording_enabled = mcap_recorder.is_some() || bound_foxglove.is_some();
+    let mut mcap_subs = Vec::with_capacity(if mcap_recorder.is_some() {
+        cfg.vehicles.len()
+    } else {
+        0
+    });
+    let mut fg_subs = Vec::with_capacity(if bound_foxglove.is_some() {
+        cfg.vehicles.len()
+    } else {
+        0
+    });
+    let mut observations = Vec::with_capacity(cfg.vehicles.len());
+    let mut health = Vec::with_capacity(cfg.vehicles.len());
+    let mut edge_vehicles = Vec::with_capacity(cfg.vehicles.len());
+    let mut pending_nodes = Vec::with_capacity(cfg.vehicles.len());
+
+    for (i, (&domain, &sysid)) in cfg.vehicles.iter().zip(&sysids).enumerate() {
         let adapter = MavlinkEdgeAdapter::new(
             sysid,
             MAV_COMP_ID_AUTOPILOT1,
@@ -660,6 +866,43 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         };
         let trunk =
             spawn_companion_trunk_io(comp_rd, comp_wr, trunk_cfg).map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        let base_us =
+            u64::try_from(now.saturating_duration_since(base).as_micros()).unwrap_or(u64::MAX);
+        let trunk_us = trunk.companion_us_at(now).unwrap_or(0);
+        let trunk_boot_offset_us = base_us.saturating_sub(trunk_us);
+
+        let truth_tx = recording_enabled
+            .then(|| broadcast::channel::<SimTruthPoseTap>(DEFAULT_TAP_CAPACITY).0);
+        // Subscribe enabled sinks before EdgeVehicle::new_sitl so the MCAP recorder receives
+        // `first_rx` (every tap event since spawn) and both sinks subscribe before nodes run.
+        if mcap_recorder.is_some() {
+            mcap_subs.push(VehicleTapSubscription {
+                sysid,
+                trunk_boot_offset_us,
+                trunk_rx: trunk
+                    .tap_receiver()
+                    .expect("SITL trunks are spawned with a tap"),
+                truth_rx: truth_tx
+                    .as_ref()
+                    .expect("truth broadcast enabled")
+                    .subscribe(),
+            });
+        }
+        if bound_foxglove.is_some() {
+            fg_subs.push(VehicleTapSubscription {
+                sysid,
+                trunk_boot_offset_us,
+                trunk_rx: trunk
+                    .tap_receiver()
+                    .expect("SITL trunks are spawned with a tap"),
+                truth_rx: truth_tx
+                    .as_ref()
+                    .expect("truth broadcast enabled")
+                    .subscribe(),
+            });
+        }
+
         let mcu_offset_us = SITL_MCU_OFFSET_STEP_US * (i as u64 + 1);
         let probe = VirtualReflexNode::with_physics(domain, SitlConfig::default());
         let initial = observe(
@@ -670,28 +913,77 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
         );
         let (obs_tx, obs_rx) = watch::channel(initial);
         let (faults_tx, faults_rx) = mpsc::unbounded_channel();
-        runner.tasks.push(tokio::spawn(run_vehicle_node(
+
+        observations.push(obs_rx.clone());
+        health.push(trunk.health_receiver());
+        edge_vehicles.push(EdgeVehicle::new_sitl(adapter, trunk, faults_tx, obs_rx));
+        pending_nodes.push((
             domain,
+            sysid,
+            mcu_offset_us,
+            mcu_io,
+            faults_rx,
+            obs_tx,
+            truth_tx,
+        ));
+    }
+
+    let foxglove = match bound_foxglove {
+        None => None,
+        Some(bound) => match bound.start_sitl(fg_subs) {
+            Ok(live) => Some(live),
+            Err(err) => {
+                drop(mcap_recorder);
+                if let Some(path) = &cfg.mcap_out {
+                    let _ = std::fs::remove_file(path);
+                }
+                for v in edge_vehicles {
+                    v.shutdown().await;
+                }
+                return Err(format!("--foxglove-listen channel error: {err}"));
+            }
+        },
+    };
+    let mcap_task = mcap_recorder.map(|recorder| {
+        spawn_sitl_mcap_recorder(mcap_subs, recorder, |err| {
+            eprintln!("bbnav sitl mcap recorder error: {err}; recording stopped, sitl continues");
+        })
+    });
+
+    let mut vehicle_tasks = Vec::with_capacity(pending_nodes.len());
+    for (domain, sysid, mcu_offset_us, mcu_io, faults_rx, obs_tx, truth_tx) in pending_nodes {
+        vehicle_tasks.push(tokio::spawn(run_vehicle_node(
+            domain,
+            sysid,
             base,
             mcu_offset_us,
             mcu_io,
             faults_rx,
             obs_tx,
+            truth_tx,
             stop_rx.clone(),
         )));
-        runner.sysids.push(sysid);
-        runner.observations.push(obs_rx.clone());
-        runner.health.push(trunk.health_receiver());
-        edge_vehicles.push(EdgeVehicle::new_sitl(adapter, trunk, faults_tx, obs_rx));
     }
-    runner.tasks.push(tokio::spawn(run_mavlink_udp_edge(
+    let edge_task = tokio::spawn(run_mavlink_udp_edge(
         socket,
         ingress,
         None,
         edge_vehicles,
         stop_rx,
-    )));
-    Ok(runner)
+    ));
+
+    Ok(SitlRunner {
+        local_addr,
+        foxglove_port,
+        sysids,
+        observations,
+        health,
+        stop,
+        vehicle_tasks,
+        edge_task,
+        mcap_task,
+        foxglove,
+    })
 }
 
 #[cfg(test)]
@@ -1041,7 +1333,7 @@ mod tests {
 
     /// Polls the node until it parks on its next tick, letting the duplex reader and the
     /// companion-side drain run between polls.
-    async fn settle<F: std::future::Future<Output = ()>>(node: &mut std::pin::Pin<&mut F>) {
+    async fn settle<T, F: std::future::Future<Output = T>>(node: &mut std::pin::Pin<&mut F>) {
         for _ in 0..32 {
             std::future::poll_fn(|cx| {
                 assert!(node.as_mut().poll(cx).is_pending(), "the node exited");
@@ -1097,11 +1389,13 @@ mod tests {
                 let (_stop_tx, stop_rx) = watch::channel(false);
                 let node = run_vehicle_node(
                     VehicleDomain::Rover,
+                    1,
                     base,
                     0,
                     mcu_io,
                     faults_rx,
                     obs_tx,
+                    None,
                     stop_rx,
                 );
                 let mut node = std::pin::pin!(node);
@@ -1161,11 +1455,13 @@ mod tests {
             let (_stop_tx, stop_rx) = watch::channel(false);
             let node = run_vehicle_node(
                 VehicleDomain::Rover,
+                1,
                 base,
                 0,
                 mcu_io,
                 faults_rx,
                 obs_tx,
+                None,
                 stop_rx,
             );
             let mut node = std::pin::pin!(node);
@@ -1508,5 +1804,70 @@ mod tests {
         apply_drift(VehicleDomain::Rover, &mut rover, drift);
         assert_eq!(rover.config().current_ned_m_s, [0.0, 0.0]);
         assert_eq!(rover.config().wind_ned_m_s, [0.0, 0.0, 0.0]);
+    }
+
+    // spec: sitl-runner / Opt-in multi-vehicle `.mcap` recording and read-only Foxglove live view on `bbnav sitl`
+    #[test]
+    fn sitl_args_parse_and_validate_mcap_out_and_foxglove_listen() {
+        let cfg = parse_sitl_args(&args(&[
+            "--vehicles",
+            "quad,rover",
+            "--mcap-out",
+            "/tmp/sitl.mcap",
+            "--foxglove-listen",
+            "127.0.0.1:8765",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.mcap_out, Some(PathBuf::from("/tmp/sitl.mcap")));
+        assert_eq!(
+            cfg.foxglove_listen,
+            Some("127.0.0.1:8765".parse::<SocketAddr>().unwrap())
+        );
+
+        let default_cfg = parse_sitl_args(&args(&["--vehicles", "rover"])).unwrap();
+        assert_eq!(default_cfg.mcap_out, None);
+        assert_eq!(default_cfg.foxglove_listen, None);
+
+        for bad in [
+            &["--vehicles", "rover", "--mcap-out"][..],
+            &["--vehicles", "rover", "--mcap-out", ""],
+            &["--vehicles", "rover", "--foxglove-listen"],
+            &["--vehicles", "rover", "--foxglove-listen", "not-an-addr"],
+        ] {
+            assert!(parse_sitl_args(&args(bad)).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+    #[test]
+    fn sim_mcu_emits_scheduled_50hz_truth_pose_samples_even_during_blackout() {
+        let (truth_tx, mut truth_rx) = broadcast::channel(64);
+        let offset = 2_000_000;
+        let mut mcu = SimMcu::with_truth(
+            VehicleDomain::SurfaceBoat,
+            5,
+            offset,
+            offset,
+            Some(truth_tx),
+        );
+        // Activate a 500 ms blackout immediately so trunk bytes are dropped while physics runs.
+        mcu.queue_directive(offset, directive(500, None, Some(true)));
+        // Run 100 ms (100 ticks of 1 ms) starting from offset -> 5 ticks at +1, +21, +41, +61, +81 ms.
+        for ms in 1..=100u64 {
+            mcu.tick_at(offset + ms * 1_000, ms * 1_000 + 250);
+        }
+        assert_eq!(mcu.truth_published, 5);
+        let mut samples = Vec::new();
+        while let Ok(s) = truth_rx.try_recv() {
+            samples.push(s);
+        }
+        assert_eq!(samples.len(), 5);
+        let mcu_times: Vec<u64> = samples.iter().map(|s| s.mcu_us - offset).collect();
+        assert_eq!(mcu_times, vec![1_000, 21_000, 41_000, 61_000, 81_000]);
+        for s in &samples {
+            assert_eq!(s.sysid, 5);
+            assert_eq!(s.domain, VehicleDomain::SurfaceBoat);
+            assert_eq!(s.mcu_offset_us, offset);
+        }
     }
 }

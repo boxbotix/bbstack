@@ -4,6 +4,7 @@
 Defines `bbnav`'s opt-in companion flight recorder and live view: a never-awaiting trunk telemetry tap with counted drop-oldest loss, a self-describing `.mcap` file (JSON messages with embedded JSON Schema, stated `log_time` / `publish_time` clocks, and `clock` and `vehicle` metadata), and a read-only Foxglove WebSocket server fed from the same tap.
 
 ## Requirements
+
 ### Requirement: Self-describing `.mcap` flight recorder channels
 `bbnav` SHALL, when started with `--mcap-out <path>`, write an `.mcap` file whose channels `/mcu/telemetry` (`McuTelemetry`), `/companion/command` (each `CompanionCommand` sent on the trunk), `/trunk/health` (`TrunkHealthSnapshot` including `ClockSync` offset and RTT) and `/bbnav/recorder_drops` each use message encoding `json` with a `jsonschema` `Schema` record embedded in the file, so that every message decodes from the file alone without `bbwire` type definitions.
 
@@ -48,3 +49,11 @@ Each message SHALL carry `log_time` = companion monotonic time at receipt or, fo
 #### Scenario: Policy observations, actions, and fail-closed ticks record to `.mcap` and stream on Foxglove
 - **WHEN** a policy-enabled trunk run executes healthy and fail-closed (including non-finite input/output) ticks with `--mcap-out` and `--foxglove-listen 127.0.0.1:0`
 - **THEN** an independent MCAP reader and a connected Foxglove WebSocket client both receive `/policy/observation` and `/policy/action` schemas and messages validating against their embedded `jsonschema`, fail-closed ticks serialize non-finite values as `null` with their rejection reason, existing four channels remain unchanged, and Foxglove advertises no client-publish, parameter, or service capabilities
+
+### Requirement: Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+`bbnav::mcap_log` SHALL define `SimTruthPoseRecord` (`bbnav.SimTruthPoseRecord`, `/sim/truth_pose`) carrying `sysid`, `domain`, `mcu_us`, `armed`, `active_authority`, `VehicleState`, and `Wgs84Pose` as `json` + embedded `jsonschema` (`null` for non-finite floats). SITL SHALL reuse each vehicle's trunk tap and a per-vehicle bounded `50 Hz` truth broadcast drained independently per sink, reporting lag per `(sysid, sink)` on `/sysid/<n>/bbnav/recorder_drops` while keeping `bbnav trunk` unchanged.
+
+#### Scenario: Independent sink stalls attribute unequal per-vehicle losses without affecting the healthy sink
+- **WHEN** interleaved multi-vehicle trunk and `50 Hz` `/sim/truth_pose` broadcasts (including a non-finite float fixture) feed both `.mcap` and Foxglove sinks, and one sink is stalled while vehicles publish at unequal rates so the other sink keeps up (tested with each sink stalled separately)
+- **THEN** producers never block, non-finite floats serialize as `null` matching the embedded `jsonschema`, and after draining each `(sysid, sink)` satisfies produced events during subscription equal data events written or forwarded (excluding generated drop reports) plus the sum of that sink's loss increments
+- **AND** the stalled sink records the exact per-vehicle unequal loss increments on `/sysid/<n>/bbnav/recorder_drops` while the unaffected sink independently retains zero loss and all data events for every vehicle

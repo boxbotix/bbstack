@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use bbnav::mcap_log::{McapRecorder, spawn_mcap_recorder, start_foxglove_live};
+use bbnav::mcap_log::{McapRecorder, create_recording, spawn_mcap_recorder, start_foxglove_live};
 use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
     CompanionTrunkHandle, HitlSoakConfig, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or,
@@ -8,17 +8,9 @@ use bbnav::{
     run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_bblink_ipc,
     start_trunk_mavlink_udp, start_trunk_policy,
 };
-use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
-use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Creates the recording only if `path` does not exist yet, so a mistyped or reused path can
-/// never truncate an earlier flight log.
-fn create_recording(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
 
 /// Completes on `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM`, so `bbnav trunk` shuts the trunk down
 /// and the recorder finalizes its file instead of the process dying mid-chunk.
@@ -331,8 +323,37 @@ fn run_sitl_cli(cfg: &SitlRunConfig) -> ExitCode {
             }
             None => shutdown_signal().await,
         }
-        runner.shutdown().await;
-        ExitCode::SUCCESS
+        let report = runner.shutdown_with_report().await;
+        if let Some(summary) = report.mcap {
+            println!(
+                "bbnav mcap: path={} messages={} dropped={}",
+                cfg.mcap_out
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                summary.total.messages,
+                summary.total.dropped
+            );
+        }
+        if let Some(summary) = report.foxglove {
+            println!(
+                "bbnav foxglove: messages={} dropped={}",
+                summary.total.messages, summary.total.dropped
+            );
+        }
+        let mut failed = false;
+        if let Some(err) = report.mcap_error {
+            eprintln!("bbnav sitl mcap recording failed: {err}");
+            failed = true;
+        }
+        if let Some(err) = report.foxglove_error {
+            eprintln!("bbnav sitl foxglove live server failed: {err}");
+            failed = true;
+        }
+        if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     })
 }
 
@@ -791,6 +812,33 @@ mod tests {
             "failed bblink-ipc start left {}",
             path.display()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: sitl-runner / Opt-in multi-vehicle `.mcap` recording and read-only Foxglove live view on `bbnav sitl`
+    #[test]
+    fn run_sitl_cli_records_mcap_and_refuses_existing_file() {
+        let dir = std::env::temp_dir().join(format!("bbnav-sitl-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sitl-run.mcap");
+        let _ = std::fs::remove_file(&path);
+
+        let cfg = SitlRunConfig {
+            vehicles: vec![bbwire::VehicleDomain::Rover],
+            mavlink_udp: "127.0.0.1:0".to_string(),
+            duration_ms: Some(80),
+            mcap_out: Some(path.clone()),
+            foxglove_listen: Some("127.0.0.1:0".parse().unwrap()),
+            ..SitlRunConfig::default()
+        };
+        assert_eq!(run_sitl_cli(&cfg), ExitCode::SUCCESS);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\x89MCAP0\r\n"));
+        assert!(bytes.ends_with(b"\x89MCAP0\r\n"));
+
+        // Re-running with the same path must fail without truncating the earlier recording.
+        assert_eq!(run_sitl_cli(&cfg), ExitCode::FAILURE);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
