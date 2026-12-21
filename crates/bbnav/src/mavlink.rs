@@ -163,9 +163,9 @@ pub enum LinkTier {
     SitlLocal = 0,
     /// Direct wired/bench link (`ARK Just A Pi` / local Ethernet).
     DirectBench = 1,
-    /// High-rate Reticulum mesh (`Wi-Fi` / `900 MHz HaLow`, `10-30 Hz` velocity teleop).
+    /// High-rate IP mesh behind the node router (`900 MHz HaLow`, `10-30 Hz` velocity teleop).
     MeshHighRate = 2,
-    /// Low-rate `US915 LoRa` supervisory fallback (`1 Hz` discrete commands only; `#84` locked out).
+    /// Low-rate supervisory tier no MVP link selects, formerly `US915 LoRa` (`1 Hz` discrete commands only; `#84` locked out).
     MeshSupervisory = 3,
 }
 
