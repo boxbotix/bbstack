@@ -4,6 +4,7 @@ Track: `design` (adds new spec Requirements to `sitl-physics` and exported publi
 Addresses: #167
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:f67e8c51a184
 
 ## Decisions you are making by approving
 

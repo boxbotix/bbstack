@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Record refreshed proposal approval.
   - Premise: `.agents/protocol.md:19`, `openspec/changes/mujoco-jointbus-bridge-167/{proposal.md,design.md,specs/sitl-physics/spec.md}` (planned gate files: none). Acceptance: owner or judge records approval matching `ateam state spec-queue` digest, clears this hold in one commit, and `ateam state spec-check` passes.
 
 ## 2. `JointBus` Plant Seam, Fixed Model Conventions, and `VirtualReflexNode` Wiring (`crates/bbsim`)
