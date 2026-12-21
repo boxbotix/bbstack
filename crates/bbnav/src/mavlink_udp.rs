@@ -247,7 +247,7 @@ impl EdgeVehicle {
         }
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         if let EdgeVehicleSource::Sitl(sitl) = self.source {
             let _ = sitl.trunk.shutdown().await;
         }

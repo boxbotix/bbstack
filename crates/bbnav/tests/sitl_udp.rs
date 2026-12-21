@@ -445,7 +445,7 @@ async fn start(vehicles: &[VehicleDomain], bind: &str, allow_network: bool) -> S
         sysid_base: 1,
         mavlink_udp: bind.to_string(),
         allow_network_bind: allow_network,
-        duration_ms: None,
+        ..SitlRunConfig::default()
     })
     .await
     .unwrap()
