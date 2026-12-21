@@ -1068,3 +1068,260 @@ async fn future_joint_plant_uptime_fails_closed_and_preserves_trunk_epoch_and_ne
 
     let _ = handle.shutdown().await;
 }
+
+// spec: sitl-physics / `VirtualReflexNode` `200 Hz` `JointBus` plant coupling and `JointTelemetry` wire emission
+#[tokio::test(start_paused = true)]
+async fn lagged_joint_samples_up_to_one_tick_deliver_bounded_feedback_across_delayed_trunk_polls() {
+    #[derive(Debug)]
+    struct LaggedPlant {
+        active_mask: u16,
+        lag_us: u64,
+        telemetry: bbcore::JointBusTelemetry,
+    }
+
+    impl bbcore::JointBus for LaggedPlant {
+        type Error = bbsim::JointPlantError;
+
+        fn write_command(&mut self, _cmd: &bbcore::JointBusCommand) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn read_telemetry(&mut self) -> Result<bbcore::JointBusTelemetry, Self::Error> {
+            Ok(self.telemetry)
+        }
+    }
+
+    impl bbsim::JointPlant for LaggedPlant {
+        fn step_plant(
+            &mut self,
+            now_us: u64,
+            _dt_us: u64,
+        ) -> Result<bbsim::PlantImuState, bbsim::JointPlantError> {
+            self.telemetry = bbcore::JointBusTelemetry {
+                uptime_us: now_us - self.lag_us,
+                active_mask: self.active_mask,
+                pos_rad: [0.0; MAX_JOINTS],
+                vel_rad_s: [0.0; MAX_JOINTS],
+                trq_nm: [0.0; MAX_JOINTS],
+                vbus_mv: [11_400, 0],
+                temp_c: [30; MAX_JOINTS],
+                fault: [0; MAX_JOINTS],
+            };
+            Ok(bbsim::PlantImuState::level_stationary(now_us))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LagPollSchedule {
+        Periodic { period_ms: u64, phase_ms: u64 },
+        SwitchAt100Ms { period_ms: u64, phase_ms: u64 },
+    }
+
+    let mut initial_pos = [0.0f32; MAX_JOINTS];
+    for (idx, q) in DISTINCT_Q_DEFAULT {
+        initial_pos[idx] = q;
+    }
+    let sup_cfg = LeggedSupervisorConfig::new(
+        VehicleDomain::Biped,
+        1,
+        10_200,
+        SPARSE_MASK_4DOF,
+        initial_pos,
+        initial_pos,
+        0.6,
+        1.8,
+        1.0,
+        1.0,
+    )
+    .unwrap();
+
+    // Reviewer 3b exact repro (1 us lag at 5 ms polls) plus 1-tick (1_000 us) lag across 4/5/10/20
+    // ms periodic and switch-at-100-ms schedules through real CompanionTrunkCore.
+    let cases = [
+        (
+            1u64,
+            LagPollSchedule::Periodic {
+                period_ms: 5,
+                phase_ms: 0,
+            },
+        ),
+        (
+            1u64,
+            LagPollSchedule::Periodic {
+                period_ms: 10,
+                phase_ms: 0,
+            },
+        ),
+        (
+            1u64,
+            LagPollSchedule::Periodic {
+                period_ms: 20,
+                phase_ms: 0,
+            },
+        ),
+        (
+            1u64,
+            LagPollSchedule::SwitchAt100Ms {
+                period_ms: 5,
+                phase_ms: 0,
+            },
+        ),
+        (
+            1_000u64,
+            LagPollSchedule::Periodic {
+                period_ms: 4,
+                phase_ms: 0,
+            },
+        ),
+        (
+            1_000u64,
+            LagPollSchedule::Periodic {
+                period_ms: 5,
+                phase_ms: 0,
+            },
+        ),
+        (
+            1_000u64,
+            LagPollSchedule::Periodic {
+                period_ms: 20,
+                phase_ms: 7,
+            },
+        ),
+        (
+            1_000u64,
+            LagPollSchedule::SwitchAt100Ms {
+                period_ms: 20,
+                phase_ms: 0,
+            },
+        ),
+    ];
+
+    for (lag_us, schedule) in cases {
+        let plant = LaggedPlant {
+            active_mask: SPARSE_MASK_4DOF,
+            lag_us,
+            telemetry: bbcore::JointBusTelemetry {
+                uptime_us: 0,
+                active_mask: SPARSE_MASK_4DOF,
+                vbus_mv: [11_400, 0],
+                ..bbcore::JointBusTelemetry::empty()
+            },
+        };
+        let mut node = VirtualReflexNode::with_joint_plant(
+            VehicleDomain::Biped,
+            RcPolicy::Required,
+            sup_cfg,
+            Box::new(plant),
+        )
+        .unwrap();
+
+        let (companion_io, mut mcu_io) = tokio::io::duplex(32_768);
+        let (comp_rx, comp_tx) = tokio::io::split(companion_io);
+        let trunk_cfg = TrunkConfig {
+            serial_port: "in-memory-lagged-poll-sitl".to_string(),
+            baud_rate: 3_000_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rx, comp_tx, trunk_cfg).unwrap();
+
+        let mut rx_buf = [0u8; 2048];
+        let mut mcu_tx = Vec::new();
+        let mut locked_epoch: Option<u64> = None;
+        let mut joint_uptimes: Vec<u64> = Vec::new();
+        let mut max_joint_age_us = 0u64;
+
+        for ms in 1..=500u64 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let now_c = handle.now_companion_us();
+            let now_m = MCU_OFFSET_US + now_c;
+
+            while let Some(Ok(n)) = mcu_io.read(&mut rx_buf).now_or_never() {
+                if n == 0 {
+                    break;
+                }
+                node.feed_companion_bytes(now_m, &rx_buf[..n]);
+            }
+
+            let _ = node.step_1khz(now_m);
+            let should_poll = match schedule {
+                LagPollSchedule::Periodic {
+                    period_ms,
+                    phase_ms,
+                } => ms % period_ms == phase_ms,
+                LagPollSchedule::SwitchAt100Ms {
+                    period_ms,
+                    phase_ms,
+                } => ms <= 100 || ms % period_ms == phase_ms,
+            };
+            if should_poll {
+                mcu_tx.clear();
+                node.poll_companion_tx(now_m, &mut mcu_tx);
+                for chunk in mcu_tx.chunks(7) {
+                    mcu_io.write_all(chunk).await.unwrap();
+                    mcu_io.flush().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            let obs = handle.observe_state();
+            if let Some((jt, _)) = obs.joint_telemetry {
+                if joint_uptimes.last().is_none_or(|&prev| jt.uptime_us > prev) {
+                    joint_uptimes.push(jt.uptime_us);
+                }
+                if ms >= 25 {
+                    max_joint_age_us = max_joint_age_us.max(now_m.saturating_sub(jt.uptime_us));
+                }
+            }
+            if obs.health.clock_locked && obs.health.state == LinkHealthState::Healthy {
+                match locked_epoch {
+                    None => locked_epoch = Some(obs.boot_session_epoch),
+                    Some(expected) => assert_eq!(
+                        obs.boot_session_epoch, expected,
+                        "lag_us={lag_us} schedule={schedule:?} at ms={ms}: epoch bump"
+                    ),
+                }
+            }
+        }
+
+        let final_obs = handle.observe_state();
+        assert!(
+            final_obs.health.clock_locked && final_obs.health.state == LinkHealthState::Healthy,
+            "lag_us={lag_us} schedule={schedule:?}: trunk lost lock: {:?}",
+            final_obs.health
+        );
+        assert!(locked_epoch.is_some());
+        assert_eq!(Some(final_obs.boot_session_epoch), locked_epoch);
+        let period_ms = match schedule {
+            LagPollSchedule::Periodic { period_ms, .. }
+            | LagPollSchedule::SwitchAt100Ms { period_ms, .. } => period_ms,
+        };
+        let min_joints = (500 / period_ms.max(5)).saturating_sub(2) as usize;
+        assert!(
+            joint_uptimes.len() >= min_joints,
+            "lag_us={lag_us} schedule={schedule:?}: got {} joint frames, expected >= {min_joints}",
+            joint_uptimes.len()
+        );
+        let max_gap_us = joint_uptimes
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .max()
+            .unwrap_or(0);
+        let bound_gap_us = period_ms.max(5) * 1_000 + 4_000;
+        assert!(
+            max_gap_us <= bound_gap_us,
+            "lag_us={lag_us} schedule={schedule:?}: joint gap {max_gap_us} us > {bound_gap_us} us"
+        );
+        assert!(
+            max_joint_age_us <= 29_000,
+            "lag_us={lag_us} schedule={schedule:?}: joint age {max_joint_age_us} us > 29 ms"
+        );
+
+        let _ = handle.shutdown().await;
+    }
+}
