@@ -254,6 +254,10 @@ pub struct PolicySupervisor {
     runner: PolicyRunner,
     cmd: TrunkCommandHandle,
     observed_boot_epoch: u64,
+    /// Tracks a deadline-bounded speculative nonzero-twist tick `(staged_revision, pre_tick_prev_action)`
+    /// so if the trunk writer expires/drops that staged target before wire delivery, the next
+    /// policy tick restores `prev_action` to the last actually delivered history.
+    pending_speculative_action: Option<(u64, Vec<f32>)>,
 }
 
 impl PolicySupervisor {
@@ -264,6 +268,7 @@ impl PolicySupervisor {
             runner,
             cmd,
             observed_boot_epoch,
+            pending_speculative_action: None,
         }
     }
 
@@ -276,6 +281,7 @@ impl PolicySupervisor {
     /// Resets the underlying policy runner's previous-action history (used when pausing locomotion
     /// on `CrouchSafe` / `BellyFlopPerch`, `Disarm`, or disconnect).
     pub fn reset_runner(&mut self) {
+        self.pending_speculative_action = None;
         self.runner.reset();
     }
 
@@ -320,8 +326,17 @@ impl PolicySupervisor {
         let entry_us = self.cmd.now_companion_us();
         if obs.boot_session_epoch != self.observed_boot_epoch {
             self.observed_boot_epoch = obs.boot_session_epoch;
+            self.pending_speculative_action = None;
             self.runner.reset();
             self.cmd.clear_command_mode();
+        }
+        // Reconcile any prior deadline-bounded speculative tick with actual wire delivery: if the
+        // trunk writer dropped it on expiry (never delivering `rev`), restore `prev_action` so
+        // undelivered speculative outputs never leak into subsequent observations.
+        if let Some((staged_rev, saved_prev)) = self.pending_speculative_action.take()
+            && self.cmd.last_delivered_command_revision() < staged_rev
+        {
+            self.runner.restore_prev_action(&saved_prev);
         }
 
         let mcu_uptime_us = obs.telemetry.map(|(t, _)| t.uptime_us);
@@ -568,14 +583,14 @@ impl PolicySupervisor {
         // equals the skew-scaled `stage_us - source_companion_us` already bounded to 50,000 us,
         // and carry any nonzero twist deadline into guarded trunk dispatch so a writer stall
         // past expiry never transmits expired nonzero targets.
-        let staged = self.cmd.stage_command_with_deadline(
+        let staged_rev = self.cmd.stage_command_with_deadline_rev(
             stage_us,
             source_companion_us,
             Some(obs.boot_session_epoch),
             active_twist_deadline_us,
             CompanionMode::LeggedJointTargets(step_out.targets),
         );
-        if !staged {
+        let Some(staged_rev) = staged_rev else {
             return self.fail_closed(
                 PolicyTickReject::StagingRejected,
                 mcu_uptime_us,
@@ -584,6 +599,11 @@ impl PolicySupervisor {
                 Some(&step_out.raw_action),
                 inference_us,
             );
+        };
+        if active_twist_deadline_us.is_some()
+            && let Some(saved_prev) = saved_prev_action
+        {
+            self.pending_speculative_action = Some((staged_rev, saved_prev));
         }
 
         self.publish_tap_applied(mcu_uptime_us, jt_uptime_us, &step_out, inference_us);
@@ -603,6 +623,7 @@ impl PolicySupervisor {
         raw_action: Option<&[f32]>,
         inference_us: u32,
     ) -> PolicyTickOutcome {
+        self.pending_speculative_action = None;
         self.runner.reset();
         self.cmd.clear_command_mode();
         let active_mask = self.runner.config().active_mask;

@@ -24,9 +24,9 @@ Stock `main` firmware (`firmware/bbpilot`) is deliberately kept in safe bench-br
 
 1. **`HighSpeed3M` UART7 Baud Provisioning (gates Check 1, 3, 4 at `3,000,000` bps):**
    - `bbcore::param` defaults to `921,600` bps (`crates/bbcore/src/param.rs:233-246`).
-   - Provision `TrunkBaudPreset::HighSpeed3M` (`3,000,000` bps) into FMU flash parameters before running `bbnav hitl-soak --baud 3000000` or `bbnav trunk --baud 3000000`, and verify the FMU startup `Hello` + `McuTelemetry` confirm `ParamLoadStatus::Loaded` at `3,000,000` bps.
+   - Provision `TrunkBaudProfile::HighSpeed3M` (`3,000,000` bps) into FMU flash parameters before running `bbnav hitl-soak --baud 3000000` or `bbnav trunk --baud 3000000`, and verify the FMU startup `Hello` + `McuTelemetry` confirm `ParamLoadStatus::Loaded` at `3,000,000` bps.
 2. **Firmware `JointTelemetry` Emission & Valid Rail VBUS Telemetry (gates Check 3 and Check 4):**
-   - Stock `firmware/bbpilot/src/trunk.rs:206-216` calls `bbwire::McuTrunkEndpoint::poll_tx` (`crates/bbwire/src/trunk.rs:717-735`), which emits `Pong`, `Hello`, and `McuTelemetry` only; without `JointTelemetry` frames emitted from the `USART1` DXL loop, `bbnav`'s `PolicySupervisor` fails closed with `MissingJointTelemetry`.
+   - Stock `firmware/bbpilot/src/trunk.rs:206-216` calls `bbwire::McuTrunkEndpoint::encode_next_outbound` (`crates/bbwire/src/trunk.rs:717-735`), which emits `Pong`, `Hello`, and `McuTelemetry` only; without `JointTelemetry` frames emitted from the `USART1` DXL loop, `bbnav`'s `PolicySupervisor` fails closed with `MissingJointTelemetry`.
    - Stock `firmware/bbpilot/src/bsp/ark_h7.rs:1863` currently reports `vbus_mv = 0` (placeholder rail reading).
    - Before running Check 3 (`50 Hz` ONNX cadence on physical hardware) or Check 4 (tethered live walk), verify captured FMU frames include live `JointTelemetry` (`active_mask == 0x1fff` for 13-DoF Biped, finite joint positions/velocities, zero fault codes) and calibrated rail `vbus_mv` readings from separately approved firmware support.
 3. **Physical `PE6` / Torque-Enable Arming Gate (gates Check 4 live tethered walk):**
@@ -77,7 +77,7 @@ Unconfigured `bblink` (zero arguments) stays passive, opens zero sockets, and ex
   ```
 
 ### Check 1 — `3,000,000` bps `UART7` Trunk Soak
-- **Prerequisite:** Provision `TrunkBaudPreset::HighSpeed3M` into FMU flash parameters (stock default is `921,600` bps per `crates/bbcore/src/param.rs:233-246`) and confirm `ParamLoadStatus::Loaded` at `3,000,000` bps in the startup frame capture.
+- **Prerequisite:** Provision `TrunkBaudProfile::HighSpeed3M` into FMU flash parameters (stock default is `921,600` bps per `crates/bbcore/src/param.rs:233-246`) and confirm `ParamLoadStatus::Loaded` at `3,000,000` bps in the startup frame capture.
 - **Host baseline (`modelled` / `compile-checked`):** `firmware/bbpilot/src/bsp/ark_h7.rs:1350-1385` validates `921_600..=3_000_000` bps with `Pull::Up` on `PF6`/`PE10` and `RTS`/`CTS`; `crates/bbnav/src/trunk.rs:169` and `crates/bbnav/tests/bblink_teleop.rs` exercise `--baud 3000000` configuration and duplex wire traffic.
 - **Physical bench command (CM5 `bbnav@bbnav.local` with `ARK FPV` provisioned for `HighSpeed3M`):**
   ```sh
@@ -102,7 +102,7 @@ Unconfigured `bblink` (zero arguments) stays passive, opens zero sockets, and ex
 ### Check 3 — CM5 `50 Hz` (`20 ms`) ONNX Loop Cadence & `bblink` HaLow Teleop
 - **Prerequisites (must be verified in captured startup frames before running):**
   1. FMU provisioned for `HighSpeed3M` (`3,000,000` bps) and `VehicleDomain::Biped` (`ParamLoadStatus::Loaded`).
-  2. Separately approved firmware emits live `JointTelemetry` over `UART7` (stock `firmware/bbpilot/src/trunk.rs:206-216` calls `bbwire/src/trunk.rs:717-735`, which does not emit `JointTelemetry`, causing `PolicySupervisor` to fail closed with `MissingJointTelemetry`) and calibrated rail `vbus_mv` (stock `firmware/bbpilot/src/bsp/ark_h7.rs:1863` reports `0`).
+  2. Separately approved firmware emits live `JointTelemetry` over `UART7` (stock `firmware/bbpilot/src/trunk.rs:206-216` calls `bbwire::McuTrunkEndpoint::encode_next_outbound` at `crates/bbwire/src/trunk.rs:717-735`, which does not emit `JointTelemetry`, causing `PolicySupervisor` to fail closed with `MissingJointTelemetry`) and calibrated rail `vbus_mv` (stock `firmware/bbpilot/src/bsp/ark_h7.rs:1863` reports `0`).
 - **Host baseline (`modelled` / `compile-checked`):** `crates/bbpolicy` golden-tensor `tract-onnx` parity (`<= 1e-5`), `crates/bbnav/tests/policy_supervisor.rs` paused-time `50 Hz` (`20 ms`) cadence and `50 ms` budget boundary tests, `crates/bblink/tests/bblink_ipc_rf.rs` mutual `Ed25519` UDS/UDP + causal `ClockSync` lifetime bounds, and `crates/bbnav/tests/bblink_teleop.rs` Rover + Biped `>= 300 ms` zero-velocity/twist (including 4-output `mlp_4dof.onnx` independent-oracle verification vs 13-axis `JointTelemetry` / `LeggedPostureSupervisor` coverage) and `Walk` exit twist-clearing tests all pass on host.
 - **Physical bench command (CM5 with local vehicle `bblink --vehicle-ipc /run/bblink-vehicle.sock` running):**
   ```sh

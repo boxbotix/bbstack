@@ -24,6 +24,46 @@ use bbwire::VehicleDomain;
 
 static UDP_BIND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn is_addr_in_use_err(msg: &str) -> bool {
+    msg.contains("Address already in use") || msg.contains("AddrInUse")
+}
+
+async fn start_ground_and_vehicle_with_retry(
+    mut make_ground: impl FnMut(std::net::SocketAddr) -> GroundDaemonConfig,
+    mut make_vehicle: impl FnMut(std::net::SocketAddr, std::net::SocketAddr) -> VehicleDaemonConfig,
+) -> (
+    bblink::daemon::GroundDaemonHandle,
+    bblink::daemon::VehicleDaemonHandle,
+) {
+    for attempt in 0..16 {
+        let _guard = UDP_BIND_LOCK.lock().await;
+        let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let v_addr = v_probe.local_addr().unwrap();
+        drop(v_probe);
+
+        let mut g_cfg = make_ground(v_addr);
+        g_cfg.udp_bind = "127.0.0.1:0".parse().unwrap();
+        let ground = match start_ground_daemon(g_cfg).await {
+            Ok(g) => g,
+            Err(e) if is_addr_in_use_err(&e) && attempt < 15 => continue,
+            Err(e) => panic!("ground start failed: {e}"),
+        };
+        let v_cfg = make_vehicle(v_addr, ground.udp_addr());
+        match start_vehicle_daemon(v_cfg).await {
+            Ok(vehicle) => return (ground, vehicle),
+            Err(e) if is_addr_in_use_err(&e) && attempt < 15 => {
+                ground.stop().await;
+                continue;
+            }
+            Err(e) => {
+                ground.stop().await;
+                panic!("vehicle start failed: {e}");
+            }
+        }
+    }
+    unreachable!("exhausted UDP bind retries")
+}
+
 fn key_from_byte(seed: u8) -> RedactedSigningKey {
     RedactedSigningKey::from_bytes(&[seed; 32])
 }
@@ -1212,58 +1252,49 @@ async fn ground_to_vehicle_daemon_relay_with_independent_clocks_and_delayed_expi
     // vehicle needs ground's UDP addr. Bind two temporary sockets to learn free ports or pass
     // vehicle addr via a quick probe. Let's bind two sockets, drop them? No, even cleaner: let's
     // pick two ephemeral ports via std::net::UdpSocket::bind("127.0.0.1:0").
-    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
-    let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let g_addr = g_probe.local_addr().unwrap();
-    let v_addr = v_probe.local_addr().unwrap();
-    drop(g_probe);
-    drop(v_probe);
-
     let route = VehicleRoute {
         sysid: 1,
         dest_hash: v_hash,
         domain: VehicleDomain::Biped,
     };
-    let mut init_tiers = HashMap::new();
-    init_tiers.insert(1, IpcLinkTier::MeshHighRate);
 
-    let ground = start_ground_daemon(GroundDaemonConfig {
-        local_dest_hash: g_hash,
-        local_key: g_key.clone(),
-        udp_bind: g_addr,
-        ground_ipc_path: Some(ground_sock.clone()),
-        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
-        vehicles: vec![route],
-        rf_peers: vec![RfPeerConfig {
-            dest_hash: v_hash,
-            pubkey: v_key.verifying_key_bytes(),
-            udp_addr: v_addr,
-        }],
-        initial_vehicle_tiers: init_tiers,
-        clock: g_clock,
-        test_tx_delay_ms: 0,
-    })
-    .await
-    .unwrap();
-
-    let mut vehicle = start_vehicle_daemon(VehicleDaemonConfig {
-        vehicle_route: route,
-        local_key: v_key.clone(),
-        udp_bind: v_addr,
-        ground_peer: RfPeerConfig {
-            dest_hash: g_hash,
-            pubkey: g_key.verifying_key_bytes(),
-            udp_addr: ground.udp_addr(),
+    let (ground, mut vehicle) = start_ground_and_vehicle_with_retry(
+        |v_addr| {
+            let mut init_tiers = HashMap::new();
+            init_tiers.insert(1, IpcLinkTier::MeshHighRate);
+            GroundDaemonConfig {
+                local_dest_hash: g_hash,
+                local_key: g_key.clone(),
+                udp_bind: "127.0.0.1:0".parse().unwrap(),
+                ground_ipc_path: Some(ground_sock.clone()),
+                authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+                vehicles: vec![route],
+                rf_peers: vec![RfPeerConfig {
+                    dest_hash: v_hash,
+                    pubkey: v_key.verifying_key_bytes(),
+                    udp_addr: v_addr,
+                }],
+                initial_vehicle_tiers: init_tiers,
+                clock: g_clock,
+                test_tx_delay_ms: 0,
+            }
         },
-        vehicle_ipc_path: Some(vehicle_sock.clone()),
-        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
-        initial_link_tier: IpcLinkTier::MeshHighRate,
-        clock: v_clock,
-    })
-    .await
-    .unwrap();
-    drop(_udp_bind_guard);
+        |v_addr, g_addr| VehicleDaemonConfig {
+            vehicle_route: route,
+            local_key: v_key.clone(),
+            udp_bind: v_addr,
+            ground_peer: RfPeerConfig {
+                dest_hash: g_hash,
+                pubkey: g_key.verifying_key_bytes(),
+                udp_addr: g_addr,
+            },
+            vehicle_ipc_path: Some(vehicle_sock.clone()),
+            authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+            initial_link_tier: IpcLinkTier::MeshHighRate,
+            clock: v_clock,
+        },
+    )
+    .await;
 
     assert!(vehicle.wait_clock_locked(Duration::from_secs(2)).await);
 
@@ -1393,59 +1424,50 @@ async fn delayed_after_signing_velocity_and_arm_expire_on_first_delivery() {
     let g_clock = MonotonicClock::with_offset_us(90_000_000);
     let v_clock = MonotonicClock::with_offset_us(5_000_000);
 
-    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
-    let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let g_addr = g_probe.local_addr().unwrap();
-    let v_addr = v_probe.local_addr().unwrap();
-    drop(g_probe);
-    drop(v_probe);
-
     let route = VehicleRoute {
         sysid: 1,
         dest_hash: v_hash,
         domain: VehicleDomain::Rover,
     };
-    let mut init_tiers = HashMap::new();
-    init_tiers.insert(1, IpcLinkTier::MeshHighRate);
 
     // Inject 250 ms post-signing flight delay!
-    let ground = start_ground_daemon(GroundDaemonConfig {
-        local_dest_hash: g_hash,
-        local_key: g_key.clone(),
-        udp_bind: g_addr,
-        ground_ipc_path: Some(ground_sock.clone()),
-        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
-        vehicles: vec![route],
-        rf_peers: vec![RfPeerConfig {
-            dest_hash: v_hash,
-            pubkey: v_key.verifying_key_bytes(),
-            udp_addr: v_addr,
-        }],
-        initial_vehicle_tiers: init_tiers,
-        clock: g_clock,
-        test_tx_delay_ms: 250,
-    })
-    .await
-    .unwrap();
-
-    let mut vehicle = start_vehicle_daemon(VehicleDaemonConfig {
-        vehicle_route: route,
-        local_key: v_key.clone(),
-        udp_bind: v_addr,
-        ground_peer: RfPeerConfig {
-            dest_hash: g_hash,
-            pubkey: g_key.verifying_key_bytes(),
-            udp_addr: ground.udp_addr(),
+    let (ground, mut vehicle) = start_ground_and_vehicle_with_retry(
+        |v_addr| {
+            let mut init_tiers = HashMap::new();
+            init_tiers.insert(1, IpcLinkTier::MeshHighRate);
+            GroundDaemonConfig {
+                local_dest_hash: g_hash,
+                local_key: g_key.clone(),
+                udp_bind: "127.0.0.1:0".parse().unwrap(),
+                ground_ipc_path: Some(ground_sock.clone()),
+                authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+                vehicles: vec![route],
+                rf_peers: vec![RfPeerConfig {
+                    dest_hash: v_hash,
+                    pubkey: v_key.verifying_key_bytes(),
+                    udp_addr: v_addr,
+                }],
+                initial_vehicle_tiers: init_tiers,
+                clock: g_clock,
+                test_tx_delay_ms: 250,
+            }
         },
-        vehicle_ipc_path: Some(vehicle_sock.clone()),
-        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
-        initial_link_tier: IpcLinkTier::MeshHighRate,
-        clock: v_clock,
-    })
-    .await
-    .unwrap();
-    drop(_udp_bind_guard);
+        |v_addr, g_addr| VehicleDaemonConfig {
+            vehicle_route: route,
+            local_key: v_key.clone(),
+            udp_bind: v_addr,
+            ground_peer: RfPeerConfig {
+                dest_hash: g_hash,
+                pubkey: g_key.verifying_key_bytes(),
+                udp_addr: g_addr,
+            },
+            vehicle_ipc_path: Some(vehicle_sock.clone()),
+            authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+            initial_link_tier: IpcLinkTier::MeshHighRate,
+            clock: v_clock,
+        },
+    )
+    .await;
 
     assert!(vehicle.wait_clock_locked(Duration::from_secs(2)).await);
 
@@ -1836,6 +1858,65 @@ fn uxs_telemetry_validates_mavlink_v2_crc_0xb1_subset_and_heartbeat_custom_mode(
         assert!(!validate_uxs_mavlink_v2(&hi_id, 1));
     }
 
+    // Differential validation against bbnav::mavlink::decode_received across all 7 allowed
+    // messages: empty (0-byte) payloads must be rejected by BOTH; #1 SYS_STATUS load boundary
+    // 1000 vs 1001 and zero-extended truncated payloads must agree; #253 STATUSTEXT UTF-8 must agree.
+    let build_raw_v2 = |msg_id: u8, crc_extra: u8, payload: &[u8]| -> Vec<u8> {
+        let mut frame = Vec::with_capacity(12 + payload.len());
+        frame.extend_from_slice(&[0xFD, payload.len() as u8, 0x00, 0x00, 7, 1, 1, msg_id, 0, 0]);
+        frame.extend_from_slice(payload);
+        let crc = bbnav::mavlink::crc16_mcrf4xx(&frame[1..], crc_extra);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame
+    };
+    for (msg_id, crc_extra) in [
+        (0u8, 50u8),
+        (1, 124),
+        (31, 246),
+        (32, 185),
+        (33, 104),
+        (77, 143),
+        (253, 83),
+    ] {
+        let empty = build_raw_v2(msg_id, crc_extra, &[]);
+        assert!(
+            !validate_uxs_mavlink_v2(&empty, 1),
+            "empty 0-byte payload for msg_id={msg_id} must be rejected"
+        );
+        assert!(
+            bbnav::mavlink::decode_received(&empty).is_err(),
+            "bbnav decoder must also reject empty 0-byte payload for msg_id={msg_id}"
+        );
+    }
+
+    // #1 SYS_STATUS load boundary: 1000 accepted by both, 1001 rejected by both (truncated 14 B & full 43 B).
+    let mut sys_1000 = [0u8; 14];
+    sys_1000[12..14].copy_from_slice(&1000u16.to_le_bytes());
+    let f_sys_1000 = build_raw_v2(1, 124, &sys_1000);
+    assert!(validate_uxs_mavlink_v2(&f_sys_1000, 1));
+    assert!(bbnav::mavlink::decode_received(&f_sys_1000).is_ok());
+
+    let mut sys_1001 = [0u8; 14];
+    sys_1001[12..14].copy_from_slice(&1001u16.to_le_bytes());
+    let f_sys_1001 = build_raw_v2(1, 124, &sys_1001);
+    assert!(!validate_uxs_mavlink_v2(&f_sys_1001, 1));
+    assert!(bbnav::mavlink::decode_received(&f_sys_1001).is_err());
+
+    // Truncated 13-byte #1 SYS_STATUS: high byte of load zero-extends to 0 -> load <= 255 -> both accept.
+    let mut sys_13 = [0u8; 13];
+    sys_13[12] = 0xE8; // 232 <= 1000 when zero-extended
+    let f_sys_13 = build_raw_v2(1, 124, &sys_13);
+    assert!(validate_uxs_mavlink_v2(&f_sys_13, 1));
+    assert!(bbnav::mavlink::decode_received(&f_sys_13).is_ok());
+
+    // #253 STATUSTEXT valid UTF-8 vs invalid UTF-8 (0xFF before NUL) must agree with bbnav decoder.
+    let st_ok = build_raw_v2(253, 83, &[6, b'O', b'K', 0]);
+    assert!(validate_uxs_mavlink_v2(&st_ok, 1));
+    assert!(bbnav::mavlink::decode_received(&st_ok).is_ok());
+    let st_bad_utf8 = build_raw_v2(253, 83, &[6, 0xFF, b'x', 0]);
+    assert!(!validate_uxs_mavlink_v2(&st_bad_utf8, 1));
+    assert!(bbnav::mavlink::decode_received(&st_bad_utf8).is_err());
+
     // Handshake retry pacing exact boundary on RfPeerSession::maybe_start_handshake.
     let mut retry_sess = RfPeerSession::new([0x31; 16], [0x32; 16]);
     assert!(
@@ -2152,18 +2233,68 @@ async fn rf_session_recovers_across_60ms_rtt_lost_confirm_and_ground_vehicle_res
     };
 
     // Reserve ports: vehicle <-> proxy_v / proxy_g <-> ground so we can inject 60 ms RTT + drop first Confirm!
-    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
+    // Bind ground1 and vehicle directly on 127.0.0.1:0 (zero drop-then-rebind race!).
     let proxy_v = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let proxy_g = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let proxy_v_addr = proxy_v.local_addr().unwrap();
     let proxy_g_addr = proxy_g.local_addr().unwrap();
 
-    let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let g_addr = g_probe.local_addr().unwrap();
-    let v_addr = v_probe.local_addr().unwrap();
-    drop(g_probe);
-    drop(v_probe);
+    // Ground starts with vehicle Unavailable; liveness from successful handshake must promote to MeshHighRate.
+    let ground1 = start_ground_daemon(GroundDaemonConfig {
+        local_dest_hash: g_hash,
+        local_key: g_key.clone(),
+        udp_bind: "127.0.0.1:0".parse().unwrap(),
+        ground_ipc_path: Some(ground_sock.clone()),
+        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+        vehicles: vec![route],
+        rf_peers: vec![RfPeerConfig {
+            dest_hash: v_hash,
+            pubkey: v_key.verifying_key_bytes(),
+            udp_addr: proxy_g_addr,
+        }],
+        initial_vehicle_tiers: HashMap::new(),
+        clock: MonotonicClock::host_monotonic(),
+        test_tx_delay_ms: 0,
+    })
+    .await
+    .unwrap();
+    let g_addr = ground1.udp_addr();
+
+    let mut bbops1 = connect_ipc_client(
+        &ground_sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ipc_frame(&mut bbops1, IpcRole::GroundClient)
+            .await
+            .unwrap(),
+        IpcFrame::LinkState {
+            dest_hash: v_hash,
+            link_tier: IpcLinkTier::Unavailable,
+        }
+    );
+
+    let mut vehicle = start_vehicle_daemon(VehicleDaemonConfig {
+        vehicle_route: route,
+        local_key: v_key.clone(),
+        udp_bind: "127.0.0.1:0".parse().unwrap(),
+        ground_peer: RfPeerConfig {
+            dest_hash: g_hash,
+            pubkey: g_key.verifying_key_bytes(),
+            udp_addr: proxy_v_addr,
+        },
+        vehicle_ipc_path: Some(vehicle_sock.clone()),
+        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+        initial_link_tier: IpcLinkTier::Unavailable,
+        clock: MonotonicClock::host_monotonic(),
+    })
+    .await
+    .unwrap();
+    let v_addr = vehicle.udp_addr();
 
     let drop_next_confirm = Arc::new(AtomicBool::new(true));
     let drop_flag = Arc::clone(&drop_next_confirm);
@@ -2202,61 +2333,6 @@ async fn rf_session_recovers_across_60ms_rtt_lost_confirm_and_ground_vehicle_res
         }
     });
 
-    // Ground starts with vehicle Unavailable; liveness from successful handshake must promote to MeshHighRate.
-    let ground1 = start_ground_daemon(GroundDaemonConfig {
-        local_dest_hash: g_hash,
-        local_key: g_key.clone(),
-        udp_bind: g_addr,
-        ground_ipc_path: Some(ground_sock.clone()),
-        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
-        vehicles: vec![route],
-        rf_peers: vec![RfPeerConfig {
-            dest_hash: v_hash,
-            pubkey: v_key.verifying_key_bytes(),
-            udp_addr: proxy_g_addr,
-        }],
-        initial_vehicle_tiers: HashMap::new(),
-        clock: MonotonicClock::host_monotonic(),
-        test_tx_delay_ms: 0,
-    })
-    .await
-    .unwrap();
-
-    let mut bbops1 = connect_ipc_client(
-        &ground_sock,
-        IpcRole::GroundClient,
-        &bbops_key,
-        &g_key.verifying_key_bytes(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        read_ipc_frame(&mut bbops1, IpcRole::GroundClient)
-            .await
-            .unwrap(),
-        IpcFrame::LinkState {
-            dest_hash: v_hash,
-            link_tier: IpcLinkTier::Unavailable,
-        }
-    );
-
-    let mut vehicle = start_vehicle_daemon(VehicleDaemonConfig {
-        vehicle_route: route,
-        local_key: v_key.clone(),
-        udp_bind: v_addr,
-        ground_peer: RfPeerConfig {
-            dest_hash: g_hash,
-            pubkey: g_key.verifying_key_bytes(),
-            udp_addr: proxy_v_addr,
-        },
-        vehicle_ipc_path: Some(vehicle_sock.clone()),
-        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
-        initial_link_tier: IpcLinkTier::Unavailable,
-        clock: MonotonicClock::host_monotonic(),
-    })
-    .await
-    .unwrap();
-
     // Even with 60 ms RTT AND the first SessionConfirm dropped, vehicle must retry and lock!
     assert!(
         vehicle.wait_clock_locked(Duration::from_secs(3)).await,
@@ -2278,6 +2354,9 @@ async fn rf_session_recovers_across_60ms_rtt_lost_confirm_and_ground_vehicle_res
             link_tier: IpcLinkTier::MeshHighRate,
         }
     );
+
+    // Wait for vehicle LinkPong to complete the 60 ms RTT and lock clock/tier before connecting bbnav.
+    assert!(vehicle.wait_clock_locked(Duration::from_secs(2)).await);
 
     // Relay vehicle CmdReject -> ground -> bbops over the recovered session.
     let mut bbnav = connect_ipc_client(
@@ -2573,77 +2652,96 @@ async fn bblink_cli_binary_smoke_tests_passive_ground_ipc_and_vehicle_ipc() {
     let g_hash = [0x41u8; 16];
     let v_hash = [0x42u8; 16];
 
-    let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
-    let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let g_addr = g_probe.local_addr().unwrap();
-    let v_addr = v_probe.local_addr().unwrap();
-    drop(g_probe);
-    drop(v_probe);
+    let (mut g_child, mut v_child) = {
+        let mut spawned = None;
+        for attempt in 0..8 {
+            let _udp_bind_guard = UDP_BIND_LOCK.lock().await;
+            let _ = std::fs::remove_file(&g_sock);
+            let _ = std::fs::remove_file(&v_sock);
+            let g_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let v_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let g_addr = g_probe.local_addr().unwrap();
+            let v_addr = v_probe.local_addr().unwrap();
+            drop(g_probe);
+            drop(v_probe);
 
-    let vehicle_spec = format!(
-        "1:{}:biped:{}:{v_addr}",
-        hex_encode(&v_hash),
-        hex_encode(&v_key.verifying_key_bytes())
-    );
-    let mut g_child = std::process::Command::new(bin)
-        .args([
-            "--ground-ipc",
-            g_sock.to_str().unwrap(),
-            "--local-dest-hash",
-            &hex_encode(&g_hash),
-            "--local-key",
-            g_key_path.to_str().unwrap(),
-            "--udp-bind",
-            &g_addr.to_string(),
-            "--authorized-client-pubkey",
-            &hex_encode(&bbops_key.verifying_key_bytes()),
-            "--vehicle",
-            &vehicle_spec,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+            let vehicle_spec = format!(
+                "1:{}:biped:{}:{v_addr}",
+                hex_encode(&v_hash),
+                hex_encode(&v_key.verifying_key_bytes())
+            );
+            let mut g_child = std::process::Command::new(bin)
+                .args([
+                    "--ground-ipc",
+                    g_sock.to_str().unwrap(),
+                    "--local-dest-hash",
+                    &hex_encode(&g_hash),
+                    "--local-key",
+                    g_key_path.to_str().unwrap(),
+                    "--udp-bind",
+                    &g_addr.to_string(),
+                    "--authorized-client-pubkey",
+                    &hex_encode(&bbops_key.verifying_key_bytes()),
+                    "--vehicle",
+                    &vehicle_spec,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
 
-    let mut v_child = std::process::Command::new(bin)
-        .args([
-            "--vehicle-ipc",
-            v_sock.to_str().unwrap(),
-            "--sysid",
-            "1",
-            "--domain",
-            "biped",
-            "--local-dest-hash",
-            &hex_encode(&v_hash),
-            "--local-key",
-            v_key_path.to_str().unwrap(),
-            "--udp-bind",
-            &v_addr.to_string(),
-            "--authorized-client-pubkey",
-            &hex_encode(&bbnav_key.verifying_key_bytes()),
-            "--ground-dest-hash",
-            &hex_encode(&g_hash),
-            "--ground-pubkey",
-            &hex_encode(&g_key.verifying_key_bytes()),
-            "--ground-udp",
-            &g_addr.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+            let mut v_child = std::process::Command::new(bin)
+                .args([
+                    "--vehicle-ipc",
+                    v_sock.to_str().unwrap(),
+                    "--sysid",
+                    "1",
+                    "--domain",
+                    "biped",
+                    "--local-dest-hash",
+                    &hex_encode(&v_hash),
+                    "--local-key",
+                    v_key_path.to_str().unwrap(),
+                    "--udp-bind",
+                    &v_addr.to_string(),
+                    "--authorized-client-pubkey",
+                    &hex_encode(&bbnav_key.verifying_key_bytes()),
+                    "--ground-dest-hash",
+                    &hex_encode(&g_hash),
+                    "--ground-pubkey",
+                    &hex_encode(&g_key.verifying_key_bytes()),
+                    "--ground-udp",
+                    &g_addr.to_string(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
 
-    // Wait for both 0600 UDS sockets to appear.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while (!g_sock.exists() || !v_sock.exists()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(g_sock.exists(), "ground CLI binary did not bind UDS socket");
-    assert!(
-        v_sock.exists(),
-        "vehicle CLI binary did not bind UDS socket"
-    );
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut failed_addr = false;
+            while (!g_sock.exists() || !v_sock.exists()) && std::time::Instant::now() < deadline {
+                if g_child.try_wait().unwrap().is_some() || v_child.try_wait().unwrap().is_some() {
+                    failed_addr = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !failed_addr && g_sock.exists() && v_sock.exists() {
+                spawned = Some((g_child, v_child));
+                break;
+            }
+            let _ = g_child.kill();
+            let _ = v_child.kill();
+            let _ = g_child.wait();
+            let _ = v_child.wait();
+            assert!(
+                attempt < 7,
+                "ground/vehicle CLI binaries failed to bind sockets after retries"
+            );
+        }
+        spawned.unwrap()
+    };
 
     let mut bbops = connect_ipc_client(
         &g_sock,
@@ -2681,9 +2779,275 @@ async fn bblink_cli_binary_smoke_tests_passive_ground_ipc_and_vehicle_ipc() {
 
     drop(bbops);
     drop(bbnav);
-    let _ = g_child.kill();
-    let _ = v_child.kill();
-    let _ = g_child.wait();
-    let _ = v_child.wait();
+
+    // Send real SIGTERM (graceful shutdown) and verify clean exit 0 + owned socket removal
+    // BEFORE deleting the test directory!
+    #[cfg(unix)]
+    {
+        for child in [&mut g_child, &mut v_child] {
+            let pid = child.id().to_string();
+            let sig_status = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap();
+            assert!(sig_status.success(), "SIGTERM failed for pid {pid}");
+        }
+        let g_exit = g_child.wait().unwrap();
+        let v_exit = v_child.wait().unwrap();
+        assert!(
+            g_exit.success(),
+            "ground bblink must exit 0 on SIGTERM (got {g_exit:?})"
+        );
+        assert!(
+            v_exit.success(),
+            "vehicle bblink must exit 0 on SIGTERM (got {v_exit:?})"
+        );
+        assert!(
+            !g_sock.exists(),
+            "ground bblink must unlink its owned UDS socket on graceful SIGTERM shutdown"
+        );
+        assert!(
+            !v_sock.exists(),
+            "vehicle bblink must unlink its owned UDS socket on graceful SIGTERM shutdown"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = g_child.kill();
+        let _ = v_child.kill();
+        let _ = g_child.wait();
+        let _ = v_child.wait();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Full per-vehicle initial LinkState snapshot
+// spec: bblink-ipc / Authenticated session-bound UDP RF envelope and peer ClockSync lifetime bound
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_state_watch_never_loses_transitions_during_snapshot_or_backpressure() {
+    use tokio::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("bblink-ls-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let g_sock = dir.join("ground.sock");
+    let v_sock = dir.join("vehicle.sock");
+
+    let g_key = key_from_byte(0xA1);
+    let v1_key = key_from_byte(0xA2);
+    let v2_key = key_from_byte(0xA3);
+    let bbops_key = key_from_byte(0xA4);
+    let bbnav_key = key_from_byte(0xA5);
+
+    let g_hash = [0x60u8; 16];
+    let v1_hash = [0x61u8; 16];
+    let v2_hash = [0x62u8; 16];
+
+    let r1 = VehicleRoute {
+        sysid: 1,
+        dest_hash: v1_hash,
+        domain: VehicleDomain::Rover,
+    };
+    let r2 = VehicleRoute {
+        sysid: 2,
+        dest_hash: v2_hash,
+        domain: VehicleDomain::Biped,
+    };
+
+    let ground = start_ground_daemon(GroundDaemonConfig {
+        local_dest_hash: g_hash,
+        local_key: g_key.clone(),
+        udp_bind: "127.0.0.1:0".parse().unwrap(),
+        ground_ipc_path: Some(g_sock.clone()),
+        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+        vehicles: vec![r1, r2],
+        rf_peers: vec![
+            RfPeerConfig {
+                dest_hash: v1_hash,
+                pubkey: v1_key.verifying_key_bytes(),
+                udp_addr: "127.0.0.1:9".parse().unwrap(),
+            },
+            RfPeerConfig {
+                dest_hash: v2_hash,
+                pubkey: v2_key.verifying_key_bytes(),
+                udp_addr: "127.0.0.1:9".parse().unwrap(),
+            },
+        ],
+        initial_vehicle_tiers: HashMap::new(),
+        clock: MonotonicClock::host_monotonic(),
+        test_tx_delay_ms: 0,
+    })
+    .await
+    .unwrap();
+
+    // 1. Ground: connect bbops, do NOT read snapshot yet, immediately mutate vehicle 1 tier
+    //    while snapshot writes are in flight -> initial snapshot + latest delta MUST arrive!
+    let mut bbops = connect_ipc_client(
+        &g_sock,
+        IpcRole::GroundClient,
+        &bbops_key,
+        &g_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    assert!(ground.set_vehicle_tier(1, IpcLinkTier::MeshHighRate).await);
+
+    let mut observed_v1 = None;
+    let mut observed_v2 = None;
+    let mut frame_count = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && observed_v1 != Some(IpcLinkTier::MeshHighRate) {
+        if let Ok(Ok(IpcFrame::LinkState {
+            dest_hash,
+            link_tier,
+        })) = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_ipc_frame(&mut bbops, IpcRole::GroundClient),
+        )
+        .await
+        {
+            frame_count += 1;
+            if dest_hash == v1_hash {
+                observed_v1 = Some(link_tier);
+            } else if dest_hash == v2_hash {
+                observed_v2 = Some(link_tier);
+            }
+        }
+    }
+    assert!(
+        frame_count >= 2,
+        "must deliver full 2-vehicle initial snapshot"
+    );
+    assert_eq!(observed_v1, Some(IpcLinkTier::MeshHighRate));
+    assert_eq!(observed_v2, Some(IpcLinkTier::Unavailable));
+
+    // 2. Ground backpressure: stop reading bbops, flood 300 rejected velocity frames (saturating
+    //    the 256-slot mpsc queue), then flip BOTH tiers -> latest LinkState deltas MUST arrive!
+    let now_g = MonotonicClock::host_monotonic().now_us();
+    for _ in 0..300 {
+        let _ = write_ipc_frame(
+            &mut bbops,
+            &IpcFrame::TeleopVelocity {
+                sysid: 2, // Unavailable -> produces immediate CmdReject on mpsc!
+                created_mono_us: now_g,
+                deadline_mono_us: now_g + 200_000,
+                frame: VEL_FRAME_LOCAL_NED,
+                vx_m_s: 1.0,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(ground.set_vehicle_tier(1, IpcLinkTier::Unavailable).await);
+    assert!(ground.set_vehicle_tier(2, IpcLinkTier::MeshHighRate).await);
+
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < drain_deadline
+        && (observed_v1 != Some(IpcLinkTier::Unavailable)
+            || observed_v2 != Some(IpcLinkTier::MeshHighRate))
+    {
+        if let Ok(Ok(frame)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_ipc_frame(&mut bbops, IpcRole::GroundClient),
+        )
+        .await
+            && let IpcFrame::LinkState {
+                dest_hash,
+                link_tier,
+            } = frame
+        {
+            if dest_hash == v1_hash {
+                observed_v1 = Some(link_tier);
+            } else if dest_hash == v2_hash {
+                observed_v2 = Some(link_tier);
+            }
+        }
+    }
+    assert_eq!(
+        observed_v1,
+        Some(IpcLinkTier::Unavailable),
+        "ground LinkState v1=Unavailable must survive full-queue backpressure"
+    );
+    assert_eq!(
+        observed_v2,
+        Some(IpcLinkTier::MeshHighRate),
+        "ground LinkState v2=MeshHighRate must survive full-queue backpressure"
+    );
+
+    // 3. Vehicle: connect bbnav, mutate tier during snapshot write AND across rapid flips ->
+    //    latest LinkState MUST always be delivered!
+    let vehicle = start_vehicle_daemon(VehicleDaemonConfig {
+        vehicle_route: r1,
+        local_key: v1_key.clone(),
+        udp_bind: "127.0.0.1:0".parse().unwrap(),
+        ground_peer: RfPeerConfig {
+            dest_hash: g_hash,
+            pubkey: g_key.verifying_key_bytes(),
+            udp_addr: "127.0.0.1:9".parse().unwrap(),
+        },
+        vehicle_ipc_path: Some(v_sock.clone()),
+        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+        initial_link_tier: IpcLinkTier::Unavailable,
+        clock: MonotonicClock::host_monotonic(),
+    })
+    .await
+    .unwrap();
+
+    let mut bbnav = connect_ipc_client(
+        &v_sock,
+        IpcRole::VehicleClient,
+        &bbnav_key,
+        &v1_key.verifying_key_bytes(),
+    )
+    .await
+    .unwrap();
+    vehicle.set_link_tier(IpcLinkTier::MeshHighRate);
+
+    let mut v_latest = None;
+    let v_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < v_deadline && v_latest != Some(IpcLinkTier::MeshHighRate) {
+        if let Ok(Ok(IpcFrame::LinkState {
+            dest_hash,
+            link_tier,
+        })) = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_ipc_frame(&mut bbnav, IpcRole::VehicleClient),
+        )
+        .await
+        {
+            assert_eq!(dest_hash, v1_hash);
+            v_latest = Some(link_tier);
+        }
+    }
+    assert_eq!(v_latest, Some(IpcLinkTier::MeshHighRate));
+
+    // Rapid flip sequence while unread -> coalesced final Unavailable MUST arrive!
+    vehicle.set_link_tier(IpcLinkTier::Unavailable);
+    vehicle.set_link_tier(IpcLinkTier::MeshHighRate);
+    vehicle.set_link_tier(IpcLinkTier::Unavailable);
+    let v_deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < v_deadline2 && v_latest != Some(IpcLinkTier::Unavailable) {
+        if let Ok(Ok(IpcFrame::LinkState { link_tier, .. })) = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_ipc_frame(&mut bbnav, IpcRole::VehicleClient),
+        )
+        .await
+        {
+            v_latest = Some(link_tier);
+        }
+    }
+    assert_eq!(
+        v_latest,
+        Some(IpcLinkTier::Unavailable),
+        "vehicle LinkState watch must coalesce rapid flips and deliver latest Unavailable"
+    );
+
+    drop(bbops);
+    drop(bbnav);
+    vehicle.stop().await;
+    ground.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

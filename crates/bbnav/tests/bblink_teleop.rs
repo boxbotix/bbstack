@@ -2637,181 +2637,440 @@ async fn bblink_arbiter_heartbeats_report_actual_mode_and_deadman_and_reject_uns
 // spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
 #[tokio::test(start_paused = true)]
 async fn biped_local_ned_and_rover_body_ned_gate_yaw_rotation_on_fresh_valid_attitude() {
-    let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Biped);
-    let runner =
-        PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config()).unwrap();
-    let sup = PolicySupervisor::new(runner, handle.command_handle());
-    let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), Some(sup)).unwrap();
-    let mut mcu_us = 0u64;
-    let mut now_v = 70_000_000u64;
+    // Helper that pumps ONLY Ping/Pong (suppressing McuTelemetry) so link health stays Healthy
+    // while telemetry ages past 200 ms — isolating the telemetry freshness gate from link health!
+    async fn pump_pongs_only_ms(
+        node: &mut VirtualReflexNode,
+        mcu_io: &mut tokio::io::DuplexStream,
+        mcu_us: &mut u64,
+        now_v: &mut u64,
+        ms: u64,
+    ) {
+        let mut rx_buf = [0u8; 4096];
+        let mut pbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        for _ in 0..ms {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            *mcu_us += 1_000;
+            *now_v += 1_000;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(Ok(k)) =
+                tokio::time::timeout(Duration::from_millis(0), mcu_io.read(&mut rx_buf)).await
+            {
+                if k == 0 {
+                    break;
+                }
+                node.feed_companion_bytes(*mcu_us, &rx_buf[..k]);
+            }
+            while node.wire_trunk().has_pending_pong() {
+                if let Ok(Some(slice)) = node.wire_trunk_mut().encode_next_pong(*mcu_us, &mut pbuf)
+                {
+                    let _ = mcu_io.write_all(slice).await;
+                }
+            }
+        }
+    }
 
-    let _ = step_world_ms(
-        &mut arbiter,
-        &mut node,
-        &mut mcu_io,
-        &mut mcu_us,
-        &mut now_v,
-        650,
-        true,
-    )
-    .await;
-    assert!(arbiter.handle_link_state([0xBB; 16], 2));
-    for raw_cmd in [2u8, 9, 1, 8] {
-        assert_eq!(
-            arbiter.handle_supervisory_cmd(
-                BblinkSupervisoryCmd {
-                    sysid: 1,
-                    created_mono_us: now_v,
-                    deadline_mono_us: now_v + 500_000,
-                    raw_cmd,
-                    param: 0.0,
-                },
-                now_v,
-            ),
-            None
-        );
+    // Helper to inject one McuTelemetry sample carrying an explicit 90-degree yaw quaternion.
+    async fn inject_yaw90_telemetry(
+        domain: VehicleDomain,
+        mcu_io: &mut tokio::io::DuplexStream,
+        mcu_us: u64,
+        armed: bool,
+    ) {
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        let telem = bbwire::McuTelemetry {
+            uptime_us: mcu_us,
+            active_authority: ControlAuthority::CompanionTeleop,
+            armed,
+            domain: Some(domain),
+            param_status: bbwire::ParamLoadStatus::Loaded,
+            quat_wxyz: [s, 0.0, 0.0, s], // +90 deg yaw (NED -> FRD)
+            imu: bbwire::ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut buf).unwrap();
+        mcu_io.write_all(wire).await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // === A. Biped LOCAL_NED (frame = 1) ===
+    {
+        let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Biped);
+        let runner =
+            PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config())
+                .unwrap();
+        let sup = PolicySupervisor::new(runner, handle.command_handle());
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), Some(sup)).unwrap();
+        let mut mcu_us = 0u64;
+        let mut now_v = 70_000_000u64;
+
         let _ = step_world_ms(
             &mut arbiter,
             &mut node,
             &mut mcu_io,
             &mut mcu_us,
             &mut now_v,
-            60,
+            650,
             true,
         )
         .await;
+        assert!(arbiter.handle_link_state([0xBB; 16], 2));
+        for raw_cmd in [2u8, 9, 1, 8] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                60,
+                true,
+            )
+            .await;
+        }
+
+        // 1. Unavailable identity (attitude_valid == false) -> LOCAL_NED rejected!
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 200_000,
+                        frame: 1,
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    now_v,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields
+        );
+
+        // 2. Enable attitude_valid, keep Ping/Pong HEALTHY for 250 ms with no new telemetry ->
+        //    trunk stays Healthy, yet stale (> 200 ms) telemetry rejects Biped LOCAL_NED!
+        arbiter.set_attitude_valid(true);
+        pump_pongs_only_ms(&mut node, &mut mcu_io, &mut mcu_us, &mut now_v, 250).await;
+        assert_eq!(
+            handle.observe_state().health.state,
+            bbnav::LinkHealthState::Healthy,
+            "link must remain Healthy via Pong while telemetry ages past 200 ms"
+        );
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 200_000,
+                        frame: 1,
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    now_v,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields
+        );
+
+        // 3. Fresh valid 90-degree yaw telemetry: accepted at exact 200_000 us boundary (producing
+        //    rotated body FRD twist vy = -1.0 for north input vx_n = +1.0!), rejected at 200_001 us!
+        inject_yaw90_telemetry(VehicleDomain::Biped, &mut mcu_io, mcu_us, true).await;
+        let telem_rx_us = handle.observe_state().telemetry.unwrap().1;
+        let delta_to_200ms = (telem_rx_us + 200_000).saturating_sub(handle.now_companion_us());
+        tokio::time::advance(Duration::from_micros(delta_to_200ms)).await;
+        now_v += delta_to_200ms;
+        assert_eq!(
+            handle.now_companion_us().saturating_sub(telem_rx_us),
+            200_000
+        );
+        assert_eq!(
+            arbiter.handle_teleop_velocity(
+                BblinkVelocityCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 200_000,
+                    frame: 1, // LOCAL_NED north = +1.0 m/s
+                    vx_m_s: 1.0,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+        assert!(arbiter.has_active_twist());
+
+        // 1 us past 200 ms (age == 200_001 us) -> rejected!
+        tokio::time::advance(Duration::from_micros(1)).await;
+        now_v += 1;
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 200_000,
+                        frame: 1,
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    now_v,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields
+        );
+        let _ = handle.shutdown().await;
+    }
+}
+
+// spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
+#[tokio::test(start_paused = true)]
+async fn rover_body_ned_gates_yaw_rotation_on_fresh_valid_attitude_with_healthy_pings() {
+    async fn pump_pongs_only_ms(
+        node: &mut VirtualReflexNode,
+        mcu_io: &mut tokio::io::DuplexStream,
+        mcu_us: &mut u64,
+        now_v: &mut u64,
+        ms: u64,
+    ) {
+        let mut rx_buf = [0u8; 4096];
+        let mut pbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        for _ in 0..ms {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            *mcu_us += 1_000;
+            *now_v += 1_000;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(Ok(k)) =
+                tokio::time::timeout(Duration::from_millis(0), mcu_io.read(&mut rx_buf)).await
+            {
+                if k == 0 {
+                    break;
+                }
+                node.feed_companion_bytes(*mcu_us, &rx_buf[..k]);
+            }
+            while node.wire_trunk().has_pending_pong() {
+                if let Ok(Some(slice)) = node.wire_trunk_mut().encode_next_pong(*mcu_us, &mut pbuf)
+                {
+                    let _ = mcu_io.write_all(slice).await;
+                }
+            }
+        }
     }
 
-    // 1. Unavailable identity (attitude_valid == false) -> LOCAL_NED rejected!
-    assert_eq!(
-        arbiter
-            .handle_teleop_velocity(
+    async fn inject_yaw90_telemetry(
+        domain: VehicleDomain,
+        mcu_io: &mut tokio::io::DuplexStream,
+        mcu_us: u64,
+        armed: bool,
+    ) {
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        let telem = bbwire::McuTelemetry {
+            uptime_us: mcu_us,
+            active_authority: ControlAuthority::CompanionTeleop,
+            armed,
+            domain: Some(domain),
+            param_status: bbwire::ParamLoadStatus::Loaded,
+            quat_wxyz: [s, 0.0, 0.0, s], // +90 deg yaw (NED -> FRD)
+            imu: bbwire::ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let wire = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut buf).unwrap();
+        mcu_io.write_all(wire).await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // === B. Rover BODY_NED (frame = 8) ===
+    {
+        let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Rover);
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+        let mut mcu_us = 0u64;
+        let mut now_v = 71_000_000u64;
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            650,
+            false,
+        )
+        .await;
+        assert!(arbiter.handle_link_state([0xAA; 16], 2));
+        for raw_cmd in [2u8, 3, 1] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                60,
+                false,
+            )
+            .await;
+        }
+        assert!(
+            node.mux_mut().is_armed(),
+            "Rover must arm: arm_outcome={:?}, last_cmd={:?}, health={:?}",
+            node.last_arm_outcome(),
+            node.last_command(),
+            handle.observe_state().health
+        );
+
+        // 1. Unavailable identity -> Rover BODY_NED (frame = 8) rejected!
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 200_000,
+                        frame: 8,
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    now_v,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields
+        );
+
+        // 2. Enable attitude_valid, keep Ping/Pong HEALTHY for 250 ms without new telemetry ->
+        //    stale telemetry rejects Rover BODY_NED even while trunk stays Healthy!
+        arbiter.set_attitude_valid(true);
+        pump_pongs_only_ms(&mut node, &mut mcu_io, &mut mcu_us, &mut now_v, 250).await;
+        assert_eq!(
+            handle.observe_state().health.state,
+            bbnav::LinkHealthState::Healthy
+        );
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 200_000,
+                        frame: 8,
+                        vx_m_s: 1.0,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    now_v,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields
+        );
+
+        // 3. Inject fresh valid +90 deg yaw telemetry: body forward (+1.0, 0.0) rotates to
+        //    LOCAL_NED east (0.0, +1.0) on the actual wire CompanionCommand!
+        inject_yaw90_telemetry(VehicleDomain::Rover, &mut mcu_io, mcu_us, true).await;
+        assert_eq!(
+            arbiter.handle_teleop_velocity(
                 BblinkVelocityCmd {
                     sysid: 1,
                     created_mono_us: now_v,
                     deadline_mono_us: now_v + 200_000,
-                    frame: 1,
+                    frame: 8, // BODY_NED forward = +1.0 m/s
                     vx_m_s: 1.0,
                     vy_m_s: 0.0,
                     vz_m_s: 0.0,
                     yaw_rate_rad_s: 0.0,
                 },
                 now_v,
-            )
-            .unwrap()
-            .reason,
-        BblinkRejectReason::InvalidFields
-    );
-
-    // 2. Enable attitude_valid, advance 250 ms without new telemetry -> stale (> 200 ms) rejected!
-    arbiter.set_attitude_valid(true);
-    tokio::time::advance(Duration::from_millis(250)).await;
-    now_v += 250_000;
-    assert_eq!(
-        arbiter
-            .handle_teleop_velocity(
-                BblinkVelocityCmd {
-                    sysid: 1,
-                    created_mono_us: now_v,
-                    deadline_mono_us: now_v + 200_000,
-                    frame: 1,
-                    vx_m_s: 1.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
+            ),
+            None
+        );
+        let (frames, _) = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            30,
+            false,
+        )
+        .await;
+        let rotated_vel = frames
+            .iter()
+            .find_map(|f| match f {
+                CompanionFrame::Command(c) => match c.mode {
+                    CompanionMode::TeleopVelocity { vx_m_s, vy_m_s, .. }
+                        if vx_m_s.abs() + vy_m_s.abs() > 0.5 =>
+                    {
+                        Some((vx_m_s, vy_m_s))
+                    }
+                    _ => None,
                 },
-                now_v,
-            )
-            .unwrap()
-            .reason,
-        BblinkRejectReason::InvalidFields
-    );
-
-    // 3. Fresh valid telemetry with attitude_valid = true -> accepted at exact 200 ms boundary,
-    //    rejected at 200_001 us and 250_001 us!
-    let _ = step_world_ms(
-        &mut arbiter,
-        &mut node,
-        &mut mcu_io,
-        &mut mcu_us,
-        &mut now_v,
-        40,
-        true,
-    )
-    .await;
-    let telem_rx_us = handle.observe_state().telemetry.unwrap().1;
-    let delta_to_200ms = (telem_rx_us + 200_000).saturating_sub(handle.now_companion_us());
-    tokio::time::advance(Duration::from_micros(delta_to_200ms)).await;
-    now_v += delta_to_200ms;
-    assert_eq!(
-        handle.now_companion_us().saturating_sub(telem_rx_us),
-        200_000
-    );
-    assert_eq!(
-        arbiter.handle_teleop_velocity(
-            BblinkVelocityCmd {
-                sysid: 1,
-                created_mono_us: now_v,
-                deadline_mono_us: now_v + 200_000,
-                frame: 1,
-                vx_m_s: 1.0,
-                vy_m_s: 0.0,
-                vz_m_s: 0.0,
-                yaw_rate_rad_s: 0.0,
-            },
-            now_v,
-        ),
-        None
-    );
-    assert!(arbiter.has_active_twist());
-
-    // 1 us past the 200 ms boundary (age == 200_001 us) -> rejected!
-    tokio::time::advance(Duration::from_micros(1)).await;
-    now_v += 1;
-    assert_eq!(
-        arbiter
-            .handle_teleop_velocity(
-                BblinkVelocityCmd {
-                    sysid: 1,
-                    created_mono_us: now_v,
-                    deadline_mono_us: now_v + 200_000,
-                    frame: 1,
-                    vx_m_s: 1.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
-                },
-                now_v,
-            )
-            .unwrap()
-            .reason,
-        BblinkRejectReason::InvalidFields
-    );
-
-    // Well past 200 ms (age == 250_001 us) -> rejected!
-    tokio::time::advance(Duration::from_millis(50)).await;
-    now_v += 50_000;
-    assert_eq!(
-        arbiter
-            .handle_teleop_velocity(
-                BblinkVelocityCmd {
-                    sysid: 1,
-                    created_mono_us: now_v,
-                    deadline_mono_us: now_v + 200_000,
-                    frame: 1,
-                    vx_m_s: 1.0,
-                    vy_m_s: 0.0,
-                    vz_m_s: 0.0,
-                    yaw_rate_rad_s: 0.0,
-                },
-                now_v,
-            )
-            .unwrap()
-            .reason,
-        BblinkRejectReason::InvalidFields
-    );
-
-    let _ = handle.shutdown().await;
+                _ => None,
+            })
+            .expect("Rover BODY_NED +90 deg rotated velocity must be emitted on wire");
+        assert!(
+            rotated_vel.0.abs() < 1e-4 && (rotated_vel.1 - 1.0).abs() < 1e-4,
+            "expected LOCAL_NED (0.0, +1.0) for +90 deg yaw body forward, got {rotated_vel:?}"
+        );
+        let _ = handle.shutdown().await;
+    }
 }
 
 // spec: wire-link / Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
@@ -2891,6 +3150,1325 @@ async fn bbnav_vehicle_ipc_client_closes_immediately_on_malformed_header_without
         ..TrunkConfig::default()
     };
     let task = bbnav::start_trunk_bblink_ipc(&cfg, &handle).await.unwrap();
+    server_task.await.unwrap();
+    task.stop().await;
+    let _ = handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Single-slot stop cancellation and observable CmdReject refusal
+// spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
+#[tokio::test(start_paused = true)]
+async fn single_disarm_and_crouch_survive_immediate_motion_lower_stops_and_ipc_eof_on_actual_mux() {
+    // 1. Rover armed: single Disarm immediately followed by (a) fresh 1.5 m/s velocity 5 ms later,
+    //    (b) lower-ranked HoldPosition, or (c) immediate same-boot IPC EOF -> in EVERY case the
+    //    actual Rover CommandMux MUST disarm with ZERO second Disarm!
+    for follow_kind in ["velocity_5ms_later", "hold_lower_stop", "immediate_ipc_eof"] {
+        let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Rover);
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+        let mut mcu_us = 0u64;
+        let mut now_v = 80_000_000u64;
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            650,
+            false,
+        )
+        .await;
+        assert!(arbiter.handle_link_state([0xAA; 16], 2));
+        for raw_cmd in [2u8, 3, 1] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                60,
+                false,
+            )
+            .await;
+        }
+        assert!(node.mux_mut().is_armed());
+
+        // Single Disarm, immediately followed without yielding to the writer!
+        let disarm_trunk_us = handle.now_companion_us();
+        let disarm_v_us = now_v;
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: disarm_v_us,
+                    deadline_mono_us: disarm_v_us + 500_000,
+                    raw_cmd: 2, // Disarm
+                    param: 0.0,
+                },
+                disarm_v_us,
+                disarm_trunk_us,
+            ),
+            None
+        );
+        match follow_kind {
+            "velocity_5ms_later" => {
+                // Simulate reviewer's exact repro: fresh 1.5 m/s velocity with +5 ms receipt stamp
+                // consumed in the same burst before the writer delivers Disarm!
+                tokio::time::advance(Duration::from_millis(5)).await;
+                now_v += 5_000;
+                let vel_trunk_us = handle.now_companion_us();
+                assert_eq!(
+                    arbiter.handle_teleop_velocity_at(
+                        BblinkVelocityCmd {
+                            sysid: 1,
+                            created_mono_us: now_v,
+                            deadline_mono_us: now_v + 250_000,
+                            frame: 1,
+                            vx_m_s: 1.5,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                        now_v,
+                        vel_trunk_us,
+                    ),
+                    None
+                );
+            }
+            "hold_lower_stop" => {
+                assert_eq!(
+                    arbiter.handle_supervisory_cmd_at(
+                        BblinkSupervisoryCmd {
+                            sysid: 1,
+                            created_mono_us: disarm_v_us,
+                            deadline_mono_us: disarm_v_us + 500_000,
+                            raw_cmd: 3, // Hold (lower-ranked stop)
+                            param: 0.0,
+                        },
+                        disarm_v_us,
+                        disarm_trunk_us,
+                    ),
+                    None
+                );
+            }
+            "immediate_ipc_eof" => {
+                arbiter.on_disconnect_or_reboot();
+            }
+            _ => unreachable!(),
+        }
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            60,
+            false,
+        )
+        .await;
+        assert!(
+            !node.mux_mut().is_armed(),
+            "Rover single Disarm followed by {follow_kind} must disarm actual mux without a second Disarm"
+        );
+        let _ = handle.shutdown().await;
+    }
+
+    // 2. Biped in Walk: single Disarm or CrouchSafe followed immediately by LeggedJointTargets,
+    //    lower-ranked HoldPosition, or immediate same-boot IPC EOF -> actual Biped supervisor
+    //    MUST enter Crouching (and disarm on Disarm) with ZERO second Disarm!
+    for (stop_cmd, follow_kind, expect_locked) in [
+        (2u8, "targets", true),
+        (9u8, "targets", false),
+        (2u8, "hold", true),
+        (2u8, "eof", true),
+    ] {
+        let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Biped);
+        let runner =
+            PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config())
+                .unwrap();
+        let sup = PolicySupervisor::new(runner, handle.command_handle());
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), Some(sup)).unwrap();
+        let mut mcu_us = 0u64;
+        let mut now_v = 81_000_000u64;
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            650,
+            true,
+        )
+        .await;
+        assert!(arbiter.handle_link_state([0xBB; 16], 2));
+        for raw_cmd in [2u8, 9, 1, 8] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                60,
+                true,
+            )
+            .await;
+        }
+        assert_eq!(
+            node.last_legged_output().unwrap().phase,
+            LeggedPosturePhase::CompanionActive
+        );
+
+        assert_eq!(
+            arbiter.handle_supervisory_cmd(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 500_000,
+                    raw_cmd: stop_cmd,
+                    param: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+        match follow_kind {
+            "targets" => {
+                let cmd = handle.command_handle();
+                let obs = cmd.observe_state();
+                let t_now = cmd.now_companion_us();
+                assert!(cmd.set_command_mode_for_boot(
+                    obs.boot_session_epoch,
+                    t_now,
+                    CompanionMode::LeggedJointTargets(bbwire::LeggedJointTargets {
+                        active_mask: 0x000f,
+                        pos_le: [0x10; 32],
+                        vel_le: [0; 32],
+                        trq_le: [0; 32],
+                        kp_scale: [0x80; 16],
+                        kd_scale: [0x40; 16],
+                    }),
+                ));
+            }
+            "hold" => {
+                assert_eq!(
+                    arbiter.handle_supervisory_cmd(
+                        BblinkSupervisoryCmd {
+                            sysid: 1,
+                            created_mono_us: now_v,
+                            deadline_mono_us: now_v + 500_000,
+                            raw_cmd: 3, // Hold
+                            param: 0.0,
+                        },
+                        now_v,
+                    ),
+                    None
+                );
+            }
+            "eof" => {
+                arbiter.on_disconnect_or_reboot();
+            }
+            _ => unreachable!(),
+        }
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            60,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(
+                node.last_legged_output().unwrap().phase,
+                LeggedPosturePhase::Crouching { lock_until_disarm, .. } if lock_until_disarm == expect_locked
+            ),
+            "Biped stop_cmd={stop_cmd} followed by {follow_kind} must enter Crouching(lock={expect_locked}), got {:?}",
+            node.last_legged_output().unwrap().phase
+        );
+        if expect_locked {
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                750,
+                true,
+            )
+            .await;
+            assert!(
+                !node.mux_mut().is_armed(),
+                "Biped Disarm followed by {follow_kind} must complete crouch and disarm mux"
+            );
+        }
+        let _ = handle.shutdown().await;
+    }
+}
+
+// spec: bblink-ipc / Authenticated session-bound UDP RF envelope and peer ClockSync lifetime bound
+// spec: wire-link / Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
+#[tokio::test(start_paused = true)]
+async fn rover_first_300ms_underflow_refusal_and_inter_sample_preemption_never_extend_expiry() {
+    let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Rover);
+    let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+    let mut mcu_us = 0u64;
+    let mut now_v = 90_000_000u64;
+
+    // Step ONLY until healthy + Loaded (around ~80 ms < 300 ms trunk uptime!).
+    for _ in 0..200 {
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            5,
+            false,
+        )
+        .await;
+        let obs = handle.observe_state();
+        if obs.boot_loaded_confirmed_us.is_some()
+            && obs.health.state == bbnav::LinkHealthState::Healthy
+            && obs.health.clock_locked
+        {
+            break;
+        }
+    }
+    assert!(
+        handle.now_companion_us() < 200_000,
+        "test must check Rover short-lifetime refusal during the first 300 ms of trunk uptime (now={} us)",
+        handle.now_companion_us()
+    );
+    assert!(arbiter.handle_link_state([0xAA; 16], 2));
+
+    // 1. Short 10 ms remaining lifetime during the first 300 ms of trunk uptime:
+    //    `deadline_trunk_us < 300_000` -> checked_sub underflows -> MUST refuse (never saturate to 0)!
+    assert_eq!(
+        arbiter
+            .handle_teleop_velocity(
+                BblinkVelocityCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 10_000,
+                    frame: 1,
+                    vx_m_s: 1.5,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+                now_v,
+            )
+            .unwrap()
+            .reason,
+        BblinkRejectReason::ExpiredOrFuture
+    );
+    assert!(!arbiter.has_active_rover_vel());
+
+    // Advance past 650 ms so StationaryDetector is satisfied and trunk uptime > 300 ms.
+    let _ = step_world_ms(
+        &mut arbiter,
+        &mut node,
+        &mut mcu_io,
+        &mut mcu_us,
+        &mut now_v,
+        600,
+        false,
+    )
+    .await;
+    for raw_cmd in [2u8, 3] {
+        assert_eq!(
+            arbiter.handle_supervisory_cmd(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 500_000,
+                    raw_cmd,
+                    param: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            40,
+            false,
+        )
+        .await;
+    }
+
+    // 2. Inter-sample preemption: trunk sampled at T (5 ms left), then 10 ms preemption before
+    //    vehicle CLOCK_MONOTONIC is sampled (`rx_v_us = T_v + 10 ms > deadline_v = T_v + 5 ms`) ->
+    //    Arm MUST be rejected and emit zero ArmRequest frames!
+    let rx_trunk_before_preempt = handle.now_companion_us();
+    let arm_created_v = now_v;
+    let arm_deadline_v = now_v + 5_000;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    now_v += 10_000;
+    let rx_v_after_preempt = now_v;
+    assert_eq!(
+        arbiter
+            .handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: arm_created_v,
+                    deadline_mono_us: arm_deadline_v,
+                    raw_cmd: 1, // Arm
+                    param: 0.0,
+                },
+                rx_v_after_preempt,
+                rx_trunk_before_preempt,
+            )
+            .unwrap()
+            .reason,
+        BblinkRejectReason::ExpiredOrFuture
+    );
+    let (frames, _) = step_world_ms(
+        &mut arbiter,
+        &mut node,
+        &mut mcu_io,
+        &mut mcu_us,
+        &mut now_v,
+        40,
+        false,
+    )
+    .await;
+    assert!(!node.mux_mut().is_armed());
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f, CompanionFrame::ArmRequest(_)))
+    );
+
+    // 3. Arm legitimately, then send a 10 ms remaining velocity at uptime > 300 ms and verify
+    //    the wire frame carries source_age_us >= 290_000 and clamps to 0.0 m/s after 15 ms!
+    assert_eq!(
+        arbiter.handle_supervisory_cmd(
+            BblinkSupervisoryCmd {
+                sysid: 1,
+                created_mono_us: now_v,
+                deadline_mono_us: now_v + 500_000,
+                raw_cmd: 1,
+                param: 0.0,
+            },
+            now_v,
+        ),
+        None
+    );
+    let _ = step_world_ms(
+        &mut arbiter,
+        &mut node,
+        &mut mcu_io,
+        &mut mcu_us,
+        &mut now_v,
+        60,
+        false,
+    )
+    .await;
+    assert!(node.mux_mut().is_armed());
+
+    assert_eq!(
+        arbiter.handle_teleop_velocity(
+            BblinkVelocityCmd {
+                sysid: 1,
+                created_mono_us: now_v,
+                deadline_mono_us: now_v + 10_000,
+                frame: 1,
+                vx_m_s: 1.5,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            },
+            now_v,
+        ),
+        None
+    );
+    let (vframes, _) = step_world_ms(
+        &mut arbiter,
+        &mut node,
+        &mut mcu_io,
+        &mut mcu_us,
+        &mut now_v,
+        20,
+        false,
+    )
+    .await;
+    for f in &vframes {
+        if let CompanionFrame::Command(c) = f
+            && matches!(c.mode, CompanionMode::TeleopVelocity { vx_m_s, .. } if vx_m_s > 1.0)
+        {
+            assert!(
+                c.source_age_us >= 290_000,
+                "10 ms remaining Rover frame must carry source_age_us >= 290_000, got {}",
+                c.source_age_us
+            );
+        }
+    }
+    assert!(matches!(
+        node.step_1khz(mcu_us).0.command,
+        bbcore::MuxCommand::CompanionTeleop { velocity, .. } if velocity.vx_m_s == 0.0
+    ));
+    let _ = handle.shutdown().await;
+}
+
+// spec: wire-link / Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
+// spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
+#[tokio::test(start_paused = true)]
+async fn conservatively_mapped_rf_receipt_gates_queued_frames_across_loaded_and_relock_including_ties()
+ {
+    let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Rover);
+    let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+    let mut mcu_us = 0u64;
+    let mut now_v = 95_000_000u64;
+
+    for _ in 0..200 {
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            5,
+            false,
+        )
+        .await;
+        let obs = handle.observe_state();
+        if obs.boot_loaded_confirmed_us.is_some()
+            && obs.health.state == bbnav::LinkHealthState::Healthy
+        {
+            break;
+        }
+    }
+    assert!(arbiter.handle_link_state([0xAA; 16], 2));
+    let confirmed_us = handle.observe_state().boot_loaded_confirmed_us.unwrap();
+
+    // Advance 600 ms AFTER Loaded so local UDS read `rx_trunk_us` is well past confirmation,
+    // simulating a frame buffered in the vehicle writer queue or Unix socket across Loaded!
+    let _ = step_world_ms(
+        &mut arbiter,
+        &mut node,
+        &mut mcu_io,
+        &mut mcu_us,
+        &mut now_v,
+        600,
+        false,
+    )
+    .await;
+    let rx_trunk_us = handle.now_companion_us();
+    assert!(rx_trunk_us >= confirmed_us + 600_000);
+
+    // 1. Pre-confirmation (`confirmed_us - 1`) and exact tie (`confirmed_us`) RF receipt mapped
+    //    via `created_mono_us` MUST be rejected with InvalidFields for Arm, Disarm, Hold, and
+    //    velocity even though local UDS read `rx_trunk_us` is 600 ms after confirmation!
+    for mapped_rf_rx in [confirmed_us - 1, confirmed_us] {
+        let ipc_wait_us = rx_trunk_us - mapped_rf_rx;
+        let created_v = now_v - ipc_wait_us;
+        for raw_cmd in [1u8, 2, 3] {
+            assert_eq!(
+                arbiter
+                    .handle_supervisory_cmd_at(
+                        BblinkSupervisoryCmd {
+                            sysid: 1,
+                            created_mono_us: created_v,
+                            deadline_mono_us: created_v + 1_500_000,
+                            raw_cmd,
+                            param: 0.0,
+                        },
+                        now_v,
+                        rx_trunk_us,
+                    )
+                    .unwrap()
+                    .reason,
+                BblinkRejectReason::InvalidFields
+            );
+        }
+    }
+    // Velocity buffered 200 ms across Loaded (mapped_rf_rx <= confirmed_us) also rejected!
+    {
+        let (mut node_v, handle_v, mut mcu_io_v) = spawn_node_trunk(VehicleDomain::Biped);
+        let runner =
+            PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config())
+                .unwrap();
+        let sup = PolicySupervisor::new(runner, handle_v.command_handle());
+        let mut arb_v = BblinkTeleopArbiter::new(1, handle_v.command_handle(), Some(sup)).unwrap();
+        let mut mu = 0u64;
+        let mut nv = 96_000_000u64;
+        for _ in 0..200 {
+            let _ = step_world_ms(
+                &mut arb_v,
+                &mut node_v,
+                &mut mcu_io_v,
+                &mut mu,
+                &mut nv,
+                5,
+                true,
+            )
+            .await;
+            let obs = handle_v.observe_state();
+            if obs.boot_loaded_confirmed_us.is_some()
+                && obs.health.state == bbnav::LinkHealthState::Healthy
+            {
+                break;
+            }
+        }
+        assert!(arb_v.handle_link_state([0xBB; 16], 2));
+        let conf_b = handle_v.observe_state().boot_loaded_confirmed_us.unwrap();
+        let _ = step_world_ms(
+            &mut arb_v,
+            &mut node_v,
+            &mut mcu_io_v,
+            &mut mu,
+            &mut nv,
+            100,
+            true,
+        )
+        .await;
+        let rxt = handle_v.now_companion_us();
+        for mapped_rf_rx in [conf_b - 1, conf_b] {
+            let wait_us = rxt - mapped_rf_rx;
+            let created_v = nv - wait_us;
+            assert_eq!(
+                arb_v
+                    .handle_teleop_velocity_at(
+                        BblinkVelocityCmd {
+                            sysid: 1,
+                            created_mono_us: created_v,
+                            deadline_mono_us: created_v + 280_000,
+                            frame: 8,
+                            vx_m_s: 0.5,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                        nv,
+                        rxt,
+                    )
+                    .unwrap()
+                    .reason,
+                BblinkRejectReason::InvalidFields
+            );
+            for raw_cmd in [7u8, 8, 9] {
+                assert_eq!(
+                    arb_v
+                        .handle_supervisory_cmd_at(
+                            BblinkSupervisoryCmd {
+                                sysid: 1,
+                                created_mono_us: created_v,
+                                deadline_mono_us: created_v + 500_000,
+                                raw_cmd,
+                                param: 0.0,
+                            },
+                            nv,
+                            rxt,
+                        )
+                        .unwrap()
+                        .reason,
+                    BblinkRejectReason::InvalidFields
+                );
+            }
+        }
+        let _ = handle_v.shutdown().await;
+    }
+
+    // 2. Positive control: `rf_rx_trunk_us == confirmed_us + 1` succeeds!
+    let wait_ok = rx_trunk_us - (confirmed_us + 1);
+    let created_ok = now_v - wait_ok;
+    assert_eq!(
+        arbiter.handle_supervisory_cmd_at(
+            BblinkSupervisoryCmd {
+                sysid: 1,
+                created_mono_us: created_ok,
+                deadline_mono_us: created_ok + 1_500_000,
+                raw_cmd: 3, // Hold
+                param: 0.0,
+            },
+            now_v,
+            rx_trunk_us,
+        ),
+        None
+    );
+
+    // 3. Reboot relock: pre-reboot `created_mono_us` buffered across reboot -> rejected in boot 2!
+    let pre_reboot_v = now_v;
+    let mut node2 = VirtualReflexNode::with_physics_and_rc_policy(
+        VehicleDomain::Rover,
+        RcPolicy::Optional,
+        SitlConfig::default(),
+    );
+    node2.wire_trunk_mut().reseed_session_nonce(0xCAFE_1234);
+    let mut mcu_us2 = 0u64;
+    for _ in 0..200 {
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node2,
+            &mut mcu_io,
+            &mut mcu_us2,
+            &mut now_v,
+            5,
+            false,
+        )
+        .await;
+        let obs = handle.observe_state();
+        if obs
+            .boot_loaded_confirmed_us
+            .is_some_and(|c| c > rx_trunk_us)
+            && obs.health.state == bbnav::LinkHealthState::Healthy
+        {
+            break;
+        }
+    }
+    let rx_trunk_boot2 = handle.now_companion_us();
+    assert_eq!(
+        arbiter
+            .handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: pre_reboot_v,
+                    deadline_mono_us: pre_reboot_v + 1_500_000,
+                    raw_cmd: 3,
+                    param: 0.0,
+                },
+                now_v,
+                rx_trunk_boot2,
+            )
+            .unwrap()
+            .reason,
+        BblinkRejectReason::InvalidFields
+    );
+
+    let _ = handle.shutdown().await;
+}
+
+// spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
+#[tokio::test(start_paused = true)]
+async fn blocked_tx_writer_walk_expiry_rolls_back_prev_action_and_matches_8byte_clean_oracle() {
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::AsyncWrite;
+
+    #[derive(Default)]
+    struct GateState {
+        blocked: bool,
+        waker: Option<Waker>,
+        tx_bytes: Vec<u8>,
+        all_tx_bytes: Vec<u8>,
+    }
+
+    #[derive(Clone, Default)]
+    struct GatedWriter(Arc<Mutex<GateState>>);
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut st = self.0.lock().unwrap();
+            if st.blocked {
+                st.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            st.tx_bytes.extend_from_slice(buf);
+            st.all_tx_bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+        VehicleDomain::Biped,
+        RcPolicy::Optional,
+        SitlConfig::default(),
+    );
+    let (comp_rx, mut mcu_tx) = tokio::io::duplex(32_768);
+    let gated = GatedWriter::default();
+    let cfg = TrunkConfig {
+        baud_rate: 3_000_000,
+        sysid: 1,
+        ping_interval_us: 25_000,
+        command_interval_us: 20_000,
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rx, gated.clone(), cfg).unwrap();
+    let runner =
+        PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config()).unwrap();
+    let sup = PolicySupervisor::new(runner, handle.command_handle());
+    let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), Some(sup)).unwrap();
+
+    let mut mcu_us = 0u64;
+    let mut now_v = 97_000_000u64;
+    let mut out_buf = Vec::new();
+    let mut jbuf = [0u8; MAX_WIRE_FRAME_LEN];
+    #[allow(clippy::too_many_arguments)]
+    async fn pump_ms(
+        node: &mut VirtualReflexNode,
+        arbiter: &mut BblinkTeleopArbiter,
+        gated: &GatedWriter,
+        mcu_tx: &mut tokio::io::DuplexStream,
+        mcu_us: &mut u64,
+        now_v: &mut u64,
+        out_buf: &mut Vec<u8>,
+        jbuf: &mut [u8; MAX_WIRE_FRAME_LEN],
+    ) {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        *mcu_us += 1_000;
+        *now_v += 1_000;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let chunk: Vec<u8> = gated.0.lock().unwrap().tx_bytes.drain(..).collect();
+        if !chunk.is_empty() {
+            node.feed_companion_bytes(*mcu_us, &chunk);
+        }
+        node.set_joint_telemetry(healthy_biped_joint_bus_telem(*mcu_us));
+        let _ = node.step_1khz(*mcu_us);
+        out_buf.clear();
+        node.poll_companion_tx(*mcu_us, out_buf);
+        if !out_buf.is_empty() {
+            let _ = mcu_tx.write_all(out_buf).await;
+        }
+        let jw = encode_mcu_frame(
+            &McuFrame::JointTelemetry(wire_joint_telemetry(*mcu_us)),
+            jbuf,
+        )
+        .unwrap();
+        let _ = mcu_tx.write_all(jw).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if (*mcu_us).is_multiple_of(20_000) {
+            let _ = arbiter.step_tick(*now_v);
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    for _ in 0..650 {
+        pump_ms(
+            &mut node,
+            &mut arbiter,
+            &gated,
+            &mut mcu_tx,
+            &mut mcu_us,
+            &mut now_v,
+            &mut out_buf,
+            &mut jbuf,
+        )
+        .await;
+    }
+    assert!(arbiter.handle_link_state([0xBB; 16], 2));
+    for raw_cmd in [2u8, 9, 1, 8] {
+        assert_eq!(
+            arbiter.handle_supervisory_cmd(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 500_000,
+                    raw_cmd,
+                    param: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+        for _ in 0..60 {
+            pump_ms(
+                &mut node,
+                &mut arbiter,
+                &gated,
+                &mut mcu_tx,
+                &mut mcu_us,
+                &mut now_v,
+                &mut out_buf,
+                &mut jbuf,
+            )
+            .await;
+        }
+    }
+    assert_eq!(
+        node.last_legged_output().unwrap().phase,
+        LeggedPosturePhase::CompanionActive
+    );
+
+    // Record exact number of clean zero-twist ticks already delivered in Walk so our independent
+    // clean-history oracle matches the exact `prev_action` state right before the blocked TX tick!
+    let mut clean_oracle = make_policy_runner();
+    let mut pre_block_dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    let mut delivered_before_block = 0usize;
+    {
+        let all = gated.0.lock().unwrap().all_tx_bytes.clone();
+        for &b in &all {
+            if let Some(Ok(CompanionFrame::Command(c))) = pre_block_dec.push_byte(b)
+                && matches!(c.mode, CompanionMode::LeggedJointTargets(_))
+            {
+                delivered_before_block += 1;
+            }
+        }
+    }
+    assert!(delivered_before_block > 0);
+    for _ in 0..delivered_before_block {
+        let _ = clean_oracle
+            .step(
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                CommandedTwist::ZERO,
+                &wire_joint_telemetry(0),
+            )
+            .unwrap();
+    }
+    let expected_first_zero_after_skip = clean_oracle
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist::ZERO,
+            &wire_joint_telemetry(0),
+        )
+        .unwrap();
+
+    // Also compute what the corrupted speculative nonzero target would look like so we assert
+    // it NEVER appears on the wire AND its prev_action NEVER leaks into the next zero tick!
+    let mut polluted_oracle = make_policy_runner();
+    for _ in 0..delivered_before_block {
+        let _ = polluted_oracle
+            .step(
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                CommandedTwist::ZERO,
+                &wire_joint_telemetry(0),
+            )
+            .unwrap();
+    }
+    let expired_nonzero_target = polluted_oracle
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist {
+                vx_m_s: 0.9,
+                vy_m_s: 0.0,
+                yaw_rate_rad_s: 0.3,
+            },
+            &wire_joint_telemetry(0),
+        )
+        .unwrap()
+        .targets;
+    let polluted_next_zero = polluted_oracle
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist::ZERO,
+            &wire_joint_telemetry(0),
+        )
+        .unwrap()
+        .targets;
+    assert_ne!(
+        expected_first_zero_after_skip.targets.pos_le[..8],
+        polluted_next_zero.pos_le[..8],
+        "oracle must distinguish clean vs polluted prev_action history across all 4 i16 outputs (8 bytes)"
+    );
+
+    // Clear recorded wire bytes from before the test window, BLOCK the TX writer, stage a
+    // nonzero twist with 1 ms remaining lifetime, run one policy tick (which stages the nonzero
+    // target into the blocked writer!), advance 5 ms past expiry, and UNBLOCK the writer!
+    gated.0.lock().unwrap().all_tx_bytes.clear();
+    gated.0.lock().unwrap().blocked = true;
+    assert_eq!(
+        arbiter.handle_teleop_velocity(
+            BblinkVelocityCmd {
+                sysid: 1,
+                created_mono_us: now_v,
+                deadline_mono_us: now_v + 1_000, // 1 ms remaining!
+                frame: 8,
+                vx_m_s: 0.9,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.3,
+            },
+            now_v,
+        ),
+        None
+    );
+    // Run the policy tick while live (before 1 ms elapses): staged into blocked writer!
+    let _ = arbiter.step_tick(now_v);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    // Advance 5 ms while TX stays blocked so the staged nonzero target expires waiting for TX!
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        mcu_us += 1_000;
+        now_v += 1_000;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+    }
+    // Unblock TX writer and wake it: the expired nonzero target MUST be dropped without wire TX!
+    {
+        let mut st = gated.0.lock().unwrap();
+        st.blocked = false;
+        if let Some(w) = st.waker.take() {
+            w.wake();
+        }
+    }
+    for _ in 0..6 {
+        tokio::task::yield_now().await;
+    }
+    // Now run ONE clean zero-twist tick (the VERY FIRST zero-input tick after expiry!) and pump
+    // 25 ms so the writer emits it on the wire.
+    let _ = arbiter.step_tick(now_v);
+    for _ in 0..25 {
+        pump_ms(
+            &mut node,
+            &mut arbiter,
+            &gated,
+            &mut mcu_tx,
+            &mut mcu_us,
+            &mut now_v,
+            &mut out_buf,
+            &mut jbuf,
+        )
+        .await;
+    }
+
+    // Inspect EVERY emitted LeggedJointTargets wire frame since blocking TX:
+    let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    let mut emitted_targets = Vec::new();
+    for &b in &gated.0.lock().unwrap().all_tx_bytes {
+        if let Some(Ok(CompanionFrame::Command(c))) = dec.push_byte(b)
+            && let CompanionMode::LeggedJointTargets(t) = c.mode
+        {
+            emitted_targets.push(t);
+        }
+    }
+    assert!(
+        !emitted_targets.is_empty(),
+        "must emit the post-expiry zero-twist target once writer unblocks"
+    );
+    for (i, t) in emitted_targets.iter().enumerate() {
+        assert_ne!(
+            t.pos_le[..8],
+            expired_nonzero_target.pos_le[..8],
+            "emitted frame #{i} must NEVER contain the expired nonzero-twist target!"
+        );
+    }
+    // The VERY FIRST emitted target after unblocking MUST match the clean-history oracle across
+    // ALL 4 i16 positions (8 bytes: pos_le[0..8]), proving prev_action was rolled back!
+    assert_eq!(
+        emitted_targets[0].pos_le[..8],
+        expected_first_zero_after_skip.targets.pos_le[..8],
+        "first zero-input target after TX expiry must match clean-history oracle across all 8 bytes (got {:?}, expected {:?}, polluted would be {:?})",
+        &emitted_targets[0].pos_le[..8],
+        &expected_first_zero_after_skip.targets.pos_le[..8],
+        &polluted_next_zero.pos_le[..8]
+    );
+
+    // Positive control: when a live nonzero-twist target IS delivered on the wire (unblocked TX),
+    // `last_delivered_command_revision()` advances past `staged_rev` so the next zero tick
+    // RETAINS the delivered nonzero `prev_action` rather than rolling it back!
+    let rev_before_live = handle.command_handle().last_delivered_command_revision();
+    assert!(rev_before_live > 1);
+    let mut delivered_oracle = make_policy_runner();
+    let total_zero_delivered = delivered_before_block + emitted_targets.len();
+    for _ in 0..total_zero_delivered {
+        let _ = delivered_oracle
+            .step(
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                CommandedTwist::ZERO,
+                &wire_joint_telemetry(0),
+            )
+            .unwrap();
+    }
+    let mut rollback_oracle = make_policy_runner();
+    for _ in 0..total_zero_delivered {
+        let _ = rollback_oracle
+            .step(
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                CommandedTwist::ZERO,
+                &wire_joint_telemetry(0),
+            )
+            .unwrap();
+    }
+    let _live_nonzero_oracle = delivered_oracle
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist {
+                vx_m_s: 0.9,
+                vy_m_s: 0.0,
+                yaw_rate_rad_s: 0.3,
+            },
+            &wire_joint_telemetry(0),
+        )
+        .unwrap();
+    let expected_zero_after_live = delivered_oracle
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist::ZERO,
+            &wire_joint_telemetry(0),
+        )
+        .unwrap();
+    let rolled_back_zero = rollback_oracle
+        .step(
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            CommandedTwist::ZERO,
+            &wire_joint_telemetry(0),
+        )
+        .unwrap();
+    assert_ne!(
+        expected_zero_after_live.targets.pos_le[..8],
+        rolled_back_zero.targets.pos_le[..8]
+    );
+
+    gated.0.lock().unwrap().all_tx_bytes.clear();
+    assert_eq!(
+        arbiter.handle_teleop_velocity(
+            BblinkVelocityCmd {
+                sysid: 1,
+                created_mono_us: now_v,
+                deadline_mono_us: now_v + 15_000, // 15 ms: delivered on tick 1, expired by tick 2!
+                frame: 8,
+                vx_m_s: 0.9,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.3,
+            },
+            now_v,
+        ),
+        None
+    );
+    // Run tick 1 while live (unblocked TX -> delivered!) then pump 20 ms to tick 2 (now expired -> zero).
+    let _ = arbiter.step_tick(now_v);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        handle.command_handle().last_delivered_command_revision() > rev_before_live,
+        "delivered live nonzero target must advance last_delivered_command_revision"
+    );
+    for _ in 0..20 {
+        pump_ms(
+            &mut node,
+            &mut arbiter,
+            &gated,
+            &mut mcu_tx,
+            &mut mcu_us,
+            &mut now_v,
+            &mut out_buf,
+            &mut jbuf,
+        )
+        .await;
+    }
+    let mut dec2 = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+    let mut post_live_targets = Vec::new();
+    for &b in &gated.0.lock().unwrap().all_tx_bytes {
+        if let Some(Ok(CompanionFrame::Command(c))) = dec2.push_byte(b)
+            && let CompanionMode::LeggedJointTargets(t) = c.mode
+        {
+            post_live_targets.push(t);
+        }
+    }
+    assert!(post_live_targets.len() >= 2);
+    assert_eq!(
+        post_live_targets[1].pos_le[..8],
+        expected_zero_after_live.targets.pos_le[..8],
+        "delivered live nonzero tick must retain its prev_action history on the next zero tick"
+    );
+
+    let _ = handle.shutdown().await;
+}
+
+// spec: wire-link / Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uds_buffered_pre_loaded_supervisory_command_rejected_after_loaded_confirmation() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let dir = std::env::temp_dir().join(format!("bbnav-uds-preloaded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("veh.sock");
+    let cli_key_path = dir.join("cli.key");
+    let cli_seed = [0x65u8; 32];
+    let srv_seed = [0x66u8; 32];
+    let srv_key = SigningKey::from_bytes(&srv_seed);
+    std::fs::write(&cli_key_path, cli_seed).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv_pub = srv_key.verifying_key().to_bytes();
+    let mut srv_pub_hex = String::with_capacity(64);
+    for b in srv_pub {
+        use std::fmt::Write as _;
+        let _ = write!(&mut srv_pub_hex, "{b:02x}");
+    }
+
+    // Stamp vehicle RF receipt (`created_mono_us`) BEFORE Loaded confirmation happens!
+    let pre_loaded_v_us = bbnav::host_monotonic_us();
+    let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut hello = [0u8; 70];
+        s.read_exact(&mut hello).await.unwrap();
+        let cli_pub: [u8; 32] = hello[6..38].try_into().unwrap();
+        let cli_nonce: [u8; 32] = hello[38..70].try_into().unwrap();
+        let srv_nonce = [0x88u8; 32];
+        let mut msg = Vec::from(&b"bblink-ipc-v1-srv"[..]);
+        msg.extend_from_slice(&cli_nonce);
+        msg.extend_from_slice(&srv_nonce);
+        msg.extend_from_slice(&cli_pub);
+        let sig = srv_key.sign(&msg).to_bytes();
+        let mut ch = vec![1, 0xFF, 0x02, 0x00, 128, 0];
+        ch.extend_from_slice(&srv_pub);
+        ch.extend_from_slice(&srv_nonce);
+        ch.extend_from_slice(&sig);
+        s.write_all(&ch).await.unwrap();
+        let mut auth = [0u8; 70];
+        s.read_exact(&mut auth).await.unwrap();
+        s.write_all(&[1, 0xFF, 0x04, 0x00, 0, 0]).await.unwrap();
+        // Send LinkState MeshHighRate (17 B).
+        let mut ls = vec![1, 0xFF, 0x05, 0x00, 17, 0];
+        ls.extend_from_slice(&[0xAA; 16]);
+        ls.push(2);
+        s.write_all(&ls).await.unwrap();
+
+        // Wait until MCU confirms ParamLoadStatus::Loaded, THEN deliver the frame that was
+        // buffered from pre_loaded_v_us (still live with 1.5 s TTL!).
+        let _ = loaded_rx.await;
+        let mut cmd = vec![1, 0x00, 0x03, 0x00, 22, 0];
+        cmd.push(1); // sysid
+        cmd.extend_from_slice(&pre_loaded_v_us.to_le_bytes());
+        cmd.extend_from_slice(&(pre_loaded_v_us + 1_500_000).to_le_bytes());
+        cmd.push(3); // Hold
+        cmd.extend_from_slice(&0.0f32.to_le_bytes());
+        s.write_all(&cmd).await.unwrap();
+        s.flush().await.unwrap();
+
+        // Read frames until we observe CmdReject(InvalidFields) for the buffered pre-Loaded Hold!
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_reject = false;
+        while std::time::Instant::now() < deadline {
+            let mut hdr = [0u8; 6];
+            if tokio::time::timeout(Duration::from_millis(200), s.read_exact(&mut hdr))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let len = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
+                let mut body = vec![0u8; len];
+                s.read_exact(&mut body).await.unwrap();
+                if hdr[1] == 0xFF
+                    && hdr[2] == 0x06
+                    && body == [1, 0x03, 3, BblinkRejectReason::InvalidFields as u8]
+                {
+                    saw_reject = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_reject,
+            "UDS-buffered pre-Loaded Hold must return CmdReject(InvalidFields) after Loaded confirmation"
+        );
+    });
+
+    let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Rover);
+    let cfg = TrunkConfig {
+        sysid: 1,
+        bblink_ipc: Some(sock.clone()),
+        bblink_client_key: Some(cli_key_path),
+        bblink_server_pubkey: Some(srv_pub_hex),
+        ..TrunkConfig::default()
+    };
+    let task = bbnav::start_trunk_bblink_ipc(&cfg, &handle).await.unwrap();
+
+    // Sleep 40 ms so pre_loaded_v_us is strictly BEFORE Loaded confirmation, then pump MCU
+    // until trunk reports Healthy + Loaded confirmation!
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut mcu_us = 0u64;
+    let mut rx_buf = [0u8; 4096];
+    let mut out_buf = Vec::new();
+    let start_wall = std::time::Instant::now();
+    while start_wall.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        mcu_us += 2_000;
+        while let Ok(Ok(k)) =
+            tokio::time::timeout(Duration::from_millis(0), mcu_io.read(&mut rx_buf)).await
+        {
+            if k == 0 {
+                break;
+            }
+            node.feed_companion_bytes(mcu_us, &rx_buf[..k]);
+        }
+        let _ = node.step_1khz(mcu_us);
+        out_buf.clear();
+        node.poll_companion_tx(mcu_us, &mut out_buf);
+        if !out_buf.is_empty() {
+            let _ = mcu_io.write_all(&out_buf).await;
+        }
+        let obs = handle.observe_state();
+        if obs.boot_loaded_confirmed_us.is_some()
+            && obs.health.state == bbnav::LinkHealthState::Healthy
+        {
+            break;
+        }
+    }
+    assert!(handle.observe_state().boot_loaded_confirmed_us.is_some());
+    let _ = loaded_tx.send(());
+
     server_task.await.unwrap();
     task.stop().await;
     let _ = handle.shutdown().await;

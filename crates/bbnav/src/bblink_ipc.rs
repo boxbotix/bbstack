@@ -491,23 +491,27 @@ impl BblinkTeleopArbiter {
         if obs.health.state != LinkHealthState::Healthy {
             return rej(BblinkRejectReason::InvalidFields);
         }
-        // Bind command eligibility strictly to receipt AFTER current boot's Loaded confirmation.
+        // Bind command eligibility strictly to BOTH local UDS receipt AND conservatively mapped
+        // vehicle RF receipt (`created_mono_us`) occurring AFTER current boot Loaded confirmation.
         let Some(confirmed_us) = obs.boot_loaded_confirmed_us else {
             return rej(BblinkRejectReason::InvalidFields);
         };
-        if rx_trunk_us <= confirmed_us {
+        let ipc_wait_us = rx_v_us - msg.created_mono_us;
+        let Some(rf_rx_trunk_us) = rx_trunk_us.checked_sub(ipc_wait_us) else {
+            return rej(BblinkRejectReason::InvalidFields);
+        };
+        if rx_trunk_us <= confirmed_us || rf_rx_trunk_us <= confirmed_us {
             return rej(BblinkRejectReason::InvalidFields);
         }
-        if rx_trunk_us < self.motion_fence_trunk_us {
+        if rx_trunk_us < self.motion_fence_trunk_us || rf_rx_trunk_us < self.motion_fence_trunk_us {
             return rej(BblinkRejectReason::ExpiredOrFuture);
         }
 
-        let source_trunk_us = deadline_trunk_us
-            .saturating_sub(TELEOP_DEADMAN_US)
-            .min(now_trunk_us);
-
         let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
         if is_legged {
+            let source_trunk_us = deadline_trunk_us
+                .saturating_sub(TELEOP_DEADMAN_US)
+                .min(now_trunk_us);
             if self.legged_posture != LeggedTeleopPosture::Walk {
                 return rej(BblinkRejectReason::PendingStop);
             }
@@ -542,7 +546,13 @@ impl BblinkTeleopArbiter {
             return None;
         }
 
-        // Rigid domain (Rover / Quadcopter / SurfaceBoat).
+        // Rigid domain (Rover / Quadcopter / SurfaceBoat): Decision 3A requires checked
+        // subtraction so a short lifetime during the first 300 ms of trunk uptime is refused
+        // instead of saturating source_trunk_us to 0 and extending MCU mux deadman lifetime.
+        let Some(source_trunk_us) = deadline_trunk_us.checked_sub(TELEOP_DEADMAN_US) else {
+            return rej(BblinkRejectReason::ExpiredOrFuture);
+        };
+        let source_trunk_us = source_trunk_us.min(now_trunk_us);
         let (vx_ned, vy_ned) = if msg.frame == VEL_FRAME_LOCAL_NED {
             (msg.vx_m_s, msg.vy_m_s)
         } else {
@@ -643,7 +653,11 @@ impl BblinkTeleopArbiter {
         let Some(confirmed_us) = obs.boot_loaded_confirmed_us else {
             return rej(BblinkRejectReason::InvalidFields);
         };
-        if rx_trunk_us <= confirmed_us {
+        let ipc_wait_us = rx_v_us - msg.created_mono_us;
+        let Some(rf_rx_trunk_us) = rx_trunk_us.checked_sub(ipc_wait_us) else {
+            return rej(BblinkRejectReason::InvalidFields);
+        };
+        if rx_trunk_us <= confirmed_us || rf_rx_trunk_us <= confirmed_us {
             return rej(BblinkRejectReason::InvalidFields);
         }
 
@@ -1240,8 +1254,11 @@ async fn start_trunk_bblink_ipc_inner(
             while let Ok((ch, ty, payload)) =
                 read_raw_frame_for_phase(&mut reader, VehicleClientPhase::Established).await
             {
-                let rx_v_us = clock.now_us();
+                // Sample trunk monotonic time BEFORE vehicle CLOCK_MONOTONIC so preemption
+                // between the two reads can only tighten remaining TTL and make conservatively
+                // mapped RF receipt time earlier — never extending deadlines or bypassing boot.
                 let rx_trunk_us = reader_cmd.now_companion_us();
+                let rx_v_us = clock.now_us();
                 if in_tx
                     .send((ch, ty, payload, rx_v_us, rx_trunk_us))
                     .await

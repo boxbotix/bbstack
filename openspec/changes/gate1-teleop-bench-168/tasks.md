@@ -48,6 +48,18 @@
   - Non-blocking: return observable `CmdReject` for unsupported `RTL`/`NudgeHeading`/`SetCruiseSpeed` in `bbnav` and relay vehicle `CmdReject` over `UxsC2` RF to ground IPC (`crates/bbnav/src/bblink_ipc.rs`, `crates/bblink/src/rf.rs`, `crates/bblink/src/daemon.rs`).
   - Premise: `PR #207` `issuecomment-7922647648`. Acceptance: independent-oracle tests + built-binary smoke tests cover all 13 findings and non-blocking `CmdReject` relay; scoped `cargo mutants` reports 0 survivors; full workspace/`no_std`/firmware/boundary/spec checks pass.
 
+## Round-2 Review Remediation (`PR #207` `issuecomment-7924738156`)
+
+- [x] 7.2 Remediate all 6 remaining Round-2 blocking findings plus the 3 non-blocking items while keeping `proposal.md`, `design.md`, and `specs/` byte-identical at `sha256:e967cd1bc7a6`:
+  - (3) Add causal stop barrier (`Pong` + post-`Pong` `McuTelemetry`) in `crates/bbnav/src/trunk.rs` so follow-on velocity/targets or lower-ranked stops cannot overwrite an unconsumed stop in the same receiver tick, and preserve same-boot `pending_stop` across `clear_command_mode()` / IPC EOF.
+  - (2) Sample trunk time BEFORE vehicle `CLOCK_MONOTONIC` in `crates/bbnav/src/bblink_ipc.rs`, sample trunk time AFTER `core.lock()` in `crates/bbnav/src/trunk.rs` (`submit_arm_request`, command/Arm encode, `PurgeGuardedWriter::poll_write`), and use `checked_sub(TELEOP_DEADMAN_US)` for Rover velocity so short lifetimes during the first `300 ms` refuse cleanly.
+  - (4) Gate Arm, posture, and velocity in `crates/bbnav/src/bblink_ipc.rs` on conservatively mapped vehicle RF receipt (`created_mono_us`) strictly after `boot_loaded_confirmed_us` as well as local UDS read time.
+  - (5) Reconcile `PolicySupervisor` `prev_action` with `TrunkCommandHandle::last_delivered_command_revision()` when a deadline-bounded `Walk` target expires waiting for TX (`crates/bbnav/src/trunk.rs`, `crates/bbnav/src/policy.rs`), with blocked-TX 8-byte clean-oracle and live-TTL `Walk -> Stand -> Walk` tests.
+  - (7) Deliver `LinkState` snapshots and deltas on both ground and vehicle `bblink` daemons via coalesced `tokio::sync::watch` channels (`send_replace`) serialized ahead of client registration (`crates/bblink/src/daemon.rs`).
+  - (8) Reject `0`-byte MAVLink payloads for all 7 allowed messages, validate zero-extended `#1 SYS_STATUS.load <= 1000` and `#253 STATUSTEXT` UTF-8 in `crates/bblink/src/ipc.rs` with differential tests against `bbnav::mavlink::decode_received`.
+  - Non-blocking: eliminate drop-then-rebind UDP `AddrInUse` races in `crates/bblink/tests/{bblink_ipc_rf,gate1_end_to_end}.rs`, test real `SIGTERM` graceful cleanup before directory removal and both Rover/Biped rotated attitude paths with healthy pings, and fix `TrunkBaudProfile`/`encode_next_outbound` symbol names in `docs/hardware/bench-verification-gate1.md`.
+  - Premise: `PR #207` `issuecomment-7924738156`. Acceptance: all Round-2 tests, repeated parallel `bblink_ipc_rf` runs, scoped `cargo mutants` (0 survivors), and full `task verify` pass with `sha256:e967cd1bc7a6` unchanged.
+
 ## Final Verification, Review, and Archive
 
 - [ ] 8. Run all workspace, `no_std`, firmware, crate-boundary, OpenSpec, `ateam test-spec`, `ateam doctor --check`, and rename-inclusive gate-files checks, obtain cross-provider review `Verdict: APPROVE`, and archive `openspec/changes/gate1-teleop-bench-168/` into `openspec/changes/archive/<date>-gate1-teleop-bench-168/` (promoting spec deltas into `openspec/specs/{bblink-ipc,policy-runner,wire-link}/spec.md`) in one docs-only commit before holding for coordinator merge release.

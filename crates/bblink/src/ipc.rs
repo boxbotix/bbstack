@@ -886,7 +886,7 @@ pub fn validate_uxs_mavlink_v2(frame: &[u8], expected_sysid: u8) -> bool {
     let Some((crc_extra, max_payload_len)) = uxs_telemetry_mavlink_spec(msg_id) else {
         return false;
     };
-    if payload_len > max_payload_len {
+    if payload_len == 0 || payload_len > max_payload_len {
         return false;
     }
     let crc_offset = 10 + payload_len;
@@ -895,10 +895,23 @@ pub fn validate_uxs_mavlink_v2(frame: &[u8], expected_sysid: u8) -> bool {
     if got_crc != expected_crc {
         return false;
     }
-    if msg_id == 0 && !validate_0xb1_heartbeat_payload(&frame[10..crc_offset]) {
-        return false;
+    let payload = &frame[10..crc_offset];
+    match msg_id {
+        0 => validate_0xb1_heartbeat_payload(payload),
+        1 => {
+            let mut full = [0u8; 43];
+            full[..payload.len()].copy_from_slice(payload);
+            u16::from_le_bytes([full[12], full[13]]) <= 1000
+        }
+        253 => {
+            let mut full = [0u8; 54];
+            full[..payload.len()].copy_from_slice(payload);
+            let text_slice = &full[1..51];
+            let end = text_slice.iter().position(|&b| b == 0).unwrap_or(50);
+            core::str::from_utf8(&text_slice[..end]).is_ok()
+        }
+        _ => true,
     }
-    true
 }
 
 /// Parses a fixed-width lowercase/uppercase hex string (`2 * N` hex digits) into `[u8; N]`.

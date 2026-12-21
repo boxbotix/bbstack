@@ -143,52 +143,71 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
     let ground_clock = MonotonicClock::with_offset_us(900_000_000);
     let vehicle_clock = MonotonicClock::host_monotonic();
 
-    // Reserve loopback UDP ports cleanly.
-    let probe_g = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let g_addr = probe_g.local_addr().unwrap();
-    let probe_v = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let v_addr = probe_v.local_addr().unwrap();
-    drop(probe_g);
-    drop(probe_v);
+    // Reserve loopback UDP ports with retry on AddrInUse (ground binds 127.0.0.1:0 directly).
+    let (ground, mut vehicle) = {
+        let mut started = None;
+        for attempt in 0..16 {
+            let probe_v = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let v_addr = probe_v.local_addr().unwrap();
+            drop(probe_v);
 
-    let mut vehicle_tiers = HashMap::new();
-    vehicle_tiers.insert(1, IpcLinkTier::MeshHighRate);
+            let mut vehicle_tiers = HashMap::new();
+            vehicle_tiers.insert(1, IpcLinkTier::MeshHighRate);
 
-    let ground = start_ground_daemon(GroundDaemonConfig {
-        local_dest_hash: ground_dest,
-        local_key: ground_key.clone(),
-        udp_bind: g_addr,
-        ground_ipc_path: Some(ground_sock.clone()),
-        authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
-        vehicles: vec![route],
-        rf_peers: vec![RfPeerConfig {
-            dest_hash: vehicle_dest,
-            pubkey: vehicle_key.verifying_key_bytes(),
-            udp_addr: v_addr,
-        }],
-        initial_vehicle_tiers: vehicle_tiers,
-        clock: ground_clock,
-        test_tx_delay_ms: 0,
-    })
-    .await
-    .unwrap();
+            let g = start_ground_daemon(GroundDaemonConfig {
+                local_dest_hash: ground_dest,
+                local_key: ground_key.clone(),
+                udp_bind: "127.0.0.1:0".parse().unwrap(),
+                ground_ipc_path: Some(ground_sock.clone()),
+                authorized_bbops_pubkey: Some(bbops_key.verifying_key_bytes()),
+                vehicles: vec![route],
+                rf_peers: vec![RfPeerConfig {
+                    dest_hash: vehicle_dest,
+                    pubkey: vehicle_key.verifying_key_bytes(),
+                    udp_addr: v_addr,
+                }],
+                initial_vehicle_tiers: vehicle_tiers,
+                clock: ground_clock,
+                test_tx_delay_ms: 0,
+            })
+            .await
+            .unwrap();
 
-    let mut vehicle = start_vehicle_daemon(VehicleDaemonConfig {
-        vehicle_route: route,
-        local_key: vehicle_key.clone(),
-        udp_bind: v_addr,
-        ground_peer: RfPeerConfig {
-            dest_hash: ground_dest,
-            pubkey: ground_key.verifying_key_bytes(),
-            udp_addr: ground.udp_addr(),
-        },
-        vehicle_ipc_path: Some(vehicle_sock.clone()),
-        authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
-        initial_link_tier: IpcLinkTier::MeshHighRate,
-        clock: vehicle_clock,
-    })
-    .await
-    .unwrap();
+            match start_vehicle_daemon(VehicleDaemonConfig {
+                vehicle_route: route,
+                local_key: vehicle_key.clone(),
+                udp_bind: v_addr,
+                ground_peer: RfPeerConfig {
+                    dest_hash: ground_dest,
+                    pubkey: ground_key.verifying_key_bytes(),
+                    udp_addr: g.udp_addr(),
+                },
+                vehicle_ipc_path: Some(vehicle_sock.clone()),
+                authorized_bbnav_pubkey: Some(bbnav_key.verifying_key_bytes()),
+                initial_link_tier: IpcLinkTier::MeshHighRate,
+                clock: vehicle_clock,
+            })
+            .await
+            {
+                Ok(v) => {
+                    started = Some((g, v));
+                    break;
+                }
+                Err(e)
+                    if (e.contains("Address already in use") || e.contains("AddrInUse"))
+                        && attempt < 15 =>
+                {
+                    g.stop().await;
+                    continue;
+                }
+                Err(e) => {
+                    g.stop().await;
+                    panic!("vehicle start failed: {e}");
+                }
+            }
+        }
+        started.unwrap()
+    };
 
     assert!(
         vehicle.wait_clock_locked(Duration::from_secs(3)).await,
@@ -421,13 +440,15 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         .unwrap()
         .targets;
     assert_ne!(
-        zero_steady_targets.pos_le[..4],
-        nonzero_oracle_targets.pos_le[..4],
-        "mlp_4dof.onnx fixture must distinguish nonzero twist from zero twist on active outputs 0..4"
+        zero_steady_targets.pos_le[..8],
+        nonzero_oracle_targets.pos_le[..8],
+        "mlp_4dof.onnx fixture must distinguish nonzero twist from zero twist across all 4 i16 outputs (8 bytes)"
     );
 
-    // Enter Walk, send an old pre-exit velocity, immediately leave Walk via Stand, and re-enter Walk:
-    // the pre-exit velocity MUST be cleared so re-entered Walk supplies zero twist (not old motion).
+    // Enter Walk, send an old pre-exit velocity with 290 ms TTL, immediately leave Walk via Stand,
+    // and re-enter Walk while the old velocity TTL is STILL LIVE: the pre-exit velocity MUST be
+    // cleared so re-entered Walk supplies zero twist across all 4 i16 outputs (8 bytes) BEFORE
+    // the old velocity's TTL would have expired!
     let t0 = ground_clock.now_us();
     write_ipc_frame(
         &mut bbops,
@@ -441,14 +462,15 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
     let t_old = ground_clock.now_us();
+    let old_vel_wall_deadline = Instant::now() + Duration::from_millis(290);
     write_ipc_frame(
         &mut bbops,
         &IpcFrame::TeleopVelocity {
             sysid: 1,
             created_mono_us: t_old,
-            deadline_mono_us: t_old + 250_000,
+            deadline_mono_us: t_old + 290_000,
             frame: VEL_FRAME_BODY_NED,
             vx_m_s: 0.8,
             vy_m_s: 0.0,
@@ -458,7 +480,7 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
     )
     .await
     .unwrap();
-    // Immediately Stand then Walk; old velocity must not carry across re-entry.
+    // Immediately Stand then Walk; old velocity must not carry across re-entry while still live!
     for cmd in [SupervisoryCommand::Stand, SupervisoryCommand::Walk] {
         let now_g = ground_clock.now_us();
         write_ipc_frame(
@@ -473,27 +495,27 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         )
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // Confirm zero-twist output after Walk re-entry (before sending fresh post-entry velocity).
+    // Confirm zero-twist output across ALL 4 i16 outputs (8 bytes) AFTER Walk re-entry WHILE
+    // old velocity's 290 ms TTL is STILL LIVE!
     let mut saw_zero_reentry = false;
-    let reentry_deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < reentry_deadline {
+    while Instant::now() < old_vel_wall_deadline {
         if let Some(cmd) = node.lock().await.last_command()
             && let bbwire::CompanionMode::LeggedJointTargets(t) = cmd.1.mode
             && t.active_mask == 0x000F
-            && (t.pos_le[..4] == zero_steady_targets.pos_le[..4]
-                || t.pos_le[..4] == zero_oracle_targets.pos_le[..4])
+            && (t.pos_le[..8] == zero_steady_targets.pos_le[..8]
+                || t.pos_le[..8] == zero_oracle_targets.pos_le[..8])
         {
             saw_zero_reentry = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         saw_zero_reentry,
-        "Walk -> Stand -> Walk re-entry must emit zero-twist targets on active 4-DoF outputs before fresh input"
+        "Walk -> Stand -> Walk re-entry must emit zero-twist targets across all 4 i16 outputs (8 bytes) while old velocity TTL is still live"
     );
 
     // Send a fresh post-entry BODY_NED TeleopVelocity in Walk with 220 ms TTL.
@@ -514,8 +536,8 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
     .await
     .unwrap();
 
-    // Verify Biped reaches CompanionActive with nonzero-twist 4-DoF targets (distinct from zero
-    // twist) AND bbops decodes a genuine 0xB1 HEARTBEAT reporting CompanionModeKind::LeggedJointTargets!
+    // Verify Biped reaches CompanionActive with nonzero-twist 4-DoF targets (all 8 bytes distinct
+    // from zero twist) AND bbops decodes a genuine 0xB1 HEARTBEAT reporting LeggedJointTargets!
     let mut saw_nonzero_targets = false;
     let mut saw_legged_heartbeat = false;
     let poll_deadline = Instant::now() + Duration::from_secs(2);
@@ -527,8 +549,8 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
                 && let Some(cmd) = n.last_command()
                 && let bbwire::CompanionMode::LeggedJointTargets(t) = cmd.1.mode
                 && t.active_mask == 0x000F
-                && t.pos_le[..4] != zero_steady_targets.pos_le[..4]
-                && t.pos_le[..4] != zero_oracle_targets.pos_le[..4]
+                && t.pos_le[..8] != zero_steady_targets.pos_le[..8]
+                && t.pos_le[..8] != zero_oracle_targets.pos_le[..8]
             {
                 saw_nonzero_targets = true;
             }
@@ -561,7 +583,7 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
     );
 
     // Wait past the 220 ms deadline with NO next velocity packet and verify targets return to
-    // zero-twist while remaining in CompanionActive.
+    // zero-twist across all 4 i16 outputs (8 bytes) while remaining in CompanionActive.
     tokio::time::sleep(Duration::from_millis(320)).await;
     let mut saw_expired_zero = false;
     let exp_deadline = Instant::now() + Duration::from_secs(1);
@@ -569,13 +591,11 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         if let Some(cmd) = node.lock().await.last_command()
             && let bbwire::CompanionMode::LeggedJointTargets(t) = cmd.1.mode
             && t.active_mask == 0x000F
+            && (t.pos_le[..8] == zero_steady_targets.pos_le[..8]
+                || t.pos_le[..8] == zero_oracle_targets.pos_le[..8])
         {
-            if t.pos_le[..4] == zero_steady_targets.pos_le[..4]
-                || t.pos_le[..4] == zero_oracle_targets.pos_le[..4]
-            {
-                saw_expired_zero = true;
-                break;
-            }
+            saw_expired_zero = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

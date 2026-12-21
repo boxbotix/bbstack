@@ -424,12 +424,30 @@ pub struct GroundDaemonHandle {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     owned_ipc: Option<OwnedSocketPath>,
+    scheduler: Arc<Mutex<GroundScheduler>>,
+    ground_tiers_tx: watch::Sender<Vec<([u8; 16], IpcLinkTier)>>,
+    clock: MonotonicClock,
 }
 
 impl GroundDaemonHandle {
     #[must_use]
     pub const fn udp_addr(&self) -> SocketAddr {
         self.udp_addr
+    }
+
+    /// Updates a vehicle's link tier under the scheduler lock and publishes the new
+    /// coalesced `LinkState` watch snapshot atomically.
+    pub async fn set_vehicle_tier(&self, sysid: u8, tier: IpcLinkTier) -> bool {
+        let mut sched = self.scheduler.lock().await;
+        if sched
+            .set_vehicle_tier(sysid, tier, self.clock.now_us())
+            .is_some()
+        {
+            let _ = self.ground_tiers_tx.send_replace(snapshot_tiers(&sched));
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn stop(mut self) {
@@ -439,6 +457,20 @@ impl GroundDaemonHandle {
             owned.cleanup();
         }
     }
+}
+
+fn snapshot_tiers(sched: &GroundScheduler) -> Vec<([u8; 16], IpcLinkTier)> {
+    sched
+        .initial_link_state_snapshot()
+        .into_iter()
+        .filter_map(|f| match f {
+            IpcFrame::LinkState {
+                dest_hash,
+                link_tier,
+            } => Some((dest_hash, link_tier)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn validate_ground_daemon_config(
@@ -520,11 +552,9 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
     };
 
     let now_us = cfg.clock.now_us();
-    let scheduler = Arc::new(Mutex::new(GroundScheduler::new(
-        routes,
-        &cfg.initial_vehicle_tiers,
-        now_us,
-    )));
+    let initial_scheduler = GroundScheduler::new(routes, &cfg.initial_vehicle_tiers, now_us);
+    let (ground_tiers_tx, _ground_tiers_rx) = watch::channel(snapshot_tiers(&initial_scheduler));
+    let scheduler = Arc::new(Mutex::new(initial_scheduler));
     let mut sessions = HashMap::with_capacity(peer_map.len());
     let mut peer_last_liveness: HashMap<[u8; 16], Option<u64>> =
         HashMap::with_capacity(peer_map.len());
@@ -550,112 +580,146 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
 
     // Spawn optional UDS server task (single active authenticated client at a time).
     let active_client_tx = Arc::new(Mutex::new(None::<tokio::sync::mpsc::Sender<IpcFrame>>));
-    let uds_task =
-        if let (Some(listener), Some(client_pub)) = (ipc_listener, cfg.authorized_bbops_pubkey) {
-            let server_key = cfg.local_key.clone();
-            let sched = Arc::clone(&scheduler);
-            let client_out_slot = Arc::clone(&active_client_tx);
-            let clock = cfg.clock;
-            let mut uds_stop = stop.subscribe();
-            Some(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = uds_stop.changed() => break,
-                        accept = listener.accept() => {
-                            let Ok((mut stream, _)) = accept else { continue };
-                            if server_handshake(
-                                &mut stream,
-                                IpcRole::GroundServer,
-                                &server_key,
-                                &client_pub,
-                            )
-                            .await
-                            .is_err()
-                            {
-                                continue;
-                            }
-                            let snapshot = sched.lock().await.initial_link_state_snapshot();
-                            let mut ok = true;
-                            for frame in snapshot {
-                                if write_ipc_frame(&mut stream, &frame).await.is_err() {
-                                    ok = false;
-                                    break;
+    let uds_task = if let (Some(listener), Some(client_pub)) =
+        (ipc_listener, cfg.authorized_bbops_pubkey)
+    {
+        let server_key = cfg.local_key.clone();
+        let sched = Arc::clone(&scheduler);
+        let tiers_watch_tx = ground_tiers_tx.clone();
+        let client_out_slot = Arc::clone(&active_client_tx);
+        let clock = cfg.clock;
+        let mut uds_stop = stop.subscribe();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = uds_stop.changed() => break,
+                    accept = listener.accept() => {
+                        let Ok((mut stream, _)) = accept else { continue };
+                        if server_handshake(
+                            &mut stream,
+                            IpcRole::GroundServer,
+                            &server_key,
+                            &client_pub,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        // Subscribe to coalesced LinkState watch BEFORE capturing the initial
+                        // snapshot so any tier transition occurring during snapshot writes or
+                        // under queue backpressure is guaranteed to deliver the latest tier.
+                        let mut client_tiers_rx = tiers_watch_tx.subscribe();
+                        let (tx, mut rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
+                        *client_out_slot.lock().await = Some(tx.clone());
+                        let (mut reader, mut writer) = stream.into_split();
+                        let mut writer_task = tokio::spawn(async move {
+                            let mut last_sent = client_tiers_rx.borrow_and_update().clone();
+                            for &(dest_hash, link_tier) in &last_sent {
+                                let frame = IpcFrame::LinkState {
+                                    dest_hash,
+                                    link_tier,
+                                };
+                                if write_ipc_frame(&mut writer, &frame).await.is_err() {
+                                    return;
                                 }
                             }
-                            if !ok {
-                                continue;
-                            }
-                            let (tx, mut rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
-                            *client_out_slot.lock().await = Some(tx.clone());
-                            let (mut reader, mut writer) = stream.into_split();
-                            let writer_task = tokio::spawn(async move {
-                                while let Some(f) = rx.recv().await {
-                                    if write_ipc_frame(&mut writer, &f).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            });
                             loop {
                                 tokio::select! {
-                                    _ = uds_stop.changed() => break,
-                                    res = read_ipc_frame(&mut reader, IpcRole::GroundServer) => {
-                                        let Ok(frame) = res else { break };
-                                        let read_us = clock.now_us();
-                                        let reject = match frame {
-                                            IpcFrame::TeleopVelocity {
-                                                sysid,
-                                                created_mono_us,
-                                                deadline_mono_us,
-                                                frame,
-                                                vx_m_s,
-                                                vy_m_s,
-                                                vz_m_s,
-                                                yaw_rate_rad_s,
-                                            } => sched.lock().await.enqueue_velocity(
-                                                sysid,
-                                                created_mono_us,
-                                                deadline_mono_us,
-                                                frame,
-                                                vx_m_s,
-                                                vy_m_s,
-                                                vz_m_s,
-                                                yaw_rate_rad_s,
-                                                read_us,
-                                            ).err(),
-                                            IpcFrame::SupervisoryCmd {
-                                                sysid,
-                                                created_mono_us,
-                                                deadline_mono_us,
-                                                raw_cmd,
-                                                param,
-                                            } => sched.lock().await.enqueue_supervisory(
-                                                sysid,
-                                                created_mono_us,
-                                                deadline_mono_us,
-                                                raw_cmd,
-                                                param,
-                                                read_us,
-                                            ).err(),
-                                            _ => break,
-                                        };
-                                        if let Some(rej) = reject {
-                                            let _ = tx.try_send(*rej);
+                                    biased;
+                                    res = client_tiers_rx.changed() => {
+                                        if res.is_err() {
+                                            break;
                                         }
+                                        let latest = client_tiers_rx.borrow_and_update().clone();
+                                        for (idx, &(dest_hash, link_tier)) in latest.iter().enumerate() {
+                                            if last_sent.get(idx).copied() != Some((dest_hash, link_tier)) {
+                                                let frame = IpcFrame::LinkState {
+                                                    dest_hash,
+                                                    link_tier,
+                                                };
+                                                if write_ipc_frame(&mut writer, &frame).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        last_sent = latest;
+                                    }
+                                    Some(f) = rx.recv() => {
+                                        if write_ipc_frame(&mut writer, &f).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    else => break,
+                                }
+                            }
+                        });
+                        loop {
+                            tokio::select! {
+                                _ = uds_stop.changed() => break,
+                                _ = &mut writer_task => break,
+                                res = read_ipc_frame(&mut reader, IpcRole::GroundServer) => {
+                                    let Ok(frame) = res else { break };
+                                    let read_us = clock.now_us();
+                                    let reject = match frame {
+                                        IpcFrame::TeleopVelocity {
+                                            sysid,
+                                            created_mono_us,
+                                            deadline_mono_us,
+                                            frame,
+                                            vx_m_s,
+                                            vy_m_s,
+                                            vz_m_s,
+                                            yaw_rate_rad_s,
+                                        } => sched.lock().await.enqueue_velocity(
+                                            sysid,
+                                            created_mono_us,
+                                            deadline_mono_us,
+                                            frame,
+                                            vx_m_s,
+                                            vy_m_s,
+                                            vz_m_s,
+                                            yaw_rate_rad_s,
+                                            read_us,
+                                        ).err(),
+                                        IpcFrame::SupervisoryCmd {
+                                            sysid,
+                                            created_mono_us,
+                                            deadline_mono_us,
+                                            raw_cmd,
+                                            param,
+                                        } => sched.lock().await.enqueue_supervisory(
+                                            sysid,
+                                            created_mono_us,
+                                            deadline_mono_us,
+                                            raw_cmd,
+                                            param,
+                                            read_us,
+                                        ).err(),
+                                        _ => break,
+                                    };
+                                    if let Some(rej) = reject {
+                                        let _ = tx.try_send(*rej);
                                     }
                                 }
                             }
-                            *client_out_slot.lock().await = None;
-                            writer_task.abort();
                         }
+                        *client_out_slot.lock().await = None;
+                        writer_task.abort();
                     }
                 }
-            }))
-        } else {
-            None
-        };
+            }
+        }))
+    } else {
+        None
+    };
 
+    let task_scheduler = Arc::clone(&scheduler);
+    let task_tiers_tx = ground_tiers_tx.clone();
     // Main ground RF UDP + scheduler + liveness pump task.
     let task = tokio::spawn(async move {
+        let scheduler = task_scheduler;
+        let ground_tiers_tx = task_tiers_tx;
         let mut buf = [0u8; 2048];
         let mut pump = tokio::time::interval(Duration::from_millis(5));
         pump.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -698,25 +762,23 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                             if let Some(outcome) = outcome {
                                 if active_liveness {
                                     peer_last_liveness.insert(env.sender_dest_hash, Some(rx_us));
-                                    let delta = {
-                                        let mut sched = scheduler.lock().await;
-                                        if let Some(sysid) =
-                                            sched.routes().sysid_for_dest(&env.sender_dest_hash)
-                                        {
-                                            if outcome.session_committed {
-                                                sched.fence_vehicle_reconnect(sysid, rx_us);
-                                            }
-                                            sched.set_vehicle_tier(
+                                    let mut sched = scheduler.lock().await;
+                                    if let Some(sysid) =
+                                        sched.routes().sysid_for_dest(&env.sender_dest_hash)
+                                    {
+                                        if outcome.session_committed {
+                                            sched.fence_vehicle_reconnect(sysid, rx_us);
+                                        }
+                                        if sched
+                                            .set_vehicle_tier(
                                                 sysid,
                                                 IpcLinkTier::MeshHighRate,
                                                 rx_us,
                                             )
-                                        } else {
-                                            None
+                                            .is_some()
+                                        {
+                                            let _ = ground_tiers_tx.send_replace(snapshot_tiers(&sched));
                                         }
-                                    };
-                                    if let Some(ls) = delta {
-                                        let _ = ipc_tx.try_send(ls);
                                     }
                                 }
                                 if let (Some(rep), Some(peer)) =
@@ -737,21 +799,16 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                                 continue;
                             }
                             peer_last_liveness.insert(env.sender_dest_hash, Some(rx_us));
-                            let delta = {
+                            {
                                 let mut sched = scheduler.lock().await;
-                                sched
-                                    .routes()
-                                    .sysid_for_dest(&env.sender_dest_hash)
-                                    .and_then(|sysid| {
-                                        sched.set_vehicle_tier(
-                                            sysid,
-                                            IpcLinkTier::MeshHighRate,
-                                            rx_us,
-                                        )
-                                    })
-                            };
-                            if let Some(ls) = delta {
-                                let _ = ipc_tx.try_send(ls);
+                                if let Some(sysid) =
+                                    sched.routes().sysid_for_dest(&env.sender_dest_hash)
+                                    && sched
+                                        .set_vehicle_tier(sysid, IpcLinkTier::MeshHighRate, rx_us)
+                                        .is_some()
+                                {
+                                    let _ = ground_tiers_tx.send_replace(snapshot_tiers(&sched));
+                                }
                             }
                             match UxsRfMsg::decode(&env.inner_payload) {
                                 Ok(UxsRfMsg::UxsTelemetry { sysid, mavlink_frame }) => {
@@ -802,18 +859,13 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
                             && tx_us.saturating_sub(seen_us) > RF_LINK_LIVENESS_TIMEOUT_US
                         {
                             *last_seen = None;
-                            let delta = {
-                                let mut sched = scheduler.lock().await;
-                                sched.routes().sysid_for_dest(&dest_hash).and_then(|sysid| {
-                                    sched.set_vehicle_tier(
-                                        sysid,
-                                        IpcLinkTier::Unavailable,
-                                        tx_us,
-                                    )
-                                })
-                            };
-                            if let Some(ls) = delta {
-                                let _ = ipc_tx.try_send(ls);
+                            let mut sched = scheduler.lock().await;
+                            if let Some(sysid) = sched.routes().sysid_for_dest(&dest_hash)
+                                && sched
+                                    .set_vehicle_tier(sysid, IpcLinkTier::Unavailable, tx_us)
+                                    .is_some()
+                            {
+                                let _ = ground_tiers_tx.send_replace(snapshot_tiers(&sched));
                             }
                         }
                     }
@@ -862,6 +914,9 @@ pub async fn start_ground_daemon(cfg: GroundDaemonConfig) -> Result<GroundDaemon
         stop,
         task,
         owned_ipc,
+        scheduler,
+        ground_tiers_tx,
+        clock: cfg.clock,
     })
 }
 
@@ -895,7 +950,7 @@ impl VehicleDaemonHandle {
     }
 
     pub fn set_link_tier(&self, tier: IpcLinkTier) {
-        let _ = self.tier_tx.send(tier);
+        let _ = self.tier_tx.send_replace(tier);
     }
 
     #[must_use]
@@ -975,72 +1030,100 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
         None => (None, None),
     };
 
-    let (tier_tx, mut tier_rx) = watch::channel(cfg.initial_link_tier);
+    let (tier_tx, _tier_rx) = watch::channel(cfg.initial_link_tier);
     let (clock_locked_tx, clock_locked_rx) = watch::channel(false);
     let (stop, mut stop_rx) = watch::channel(false);
     let (from_bbnav_tx, mut from_bbnav_rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
     let active_bbnav_tx = Arc::new(Mutex::new(None::<tokio::sync::mpsc::Sender<IpcFrame>>));
 
-    let uds_task =
-        if let (Some(listener), Some(bbnav_pub)) = (ipc_listener, cfg.authorized_bbnav_pubkey) {
-            let server_key = cfg.local_key.clone();
-            let route = cfg.vehicle_route;
-            let out_slot = Arc::clone(&active_bbnav_tx);
-            let tier_watch = tier_rx.clone();
-            let mut uds_stop = stop.subscribe();
-            Some(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = uds_stop.changed() => break,
-                        accept = listener.accept() => {
-                            let Ok((mut stream, _)) = accept else { continue };
-                            if server_handshake(
-                                &mut stream,
-                                IpcRole::VehicleServer,
-                                &server_key,
-                                &bbnav_pub,
-                            )
-                            .await
-                            .is_err()
-                            {
-                                continue;
-                            }
-                            let tier = *tier_watch.borrow();
+    let uds_task = if let (Some(listener), Some(bbnav_pub)) =
+        (ipc_listener, cfg.authorized_bbnav_pubkey)
+    {
+        let server_key = cfg.local_key.clone();
+        let route = cfg.vehicle_route;
+        let out_slot = Arc::clone(&active_bbnav_tx);
+        let tier_watch_tx = tier_tx.clone();
+        let mut uds_stop = stop.subscribe();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = uds_stop.changed() => break,
+                    accept = listener.accept() => {
+                        let Ok((mut stream, _)) = accept else { continue };
+                        if server_handshake(
+                            &mut stream,
+                            IpcRole::VehicleServer,
+                            &server_key,
+                            &bbnav_pub,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        // Subscribe to coalesced LinkState watch BEFORE reading the initial
+                        // snapshot so any tier transition during snapshot write or backpressure
+                        // always delivers the latest tier delta cleanly.
+                        let mut client_tier_rx = tier_watch_tx.subscribe();
+                        let (tx, mut rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
+                        *out_slot.lock().await = Some(tx);
+                        let (mut reader, mut writer) = stream.into_split();
+                        let mut writer_task = tokio::spawn(async move {
+                            let mut last_tier = *client_tier_rx.borrow_and_update();
                             let initial_frame = IpcFrame::LinkState {
                                 dest_hash: route.dest_hash,
-                                link_tier: tier,
+                                link_tier: last_tier,
                             };
-                            if write_ipc_frame(&mut stream, &initial_frame).await.is_err() {
-                                continue;
+                            if write_ipc_frame(&mut writer, &initial_frame).await.is_err() {
+                                return;
                             }
-                            let (tx, mut rx) = tokio::sync::mpsc::channel::<IpcFrame>(256);
-                            *out_slot.lock().await = Some(tx);
-                            let (mut reader, mut writer) = stream.into_split();
-                            let writer_task = tokio::spawn(async move {
-                                while let Some(f) = rx.recv().await {
-                                    if write_ipc_frame(&mut writer, &f).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            });
                             loop {
                                 tokio::select! {
-                                    _ = uds_stop.changed() => break,
-                                    res = read_ipc_frame(&mut reader, IpcRole::VehicleServer) => {
-                                        let Ok(frame) = res else { break };
-                                        let _ = from_bbnav_tx.try_send(frame);
+                                    biased;
+                                    res = client_tier_rx.changed() => {
+                                        if res.is_err() {
+                                            break;
+                                        }
+                                        let tier = *client_tier_rx.borrow_and_update();
+                                        if tier != last_tier {
+                                            let frame = IpcFrame::LinkState {
+                                                dest_hash: route.dest_hash,
+                                                link_tier: tier,
+                                            };
+                                            if write_ipc_frame(&mut writer, &frame).await.is_err() {
+                                                return;
+                                            }
+                                            last_tier = tier;
+                                        }
                                     }
+                                    Some(f) = rx.recv() => {
+                                        if write_ipc_frame(&mut writer, &f).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    else => break,
                                 }
                             }
-                            *out_slot.lock().await = None;
-                            writer_task.abort();
+                        });
+                        loop {
+                            tokio::select! {
+                                _ = uds_stop.changed() => break,
+                                _ = &mut writer_task => break,
+                                res = read_ipc_frame(&mut reader, IpcRole::VehicleServer) => {
+                                    let Ok(frame) = res else { break };
+                                    let _ = from_bbnav_tx.try_send(frame);
+                                }
+                            }
                         }
+                        *out_slot.lock().await = None;
+                        writer_task.abort();
                     }
                 }
-            }))
-        } else {
-            None
-        };
+            }
+        }))
+    } else {
+        None
+    };
 
     let task_tier_tx = tier_tx.clone();
     let task = tokio::spawn(async move {
@@ -1066,15 +1149,6 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => break,
-                Ok(()) = tier_rx.changed() => {
-                    let tier = *tier_rx.borrow_and_update();
-                    if let Some(tx) = active_bbnav_tx.lock().await.as_ref() {
-                        let _ = tx.try_send(IpcFrame::LinkState {
-                            dest_hash: cfg.vehicle_route.dest_hash,
-                            link_tier: tier,
-                        });
-                    }
-                }
                 Some(ipc_in) = from_bbnav_rx.recv() => {
                     match ipc_in {
                         IpcFrame::UxsTelemetry { sysid, mavlink_frame } => {
@@ -1151,13 +1225,13 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                                 if outcome.clock_updated {
                                     last_pong_rx_us = Some(rx_v);
                                     let locked = session.clock.is_locked_at(rx_v);
-                                    let _ = clock_locked_tx.send(locked);
                                     if locked && !was_liveness_up {
                                         was_liveness_up = true;
                                         if *task_tier_tx.borrow() != IpcLinkTier::MeshHighRate {
-                                            let _ = task_tier_tx.send(IpcLinkTier::MeshHighRate);
+                                            let _ = task_tier_tx.send_replace(IpcLinkTier::MeshHighRate);
                                         }
                                     }
+                                    let _ = clock_locked_tx.send(locked);
                                 }
                             }
                         }
@@ -1168,7 +1242,7 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                             let Ok(msg) = UxsRfMsg::decode(&env.inner_payload) else {
                                 continue;
                             };
-                            let tier = *tier_rx.borrow();
+                            let tier = *task_tier_tx.borrow();
                             let forward = match msg {
                                 UxsRfMsg::TeleopVelocity {
                                     remaining_ttl_ms,
@@ -1265,7 +1339,7 @@ pub async fn start_vehicle_daemon(cfg: VehicleDaemonConfig) -> Result<VehicleDae
                     if !locked && was_liveness_up {
                         was_liveness_up = false;
                         if *task_tier_tx.borrow() != IpcLinkTier::Unavailable {
-                            let _ = task_tier_tx.send(IpcLinkTier::Unavailable);
+                            let _ = task_tier_tx.send_replace(IpcLinkTier::Unavailable);
                         }
                     }
 
