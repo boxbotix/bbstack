@@ -29,7 +29,7 @@ Per vehicle, `TeleopVelocity` (latest-wins) and `SupervisoryCmd` SHALL each have
 ## ADDED Requirements
 
 ### Requirement: Normative IPC wire table — SupervisoryCmd (ch=0x00, type=0x03, rigid and legged commands)
-`0x03 SupervisoryCmd` (`22 B` IPC, `8 B` RF, `flags=0x00`, LE) SHALL carry `sysid`, `created_mono_us`, `deadline_mono_us`, `cmd:u8`, finite `param:f32` for `1=Arm`, `2=Disarm` (stop), `3=Hold` (stop), `4=RTL`/`5=NudgeHeading` (`[-pi,pi] rad`)/`6=SetCruiseSpeed` (`>0 m/s`, rigid only), and `7=Stand`/`8=Walk`/`9=CrouchSafe` (`BellyFlopPerch`, legged stop); `param==0.0` for `1..=4,7..=9`. Domain mismatches emit `CmdReject(reason=3)`. RF carries `[0x03, remaining_ttl_ms:u16 (1..=2000), cmd, param]`.
+`0x03 SupervisoryCmd` (22 B IPC, 8 B RF, `flags=0x00`, LE) SHALL carry `sysid:u8`, `created_mono_us:u64`, `deadline_mono_us:u64`, `cmd:u8`, finite `param:f32` in that order: 1=Arm, 2=Disarm (stop), 3=Hold (stop), 4=RTL, 5=NudgeHeading (`[-pi,pi]` rad, positive clockwise), 6=SetCruiseSpeed (`>0 m/s`, rigid), 7=Stand, 8=Walk, 9=CrouchSafe (`BellyFlopPerch`, legged stop); `param==0.0` on 1..=4,7..=9; domain mismatch emits `CmdReject(reason=3)`. RF: `[0x03, ttl_ms:u16(1..=2000), cmd, param]`.
 
 #### Scenario: Nine supervisory commands enforce exact units, zero unused params, and rigid vs legged domain gating
 - **WHEN** rigid (`Rover`) and legged (`Biped`) routes receive valid `1..=9` commands versus unknown `cmd` (`0`, `10`, `255`), non-zero `param` on `1..=4`/`7..=9`, out-of-range `NudgeHeading`/`SetCruiseSpeed`, legged `7..=9` on `Rover`, or rigid `4..=6` on `Biped`
