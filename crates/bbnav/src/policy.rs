@@ -273,6 +273,12 @@ impl PolicySupervisor {
         &self.runner
     }
 
+    /// Resets the underlying policy runner's previous-action history (used when pausing locomotion
+    /// on `CrouchSafe` / `BellyFlopPerch`, `Disarm`, or disconnect).
+    pub fn reset_runner(&mut self) {
+        self.runner.reset();
+    }
+
     /// Executes one `50 Hz` policy tick with an optional direct stamped twist.
     pub fn step_tick(&mut self, twist: Option<StampedTwist>) -> PolicyTickOutcome {
         self.step_tick_with_post_infer_hook(twist, || {})

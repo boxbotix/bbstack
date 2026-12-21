@@ -5,8 +5,8 @@ use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
     CompanionTrunkHandle, HitlSoakConfig, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or,
     format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args, parse_trunk_args,
-    run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_mavlink_udp,
-    start_trunk_policy,
+    run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_bblink_ipc,
+    start_trunk_mavlink_udp, start_trunk_policy,
 };
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
@@ -114,24 +114,48 @@ where
     } else {
         None
     };
-    let policy_task = match (&cfg.policy_onnx, &cfg.policy_config) {
-        (Some(onnx_path), Some(config_path)) => {
-            match start_trunk_policy(onnx_path, config_path, &handle) {
-                Ok(task) => Some(task),
-                Err(err) => {
-                    eprintln!("bbnav trunk --policy-onnx error: {err}");
-                    let _ = handle.shutdown().await;
-                    if let Some(edge) = mavlink_edge {
-                        edge.stop().await;
-                    }
-                    if let Some(live) = live {
-                        let _ = live.stop().await;
-                    }
-                    return ExitCode::FAILURE;
+    let bblink_task = if cfg.bblink_ipc.is_some() {
+        match start_trunk_bblink_ipc(cfg, &handle).await {
+            Ok(task) => Some(task),
+            Err(err) => {
+                eprintln!("bbnav trunk --bblink-ipc error: {err}");
+                let _ = handle.shutdown().await;
+                if let Some(edge) = mavlink_edge {
+                    edge.stop().await;
                 }
+                if let Some(live) = live {
+                    let _ = live.stop().await;
+                }
+                return ExitCode::FAILURE;
             }
         }
-        _ => None,
+    } else {
+        None
+    };
+    let policy_task = if bblink_task.is_some() {
+        // When `--bblink-ipc` and `--policy-onnx`/`--policy-config` are both set,
+        // `bblink_task` owns the single 50 Hz `PolicySupervisor` so there is no competing producer.
+        None
+    } else {
+        match (&cfg.policy_onnx, &cfg.policy_config) {
+            (Some(onnx_path), Some(config_path)) => {
+                match start_trunk_policy(onnx_path, config_path, &handle) {
+                    Ok(task) => Some(task),
+                    Err(err) => {
+                        eprintln!("bbnav trunk --policy-onnx error: {err}");
+                        let _ = handle.shutdown().await;
+                        if let Some(edge) = mavlink_edge {
+                            edge.stop().await;
+                        }
+                        if let Some(live) = live {
+                            let _ = live.stop().await;
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            _ => None,
+        }
     };
     let recorder_task = match (&cfg.mcap_out, recorder_rx) {
         (Some(path), Some(rx)) => {
@@ -140,6 +164,9 @@ where
                 Err(err) => {
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
                     let _ = handle.shutdown().await;
+                    if let Some(bblink) = bblink_task {
+                        bblink.stop().await;
+                    }
                     if let Some(policy) = policy_task {
                         policy.stop().await;
                     }
@@ -167,6 +194,9 @@ where
                     // This run created the file; remove it so the path can be retried.
                     let _ = std::fs::remove_file(path);
                     let _ = handle.shutdown().await;
+                    if let Some(bblink) = bblink_task {
+                        bblink.stop().await;
+                    }
                     if let Some(policy) = policy_task {
                         policy.stop().await;
                     }
@@ -187,6 +217,9 @@ where
     };
 
     let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, stop).await;
+    if let Some(bblink) = bblink_task {
+        bblink.stop().await;
+    }
     if let Some(policy) = policy_task {
         policy.stop().await;
     }
@@ -718,5 +751,46 @@ mod tests {
             run_hitl_soak_session(&cfg, handle, async {}).await,
             ExitCode::FAILURE
         );
+    }
+
+    // spec: wire-link / Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_bblink_ipc_startup_fails_before_recording_and_leaves_no_partial_mcap() {
+        let dir = std::env::temp_dir().join(format!("bbnav-bblink-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flight.mcap");
+        let _ = std::fs::remove_file(&path);
+        let key_path = dir.join("client.key");
+        std::fs::write(&key_path, [0x22u8; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let cfg = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            bblink_ipc: Some(dir.join("missing.sock")),
+            bblink_client_key: Some(key_path),
+            bblink_server_pubkey: Some("33".repeat(32)),
+            foxglove_listen: Some("127.0.0.1:0".parse().unwrap()),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_trunk_session(&cfg, handle, std::future::pending()),
+        )
+        .await
+        .expect("bad bblink-ipc startup with live server must not hang");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            !path.exists(),
+            "failed bblink-ipc start left {}",
+            path.display()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

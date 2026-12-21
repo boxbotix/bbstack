@@ -129,6 +129,16 @@ pub struct TrunkConfig {
     /// `--policy-config`: optional path to the JSON `bbpolicy::PolicyConfig` paired with
     /// `--policy-onnx`.
     pub policy_config: Option<PathBuf>,
+    /// `--bblink-ipc`: optional path to vehicle `bblink` `0600` Unix stream IPC socket (paired
+    /// with `--bblink-client-key` and `--bblink-server-pubkey`; mutually exclusive with
+    /// `--bench-hold` and `--mavlink-udp`, combinable with `--policy-onnx` + `--policy-config`).
+    pub bblink_ipc: Option<PathBuf>,
+    /// `--bblink-client-key`: path to `0600` 32-byte raw `Ed25519` client seed paired with
+    /// `--bblink-ipc`.
+    pub bblink_client_key: Option<PathBuf>,
+    /// `--bblink-server-pubkey`: 64-hex-character `Ed25519` public key of the local vehicle
+    /// `bblink` server paired with `--bblink-ipc`.
+    pub bblink_server_pubkey: Option<String>,
 }
 
 impl Default for TrunkConfig {
@@ -153,6 +163,9 @@ impl Default for TrunkConfig {
             mavlink_peer: None,
             policy_onnx: None,
             policy_config: None,
+            bblink_ipc: None,
+            bblink_client_key: None,
+            bblink_server_pubkey: None,
         }
     }
 }
@@ -257,6 +270,35 @@ impl TrunkConfig {
                 return Err("--policy-onnx cannot be combined with --mavlink-udp".to_string());
             }
         }
+        let bblink_count = usize::from(self.bblink_ipc.is_some())
+            + usize::from(self.bblink_client_key.is_some())
+            + usize::from(self.bblink_server_pubkey.is_some());
+        if bblink_count != 0 && bblink_count != 3 {
+            return Err(
+                "--bblink-ipc, --bblink-client-key, and --bblink-server-pubkey must be specified together"
+                    .to_string(),
+            );
+        }
+        if let (Some(ipc_path), Some(key_path), Some(pubkey_hex)) = (
+            &self.bblink_ipc,
+            &self.bblink_client_key,
+            &self.bblink_server_pubkey,
+        ) {
+            if ipc_path.as_os_str().is_empty() {
+                return Err("--bblink-ipc path must not be empty".to_string());
+            }
+            if self.bench_hold {
+                return Err("--bblink-ipc cannot be combined with --bench-hold".to_string());
+            }
+            if self.mavlink_udp.is_some() {
+                return Err("--bblink-ipc cannot be combined with --mavlink-udp".to_string());
+            }
+            if self.sysid == u8::MAX {
+                return Err("sysid must be in 1..=254 when --bblink-ipc is set".to_string());
+            }
+            let _ = crate::bblink_ipc::parse_pubkey_hex(pubkey_hex)?;
+            let _ = crate::bblink_ipc::load_0600_client_key(key_path)?;
+        }
         Ok(())
     }
 }
@@ -348,6 +390,24 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
                     return Err("missing value for --policy-config".to_string());
                 };
                 cfg.policy_config = Some(PathBuf::from(val));
+            }
+            "--bblink-ipc" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --bblink-ipc".to_string());
+                };
+                cfg.bblink_ipc = Some(PathBuf::from(val));
+            }
+            "--bblink-client-key" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --bblink-client-key".to_string());
+                };
+                cfg.bblink_client_key = Some(PathBuf::from(val));
+            }
+            "--bblink-server-pubkey" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --bblink-server-pubkey".to_string());
+                };
+                cfg.bblink_server_pubkey = Some(val.clone());
             }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
@@ -575,6 +635,7 @@ pub struct ArmRequestIntent {
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
+    expires_at_companion_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,6 +644,7 @@ struct ArmWriteGuard {
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
+    expires_at_companion_us: Option<u64>,
 }
 
 impl ArmRequestIntent {
@@ -608,6 +670,14 @@ impl ArmRequestIntent {
         self.boot_session_epoch
     }
 
+    /// Optional absolute companion monotonic expiry timestamp (`now_us >= exp` discards at
+    /// dispatch).
+    #[inline]
+    #[must_use]
+    pub const fn expires_at_companion_us(&self) -> Option<u64> {
+        self.expires_at_companion_us
+    }
+
     #[inline]
     #[must_use]
     const fn write_guard(&self) -> ArmWriteGuard {
@@ -616,6 +686,7 @@ impl ArmRequestIntent {
             requested_at_companion_us: self.requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
+            expires_at_companion_us: self.expires_at_companion_us,
         }
     }
 }
@@ -982,6 +1053,30 @@ impl CompanionTrunkCore {
         &mut self,
         requested_at_companion_us: u64,
     ) -> Option<ArmRequestIntent> {
+        self.begin_arm_request_inner(requested_at_companion_us, None)
+    }
+
+    /// Captures a one-shot [`ArmRequestIntent`] carrying an absolute companion monotonic expiry
+    /// timestamp `expires_at_companion_us`. Returns `None` immediately when
+    /// `requested_at_companion_us >= expires_at_companion_us`; at trunk dispatch, any intent with
+    /// `now_companion_us >= expires_at_companion_us` is discarded with zero wire frame emitted.
+    #[must_use]
+    pub fn begin_arm_request_before(
+        &mut self,
+        requested_at_companion_us: u64,
+        expires_at_companion_us: u64,
+    ) -> Option<ArmRequestIntent> {
+        self.begin_arm_request_inner(requested_at_companion_us, Some(expires_at_companion_us))
+    }
+
+    fn begin_arm_request_inner(
+        &mut self,
+        requested_at_companion_us: u64,
+        expires_at_companion_us: Option<u64>,
+    ) -> Option<ArmRequestIntent> {
+        if expires_at_companion_us.is_some_and(|exp| requested_at_companion_us >= exp) {
+            return None;
+        }
         if !self.has_fresh_accepted_sync(requested_at_companion_us) {
             return None;
         }
@@ -995,10 +1090,17 @@ impl CompanionTrunkCore {
             requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
+            expires_at_companion_us,
         })
     }
 
     fn is_arm_write_guard_valid(&mut self, now_companion_us: u64, guard: ArmWriteGuard) -> bool {
+        if guard
+            .expires_at_companion_us
+            .is_some_and(|exp| now_companion_us >= exp)
+        {
+            return false;
+        }
         if !self.has_fresh_accepted_sync(now_companion_us) {
             return false;
         }
@@ -1040,7 +1142,11 @@ impl CompanionTrunkCore {
             .last_accepted_t4_us()?
             .saturating_add(DEFAULT_MAX_SYNC_AGE_US)
             .saturating_add(1);
-        Some(intent_exp.min(sync_exp))
+        let mut deadline = intent_exp.min(sync_exp);
+        if let Some(exp) = guard.expires_at_companion_us {
+            deadline = deadline.min(exp);
+        }
+        Some(deadline)
     }
 
     /// Cumulative one-shot [`ArmRequestFrame`] packets written to the wire.
@@ -1869,7 +1975,7 @@ impl TrunkCommandHandle {
     /// `Pong` evidence or live MCU `Hello` exists at submission; a queued intent is also discarded
     /// without retry if the submitting `clock_lock_epoch` is lost or it ages past `200 ms`.
     pub fn request_network_arm(&self) -> bool {
-        self.submit_arm_request(None)
+        self.submit_arm_request(None, None)
     }
 
     /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch`.
@@ -1877,10 +1983,25 @@ impl TrunkCommandHandle {
     /// Returns `false` and discards immediately when `boot_session_epoch` does not match or no
     /// fresh accepted sync exists at submission; guarded TX also abandons the write on MCU reboot.
     pub fn request_network_arm_for_boot(&self, boot_session_epoch: u64) -> bool {
-        self.submit_arm_request(Some(boot_session_epoch))
+        self.submit_arm_request(Some(boot_session_epoch), None)
     }
 
-    fn submit_arm_request(&self, expected_boot_session_epoch: Option<u64>) -> bool {
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch` and
+    /// carrying absolute companion expiry `expires_at_companion_us`; discarded at submission or
+    /// trunk dispatch if `now_companion_us >= expires_at_companion_us` or boot changed.
+    pub fn request_network_arm_for_boot_before(
+        &self,
+        boot_session_epoch: u64,
+        expires_at_companion_us: u64,
+    ) -> bool {
+        self.submit_arm_request(Some(boot_session_epoch), Some(expires_at_companion_us))
+    }
+
+    fn submit_arm_request(
+        &self,
+        expected_boot_session_epoch: Option<u64>,
+        expires_at_companion_us: Option<u64>,
+    ) -> bool {
         let now_us = self.now_companion_us();
         let intent = {
             let mut guard = self
@@ -1892,7 +2013,10 @@ impl TrunkCommandHandle {
             {
                 return false;
             }
-            let Some(intent) = guard.begin_arm_request(now_us) else {
+            let Some(intent) = (match expires_at_companion_us {
+                Some(exp) => guard.begin_arm_request_before(now_us, exp),
+                None => guard.begin_arm_request(now_us),
+            }) else {
                 return false;
             };
             intent
@@ -2011,6 +2135,17 @@ impl CompanionTrunkHandle {
     /// [`TrunkCommandHandle::request_network_arm_for_boot`].
     pub fn request_network_arm_for_boot(&self, boot_session_epoch: u64) -> bool {
         self.cmd.request_network_arm_for_boot(boot_session_epoch)
+    }
+
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch` and
+    /// absolute companion expiry `expires_at_companion_us`.
+    pub fn request_network_arm_for_boot_before(
+        &self,
+        boot_session_epoch: u64,
+        expires_at_companion_us: u64,
+    ) -> bool {
+        self.cmd
+            .request_network_arm_for_boot_before(boot_session_epoch, expires_at_companion_us)
     }
 
     /// Subscribes to decoded `250 Hz` [`McuTelemetry`] frames.

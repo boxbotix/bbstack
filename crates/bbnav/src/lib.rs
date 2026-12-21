@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+pub mod bblink_ipc;
 pub mod mavlink;
 pub mod mavlink_udp;
 pub mod mcap_log;
@@ -8,6 +9,12 @@ pub mod sitl;
 pub mod soak;
 pub mod trunk;
 
+pub use bblink_ipc::{
+    BblinkClientKey, BblinkCmdReject, BblinkRejectReason, BblinkSupervisoryCmd,
+    BblinkTeleopArbiter, BblinkVelocityCmd, LeggedTeleopPosture, TrunkBblinkTask,
+    body_frd_to_local_ned_xy, load_0600_client_key, local_ned_to_body_frd_xy, parse_pubkey_hex,
+    start_trunk_bblink_ipc, start_trunk_bblink_ipc_with_clock_offset,
+};
 pub use mavlink::{
     AttitudeObservation, BBSTACK_CUSTOM_MODE_MAGIC, BindPolicyError, CompanionModeKind, CustomMode,
     CustomModeError, DEFAULT_MAVLINK_UDP_BIND, EdgeIngress, EdgeStateInput, GlobalPositionSample,
