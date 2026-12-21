@@ -959,6 +959,7 @@ async fn multi_boot_recording_preserves_first_seen_domain_and_build_id() {
             schema_hash: WIRE_SCHEMA_HASH,
             build_id: FIRST_BUILD_ID,
             session_nonce: 1,
+            last_arm_seq: None,
         }),
         &mut wire,
     );
@@ -989,6 +990,7 @@ async fn multi_boot_recording_preserves_first_seen_domain_and_build_id() {
             schema_hash: WIRE_SCHEMA_HASH,
             build_id: SECOND_BUILD_ID,
             session_nonce: 2,
+            last_arm_seq: None,
         }),
         &mut wire,
     );
@@ -1098,6 +1100,7 @@ async fn coalesced_two_hello_write_records_first_non_null_build_id_delivered_to_
             schema_hash: WIRE_SCHEMA_HASH,
             build_id: FIRST_BUILD_ID,
             session_nonce: 1,
+            last_arm_seq: None,
         }),
         McuFrame::Telemetry(telemetry(100_000, VehicleDomain::Rover)),
         McuFrame::Hello(HelloFrame {
@@ -1105,6 +1108,7 @@ async fn coalesced_two_hello_write_records_first_non_null_build_id_delivered_to_
             schema_hash: WIRE_SCHEMA_HASH,
             build_id: SECOND_BUILD_ID,
             session_nonce: 2,
+            last_arm_seq: None,
         }),
         McuFrame::Telemetry(telemetry(50_000, VehicleDomain::SurfaceBoat)),
     ] {

@@ -8,13 +8,19 @@
 //! accounting, echo-loopback rejection, `Hello` handshakes, command sequence checking, and
 //! priority `Pong` (`t2_mcu_rx_us` / `t3_mcu_tx_us`) serialization share one implementation.
 
+use crate::clock_sync::DEFAULT_MAX_SYNC_AGE_US;
 use crate::frame::{
     CompanionFrameDecoder, DecodeError, EncodeError, MAX_COBS_BODY_LEN, encode_mcu_frame,
 };
 use crate::{
-    CompanionCommand, CompanionFrame, HelloFrame, JointTelemetry, McuFrame, McuTelemetry,
-    PingFrame, PongFrame, seq_is_newer,
+    ArmRequestFrame, CompanionCommand, CompanionFrame, HelloFrame, JointTelemetry, McuFrame,
+    McuTelemetry, PingFrame, PongFrame, seq_is_newer,
 };
+
+/// Bounded sent-`Pong` history capacity inside [`McuTrunkEndpoint`], sized to cover the
+/// `1_000_000 us` (`1 s`) match window at the supported `40 Hz` (`25 ms`) ping cadence plus
+/// in-flight replies while failing closed on eviction.
+const SENT_PONG_HISTORY_CAP: usize = 48;
 
 /// Default board-to-board trunk baud rate (`921,600` bps).
 ///
@@ -212,13 +218,17 @@ pub struct TrunkRxStep {
     ///
     /// This is the **sole** signal that refreshes `CommandMux`'s `200 ms` companion command-stream liveness.
     pub latest_command: Option<(u64, CompanionCommand)>,
+    /// Latest session-matched, sequence-advancing one-shot [`ArmRequestFrame`] accepted in this chunk,
+    /// stamped with `(rx_mcu_us, req)`. Never refreshes [`Self::latest_command`].
+    pub latest_arm_request: Option<(u64, ArmRequestFrame)>,
     /// Monotonic MCU RX timestamp (`rx_mcu_us`) of the latest accepted companion transport frame
-    /// (`Ping`, `Hello`, or fresh advancing `CompanionCommand`) in this chunk for link diagnostics.
+    /// (`Ping`, `Hello`, fresh advancing `CompanionCommand`, or advancing `ArmRequest`) in this chunk
+    /// for link diagnostics.
     ///
-    /// Never wire this field to `CommandMux` authority liveness: `Ping` and `Hello` maintain
-    /// `ClockSync` and session state only and MUST NOT sustain `CommandMux` when a producer dies.
+    /// Never wire this field to `CommandMux` authority liveness: `Ping`, `Hello`, and `ArmRequest`
+    /// MUST NOT sustain `CommandMux` when a command producer dies.
     pub latest_transport_rx_mcu_us: Option<u64>,
-    /// Number of accepted [`CompanionFrame`] packets (`Ping`, `Hello`, or fresh `Command`) in this chunk.
+    /// Number of accepted [`CompanionFrame`] packets (`Ping`, `Hello`, advancing `Command`, or advancing `ArmRequest`) in this chunk.
     pub valid_frames: u32,
     /// Number of `Ping` frames queued for priority `Pong` reply in this chunk.
     pub pongs_queued: u32,
@@ -226,6 +236,8 @@ pub struct TrunkRxStep {
     pub hellos_received: u32,
     /// Number of replayed or out-of-order `CompanionCommand` frames ignored in this chunk.
     pub replayed_commands: u32,
+    /// Number of stale-sequence `ArmRequestFrame` packets ignored in this chunk.
+    pub replayed_arm_requests: u32,
     /// Number of corrupted, overflowed, or empty frames rejected in this chunk (`crc_error_count`).
     pub decode_errors: u32,
     /// Number of pre-deserialize version, schema, or wrong-direction frames rejected in this chunk (`schema_mismatch_count`).
@@ -248,18 +260,22 @@ pub struct McuTrunkEndpoint<const MAX_PONGS: usize = DEFAULT_PENDING_PONGS> {
     pending_pongs: [Option<PendingPongSlot>; MAX_PONGS],
     pong_head: usize,
     pong_len: usize,
+    sent_pongs: [Option<(u32, u64)>; SENT_PONG_HISTORY_CAP],
+    sent_pong_head: usize,
     session_nonce: u32,
     hello_pending: bool,
     last_hello_tx_mcu_us: Option<u64>,
     peer_hello: Option<HelloFrame>,
     last_companion_rx_mcu_us: Option<u64>,
     last_cmd_seq: Option<u32>,
+    last_arm_seq: Option<u32>,
     rx_frames_ok: u32,
     crc_error_count: u32,
     schema_mismatch_count: u32,
     wrong_direction_count: u32,
     rx_overflows: u32,
     replayed_commands: u32,
+    replayed_arm_requests: u32,
 }
 
 impl<const MAX_PONGS: usize> Default for McuTrunkEndpoint<MAX_PONGS> {
@@ -285,34 +301,104 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
             pending_pongs: [None; MAX_PONGS],
             pong_head: 0,
             pong_len: 0,
+            sent_pongs: [None; SENT_PONG_HISTORY_CAP],
+            sent_pong_head: 0,
             session_nonce: if session_nonce == 0 { 1 } else { session_nonce },
             hello_pending: true,
             last_hello_tx_mcu_us: None,
             peer_hello: None,
             last_companion_rx_mcu_us: None,
             last_cmd_seq: None,
+            last_arm_seq: None,
             rx_frames_ok: 0,
             crc_error_count: 0,
             schema_mismatch_count: 0,
             wrong_direction_count: 0,
             rx_overflows: 0,
             replayed_commands: 0,
+            replayed_arm_requests: 0,
         }
     }
 
-    /// Resets decoder state, queues a fresh startup `HelloFrame` with an incremented non-zero
-    /// `session_nonce`, and clears pending `Pong` and counter state.
-    pub fn reset(&mut self) {
-        let next_nonce = self.session_nonce.wrapping_add(1);
-        *self = Self::with_session_nonce(next_nonce);
+    fn clear_sent_pongs(&mut self) {
+        self.sent_pongs.fill(None);
+        self.sent_pong_head = 0;
     }
 
-    /// Reseeds this endpoint's boot/session nonce, clearing any prior command sequence state and
-    /// queueing an immediate [`HelloFrame`] announcement.
+    fn record_sent_pong(&mut self, ping_seq: u32, t3_mcu_tx_us: u64) {
+        self.sent_pongs[self.sent_pong_head] = Some((ping_seq, t3_mcu_tx_us));
+        self.sent_pong_head = (self.sent_pong_head + 1) % SENT_PONG_HISTORY_CAP;
+    }
+
+    /// Resets decoder state in place, queues a fresh startup `HelloFrame` with an incremented
+    /// non-zero `session_nonce`, and clears pending/sent `Pong`, arm-sequence, and counter state.
+    pub fn reset(&mut self) {
+        let next_nonce = self.session_nonce.wrapping_add(1);
+        self.decoder.reset();
+        self.poisoned_until_delimiter = false;
+        self.pending_pongs.fill(None);
+        self.pong_head = 0;
+        self.pong_len = 0;
+        self.clear_sent_pongs();
+        self.session_nonce = if next_nonce == 0 { 1 } else { next_nonce };
+        self.hello_pending = true;
+        self.last_hello_tx_mcu_us = None;
+        self.peer_hello = None;
+        self.last_companion_rx_mcu_us = None;
+        self.last_cmd_seq = None;
+        self.last_arm_seq = None;
+        self.rx_frames_ok = 0;
+        self.crc_error_count = 0;
+        self.schema_mismatch_count = 0;
+        self.wrong_direction_count = 0;
+        self.rx_overflows = 0;
+        self.replayed_commands = 0;
+        self.replayed_arm_requests = 0;
+    }
+
+    /// Reseeds this endpoint's boot/session nonce, clearing any prior command sequence, arm
+    /// sequence, and sent-`Pong` history and queueing an immediate [`HelloFrame`] announcement.
     pub fn reseed_session_nonce(&mut self, session_nonce: u32) {
         self.session_nonce = if session_nonce == 0 { 1 } else { session_nonce };
         self.last_cmd_seq = None;
+        self.last_arm_seq = None;
+        self.clear_sent_pongs();
         self.hello_pending = true;
+    }
+
+    /// Latest accepted one-shot arm-request sequence number in this MCU boot, advertised in
+    /// outbound [`HelloFrame::last_arm_seq`].
+    #[inline]
+    #[must_use]
+    pub const fn last_arm_seq(&self) -> Option<u32> {
+        self.last_arm_seq
+    }
+
+    /// Cumulative stale-sequence `ArmRequestFrame` packets ignored since boot/reset.
+    #[inline]
+    #[must_use]
+    pub const fn replayed_arm_requests(&self) -> u32 {
+        self.replayed_arm_requests
+    }
+
+    /// Returns `true` iff `(sync_ping_seq, sync_t3_mcu_us)` matches a current-session `Pong` still
+    /// present in this endpoint's bounded sent-`Pong` history and `sync_t3_mcu_us` is not ahead of
+    /// `now_mcu_us` and aged at most [`DEFAULT_MAX_SYNC_AGE_US`] (`1_000_000 us`).
+    ///
+    /// Note: this verifies MCU current-session echo membership and age (failing closed on eviction
+    /// or session reset); only the companion checks `Pong` receipt and RTT.
+    #[must_use]
+    pub fn matches_recent_sent_pong(
+        &self,
+        now_mcu_us: u64,
+        sync_ping_seq: u32,
+        sync_t3_mcu_us: u64,
+    ) -> bool {
+        if now_mcu_us < sync_t3_mcu_us || now_mcu_us - sync_t3_mcu_us > DEFAULT_MAX_SYNC_AGE_US {
+            return false;
+        }
+        self.sent_pongs
+            .contains(&Some((sync_ping_seq, sync_t3_mcu_us)))
     }
 
     /// Local MCU boot/session nonce advertised in outbound [`HelloFrame`] packets.
@@ -440,6 +526,21 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                     {
                         continue;
                     }
+                    if let CompanionFrame::ArmRequest(req) = frame {
+                        if req.mcu_session_nonce != self.session_nonce {
+                            continue;
+                        }
+                        if self
+                            .last_arm_seq
+                            .is_some_and(|last_seq| !seq_is_newer(req.seq, last_seq))
+                        {
+                            self.replayed_arm_requests =
+                                self.replayed_arm_requests.saturating_add(1);
+                            step.replayed_arm_requests =
+                                step.replayed_arm_requests.saturating_add(1);
+                            continue;
+                        }
+                    }
                     if self.last_companion_rx_mcu_us.is_some_and(|prev_rx| {
                         rx_mcu_us.saturating_sub(prev_rx) > SESSION_SEQ_RESET_US
                     }) {
@@ -487,10 +588,18 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
                                 .is_none_or(|prev| prev.session_nonce != hello.session_nonce)
                             {
                                 self.last_cmd_seq = None;
+                                self.clear_sent_pongs();
                                 self.hello_pending = true;
                             }
                             self.peer_hello = Some(hello);
                             step.hellos_received = step.hellos_received.saturating_add(1);
+                        }
+                        CompanionFrame::ArmRequest(req) => {
+                            self.last_arm_seq = Some(req.seq);
+                            self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
+                            step.valid_frames = step.valid_frames.saturating_add(1);
+                            step.latest_transport_rx_mcu_us = Some(rx_mcu_us);
+                            step.latest_arm_request = Some((rx_mcu_us, req));
                         }
                     }
                 }
@@ -558,17 +667,22 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         });
         let wire = encode_mcu_frame(&frame, out)?;
         let _ = self.pop_pending_pong();
+        self.record_sent_pong(slot.ping_seq, t3_mcu_tx_us);
         Ok(Some(wire))
     }
 
-    /// Encodes an MCU [`HelloFrame`] advertising [`Self::session_nonce`], [`crate::WIRE_PROTOCOL_VERSION`],
-    /// [`crate::WIRE_SCHEMA_HASH`], and [`crate::WIRE_BUILD_ID`] into `out`.
+    /// Encodes an MCU [`HelloFrame`] advertising [`Self::session_nonce`], [`Self::last_arm_seq`],
+    /// [`crate::WIRE_PROTOCOL_VERSION`], [`crate::WIRE_SCHEMA_HASH`], and [`crate::WIRE_BUILD_ID`]
+    /// into `out`.
     pub fn encode_hello<'a>(
         &mut self,
         tx_mcu_us: u64,
         out: &'a mut [u8],
     ) -> Result<&'a [u8], EncodeError> {
-        let frame = McuFrame::Hello(HelloFrame::current(self.session_nonce));
+        let frame = McuFrame::Hello(HelloFrame::current_with_arm_seq(
+            self.session_nonce,
+            self.last_arm_seq,
+        ));
         let wire = encode_mcu_frame(&frame, out)?;
         self.hello_pending = false;
         self.last_hello_tx_mcu_us = Some(tx_mcu_us);
@@ -820,6 +934,7 @@ mod tests {
                 schema_hash: WIRE_SCHEMA_HASH,
                 build_id: WIRE_BUILD_ID,
                 session_nonce: 1,
+                last_arm_seq: None,
             })
         );
 
@@ -1039,6 +1154,7 @@ mod tests {
             schema_hash: WIRE_SCHEMA_HASH,
             build_id: 0x1234_5678_9ABC_DEF0,
             session_nonce: 100,
+            last_arm_seq: None,
         };
         let h1_step = ep.ingest_rx_bytes(
             50_000,
@@ -1725,9 +1841,9 @@ mod tests {
         assert_eq!(ep.schema_mismatch_count(), 6);
         assert_eq!(ep.crc_error_count(), 0);
 
-        // Upgraded Wire v6 (`WIRE_PROTOCOL_VERSION == 6`) Command with matching `mcu_session_nonce`
+        // Upgraded Wire v7 (`WIRE_PROTOCOL_VERSION == 7`) Command with matching `mcu_session_nonce`
         // and relative `source_age_us` succeeds.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
         let v6_cmd = CompanionCommand {
             seq: 1,
             mcu_session_nonce: ep.session_nonce(),
@@ -1888,5 +2004,226 @@ mod tests {
         let wire = ep.encode_joint_telemetry(jt, &mut out).unwrap();
         assert!(wire.len() <= MAX_WIRE_FRAME_LEN);
         assert_eq!(decode_mcu_frame(wire), Ok(McuFrame::JointTelemetry(jt)));
+    }
+
+    // spec: wire-link / Wire v7 one-shot ArmRequest frame, MCU Pong echo check, and wrapping Hello arm-seq floor
+    #[test]
+    fn mcu_trunk_arm_request_nonce_wrapping_floor_hello_and_pong_echo_history() {
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0x4444_0001);
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Before any Pong, matches_recent_sent_pong is false.
+        assert!(!ep.matches_recent_sent_pong(100_000, 1, 100_000));
+        assert_eq!(ep.last_arm_seq(), None);
+
+        // Send Ping seq 7 -> encode Pong at t3 = 100_000.
+        let ping_w = encode_companion_frame(
+            &CompanionFrame::Ping(PingFrame {
+                ping_seq: 7,
+                t1_companion_tx_us: 99_000,
+            }),
+            &mut cbuf,
+        )
+        .unwrap();
+        let _ = ep.ingest_rx_bytes(99_900, ping_w);
+        let _ = ep.encode_next_pong(100_000, &mut out).unwrap().unwrap();
+
+        // Exact inclusive 1_000_000 us window, future t3 rejection, and unmatched tuple rejection.
+        assert!(ep.matches_recent_sent_pong(100_000, 7, 100_000));
+        assert!(ep.matches_recent_sent_pong(1_100_000, 7, 100_000));
+        assert!(!ep.matches_recent_sent_pong(1_100_001, 7, 100_000));
+        assert!(!ep.matches_recent_sent_pong(99_999, 7, 100_000));
+        assert!(!ep.matches_recent_sent_pong(100_000, 8, 100_000));
+        assert!(!ep.matches_recent_sent_pong(100_000, 7, 100_001));
+
+        // 2. Wrong-nonce ArmRequest is dropped silently without updating liveness, rx_frames_ok,
+        //    last_arm_seq, or latest_arm_request.
+        let ok_before = ep.rx_frames_ok();
+        let wrong_nonce = ArmRequestFrame {
+            seq: 50,
+            mcu_session_nonce: 0x9999_9999,
+            timestamp_us: 120_000,
+            sync_ping_seq: 7,
+            sync_t3_mcu_us: 100_000,
+        };
+        let wrong_step = ep.ingest_rx_bytes(
+            120_000,
+            encode_companion_frame(&CompanionFrame::ArmRequest(wrong_nonce), &mut cbuf).unwrap(),
+        );
+        assert_eq!(wrong_step, TrunkRxStep::default());
+        assert_eq!(ep.rx_frames_ok(), ok_before);
+        assert_eq!(ep.last_arm_seq(), None);
+
+        // 3. Valid ArmRequest seq 16 advances last_arm_seq, sets latest_arm_request, NEVER sets
+        //    latest_command, and is advertised in McuFrame::Hello.
+        let arm_16 = ArmRequestFrame {
+            seq: 16,
+            mcu_session_nonce: 0x4444_0001,
+            timestamp_us: 125_000,
+            sync_ping_seq: 7,
+            sync_t3_mcu_us: 100_000,
+        };
+        let step_16 = ep.ingest_rx_bytes(
+            125_000,
+            encode_companion_frame(&CompanionFrame::ArmRequest(arm_16), &mut cbuf).unwrap(),
+        );
+        assert_eq!(step_16.latest_arm_request, Some((125_000, arm_16)));
+        assert_eq!(step_16.latest_command, None);
+        assert_eq!(step_16.valid_frames, 1);
+        assert_eq!(ep.last_arm_seq(), Some(16));
+
+        let hello_wire = ep.encode_hello(126_000, &mut out).unwrap();
+        assert_eq!(
+            decode_mcu_frame(hello_wire).unwrap(),
+            McuFrame::Hello(HelloFrame::current_with_arm_seq(0x4444_0001, Some(16)))
+        );
+
+        // 4. Stale sequences 1..=16 (including after > 200 ms silence and after a new companion
+        //    Hello) are rejected without updating liveness or latest_arm_request, and new companion
+        //    Hello clears sent-Pong history while preserving last_arm_seq = Some(16).
+        let new_comp_hello = HelloFrame::current(0xCAFE_0002);
+        let _ = ep.ingest_rx_bytes(
+            500_000,
+            encode_companion_frame(&CompanionFrame::Hello(new_comp_hello), &mut cbuf).unwrap(),
+        );
+        assert!(!ep.matches_recent_sent_pong(500_000, 7, 100_000));
+        assert_eq!(ep.last_arm_seq(), Some(16));
+
+        let ok_before_stale = ep.rx_frames_ok();
+        for stale_seq in 1..=16u32 {
+            let stale_req = ArmRequestFrame {
+                seq: stale_seq,
+                ..arm_16
+            };
+            let s = ep.ingest_rx_bytes(
+                510_000,
+                encode_companion_frame(&CompanionFrame::ArmRequest(stale_req), &mut cbuf).unwrap(),
+            );
+            assert_eq!(s.latest_arm_request, None);
+            assert_eq!(s.latest_transport_rx_mcu_us, None);
+            assert_eq!(s.valid_frames, 0);
+            assert_eq!(s.replayed_arm_requests, 1);
+        }
+        assert_eq!(ep.rx_frames_ok(), ok_before_stale);
+        assert_eq!(ep.replayed_arm_requests(), 16);
+
+        // Seq 17 advances cleanly.
+        let arm_17 = ArmRequestFrame { seq: 17, ..arm_16 };
+        let s17 = ep.ingest_rx_bytes(
+            520_000,
+            encode_companion_frame(&CompanionFrame::ArmRequest(arm_17), &mut cbuf).unwrap(),
+        );
+        assert_eq!(s17.latest_arm_request, Some((520_000, arm_17)));
+        assert_eq!(ep.last_arm_seq(), Some(17));
+
+        // 5. Wrapping half-range at u32::MAX -> 0 -> 1:
+        let mid = 0x8000_0000u32;
+        let _ = ep.ingest_rx_bytes(
+            525_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame { seq: mid, ..arm_16 }),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        let _ = ep.ingest_rx_bytes(
+            526_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame {
+                    seq: u32::MAX,
+                    ..arm_16
+                }),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        assert_eq!(ep.last_arm_seq(), Some(u32::MAX));
+
+        let s0 = ep.ingest_rx_bytes(
+            527_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame { seq: 0, ..arm_16 }),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        assert_eq!(s0.latest_arm_request.map(|(_, r)| r.seq), Some(0));
+        for dup in [0u32, u32::MAX] {
+            let sd = ep.ingest_rx_bytes(
+                528_000,
+                encode_companion_frame(
+                    &CompanionFrame::ArmRequest(ArmRequestFrame { seq: dup, ..arm_16 }),
+                    &mut cbuf,
+                )
+                .unwrap(),
+            );
+            assert_eq!(sd.latest_arm_request, None);
+            assert_eq!(sd.replayed_arm_requests, 1);
+        }
+        let s1 = ep.ingest_rx_bytes(
+            529_000,
+            encode_companion_frame(
+                &CompanionFrame::ArmRequest(ArmRequestFrame { seq: 1, ..arm_16 }),
+                &mut cbuf,
+            )
+            .unwrap(),
+        );
+        assert_eq!(s1.latest_arm_request.map(|(_, r)| r.seq), Some(1));
+
+        // 6. Sent-Pong eviction fails closed when > SENT_PONG_HISTORY_CAP Pongs are sent,
+        //    while 40 Pongs across 1 s at 40 Hz still retain Pong 1.
+        let base_t = 1_000_000u64;
+        for i in 1..=40u32 {
+            let t = base_t + u64::from(i - 1) * 25_000;
+            let pw = encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: i,
+                    t1_companion_tx_us: t,
+                }),
+                &mut cbuf,
+            )
+            .unwrap();
+            let _ = ep.ingest_rx_bytes(t, pw);
+            let _ = ep.encode_next_pong(t, &mut out).unwrap().unwrap();
+        }
+        assert!(ep.matches_recent_sent_pong(base_t + 975_000, 1, base_t));
+        for i in 41..=(SENT_PONG_HISTORY_CAP as u32 + 1) {
+            let t = base_t + u64::from(i - 1) * 10_000;
+            let pw = encode_companion_frame(
+                &CompanionFrame::Ping(PingFrame {
+                    ping_seq: i,
+                    t1_companion_tx_us: t,
+                }),
+                &mut cbuf,
+            )
+            .unwrap();
+            let _ = ep.ingest_rx_bytes(t, pw);
+            let _ = ep.encode_next_pong(t, &mut out).unwrap().unwrap();
+        }
+        assert!(!ep.matches_recent_sent_pong(base_t + 600_000, 1, base_t));
+        let last_i = SENT_PONG_HISTORY_CAP as u32 + 1;
+        let last_t = base_t + u64::from(last_i - 1) * 10_000;
+        assert!(ep.matches_recent_sent_pong(last_t, last_i, last_t));
+
+        // 7. reseed_session_nonce and reset both clear last_arm_seq and sent_pongs.
+        ep.reseed_session_nonce(0x5555_0002);
+        assert_eq!(ep.last_arm_seq(), None);
+        assert!(!ep.matches_recent_sent_pong(last_t, last_i, last_t));
+
+        let pw = encode_companion_frame(
+            &CompanionFrame::Ping(PingFrame {
+                ping_seq: 99,
+                t1_companion_tx_us: 2_000_000,
+            }),
+            &mut cbuf,
+        )
+        .unwrap();
+        let _ = ep.ingest_rx_bytes(2_000_000, pw);
+        let _ = ep.encode_next_pong(2_000_000, &mut out).unwrap().unwrap();
+        assert!(ep.matches_recent_sent_pong(2_000_000, 99, 2_000_000));
+        ep.reset();
+        assert_eq!(ep.last_arm_seq(), None);
+        assert!(!ep.matches_recent_sent_pong(2_000_000, 99, 2_000_000));
     }
 }
