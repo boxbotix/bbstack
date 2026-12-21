@@ -4,5 +4,10 @@ rustflags = [
     "-C", "target-cpu=cortex-m7",
 ]
 
+# Keep file:line backtraces while trimming full DWARF DIEs in dev/test builds so
+# workspace integration tests and doctests fit within ubuntu-latest runner disk.
+[profile.dev]
+debug = "line-tables-only"
+
 [env]
 DEFMT_LOG = { value = "info", force = false }
