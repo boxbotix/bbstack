@@ -9,7 +9,9 @@ homepage.workspace = true
 [dependencies]
 bbcore = { path = "../bbcore" }
 bbcrsf = { path = "../bbcrsf" }
+bbdxl = { path = "../bbdxl" }
 bbwire = { path = "../bbwire" }
+crc.workspace = true
 
 # Pseudo-terminals exist only on Unix; the physics and reflex library builds everywhere.
 [target.'cfg(unix)'.dependencies]
