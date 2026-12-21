@@ -405,6 +405,17 @@ pub struct LeggedReflexStep {
 }
 
 /// Single-owner-timed legged posture and failsafe crouch supervisor obeying rows `T0..T9`.
+///
+/// Unchecked transition stepping is private; external callers MUST pass the live mux domain via
+/// [`Self::step_for_domain`] or [`step_legged_reflex`] / [`crate::reflex::step_inputs_with_legged`].
+///
+/// ```compile_fail
+/// use bbcore::{CommandMux, JointBusTelemetry, LeggedPostureSupervisor, LeggedSupervisorConfig};
+/// let mut mux = CommandMux::for_domain(bbwire::VehicleDomain::Biped);
+/// let mut sup = LeggedPostureSupervisor::new(LeggedSupervisorConfig::quadruped_default());
+/// let out = mux.step(10_000);
+/// let _ = sup.step(&out, false, &JointBusTelemetry::empty(), 10_000);
+/// ```
 #[derive(Debug, Clone)]
 pub struct LeggedPostureSupervisor {
     config: LeggedSupervisorConfig,
@@ -599,11 +610,11 @@ impl LeggedPostureSupervisor {
             self.phase = LeggedPosturePhase::FaultLatchedTorqueOff;
             return self.torque_off_output(true);
         }
-        self.step(mux_out, rc_arm_low, telemetry, now_us)
+        self.step_unchecked(mux_out, rc_arm_low, telemetry, now_us)
     }
 
     /// Evaluates one deterministic control tick obeying transition table rows `T0..T9`.
-    pub fn step(
+    fn step_unchecked(
         &mut self,
         mux_out: &MuxOutput,
         rc_arm_low: bool,
@@ -808,7 +819,8 @@ pub(crate) fn step_legged_reflex_inner(
     now_us: u64,
 ) -> (MuxOutput, LeggedSupervisorOutput) {
     let mut mux_out = mux.step_for_legged_supervisor(now_us);
-    let rc_arm_low = mux.is_rc_arm_switch_low(now_us);
+    let latched_arm_low = mux.take_legged_rc_arm_low_latched();
+    let rc_arm_low = mux.is_rc_arm_switch_low(now_us) || latched_arm_low;
     let mut supervisor_out =
         supervisor.step_for_domain(mux.domain(), &mux_out, rc_arm_low, telemetry, now_us);
     if supervisor_out.request_mux_disarm && mux.is_armed() {
@@ -816,7 +828,10 @@ pub(crate) fn step_legged_reflex_inner(
         mux_out = mux.disarmed_fault_output();
     } else if mux.is_armed()
         && mux.update_legged_effective_idle(
-            supervisor_out.phase == LeggedPosturePhase::ArmedIdle,
+            matches!(
+                supervisor_out.phase,
+                LeggedPosturePhase::ArmedIdle | LeggedPosturePhase::Disarmed
+            ),
             now_us,
         )
     {
@@ -1274,7 +1289,8 @@ mod tests {
             command: MuxCommand::CompanionAutonomous(AutonomousAction::BellyFlopPerch),
         };
         let mut rb_sup = LeggedPostureSupervisor::new(quad_cfg());
-        let _ = rb_sup.step(
+        let _ = rb_sup.step_for_domain(
+            Some(VehicleDomain::Quadruped),
             &MuxOutput {
                 armed: true,
                 has_launched: false,
@@ -1294,8 +1310,20 @@ mod tests {
             &healthy,
             100_000,
         );
-        let _ = rb_sup.step(&mux_armed_stub, false, &healthy, 200_000);
-        let rb_out = rb_sup.step(&mux_armed_stub, false, &healthy, 199_999);
+        let _ = rb_sup.step_for_domain(
+            Some(VehicleDomain::Quadruped),
+            &mux_armed_stub,
+            false,
+            &healthy,
+            200_000,
+        );
+        let rb_out = rb_sup.step_for_domain(
+            Some(VehicleDomain::Quadruped),
+            &mux_armed_stub,
+            false,
+            &healthy,
+            199_999,
+        );
         assert_eq!(rb_out.phase, LeggedPosturePhase::FaultLatchedTorqueOff);
         assert!(rb_out.request_mux_disarm);
     }
@@ -1913,6 +1941,159 @@ mod tests {
             assert_eq!(s.supervisor_out.phase, LeggedPosturePhase::Standing);
             assert!(s.supervisor_out.stand_continuity);
             t += 50_000;
+        }
+    }
+
+    // spec: dxl-bus / `#![no_std]` `JointBus` trait and single-table `LeggedPostureSupervisor` (`crates/bbcore/src/legged.rs`)
+    #[test]
+    fn batched_and_separate_rc_arm_low_forces_t0_across_active_standing_crouching_and_preserves_cold_start()
+     {
+        let healthy = telem(1_000, 0xFFFF, 0.2, [19_500, 19_500]);
+
+        // 1. Cold-start batched [arm_low, arm_high] MUST still arm cleanly (latch only fires from
+        //    an already-armed legged cycle).
+        {
+            let mut mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+            let mut sup = LeggedPostureSupervisor::new(quad_cfg());
+            mux.update_crsf(rc(1_000, false, true, false, 0.0, 0.0, 0.0));
+            mux.update_crsf(rc(1_000, true, true, true, 0.0, 0.0, 0.0));
+            let s = step_legged_reflex(&mut mux, &mut sup, &healthy, 1_000);
+            assert!(s.mux_out.armed);
+            assert_eq!(s.supervisor_out.phase, LeggedPosturePhase::Standing);
+        }
+
+        // 2. From CompanionActive, Standing (Quadruped), and Crouching: batched [arm_low, arm_high]
+        //    with stand=false MUST force T0 (Disarmed, TorqueOff, stand_continuity=false) on the
+        //    burst tick and enter ArmedIdle (TorqueOff) — NEVER Crouching — on the next tick.
+        for (domain, cfg, mask) in [
+            (VehicleDomain::Biped, biped_cfg(), 0x1FFF),
+            (VehicleDomain::Quadruped, quad_cfg(), 0x0FFF),
+        ] {
+            for start_case in [0u8, 1, 2] {
+                if start_case == 1 && domain == VehicleDomain::Biped {
+                    continue;
+                }
+                for batched in [true, false] {
+                    let mut mux = CommandMux::for_domain(domain);
+                    let mut sup = LeggedPostureSupervisor::new(cfg);
+                    mux.update_companion_command(1_000, cmd(1, 1_000, CompanionMode::HoldPosition));
+                    mux.update_crsf(rc(1_000, false, false, false, 0.0, 0.0, 0.0));
+                    let _ = step_legged_reflex(&mut mux, &mut sup, &healthy, 1_000);
+                    mux.update_companion_command(2_000, cmd(2, 2_000, CompanionMode::HoldPosition));
+                    mux.update_crsf(rc(2_000, true, false, false, 0.0, 0.0, 0.0));
+                    let _ = step_legged_reflex(&mut mux, &mut sup, &healthy, 2_000);
+
+                    match start_case {
+                        0 => {
+                            // CompanionActive
+                            mux.update_companion_command(
+                                3_000,
+                                cmd(3, 3_000, active_targets(mask, 0.3)),
+                            );
+                            mux.update_crsf(rc(3_000, true, false, false, 0.0, 0.0, 0.0));
+                            let s = step_legged_reflex(&mut mux, &mut sup, &healthy, 3_000);
+                            assert_eq!(s.supervisor_out.phase, LeggedPosturePhase::CompanionActive);
+                        }
+                        1 => {
+                            // Standing (Quadruped)
+                            mux.update_crsf(rc(3_000, true, true, true, 0.0, 0.0, 0.0));
+                            let s = step_legged_reflex(&mut mux, &mut sup, &healthy, 3_000);
+                            assert_eq!(s.supervisor_out.phase, LeggedPosturePhase::Standing);
+                            assert!(s.supervisor_out.stand_continuity);
+                        }
+                        _ => {
+                            // Crouching (from CompanionActive -> BellyFlopPerch)
+                            mux.update_companion_command(
+                                3_000,
+                                cmd(3, 3_000, active_targets(mask, 0.3)),
+                            );
+                            mux.update_crsf(rc(3_000, true, false, false, 0.0, 0.0, 0.0));
+                            let _ = step_legged_reflex(&mut mux, &mut sup, &healthy, 3_000);
+                            mux.update_companion_command(
+                                4_000,
+                                cmd(4, 4_000, CompanionMode::BellyFlopPerch),
+                            );
+                            mux.update_crsf(rc(4_000, true, false, false, 0.0, 0.0, 0.0));
+                            let s = step_legged_reflex(&mut mux, &mut sup, &healthy, 4_000);
+                            assert!(matches!(
+                                s.supervisor_out.phase,
+                                LeggedPosturePhase::Crouching { .. }
+                            ));
+                        }
+                    }
+
+                    if batched {
+                        mux.update_crsf(rc(5_000, false, true, false, 0.0, 0.0, 0.0));
+                        mux.update_crsf(rc(5_000, true, true, false, 0.0, 0.0, 0.0));
+                        let burst = step_legged_reflex(&mut mux, &mut sup, &healthy, 5_000);
+                        assert_eq!(burst.supervisor_out.phase, LeggedPosturePhase::Disarmed);
+                        assert_eq!(
+                            burst.supervisor_out.command.mode,
+                            JointOutputMode::TorqueOff
+                        );
+                        assert!(!burst.supervisor_out.stand_continuity);
+
+                        let next = step_legged_reflex(&mut mux, &mut sup, &healthy, 6_000);
+                        assert!(next.mux_out.armed);
+                        assert_eq!(next.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+                        assert_eq!(next.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+                    } else {
+                        mux.update_crsf(rc(5_000, false, true, false, 0.0, 0.0, 0.0));
+                        let low = step_legged_reflex(&mut mux, &mut sup, &healthy, 5_000);
+                        assert_eq!(low.supervisor_out.phase, LeggedPosturePhase::Disarmed);
+                        assert_eq!(low.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+                        assert!(!low.mux_out.armed);
+
+                        mux.update_crsf(rc(6_000, true, true, false, 0.0, 0.0, 0.0));
+                        let high = step_legged_reflex(&mut mux, &mut sup, &healthy, 6_000);
+                        assert!(high.mux_out.armed);
+                        assert_eq!(high.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+                        assert_eq!(high.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+                    }
+                }
+            }
+        }
+
+        // 3. Quadruped Standing -> batched [arm_low, arm_high (stand=true, centered)]:
+        //    burst tick MUST force T0 (TorqueOff + stand_continuity=false); next tick stands
+        //    ONLY if sticks remain centered (deflected roll=0.6 is denied -> ArmedIdle!).
+        for deflect_next in [false, true] {
+            let mut mux = CommandMux::for_domain(VehicleDomain::Quadruped);
+            let mut sup = LeggedPostureSupervisor::new(quad_cfg());
+            mux.update_crsf(rc(1_000, false, true, false, 0.0, 0.0, 0.0));
+            let _ = step_legged_reflex(&mut mux, &mut sup, &healthy, 1_000);
+            mux.update_crsf(rc(2_000, true, true, true, 0.0, 0.0, 0.0));
+            assert_eq!(
+                step_legged_reflex(&mut mux, &mut sup, &healthy, 2_000)
+                    .supervisor_out
+                    .phase,
+                LeggedPosturePhase::Standing
+            );
+
+            // Batched low-then-high with stand requested at 5 ms -> MUST emit T0 TorqueOff!
+            mux.update_crsf(rc(5_000, false, true, true, 0.0, 0.0, 0.0));
+            mux.update_crsf(rc(5_000, true, true, true, 0.0, 0.0, 0.0));
+            let burst = step_legged_reflex(&mut mux, &mut sup, &healthy, 5_000);
+            assert_eq!(burst.supervisor_out.phase, LeggedPosturePhase::Disarmed);
+            assert_eq!(
+                burst.supervisor_out.command.mode,
+                JointOutputMode::TorqueOff
+            );
+            assert!(!burst.supervisor_out.stand_continuity);
+
+            if deflect_next {
+                mux.update_crsf(rc(6_000, true, true, true, 0.6, 0.0, 0.0));
+                let next = step_legged_reflex(&mut mux, &mut sup, &healthy, 6_000);
+                assert_eq!(next.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+                assert_eq!(next.supervisor_out.command.mode, JointOutputMode::TorqueOff);
+            } else {
+                let next = step_legged_reflex(&mut mux, &mut sup, &healthy, 6_000);
+                assert_eq!(next.supervisor_out.phase, LeggedPosturePhase::Standing);
+                assert_eq!(
+                    next.supervisor_out.command.mode,
+                    JointOutputMode::ImpedanceControl
+                );
+            }
         }
     }
 }

@@ -1077,6 +1077,7 @@ pub struct CommandMux {
     failsafe_started_us: Option<u64>,
     legged_idle_since_us: Option<u64>,
     legged_failsafe_from_companion_disarm: bool,
+    legged_rc_arm_low_latched: bool,
     active_authority: ControlAuthority,
     teleop_deadman_active: bool,
     transitions: MuxTransitions,
@@ -1143,6 +1144,7 @@ impl CommandMux {
             failsafe_started_us: None,
             legged_idle_since_us: None,
             legged_failsafe_from_companion_disarm: false,
+            legged_rc_arm_low_latched: false,
             active_authority: ControlAuthority::McuFailsafe,
             teleop_deadman_active: false,
             transitions: MuxTransitions {
@@ -1180,6 +1182,7 @@ impl CommandMux {
             self.config = Some((domain, rc_policy));
             self.disarm_now();
             self.seen_clean_disarm = false;
+            self.legged_rc_arm_low_latched = false;
             if is_legged_domain(current_domain) || is_legged_domain(domain) {
                 self.last_companion_cmd = None;
             }
@@ -1255,6 +1258,13 @@ impl CommandMux {
                 self.seen_companion_disarm = true;
             }
         }
+    }
+
+    /// Consumes and returns `true` if a healthy RC `arm_switch_active == false` snapshot was
+    /// observed during an armed legged cycle since the previous supervisor step, even if a
+    /// subsequent centered arm-high frame in the same burst cleanly re-armed `CommandMux`.
+    pub(crate) fn take_legged_rc_arm_low_latched(&mut self) -> bool {
+        core::mem::replace(&mut self.legged_rc_arm_low_latched, false)
     }
 
     /// Returns `true` when the latest fresh, finite RC snapshot explicitly holds
@@ -1577,10 +1587,14 @@ impl CommandMux {
 
         let idle_propulsion = DomainManualControl::is_raw_propulsion_idle(domain, &rc);
         if !rc.arm_switch_active {
+            let was_armed_legged = legged && self.armed;
             let latch_p4 = self.pending_ground_rc_loss_p4;
             self.disarm_now();
             self.pending_ground_rc_loss_p4 = latch_p4;
             self.seen_clean_disarm = idle_propulsion;
+            if was_armed_legged {
+                self.legged_rc_arm_low_latched = true;
+            }
         } else if !self.armed {
             let can_command_at_arm =
                 rc.override_switch_active || self.has_fresh_neutral_companion_command(eval_now_us);

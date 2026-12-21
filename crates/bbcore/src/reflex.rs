@@ -13,7 +13,12 @@ use crate::mux::{CommandMux, CrsfInput, MuxOutput, NetworkArmReject, NetworkArmR
 /// Combined per-tick output of [`step_inputs_with_legged`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReflexStepOutput {
+    /// Post-supervisor multiplexer output (`mux_out.armed == mux.is_armed()` always holds).
     pub mux_out: MuxOutput,
+    /// Preliminary pre-supervisor outcome of `CommandMux::request_network_arm_at`, if a one-shot
+    /// network arm request ran on this tick. A same-tick post-mux legged supervisor fault (such as
+    /// unmeasured/low `vbus_mv` or domain mismatch) can still disarm `mux_out` immediately after
+    /// `Some(Ok(()))`, yielding `mux_out.armed == false` and `FaultLatchedTorqueOff`.
     pub arm_outcome: Option<Result<(), NetworkArmReject>>,
     pub legged: Option<LeggedSupervisorOutput>,
 }
@@ -34,8 +39,14 @@ pub fn step_inputs(
     latest_arm: Option<(u64, NetworkArmRequest)>,
     now_us: u64,
 ) -> (MuxOutput, Option<Result<(), NetworkArmReject>>) {
-    let out = step_inputs_with_legged(mux, rc, latest_cmd, latest_arm, None, now_us);
-    (out.mux_out, out.arm_outcome)
+    for snapshot in rc {
+        mux.update_crsf(snapshot);
+    }
+    if let Some((rx_us, cmd)) = latest_cmd {
+        mux.update_companion_command(rx_us, cmd);
+    }
+    let arm_outcome = latest_arm.map(|(rx_us, req)| mux.request_network_arm_at(rx_us, now_us, req));
+    (mux.step(now_us), arm_outcome)
 }
 
 /// Shared 4-step MCU input ordering plus post-mux [`LeggedPostureSupervisor`] reconciliation used
@@ -43,7 +54,9 @@ pub fn step_inputs(
 ///
 /// When `legged` is `Some((supervisor, telemetry))`, runs the single-owner legged posture
 /// supervisor and applies both `request_mux_disarm` (T2/T4/T5/domain-mismatch) and effective
-/// `10 s` idle auto-disarm BEFORE returning [`ReflexStepOutput`].
+/// `10 s` idle auto-disarm BEFORE returning [`ReflexStepOutput`]. When `legged` is `None` and
+/// `mux.domain()` is `Biped` or `Quadruped`, fails closed by disarming `mux` rather than running
+/// a bare armed legged multiplexer without a posture supervisor.
 pub fn step_inputs_with_legged(
     mux: &mut CommandMux,
     rc: impl IntoIterator<Item = CrsfInput>,
@@ -69,11 +82,22 @@ pub fn step_inputs_with_legged(
                 legged: Some(supervisor_out),
             }
         }
-        None => ReflexStepOutput {
-            mux_out: mux.step(now_us),
-            arm_outcome,
-            legged: None,
-        },
+        None => {
+            let mut mux_out = mux.step(now_us);
+            if matches!(
+                mux.domain(),
+                Some(bbwire::VehicleDomain::Biped | bbwire::VehicleDomain::Quadruped)
+            ) && mux.is_armed()
+            {
+                mux.note_legged_crouch_disarm();
+                mux_out = mux.disarmed_fault_output();
+            }
+            ReflexStepOutput {
+                mux_out,
+                arm_outcome,
+                legged: None,
+            }
+        }
     }
 }
 
@@ -1094,5 +1118,159 @@ mod tests {
         );
         assert_eq!(res_rc, Some(Ok(())));
         assert!(out_rc.armed);
+    }
+
+    // spec: dxl-bus / `#![no_std]` `JointBus` trait and single-table `LeggedPostureSupervisor` (`crates/bbcore/src/legged.rs`)
+    #[test]
+    fn step_inputs_with_legged_fails_closed_without_supervisor_on_legged_domains_and_enforces_batched_t0()
+     {
+        use crate::legged::{
+            JointBusTelemetry, JointOutputMode, LeggedPosturePhase, LeggedPostureSupervisor,
+            LeggedSupervisorConfig,
+        };
+        use crate::param::RcPolicy;
+        use bbwire::VehicleDomain;
+
+        let mk_cmd = |seq: u32, t: u64, mode: CompanionMode| CompanionCommand {
+            seq,
+            mcu_session_nonce: 1,
+            producer_mcu_us: t,
+            source_age_us: 0,
+            mode,
+        };
+
+        // 1. Both Biped and Quadruped with `legged: None` MUST fail closed and disarm `mux`
+        //    rather than running a bare armed legged multiplexer.
+        for domain in [VehicleDomain::Biped, VehicleDomain::Quadruped] {
+            let mut mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+            let _ = step_inputs_with_legged(
+                &mut mux,
+                [rc(1_000, 99, false, true, 0.0)],
+                None,
+                None,
+                None,
+                1_000,
+            );
+            let rc_arm = step_inputs_with_legged(
+                &mut mux,
+                [rc(2_000, 99, true, true, 0.0)],
+                None,
+                None,
+                None,
+                2_000,
+            );
+            assert!(!rc_arm.mux_out.armed);
+            assert!(!mux.is_armed());
+            assert_eq!(
+                rc_arm.mux_out.command,
+                MuxCommand::McuFailsafe(FailsafeAction::Disarm)
+            );
+
+            let mut net_mux = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+            let _ = step_inputs_with_legged(
+                &mut net_mux,
+                [],
+                Some((10_000, mk_cmd(1, 10_000, CompanionMode::Disarmed))),
+                None,
+                None,
+                10_000,
+            );
+            let _ = step_inputs_with_legged(
+                &mut net_mux,
+                [],
+                Some((11_000, mk_cmd(2, 11_000, CompanionMode::BellyFlopPerch))),
+                None,
+                None,
+                11_000,
+            );
+            let net_arm = step_inputs_with_legged(
+                &mut net_mux,
+                [],
+                None,
+                Some((
+                    12_000,
+                    NetworkArmRequest {
+                        seq: 1,
+                        timestamp_us: 12_000,
+                        clock_locked: true,
+                        vehicle_stationary: true,
+                    },
+                )),
+                None,
+                12_000,
+            );
+            assert_eq!(net_arm.arm_outcome, Some(Ok(())));
+            assert!(!net_arm.mux_out.armed);
+            assert!(!net_mux.is_armed());
+        }
+
+        // 2. Batched [arm_low, arm_high] passed through `step_inputs_with_legged`'s `rc` iterator
+        //    from CompanionActive MUST force T0 TorqueOff on the burst tick!
+        let mut mux = CommandMux::for_domain(VehicleDomain::Biped);
+        let mut sup =
+            LeggedPostureSupervisor::new(LeggedSupervisorConfig::phonebot_biped_default());
+        let healthy = JointBusTelemetry {
+            uptime_us: 1_000,
+            active_mask: 0x1FFF,
+            vbus_mv: [11_400, 0],
+            ..JointBusTelemetry::empty()
+        };
+        let _ = step_inputs_with_legged(
+            &mut mux,
+            [rc(1_000, 99, false, false, 0.0)],
+            Some((1_000, mk_cmd(1, 1_000, CompanionMode::HoldPosition))),
+            None,
+            Some((&mut sup, &healthy)),
+            1_000,
+        );
+        let _ = step_inputs_with_legged(
+            &mut mux,
+            [rc(2_000, 99, true, false, 0.0)],
+            Some((2_000, mk_cmd(2, 2_000, CompanionMode::HoldPosition))),
+            None,
+            Some((&mut sup, &healthy)),
+            2_000,
+        );
+        let targets = bbwire::LeggedJointTargets::from_physical(
+            0x0001,
+            &[0.2; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[0.0; bbwire::MAX_JOINTS],
+            &[1.0; bbwire::MAX_JOINTS],
+            &[0.5; bbwire::MAX_JOINTS],
+        )
+        .unwrap();
+        let active = step_inputs_with_legged(
+            &mut mux,
+            [rc(3_000, 99, true, false, 0.0)],
+            Some((
+                3_000,
+                mk_cmd(3, 3_000, CompanionMode::LeggedJointTargets(targets)),
+            )),
+            None,
+            Some((&mut sup, &healthy)),
+            3_000,
+        );
+        assert_eq!(
+            active.legged.unwrap().phase,
+            LeggedPosturePhase::CompanionActive
+        );
+
+        let burst = step_inputs_with_legged(
+            &mut mux,
+            [
+                rc(5_000, 99, false, true, 0.0),
+                rc(5_000, 99, true, true, 0.0),
+            ],
+            None,
+            None,
+            Some((&mut sup, &healthy)),
+            5_000,
+        );
+        assert_eq!(burst.legged.unwrap().phase, LeggedPosturePhase::Disarmed);
+        assert_eq!(
+            burst.legged.unwrap().command.mode,
+            JointOutputMode::TorqueOff
+        );
     }
 }

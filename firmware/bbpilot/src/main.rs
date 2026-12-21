@@ -179,8 +179,11 @@ fn step_mux_with_inputs(
     }
     if let Some(outcome) = arm_outcome {
         match outcome {
-            Ok(()) => defmt::info!(
+            Ok(()) if mux_out.armed => defmt::info!(
                 "bbpilot network arm accepted in CommandMux (PE6 remains hardware-disarmed)"
+            ),
+            Ok(()) => defmt::warn!(
+                "bbpilot network arm accepted in CommandMux but immediately disarmed by legged supervisor (e.g. unmeasured/low VBUS; PE6 remains hardware-disarmed)"
             ),
             Err(reject) => defmt::warn!(
                 "bbpilot network arm rejected: {}",
