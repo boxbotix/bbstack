@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Proposal and design approval for refreshed IP-mesh `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-4`, `OPEN-Q-R1`..`OPEN-Q-R2`, plus judge-ruled `R3` cut), and spec deltas (`bblink-ipc`, `policy-runner`, `wire-link`) after tie-breaker ruling `issuecomment-7926232037` and `## Round-limit read` (`9cda4b22`).
+- [x] 1.1 Proposal and design approval for refreshed IP-mesh `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-4`, `OPEN-Q-R1`..`OPEN-Q-R2`, plus judge-ruled `R3` cut), and spec deltas (`bblink-ipc`, `policy-runner`, `wire-link`) after tie-breaker ruling `issuecomment-7926232037` and `## Round-limit read` (`9cda4b22`).
   - Premise: `.agents/protocol.md:19`, `openspec/config.yaml:3-13`, `.agents/rules/safety-path.md:1-13`, `openspec/specs/bblink-ipc/spec.md:1-95`, `openspec/changes/archive/2026-12-21-comms-pivot-ip-mesh/design.md:72-80`, `openspec/changes/gate1-teleop-bench-168/design.md:1-114`. Acceptance: `Approved-by:` (or judge `Judged-by:` under `hold_my_beer`) carries approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes with 0 warnings.
 
 ## Ground & Vehicle IP-Mesh C2 Daemon (`crates/bblink`)
@@ -62,7 +62,7 @@
 
 ## Round-4 Remediation (`PR #207` tie-breaker `issuecomment-7926232037` & `## Round-limit read`)
 
-- [ ] 7.3 After Task 1.1 approval at the refreshed digest, implement `R1-A`, `R2-A`, `R3`, `4a`/`4b`, and the non-blocking Biped rotated observation assertion while keeping `proposal.md`, `design.md`, and `specs/` byte-identical at the approved digest:
+- [x] 7.3 After Task 1.1 approval at the refreshed digest, implement `R1-A`, `R2-A`, `R3`, `4a`/`4b`, and the non-blocking Biped rotated observation assertion while keeping `proposal.md`, `design.md`, and `specs/` byte-identical at the approved digest:
   - (`R1-A`) Hold `Disarm` as an arbiter level in `crates/bbnav/src/bblink_ipc.rs` (restamping `Disarmed` each tick, refusing velocity/`Stand`/`Walk`/`Hold`/`CrouchSafe`/`Arm` with `PendingStop` until same-boot ordinary `McuTelemetry` confirms `armed == false` and the hold is at least `ARM_INTENT_MAX_COMPANION_AGE_US` old or boot changes, and preserving `Disarmed` across same-boot IPC disconnect); delete `pending_stop`, `stop_mode_rank`, `StopBarrier`, `stop_wake`, `barrier_ping_due`, and the reader wake in `crates/bbnav/src/trunk.rs` while keeping `cancel_pending_arm` on stops so `--mavlink-udp` and `--bench-hold` keep base latest-only ordering.
   - (`R2-A`) In `crates/bbnav/src/trunk.rs`, allow a command frame in `PurgeGuardedWriter` to finish writing only while the staging slot still holds the same mode, wake blocked writes on staging changes, and add an arm-preserving staging clear called on `Stand`, `Walk`, and Biped link loss in `crates/bbnav/src/bblink_ipc.rs`.
   - (`R3`) Cut delivery-history reconciliation by removing `pending_speculative_action` from `crates/bbnav/src/policy.rs` and `last_delivered_command_revision` (with its atomic) from `crates/bbnav/src/trunk.rs`, keeping the in-tick `restore_prev_action` and write-guard deadline abort.

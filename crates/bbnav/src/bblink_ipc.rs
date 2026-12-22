@@ -26,7 +26,8 @@ use crate::mavlink::{
 };
 use crate::policy::{POLICY_PERIOD_US, PolicySupervisor, PolicyTickOutcome, StampedTwist};
 use crate::trunk::{
-    CompanionTrunkHandle, LinkHealthState, TrunkCommandHandle, TrunkConfig, TrunkStateObservation,
+    ARM_INTENT_MAX_COMPANION_AGE_US, CompanionTrunkHandle, LinkHealthState, TrunkCommandHandle,
+    TrunkConfig, TrunkStateObservation,
 };
 
 const IPC_VERSION: u8 = 1;
@@ -265,6 +266,11 @@ pub struct BblinkTeleopArbiter {
     /// Trunk receipt timestamp of the most recent superseding stop (`Disarm`/`Hold`/`CrouchSafe`)
     /// or `LinkState::Unavailable` invalidation; older buffered motion frames cannot overwrite it.
     motion_fence_trunk_us: u64,
+    /// Active arbiter-level `Disarm` hold (`R1-A`): `(boot_session_epoch, started_trunk_us)`.
+    /// While held, only `CompanionMode::Disarmed` is staged and intervening commands are refused
+    /// with `PendingStop` until same-boot ordinary `McuTelemetry` confirms `armed == false` at or
+    /// after `started_trunk_us + ARM_INTENT_MAX_COMPANION_AGE_US` or the MCU reboots.
+    disarm_hold: Option<(u64, u64)>,
     /// Pre-EKF bench builds have no valid attitude observation (`AttitudeObservation::Unavailable`);
     /// set `true` when attitude fusion is active.
     attitude_valid: bool,
@@ -301,8 +307,14 @@ impl BblinkTeleopArbiter {
             active_rover_vel: None,
             staged_rigid_mode: None,
             motion_fence_trunk_us: 0,
+            disarm_hold: None,
             attitude_valid: false,
         })
+    }
+
+    #[must_use]
+    pub const fn is_disarm_held(&self) -> bool {
+        self.disarm_hold.is_some()
     }
 
     #[must_use]
@@ -334,26 +346,58 @@ impl BblinkTeleopArbiter {
         self.attitude_valid = valid;
     }
 
-    /// Resets local arbiter state, clears trunk staging (cancelling any pending/blocked Arm), and
-    /// zeroes policy history (called on MCU boot epoch change or IPC disconnect).
+    /// Resets local arbiter state and policy history on MCU boot epoch change or IPC disconnect.
+    /// Per `R1-A`, a same-boot IPC disconnect while an active `Disarm` hold is in progress leaves
+    /// `CompanionMode::Disarmed` staged (still cancelling any pending `Arm`); an MCU reboot or
+    /// disconnect outside a `Disarm` hold clears trunk staging immediately.
     pub fn on_disconnect_or_reboot(&mut self) {
-        self.cmd.clear_command_mode();
+        let cur_boot = self.cmd.observe_state().boot_session_epoch;
+        let preserve_disarm = self
+            .disarm_hold
+            .is_some_and(|(hold_boot, _)| hold_boot == cur_boot);
         if let Some(policy) = &mut self.policy {
             policy.reset_runner();
         }
-        self.has_command_since_boot = false;
         self.teleop_deadman_clamped = false;
-        self.legged_posture = LeggedTeleopPosture::CrouchSafe;
         self.active_twist = None;
         self.active_rover_vel = None;
-        self.staged_rigid_mode = None;
         self.motion_fence_trunk_us = 0;
+        if preserve_disarm {
+            self.cmd.cancel_pending_arm();
+            self.has_command_since_boot = true;
+            self.legged_posture = LeggedTeleopPosture::Disarmed;
+            self.staged_rigid_mode = Some(CompanionMode::Disarmed);
+        } else {
+            self.disarm_hold = None;
+            self.cmd.clear_command_mode();
+            self.has_command_since_boot = false;
+            self.legged_posture = LeggedTeleopPosture::CrouchSafe;
+            self.staged_rigid_mode = None;
+        }
+    }
+
+    fn maybe_release_disarm_hold(&mut self, obs: &TrunkStateObservation) {
+        let Some((hold_boot_epoch, started_trunk_us)) = self.disarm_hold else {
+            return;
+        };
+        if obs.boot_session_epoch != hold_boot_epoch {
+            self.disarm_hold = None;
+            return;
+        }
+        let min_release_us = started_trunk_us.saturating_add(ARM_INTENT_MAX_COMPANION_AGE_US);
+        if let Some((telem, telem_rx_us)) = obs.telemetry
+            && !telem.armed
+            && telem_rx_us >= min_release_us
+        {
+            self.disarm_hold = None;
+        }
     }
 
     fn sync_boot(&mut self) -> (TrunkStateObservation, Option<VehicleDomain>) {
         let obs = self.cmd.observe_state();
         if obs.boot_session_epoch != self.observed_boot_epoch {
             self.observed_boot_epoch = obs.boot_session_epoch;
+            self.disarm_hold = None;
             self.on_disconnect_or_reboot();
         }
         let loaded_domain = match obs.telemetry {
@@ -406,19 +450,32 @@ impl BblinkTeleopArbiter {
         if new_tier != Some(LinkTier::MeshHighRate) {
             let trunk_now = self.cmd.now_companion_us();
             self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(trunk_now);
+            let (obs, loaded_domain) = self.sync_boot();
+            self.maybe_release_disarm_hold(&obs);
             let had_twist = self.active_twist.take().is_some();
             let had_rover_vel = self.active_rover_vel.take().is_some();
             if had_twist || had_rover_vel {
                 self.teleop_deadman_clamped = true;
             }
-            if had_rover_vel {
-                self.staged_rigid_mode = Some(ZERO_ROVER_VEL);
-                let (obs, _) = self.sync_boot();
-                let _ = self.cmd.set_command_mode_for_boot(
-                    obs.boot_session_epoch,
-                    trunk_now,
-                    ZERO_ROVER_VEL,
-                );
+            if self.disarm_hold.is_none() {
+                if had_rover_vel {
+                    self.staged_rigid_mode = Some(ZERO_ROVER_VEL);
+                    let _ = self.cmd.set_command_mode_for_boot(
+                        obs.boot_session_epoch,
+                        trunk_now,
+                        ZERO_ROVER_VEL,
+                    );
+                } else if loaded_domain
+                    .is_some_and(|d| matches!(d, VehicleDomain::Biped | VehicleDomain::Quadruped))
+                    && matches!(
+                        self.legged_posture,
+                        LeggedTeleopPosture::Stand | LeggedTeleopPosture::Walk
+                    )
+                {
+                    // R2-A: Biped link loss clears staging without cancelling a pending Arm so any
+                    // blocked Walk/Stand target frame aborts immediately.
+                    self.cmd.clear_staged_command_preserving_arm();
+                }
             }
         }
         true
@@ -502,6 +559,10 @@ impl BblinkTeleopArbiter {
         };
         if rx_trunk_us <= confirmed_us || rf_rx_trunk_us <= confirmed_us {
             return rej(BblinkRejectReason::InvalidFields);
+        }
+        self.maybe_release_disarm_hold(&obs);
+        if self.disarm_hold.is_some() {
+            return rej(BblinkRejectReason::PendingStop);
         }
         if rx_trunk_us < self.motion_fence_trunk_us || rf_rx_trunk_us < self.motion_fence_trunk_us {
             return rej(BblinkRejectReason::ExpiredOrFuture);
@@ -660,6 +721,7 @@ impl BblinkTeleopArbiter {
         if rx_trunk_us <= confirmed_us || rf_rx_trunk_us <= confirmed_us {
             return rej(BblinkRejectReason::InvalidFields);
         }
+        self.maybe_release_disarm_hold(&obs);
 
         let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
 
@@ -668,6 +730,9 @@ impl BblinkTeleopArbiter {
             1 => {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
+                }
+                if self.disarm_hold.is_some() {
+                    return rej(BblinkRejectReason::PendingStop);
                 }
                 let neutral_ok = if is_legged {
                     matches!(
@@ -713,7 +778,9 @@ impl BblinkTeleopArbiter {
                 }
                 None
             }
-            // 2 = Disarm (stop; cancels pending/blocked Arm, clears motion, stages Disarmed)
+            // 2 = Disarm (R1-A arbiter hold: cancels pending/blocked Arm, clears motion, stages
+            // Disarmed and refuses intervening commands until same-boot McuTelemetry confirms
+            // disarmed after >= ARM_INTENT_MAX_COMPANION_AGE_US or boot changes)
             2 => {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
@@ -722,6 +789,7 @@ impl BblinkTeleopArbiter {
                 self.active_twist = None;
                 self.active_rover_vel = None;
                 self.teleop_deadman_clamped = false;
+                self.disarm_hold = Some((obs.boot_session_epoch, trunk_now));
                 if let Some(policy) = &mut self.policy {
                     policy.reset_runner();
                 }
@@ -742,6 +810,9 @@ impl BblinkTeleopArbiter {
             3 => {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
+                }
+                if self.disarm_hold.is_some() {
+                    return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
@@ -772,27 +843,37 @@ impl BblinkTeleopArbiter {
             // but not yet wired to autonomous mission controllers in Gate-1; return observable
             // CmdReject instead of silently substituting HoldPosition.
             4..=6 => rej(BblinkRejectReason::InvalidFields),
-            // 7 = Stand (legged only; clears active twist, runs 50 Hz policy with forced zero twist)
+            // 7 = Stand (legged only; clears active twist and staging per R2-A without cancelling
+            // pending Arm, runs 50 Hz policy with forced zero twist)
             7 => {
                 if !is_legged || msg.param != 0.0 || self.policy.is_none() {
                     return rej(BblinkRejectReason::InvalidFields);
+                }
+                if self.disarm_hold.is_some() {
+                    return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Stand;
+                self.cmd.clear_staged_command_preserving_arm();
                 self.has_command_since_boot = true;
                 None
             }
-            // 8 = Walk (legged only; clears prior twist so re-entry requires fresh post-entry velocity)
+            // 8 = Walk (legged only; clears prior twist and staging per R2-A without cancelling
+            // pending Arm so re-entry requires fresh post-entry velocity)
             8 => {
                 if !is_legged || msg.param != 0.0 || self.policy.is_none() {
                     return rej(BblinkRejectReason::InvalidFields);
+                }
+                if self.disarm_hold.is_some() {
+                    return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Walk;
+                self.cmd.clear_staged_command_preserving_arm();
                 self.has_command_since_boot = true;
                 None
             }
@@ -800,6 +881,9 @@ impl BblinkTeleopArbiter {
             9 => {
                 if !is_legged || msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
+                }
+                if self.disarm_hold.is_some() {
+                    return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
@@ -834,6 +918,7 @@ impl BblinkTeleopArbiter {
     ) -> Vec<Vec<u8>> {
         let (obs, loaded_domain) = self.sync_boot();
         let trunk_now = self.cmd.now_companion_us();
+        self.maybe_release_disarm_hold(&obs);
         let mut reported_mode: Option<CompanionMode> = None;
 
         if let Some(domain) = loaded_domain

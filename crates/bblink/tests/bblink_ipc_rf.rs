@@ -2824,7 +2824,7 @@ async fn bblink_cli_binary_smoke_tests_passive_ground_ipc_and_vehicle_ipc() {
 // spec: bblink-ipc / Full per-vehicle initial LinkState snapshot
 // spec: bblink-ipc / Authenticated session-bound UDP RF envelope and peer ClockSync lifetime bound
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn link_state_watch_never_loses_transitions_during_snapshot_or_backpressure() {
+async fn link_state_watch_delivers_both_initial_records_and_coalesced_updates_across_traffic() {
     use tokio::time::Duration;
 
     let dir = std::env::temp_dir().join(format!("bblink-ls-watch-{}", std::process::id()));
@@ -2881,7 +2881,8 @@ async fn link_state_watch_never_loses_transitions_during_snapshot_or_backpressur
     .unwrap();
 
     // 1. Ground: connect bbops, do NOT read snapshot yet, immediately mutate vehicle 1 tier
-    //    while snapshot writes are in flight -> initial snapshot + latest delta MUST arrive!
+    //    while snapshot writes are in flight -> BOTH vehicles' initial records and latest v1 tier
+    //    MUST arrive regardless of whether the v1 update won the race before snapshot capture!
     let mut bbops = connect_ipc_client(
         &g_sock,
         IpcRole::GroundClient,
@@ -2894,9 +2895,16 @@ async fn link_state_watch_never_loses_transitions_during_snapshot_or_backpressur
 
     let mut observed_v1 = None;
     let mut observed_v2 = None;
+    let mut seen_v1 = false;
+    let mut seen_v2 = false;
     let mut frame_count = 0usize;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline && observed_v1 != Some(IpcLinkTier::MeshHighRate) {
+    while std::time::Instant::now() < deadline
+        && !(seen_v1
+            && seen_v2
+            && observed_v1 == Some(IpcLinkTier::MeshHighRate)
+            && observed_v2 == Some(IpcLinkTier::Unavailable))
+    {
         if let Ok(Ok(IpcFrame::LinkState {
             dest_hash,
             link_tier,
@@ -2908,27 +2916,30 @@ async fn link_state_watch_never_loses_transitions_during_snapshot_or_backpressur
         {
             frame_count += 1;
             if dest_hash == v1_hash {
+                seen_v1 = true;
                 observed_v1 = Some(link_tier);
             } else if dest_hash == v2_hash {
+                seen_v2 = true;
                 observed_v2 = Some(link_tier);
             }
         }
     }
     assert!(
-        frame_count >= 2,
-        "must deliver full 2-vehicle initial snapshot"
+        seen_v1 && seen_v2 && frame_count >= 2,
+        "must deliver both vehicles' initial snapshot records (seen_v1={seen_v1}, seen_v2={seen_v2}, frames={frame_count})"
     );
     assert_eq!(observed_v1, Some(IpcLinkTier::MeshHighRate));
     assert_eq!(observed_v2, Some(IpcLinkTier::Unavailable));
 
-    // 2. Ground backpressure: stop reading bbops, flood 300 rejected velocity frames (saturating
-    //    the 256-slot mpsc queue), then flip BOTH tiers -> latest LinkState deltas MUST arrive!
+    // 2. Ground concurrent traffic: while bbops is not yet reading, send 300 rejected velocity
+    //    frames interleaved with flipping BOTH vehicle tiers -> latest watch LinkState deltas MUST
+    //    still be delivered alongside the CmdReject replies!
     let now_g = MonotonicClock::host_monotonic().now_us();
     for _ in 0..300 {
         let _ = write_ipc_frame(
             &mut bbops,
             &IpcFrame::TeleopVelocity {
-                sysid: 2, // Unavailable -> produces immediate CmdReject on mpsc!
+                sysid: 2, // Unavailable -> produces immediate CmdReject on the writer loop
                 created_mono_us: now_g,
                 deadline_mono_us: now_g + 200_000,
                 frame: VEL_FRAME_LOCAL_NED,
@@ -2969,12 +2980,12 @@ async fn link_state_watch_never_loses_transitions_during_snapshot_or_backpressur
     assert_eq!(
         observed_v1,
         Some(IpcLinkTier::Unavailable),
-        "ground LinkState v1=Unavailable must survive full-queue backpressure"
+        "ground LinkState v1=Unavailable must arrive across concurrent CmdReject traffic"
     );
     assert_eq!(
         observed_v2,
         Some(IpcLinkTier::MeshHighRate),
-        "ground LinkState v2=MeshHighRate must survive full-queue backpressure"
+        "ground LinkState v2=MeshHighRate must arrive across concurrent CmdReject traffic"
     );
 
     // 3. Vehicle: connect bbnav, mutate tier during snapshot write AND across rapid flips ->

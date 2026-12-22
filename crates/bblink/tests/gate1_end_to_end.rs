@@ -376,7 +376,12 @@ async fn full_stack_bbops_bblink_rf_bbnav_virtual_reflex_biped_and_walk_transiti
         )
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        let wait_ms = if cmd == SupervisoryCommand::Disarm {
+            250
+        } else {
+            90
+        };
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 
     let armed_deadline = Instant::now() + Duration::from_secs(2);
