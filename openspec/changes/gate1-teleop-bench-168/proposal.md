@@ -3,7 +3,7 @@
 Track: `design` (modifies safety-path `crates/bbnav/src/trunk.rs` per `.agents/rules/safety-path.md`, extends `bblink-ipc`, `policy-runner`, and `wire-link`, and sets the Gate-1 hardware-evidence boundary)
 Addresses: #168
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-22) sha256:2a2283d0b0c4
 
 ## Decisions you are making by approving
 

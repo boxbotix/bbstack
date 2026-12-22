@@ -1,7 +1,6 @@
 ## Approval
 
 - [ ] 1.1 Proposal and design approval for refreshed IP-mesh `proposal.md`, `design.md` (`OPEN-Q-1`..`OPEN-Q-4`, `OPEN-Q-R1`..`OPEN-Q-R2`, plus judge-ruled `R3` cut), and spec deltas (`bblink-ipc`, `policy-runner`, `wire-link`) after tie-breaker ruling `issuecomment-7926232037` and `## Round-limit read` (`9cda4b22`).
-  - Hold: OPEN-Q proposal awaits owner approval
   - Premise: `.agents/protocol.md:19`, `openspec/config.yaml:3-13`, `.agents/rules/safety-path.md:1-13`, `openspec/specs/bblink-ipc/spec.md:1-95`, `openspec/changes/archive/2026-12-21-comms-pivot-ip-mesh/design.md:72-80`, `openspec/changes/gate1-teleop-bench-168/design.md:1-114`. Acceptance: `Approved-by:` (or judge `Judged-by:` under `hold_my_beer`) carries approval at the current `ateam state spec-queue` digest, this hold is removed, and `ateam state spec-check` passes with 0 warnings.
 
 ## Ground & Vehicle IP-Mesh C2 Daemon (`crates/bblink`)
