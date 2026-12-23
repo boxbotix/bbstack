@@ -78,5 +78,5 @@
 
 ## Final Verification, Review, and Archive
 
-- [ ] 8. Run all workspace, `no_std`, firmware, crate-boundary, OpenSpec, `ateam test-spec`, `ateam doctor --check`, and rename-inclusive gate-files checks, obtain cross-provider review `Verdict: APPROVE`, and archive `openspec/changes/gate1-teleop-bench-168/` into `openspec/changes/archive/<date>-gate1-teleop-bench-168/` (promoting spec deltas into `openspec/specs/{bblink-ipc,policy-runner,wire-link}/spec.md`) in one docs-only commit before holding for coordinator merge release.
+- [x] 8. Run all workspace, `no_std`, firmware, crate-boundary, OpenSpec, `ateam test-spec`, `ateam doctor --check`, and rename-inclusive gate-files checks, obtain cross-provider review `Verdict: APPROVE`, and archive `openspec/changes/gate1-teleop-bench-168/` into `openspec/changes/archive/<date>-gate1-teleop-bench-168/` (promoting spec deltas into `openspec/specs/{bblink-ipc,policy-runner,wire-link}/spec.md`) in one docs-only commit before holding for coordinator merge release.
   - Premise: `.agents/protocol.md:23-24,49`, `AGENTS.md:19-24`. Acceptance: all verification gates pass, rename-inclusive gate-files check prints `gate-files at <sha>: none`, and archived change passes `ateam state spec-check` and `ateam test-spec`.
