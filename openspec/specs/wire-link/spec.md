@@ -2,7 +2,9 @@
 
 ## Purpose
 Defines the deterministic, zero-allocation board-to-board wire framing, CRC32 integrity verification, COBS stream resynchronization, and ping-pong microsecond clock synchronization contract between the Linux companion (`bbnav`) and STM32 reflex MCU (`bbpilot`).
+
 ## Requirements
+
 ### Requirement: COBS-delimited CRC32 wire framing
 The wire codec SHALL prepend a 6-byte raw pre-deserialize wire header (`[version: u8, direction: u8, schema_hash_le: [u8; 4]]`) ahead of the `postcard`-serialized directional frame (`CompanionFrame` vs `McuFrame`), append a 32-bit Castagnoli (`CRC-32C`) checksum covering header + payload, encode the resulting unstuffed bytes with Consistent Overhead Byte Stuffing (COBS), and terminate each frame on the wire with a single `0x00` delimiter byte using caller-provided buffers, zero heap allocation, and aligned encoder/decoder size limits (`MAX_RAW_PAYLOAD_LEN = 244`, `MAX_UNSTUFFED_LEN = 254`, `MAX_COBS_BODY_LEN = 255`) such that every frame accepted by the encoder decodes within `MAX_WIRE_FRAME_LEN` (`256` bytes).
 
@@ -160,3 +162,11 @@ Under Wire v7 (`WIRE_PROTOCOL_VERSION = 7`), `bbwire` SHALL add `ArmRequestFrame
 - **WHEN** `bbnav::trunk` receives `request_network_arm[_for_boot]` queued past `200_000 us`, on lock-epoch loss, after a dropped or excessive-RTT `Pong` both with and without a still-valid prior `Pong` A, across a mid-write MCU reboot, and after companion restart at MCU `last_arm_request_seq = 16` and `u32::MAX`
 - **THEN** only matched, accepted `Pong`s refresh evidence (dropped/over-RTT `Pong`s never refresh it; valid A stays usable until `1 s` expiry or lock loss, while missing A or lock-epoch loss discards the intent) and original submission timestamps are preserved
 - **AND** floor `16` rejects `1..=16` and sends `17`, while `u32::MAX` sends `0`, rejects duplicate `0` and `u32::MAX`, then accepts fresh `1` subject to all gates (old-frame replay tested via nonce, timestamp, and sync freshness)
+
+### Requirement: Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
+`bbnav::trunk` SHALL accept opt-in paired `--bblink-ipc <path>`, `--bblink-client-key <path>`, and `--bblink-server-pubkey <hex>` flags exclusive with `--bench-hold` and `--mavlink-udp`, combinable with `--policy-onnx` + `--policy-config`, requiring `--sysid` in `1..=254`, validating `0600` key files before serial open or `--mcap-out`, keeping default startup passive (`tx_cmds == 0`), and discarding any pending network `Arm` at trunk dispatch if its absolute expiry passed or boot epoch changed.
+
+#### Scenario: Invalid or conflicting `--bblink-ipc` CLI flags fail before serial open or `.mcap` creation, and expired pending Arm discards at dispatch
+- **WHEN** `parse_trunk_args`, `TrunkConfig::validate`, and `run_trunk_session` run with default flags, orphan `--bblink-ipc` / key / pubkey flags, `--bblink-ipc` combined with `--bench-hold` or `--mavlink-udp`, `--sysid 255`, bad key file permissions (`0644`), or `--bblink-ipc` with `--policy-onnx` + `--policy-config` alongside `--mcap-out`
+- **AND** a pending network `Arm` carrying an absolute expiry is enqueued just before expiry and reaches trunk dispatch at or after expiry (or after a boot epoch change)
+- **THEN** default startup stays passive (`tx_cmds == 0`), invalid or conflicting flags and bad key files fail before serial open or `.mcap` creation, and the expired or stale-boot pending `Arm` is discarded at trunk dispatch with zero `ArmRequest` frame emitted

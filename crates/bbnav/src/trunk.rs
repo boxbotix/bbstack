@@ -129,6 +129,16 @@ pub struct TrunkConfig {
     /// `--policy-config`: optional path to the JSON `bbpolicy::PolicyConfig` paired with
     /// `--policy-onnx`.
     pub policy_config: Option<PathBuf>,
+    /// `--bblink-ipc`: optional path to vehicle `bblink` `0600` Unix stream IPC socket (paired
+    /// with `--bblink-client-key` and `--bblink-server-pubkey`; mutually exclusive with
+    /// `--bench-hold` and `--mavlink-udp`, combinable with `--policy-onnx` + `--policy-config`).
+    pub bblink_ipc: Option<PathBuf>,
+    /// `--bblink-client-key`: path to `0600` 32-byte raw `Ed25519` client seed paired with
+    /// `--bblink-ipc`.
+    pub bblink_client_key: Option<PathBuf>,
+    /// `--bblink-server-pubkey`: 64-hex-character `Ed25519` public key of the local vehicle
+    /// `bblink` server paired with `--bblink-ipc`.
+    pub bblink_server_pubkey: Option<String>,
 }
 
 impl Default for TrunkConfig {
@@ -153,6 +163,9 @@ impl Default for TrunkConfig {
             mavlink_peer: None,
             policy_onnx: None,
             policy_config: None,
+            bblink_ipc: None,
+            bblink_client_key: None,
+            bblink_server_pubkey: None,
         }
     }
 }
@@ -257,6 +270,35 @@ impl TrunkConfig {
                 return Err("--policy-onnx cannot be combined with --mavlink-udp".to_string());
             }
         }
+        let bblink_count = usize::from(self.bblink_ipc.is_some())
+            + usize::from(self.bblink_client_key.is_some())
+            + usize::from(self.bblink_server_pubkey.is_some());
+        if bblink_count != 0 && bblink_count != 3 {
+            return Err(
+                "--bblink-ipc, --bblink-client-key, and --bblink-server-pubkey must be specified together"
+                    .to_string(),
+            );
+        }
+        if let (Some(ipc_path), Some(key_path), Some(pubkey_hex)) = (
+            &self.bblink_ipc,
+            &self.bblink_client_key,
+            &self.bblink_server_pubkey,
+        ) {
+            if ipc_path.as_os_str().is_empty() {
+                return Err("--bblink-ipc path must not be empty".to_string());
+            }
+            if self.bench_hold {
+                return Err("--bblink-ipc cannot be combined with --bench-hold".to_string());
+            }
+            if self.mavlink_udp.is_some() {
+                return Err("--bblink-ipc cannot be combined with --mavlink-udp".to_string());
+            }
+            if self.sysid == u8::MAX {
+                return Err("sysid must be in 1..=254 when --bblink-ipc is set".to_string());
+            }
+            let _ = crate::bblink_ipc::parse_pubkey_hex(pubkey_hex)?;
+            let _ = crate::bblink_ipc::load_0600_client_key(key_path)?;
+        }
         Ok(())
     }
 }
@@ -349,6 +391,24 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
                 };
                 cfg.policy_config = Some(PathBuf::from(val));
             }
+            "--bblink-ipc" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --bblink-ipc".to_string());
+                };
+                cfg.bblink_ipc = Some(PathBuf::from(val));
+            }
+            "--bblink-client-key" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --bblink-client-key".to_string());
+                };
+                cfg.bblink_client_key = Some(PathBuf::from(val));
+            }
+            "--bblink-server-pubkey" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --bblink-server-pubkey".to_string());
+                };
+                cfg.bblink_server_pubkey = Some(val.clone());
+            }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
             }
@@ -429,6 +489,7 @@ struct StagedCommand {
     staged_at_companion_us: u64,
     source_companion_us: u64,
     boot_session_epoch: Option<u64>,
+    expires_at_companion_us: Option<u64>,
     mode: CompanionMode,
 }
 
@@ -575,6 +636,8 @@ pub struct ArmRequestIntent {
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
+    arm_cancel_epoch: u64,
+    expires_at_companion_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,6 +646,8 @@ struct ArmWriteGuard {
     requested_at_companion_us: u64,
     clock_lock_epoch: u64,
     boot_session_epoch: u64,
+    arm_cancel_epoch: u64,
+    expires_at_companion_us: Option<u64>,
 }
 
 impl ArmRequestIntent {
@@ -608,6 +673,14 @@ impl ArmRequestIntent {
         self.boot_session_epoch
     }
 
+    /// Optional absolute companion monotonic expiry timestamp (`now_us >= exp` discards at
+    /// dispatch).
+    #[inline]
+    #[must_use]
+    pub const fn expires_at_companion_us(&self) -> Option<u64> {
+        self.expires_at_companion_us
+    }
+
     #[inline]
     #[must_use]
     const fn write_guard(&self) -> ArmWriteGuard {
@@ -616,6 +689,8 @@ impl ArmRequestIntent {
             requested_at_companion_us: self.requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
+            arm_cancel_epoch: self.arm_cancel_epoch,
+            expires_at_companion_us: self.expires_at_companion_us,
         }
     }
 }
@@ -623,6 +698,7 @@ impl ArmRequestIntent {
 #[derive(Debug)]
 pub struct CompanionTrunkCore {
     core_instance_id: u64,
+    arm_cancel_epoch: u64,
     decoder: McuFrameDecoder<MAX_COBS_BODY_LEN>,
     clock_sync: ClockSync,
     clock_lock_epoch: u64,
@@ -689,6 +765,7 @@ impl CompanionTrunkCore {
     ) -> Self {
         Self {
             core_instance_id: 0,
+            arm_cancel_epoch: 0,
             decoder: McuFrameDecoder::new(),
             clock_sync: ClockSync::new(max_rtt_us, max_slew_us),
             clock_lock_epoch: 0,
@@ -982,6 +1059,36 @@ impl CompanionTrunkCore {
         &mut self,
         requested_at_companion_us: u64,
     ) -> Option<ArmRequestIntent> {
+        self.begin_arm_request_inner(requested_at_companion_us, None)
+    }
+
+    /// Captures a one-shot [`ArmRequestIntent`] carrying an absolute companion monotonic expiry
+    /// timestamp `expires_at_companion_us`. Returns `None` immediately when
+    /// `requested_at_companion_us >= expires_at_companion_us`; at trunk dispatch, any intent with
+    /// `now_companion_us >= expires_at_companion_us` is discarded with zero wire frame emitted.
+    #[must_use]
+    pub fn begin_arm_request_before(
+        &mut self,
+        requested_at_companion_us: u64,
+        expires_at_companion_us: u64,
+    ) -> Option<ArmRequestIntent> {
+        self.begin_arm_request_inner(requested_at_companion_us, Some(expires_at_companion_us))
+    }
+
+    /// Invalidates all previously captured [`ArmRequestIntent`]s and active [`ArmWriteGuard`]s
+    /// (called when a superseding stop or disconnect cancels any queued or in-flight Arm).
+    pub fn cancel_arm_requests(&mut self) {
+        self.arm_cancel_epoch = self.arm_cancel_epoch.wrapping_add(1);
+    }
+
+    fn begin_arm_request_inner(
+        &mut self,
+        requested_at_companion_us: u64,
+        expires_at_companion_us: Option<u64>,
+    ) -> Option<ArmRequestIntent> {
+        if expires_at_companion_us.is_some_and(|exp| requested_at_companion_us >= exp) {
+            return None;
+        }
         if !self.has_fresh_accepted_sync(requested_at_companion_us) {
             return None;
         }
@@ -995,10 +1102,18 @@ impl CompanionTrunkCore {
             requested_at_companion_us,
             clock_lock_epoch: self.clock_lock_epoch,
             boot_session_epoch: self.boot_session_epoch,
+            arm_cancel_epoch: self.arm_cancel_epoch,
+            expires_at_companion_us,
         })
     }
 
     fn is_arm_write_guard_valid(&mut self, now_companion_us: u64, guard: ArmWriteGuard) -> bool {
+        if guard
+            .expires_at_companion_us
+            .is_some_and(|exp| now_companion_us >= exp)
+        {
+            return false;
+        }
         if !self.has_fresh_accepted_sync(now_companion_us) {
             return false;
         }
@@ -1007,6 +1122,7 @@ impl CompanionTrunkCore {
         }
         if guard.clock_lock_epoch != self.clock_lock_epoch
             || guard.boot_session_epoch != self.boot_session_epoch
+            || guard.arm_cancel_epoch != self.arm_cancel_epoch
         {
             return false;
         }
@@ -1040,7 +1156,11 @@ impl CompanionTrunkCore {
             .last_accepted_t4_us()?
             .saturating_add(DEFAULT_MAX_SYNC_AGE_US)
             .saturating_add(1);
-        Some(intent_exp.min(sync_exp))
+        let mut deadline = intent_exp.min(sync_exp);
+        if let Some(exp) = guard.expires_at_companion_us {
+            deadline = deadline.min(exp);
+        }
+        Some(deadline)
     }
 
     /// Cumulative one-shot [`ArmRequestFrame`] packets written to the wire.
@@ -1745,6 +1865,7 @@ pub struct TrunkCommandHandle {
     mode_tx: watch::Sender<Option<StagedCommand>>,
     pending_arm: Arc<Mutex<Option<ArmRequestIntent>>>,
     arm_wake: Arc<Notify>,
+    purge_tx: watch::Sender<u64>,
     has_tap: bool,
 }
 
@@ -1835,6 +1956,46 @@ impl TrunkCommandHandle {
         self.stage_command(now_us, source_companion_us, Some(boot_session_epoch), mode)
     }
 
+    /// Stages one fresh [`CompanionMode`] update bound to `boot_session_epoch` and carrying an
+    /// absolute companion expiry timestamp `expires_at_companion_us`.
+    pub fn set_command_mode_for_boot_before(
+        &self,
+        boot_session_epoch: u64,
+        source_companion_us: u64,
+        expires_at_companion_us: u64,
+        mode: CompanionMode,
+    ) -> bool {
+        let now_us = self.now_companion_us();
+        self.stage_command_with_deadline(
+            now_us,
+            source_companion_us,
+            Some(boot_session_epoch),
+            Some(expires_at_companion_us),
+            mode,
+        )
+    }
+
+    /// Refreshes an already-active neutral hold/crouch keepalive mode without cancelling an
+    /// in-flight `ArmRequestIntent` submitted after entering that neutral posture (`Disarmed`
+    /// still always cancels any pending `Arm`).
+    pub(crate) fn refresh_command_mode_for_boot(
+        &self,
+        boot_session_epoch: u64,
+        source_companion_us: u64,
+        mode: CompanionMode,
+    ) -> bool {
+        let now_us = self.now_companion_us();
+        let cancel_arm = matches!(mode, CompanionMode::Disarmed);
+        self.stage_command_inner(
+            now_us,
+            source_companion_us,
+            Some(boot_session_epoch),
+            None,
+            mode,
+            cancel_arm,
+        )
+    }
+
     pub(crate) fn stage_command(
         &self,
         now_us: u64,
@@ -1842,23 +2003,94 @@ impl TrunkCommandHandle {
         boot_session_epoch: Option<u64>,
         mode: CompanionMode,
     ) -> bool {
+        self.stage_command_with_deadline(
+            now_us,
+            source_companion_us,
+            boot_session_epoch,
+            None,
+            mode,
+        )
+    }
+
+    pub(crate) fn stage_command_with_deadline(
+        &self,
+        now_us: u64,
+        source_companion_us: u64,
+        boot_session_epoch: Option<u64>,
+        expires_at_companion_us: Option<u64>,
+        mode: CompanionMode,
+    ) -> bool {
+        let cancel_arm = matches!(
+            mode,
+            CompanionMode::Disarmed | CompanionMode::BellyFlopPerch | CompanionMode::HoldPosition
+        );
+        self.stage_command_inner(
+            now_us,
+            source_companion_us,
+            boot_session_epoch,
+            expires_at_companion_us,
+            mode,
+            cancel_arm,
+        )
+    }
+
+    fn stage_command_inner(
+        &self,
+        now_us: u64,
+        source_companion_us: u64,
+        boot_session_epoch: Option<u64>,
+        expires_at_companion_us: Option<u64>,
+        mode: CompanionMode,
+        cancel_arm: bool,
+    ) -> bool {
         if !mode_is_finite(&mode) || source_companion_us > now_us {
             return false;
         }
+        if expires_at_companion_us.is_some_and(|exp| now_us >= exp) {
+            return false;
+        }
         let revision = self.next_cmd_revision.fetch_add(1, Ordering::Relaxed);
-        let _ = self.mode_tx.send(Some(StagedCommand {
+        let staged = StagedCommand {
             revision,
             staged_at_companion_us: now_us,
             source_companion_us,
             boot_session_epoch,
+            expires_at_companion_us,
             mode,
-        }));
+        };
+        if cancel_arm {
+            // A superseding stop immediately cancels any queued or in-flight Arm write.
+            self.cancel_pending_arm();
+        }
+        let _ = self.mode_tx.send(Some(staged));
         true
     }
 
-    /// Clears any staged [`CompanionMode`] so zero `CompanionCommand` frames are emitted while
-    /// keeping `40 Hz` `Ping` `ClockSync` traffic active.
+    /// Immediately cancels any queued or currently blocked [`ArmRequestIntent`] write without
+    /// altering link health or triggering a serial purge.
+    pub fn cancel_pending_arm(&self) {
+        *self
+            .pending_arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_arm_requests();
+        self.purge_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Clears the staged [`CompanionMode`] slot without cancelling any pending or blocked
+    /// [`ArmRequestIntent`] write, waking any blocked command write so superseded frames abort
+    /// immediately (`R2-A`).
+    pub fn clear_staged_command_preserving_arm(&self) {
+        let _ = self.mode_tx.send(None);
+    }
+
+    /// Clears any staged [`CompanionMode`] and cancels any pending or blocked Arm write while
+    /// keeping `40 Hz` `Ping` `ClockSync` active.
     pub fn clear_command_mode(&self) {
+        self.cancel_pending_arm();
         let _ = self.mode_tx.send(None);
     }
 
@@ -1869,7 +2101,7 @@ impl TrunkCommandHandle {
     /// `Pong` evidence or live MCU `Hello` exists at submission; a queued intent is also discarded
     /// without retry if the submitting `clock_lock_epoch` is lost or it ages past `200 ms`.
     pub fn request_network_arm(&self) -> bool {
-        self.submit_arm_request(None)
+        self.submit_arm_request(None, None)
     }
 
     /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch`.
@@ -1877,22 +2109,40 @@ impl TrunkCommandHandle {
     /// Returns `false` and discards immediately when `boot_session_epoch` does not match or no
     /// fresh accepted sync exists at submission; guarded TX also abandons the write on MCU reboot.
     pub fn request_network_arm_for_boot(&self, boot_session_epoch: u64) -> bool {
-        self.submit_arm_request(Some(boot_session_epoch))
+        self.submit_arm_request(Some(boot_session_epoch), None)
     }
 
-    fn submit_arm_request(&self, expected_boot_session_epoch: Option<u64>) -> bool {
-        let now_us = self.now_companion_us();
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch` and
+    /// carrying absolute companion expiry `expires_at_companion_us`; discarded at submission or
+    /// trunk dispatch if `now_companion_us >= expires_at_companion_us` or boot changed.
+    pub fn request_network_arm_for_boot_before(
+        &self,
+        boot_session_epoch: u64,
+        expires_at_companion_us: u64,
+    ) -> bool {
+        self.submit_arm_request(Some(boot_session_epoch), Some(expires_at_companion_us))
+    }
+
+    fn submit_arm_request(
+        &self,
+        expected_boot_session_epoch: Option<u64>,
+        expires_at_companion_us: Option<u64>,
+    ) -> bool {
         let intent = {
             let mut guard = self
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now_us = self.now_companion_us();
             if expected_boot_session_epoch
                 .is_some_and(|expected| expected != guard.boot_session_epoch())
             {
                 return false;
             }
-            let Some(intent) = guard.begin_arm_request(now_us) else {
+            let Some(intent) = (match expires_at_companion_us {
+                Some(exp) => guard.begin_arm_request_before(now_us, exp),
+                None => guard.begin_arm_request(now_us),
+            }) else {
                 return false;
             };
             intent
@@ -2011,6 +2261,17 @@ impl CompanionTrunkHandle {
     /// [`TrunkCommandHandle::request_network_arm_for_boot`].
     pub fn request_network_arm_for_boot(&self, boot_session_epoch: u64) -> bool {
         self.cmd.request_network_arm_for_boot(boot_session_epoch)
+    }
+
+    /// Submits one one-shot Wire v7 [`ArmRequestFrame`] intent bound to `boot_session_epoch` and
+    /// absolute companion expiry `expires_at_companion_us`.
+    pub fn request_network_arm_for_boot_before(
+        &self,
+        boot_session_epoch: u64,
+        expires_at_companion_us: u64,
+    ) -> bool {
+        self.cmd
+            .request_network_arm_for_boot_before(boot_session_epoch, expires_at_companion_us)
     }
 
     /// Subscribes to decoded `250 Hz` [`McuTelemetry`] frames.
@@ -2162,6 +2423,7 @@ where
     let (health_tx, health_rx) = watch::channel(initial_health);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (purge_tx, purge_rx) = watch::channel(0u64);
+    let handle_purge_tx = purge_tx.clone();
     let cmd_wake = Arc::new(Notify::new());
 
     let reader_core = Arc::clone(&core);
@@ -2326,17 +2588,17 @@ where
             }
 
             if send_ping {
-                let now_us = elapsed_us(boot);
-                let encoded_len = {
+                let encoded = {
                     let mut guard = writer_core
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let now_us = elapsed_us(boot);
                     guard
                         .encode_ping(now_us, &mut wire_buf)
                         .ok()
-                        .map(<[u8]>::len)
+                        .map(|slice| (slice.len(), now_us))
                 };
-                if let Some(len) = encoded_len {
+                if let Some((len, now_us)) = encoded {
                     let outcome = write_frame_bounded(
                         &mut writer,
                         &wire_buf[..len],
@@ -2375,7 +2637,10 @@ where
                                 break;
                             }
                         }
-                        WriteOutcome::BootEpochMismatch | WriteOutcome::ArmGuardInvalidated => {}
+                        WriteOutcome::BootEpochMismatch
+                        | WriteOutcome::ArmGuardInvalidated
+                        | WriteOutcome::CommandExpired
+                        | WriteOutcome::CommandSuperseded => {}
                         WriteOutcome::TimedOut => {
                             {
                                 let mut guard = writer_core
@@ -2460,7 +2725,10 @@ where
                                 break;
                             }
                         }
-                        WriteOutcome::BootEpochMismatch | WriteOutcome::ArmGuardInvalidated => {}
+                        WriteOutcome::BootEpochMismatch
+                        | WriteOutcome::ArmGuardInvalidated
+                        | WriteOutcome::CommandExpired
+                        | WriteOutcome::CommandSuperseded => {}
                         WriteOutcome::TimedOut => {
                             writer_core
                                 .lock()
@@ -2492,15 +2760,18 @@ where
                         last_delivered_cmd = None;
                     }
                     Some(staged_cmd) => {
-                        let now_us = elapsed_us(boot);
                         let encoded = {
                             let mut guard = writer_core
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let now_us = elapsed_us(boot);
                             let lock_epoch = guard.clock_lock_epoch();
                             if staged_cmd
                                 .boot_session_epoch
                                 .is_some_and(|expected| expected != guard.boot_session_epoch())
+                                || staged_cmd
+                                    .expires_at_companion_us
+                                    .is_some_and(|exp| now_us >= exp)
                                 || last_delivered_cmd == Some((staged_cmd.revision, lock_epoch))
                             {
                                 None
@@ -2519,7 +2790,8 @@ where
                             }
                         };
                         if let Some((len, lock_epoch)) = encoded {
-                            let outcome = write_frame_bounded(
+                            let mut guard_mode_rx = writer_mode_rx.clone();
+                            let outcome = write_frame_bounded_inner(
                                 &mut writer,
                                 &wire_buf[..len],
                                 write_timeout,
@@ -2529,19 +2801,24 @@ where
                                 &mut writer_shutdown,
                                 &mut need_resync_delimiter,
                                 staged_cmd.boot_session_epoch,
+                                None,
+                                staged_cmd.expires_at_companion_us,
+                                Some((&mut guard_mode_rx, staged_cmd.mode)),
                             )
                             .await;
                             match outcome {
                                 WriteOutcome::Delivered => {
-                                    let sent_us = elapsed_us(boot);
                                     last_delivered_cmd = Some((staged_cmd.revision, lock_epoch));
-                                    writer_core
+                                    let mut guard = writer_core
                                         .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .note_command_sent(sent_us);
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let sent_us = elapsed_us(boot);
+                                    guard.note_command_sent(sent_us);
                                 }
                                 WriteOutcome::BootEpochMismatch
-                                | WriteOutcome::ArmGuardInvalidated => {}
+                                | WriteOutcome::ArmGuardInvalidated
+                                | WriteOutcome::CommandExpired
+                                | WriteOutcome::CommandSuperseded => {}
                                 WriteOutcome::StalePurge => {
                                     if !drain_pending_stale_purge(
                                         boot,
@@ -2592,11 +2869,11 @@ where
                     .take();
                 if let Some(intent) = pending {
                     let write_guard = intent.write_guard();
-                    let now_us = elapsed_us(boot);
                     let encoded_len = {
                         let mut guard = writer_core
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let now_us = elapsed_us(boot);
                         guard
                             .encode_arm_request(now_us, intent, &mut wire_buf)
                             .ok()
@@ -2624,8 +2901,10 @@ where
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .note_arm_request_sent();
                             }
-                            WriteOutcome::BootEpochMismatch | WriteOutcome::ArmGuardInvalidated => {
-                            }
+                            WriteOutcome::BootEpochMismatch
+                            | WriteOutcome::ArmGuardInvalidated
+                            | WriteOutcome::CommandExpired
+                            | WriteOutcome::CommandSuperseded => {}
                             WriteOutcome::StalePurge => {
                                 if !drain_pending_stale_purge(
                                     boot,
@@ -2690,6 +2969,7 @@ where
             mode_tx,
             pending_arm,
             arm_wake,
+            purge_tx: handle_purge_tx,
             has_tap: tap.is_some(),
         },
         bench_hold,
@@ -2758,6 +3038,8 @@ enum WriteOutcome {
     StalePurge,
     BootEpochMismatch,
     ArmGuardInvalidated,
+    CommandExpired,
+    CommandSuperseded,
     TimedOut,
     FatalIo,
     Shutdown,
@@ -2767,62 +3049,93 @@ enum WriteOutcome {
 ///
 /// Transport boundary: bytes already accepted by the underlying OS transport buffer before reboot
 /// detection cannot be recalled by an epoch check; any remaining bytes not yet handed to the inner
-/// writer are abandoned on epoch or arm-guard invalidation, and any aborted partial write requests
-/// bounded COBS overflow padding (`COBS_ABORT_RESYNC`) before the next frame so an in-flight COBS
-/// body cannot be completed by a bare `0x00` delimiter while keeping the trunk running.
+/// writer are abandoned on epoch, arm-guard, command-expiry, or staging-mode supersession (`R2-A`),
+/// and any aborted partial write requests bounded COBS overflow padding (`COBS_ABORT_RESYNC`) before
+/// the next frame so an in-flight COBS body cannot be completed by a bare `0x00` delimiter while
+/// keeping the trunk running.
 struct PurgeGuardedWriter<'a, W> {
     inner: &'a mut W,
     boot: Instant,
     core: &'a Mutex<CompanionTrunkCore>,
     expected_boot_epoch: Option<u64>,
     arm_guard: Option<ArmWriteGuard>,
+    cmd_deadline_us: Option<u64>,
+    staged_mode_guard: Option<(watch::Receiver<Option<StagedCommand>>, CompanionMode)>,
     aborted_for_stale_purge: bool,
     aborted_for_boot_epoch: bool,
     aborted_for_arm_guard: bool,
+    aborted_for_cmd_expired: bool,
+    aborted_for_mode_superseded: bool,
     wrote_any_bytes: bool,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for PurgeGuardedWriter<'_, W> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let now_us = elapsed_us(self.boot);
-        let mut guard = self
+        let this = self.get_mut();
+        let mut guard = this
             .core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Sample companion time AFTER acquiring `core.lock()` so lock contention at expiry can
+        // never let an expired ArmRequest or deadline-bounded command pass the write guard.
+        let now_us = elapsed_us(this.boot);
         guard.expire_if_stale(now_us);
         if guard.has_pending_stale_tx_purge() {
             drop(guard);
-            self.aborted_for_stale_purge = true;
+            this.aborted_for_stale_purge = true;
             return Poll::Ready(Err(std::io::Error::other("stale tx purge due")));
         }
-        if self
+        if this
             .expected_boot_epoch
             .is_some_and(|expected| expected != guard.boot_session_epoch())
         {
             drop(guard);
-            self.aborted_for_boot_epoch = true;
+            this.aborted_for_boot_epoch = true;
             return Poll::Ready(Err(std::io::Error::other("boot session epoch changed")));
         }
-        if let Some(arm_guard) = self.arm_guard
+        if let Some(arm_guard) = this.arm_guard
             && !guard.is_arm_write_guard_valid(now_us, arm_guard)
         {
             drop(guard);
-            self.aborted_for_arm_guard = true;
+            this.aborted_for_arm_guard = true;
             return Poll::Ready(Err(std::io::Error::other("arm request guard invalidated")));
         }
-        // Keep `core` locked across the synchronous nonblocking `poll_write` (released before
-        // returning `Poll`, never held across an `.await`) so a concurrent reader boot or lock
-        // invalidation cannot slip between the guard check and submitting bytes to the transport.
-        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if this.cmd_deadline_us.is_some_and(|exp| now_us >= exp) {
+            drop(guard);
+            this.aborted_for_cmd_expired = true;
+            return Poll::Ready(Err(std::io::Error::other(
+                "staged command deadline expired",
+            )));
+        }
+        // Keep both `core` and the `mode_tx` watch read guard alive across the synchronous
+        // nonblocking `poll_write` (released before returning `Poll`, never held across an
+        // `.await`) so a concurrent reader boot/lock invalidation or `mode_tx.send(...)` staging
+        // clear/replacement cannot complete between the guard check and submitting bytes to the
+        // transport. Lock order is strictly `core` -> `mode_rx` watch -> `inner` (`mode_tx.send`
+        // and `inner` never acquire `core` or each other).
+        let mode_guard = if let Some((mode_rx, expected_mode)) = &this.staged_mode_guard {
+            let borrowed = mode_rx.borrow();
+            if borrowed.map(|s| s.mode) != Some(*expected_mode) {
+                drop(borrowed);
+                drop(guard);
+                this.aborted_for_mode_superseded = true;
+                return Poll::Ready(Err(std::io::Error::other("staged command mode superseded")));
+            }
+            Some(borrowed)
+        } else {
+            None
+        };
+        let poll = Pin::new(&mut *this.inner).poll_write(cx, buf);
+        drop(mode_guard);
         drop(guard);
         if let Poll::Ready(Ok(n)) = poll
             && n > 0
         {
-            self.wrote_any_bytes = true;
+            this.wrote_any_bytes = true;
         }
         poll
     }
@@ -2876,24 +3189,68 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
     expected_boot_epoch: Option<u64>,
     arm_guard: Option<ArmWriteGuard>,
 ) -> WriteOutcome {
+    write_frame_bounded_inner(
+        writer,
+        wire,
+        write_timeout,
+        boot,
+        core,
+        purge_rx,
+        shutdown_rx,
+        need_resync_delimiter,
+        expected_boot_epoch,
+        arm_guard,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_frame_bounded_inner<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    wire: &[u8],
+    write_timeout: Duration,
+    boot: Instant,
+    core: &Mutex<CompanionTrunkCore>,
+    purge_rx: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    need_resync_delimiter: &mut bool,
+    expected_boot_epoch: Option<u64>,
+    arm_guard: Option<ArmWriteGuard>,
+    cmd_deadline_us: Option<u64>,
+    mut staged_mode_guard: Option<(&mut watch::Receiver<Option<StagedCommand>>, CompanionMode)>,
+) -> WriteOutcome {
     if *shutdown_rx.borrow_and_update() {
         return WriteOutcome::Shutdown;
     }
     let prepend_resync = *need_resync_delimiter;
+    let writer_mode_guard = staged_mode_guard
+        .as_ref()
+        .map(|(rx, mode)| ((**rx).clone(), *mode));
     let mut guarded = PurgeGuardedWriter {
         inner: writer,
         boot,
         core,
         expected_boot_epoch,
         arm_guard,
+        cmd_deadline_us,
+        staged_mode_guard: writer_mode_guard,
         aborted_for_stale_purge: false,
         aborted_for_boot_epoch: false,
         aborted_for_arm_guard: false,
+        aborted_for_cmd_expired: false,
+        aborted_for_mode_superseded: false,
         wrote_any_bytes: false,
     };
     let stale_or_arm_guard = async {
         loop {
             let _ = *purge_rx.borrow_and_update();
+            if let Some((mode_rx, expected_mode)) = staged_mode_guard.as_mut()
+                && mode_rx.borrow_and_update().map(|s| s.mode) != Some(*expected_mode)
+            {
+                return WriteOutcome::CommandSuperseded;
+            }
             let now_us = elapsed_us(boot);
             let next_deadline_us = {
                 let mut guard = core
@@ -2908,25 +3265,42 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
                 {
                     return WriteOutcome::ArmGuardInvalidated;
                 }
+                if cmd_deadline_us.is_some_and(|exp| now_us >= exp) {
+                    return WriteOutcome::CommandExpired;
+                }
                 let stale_dl = guard.next_stale_deadline_us();
                 let arm_dl = arm_guard.and_then(|g| guard.arm_write_guard_deadline_us(g));
-                match (stale_dl, arm_dl) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
+                [stale_dl, arm_dl, cmd_deadline_us]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            };
+            let wait_mode = async {
+                match staged_mode_guard.as_mut() {
+                    Some((mode_rx, _)) => {
+                        if mode_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
                 }
             };
             match next_deadline_us {
                 Some(us) => {
                     tokio::select! {
                         Ok(()) = purge_rx.changed() => {}
+                        () = wait_mode => {}
                         () = tokio::time::sleep_until(boot + Duration::from_micros(us)) => {}
                     }
                 }
                 None => {
-                    if purge_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
+                    tokio::select! {
+                        res = purge_rx.changed() => {
+                            if res.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        () = wait_mode => {}
                     }
                 }
             }
@@ -2950,6 +3324,12 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
                     Ok(Err(_)) if guarded.aborted_for_arm_guard => {
                         WriteOutcome::ArmGuardInvalidated
                     }
+                    Ok(Err(_)) if guarded.aborted_for_cmd_expired => {
+                        WriteOutcome::CommandExpired
+                    }
+                    Ok(Err(_)) if guarded.aborted_for_mode_superseded => {
+                        WriteOutcome::CommandSuperseded
+                    }
                     Ok(Err(_)) if guarded.aborted_for_boot_epoch => {
                         WriteOutcome::BootEpochMismatch
                     }
@@ -2972,6 +3352,8 @@ async fn write_frame_bounded_guarded<W: AsyncWrite + Unpin>(
         WriteOutcome::TimedOut => *need_resync_delimiter = true,
         WriteOutcome::BootEpochMismatch
         | WriteOutcome::ArmGuardInvalidated
+        | WriteOutcome::CommandExpired
+        | WriteOutcome::CommandSuperseded
         | WriteOutcome::StalePurge
         | WriteOutcome::FatalIo
         | WriteOutcome::Shutdown => {
@@ -11063,9 +11445,13 @@ mod tests {
                 core: &shared_core,
                 expected_boot_epoch: None,
                 arm_guard: None,
+                cmd_deadline_us: None,
+                staged_mode_guard: None,
                 aborted_for_stale_purge: false,
                 aborted_for_boot_epoch: false,
                 aborted_for_arm_guard: false,
+                aborted_for_cmd_expired: false,
+                aborted_for_mode_superseded: false,
                 wrote_any_bytes: false,
             };
             guarded.flush().await.unwrap();
@@ -11160,6 +11546,138 @@ mod tests {
         purge_tx2.send(2).unwrap();
         let purge_rx_outcome = write_handle2.await.unwrap();
         assert_eq!(purge_rx_outcome, WriteOutcome::StalePurge);
+    }
+
+    // spec: wire-link / Opt-in `bbnav trunk --bblink-ipc` CLI validation, exclusivity, and absolute-expiry pending Arm discard
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_guarded_writer_samples_time_after_core_lock_contention_for_arm_and_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        #[derive(Clone, Default)]
+        struct CountingWriter(Arc<Mutex<usize>>);
+        impl AsyncWrite for CountingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                *self.0.lock().unwrap() += buf.len();
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let boot = Instant::now();
+        let mut core = CompanionTrunkCore::new(500_000, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US);
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let hello_len =
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(0x1111)), &mut wire_buf)
+                .unwrap()
+                .len();
+        let t0 = elapsed_us(boot);
+        core.ingest_rx_bytes(t0, &wire_buf[..hello_len]);
+        // Lock clock via Ping/Pong sample so ArmRequestIntent succeeds.
+        let t1 = elapsed_us(boot);
+        let ping_seq = core.next_ping_seq;
+        let _ = core.encode_ping(t1, &mut wire_buf).unwrap();
+        let pong = McuFrame::Pong(PongFrame {
+            ping_seq,
+            t1_companion_tx_us: t1,
+            t2_mcu_rx_us: 100_000 + t1,
+            t3_mcu_tx_us: 100_000 + t1,
+        });
+        let plen = encode_mcu_frame(&pong, &mut wire_buf).unwrap().len();
+        let t4 = elapsed_us(boot);
+        core.ingest_rx_bytes(t4, &wire_buf[..plen]);
+        assert!(core.snapshot(t4).clock_locked);
+
+        // 1. Hold `core` lock across a 15 ms deadline while `PurgeGuardedWriter::poll_write`
+        //    contends on `core.lock()` for an ArmRequest -> must abort with ArmGuardInvalidated!
+        let now_arm = elapsed_us(boot);
+        let arm_exp = now_arm + 15_000;
+        let arm_intent = core.begin_arm_request_before(now_arm, arm_exp).unwrap();
+        let arm_guard = arm_intent.write_guard();
+        let shared_core = Arc::new(Mutex::new(core));
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+        let core_holder = Arc::clone(&shared_core);
+        let holder = std::thread::spawn(move || {
+            let _guard = core_holder.lock().unwrap();
+            entered_clone.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(35));
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let mut writer = CountingWriter::default();
+        let (_ptx, mut prx) = watch::channel(0u64);
+        let (_stx, mut srx) = watch::channel(false);
+        let mut need_resync = false;
+        let arm_outcome = write_frame_bounded_inner(
+            &mut writer,
+            &[0x01, 0x02, 0x00],
+            Duration::from_millis(100),
+            boot,
+            &shared_core,
+            &mut prx,
+            &mut srx,
+            &mut need_resync,
+            Some(arm_guard.boot_session_epoch),
+            Some(arm_guard),
+            None,
+            None,
+        )
+        .await;
+        holder.join().unwrap();
+        assert_eq!(arm_outcome, WriteOutcome::ArmGuardInvalidated);
+        assert_eq!(*writer.0.lock().unwrap(), 0);
+
+        // 2. Hold `core` lock across a 15 ms deadline for a deadline-bounded StagedCommand ->
+        //    must abort with CommandExpired and emit zero bytes!
+        let cmd_exp = elapsed_us(boot) + 15_000;
+        let entered2 = Arc::new(AtomicBool::new(false));
+        let entered2_clone = Arc::clone(&entered2);
+        let core_holder2 = Arc::clone(&shared_core);
+        let holder2 = std::thread::spawn(move || {
+            let _guard = core_holder2.lock().unwrap();
+            entered2_clone.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(35));
+        });
+        while !entered2.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let mut writer2 = CountingWriter::default();
+        let mut need_resync2 = false;
+        let cmd_outcome = write_frame_bounded_inner(
+            &mut writer2,
+            &[0x01, 0x02, 0x00],
+            Duration::from_millis(100),
+            boot,
+            &shared_core,
+            &mut prx,
+            &mut srx,
+            &mut need_resync2,
+            None,
+            None,
+            Some(cmd_exp),
+            None,
+        )
+        .await;
+        holder2.join().unwrap();
+        assert_eq!(cmd_outcome, WriteOutcome::CommandExpired);
+        assert_eq!(*writer2.0.lock().unwrap(), 0);
     }
 
     // spec: wire-link / Companion trunk opens Linux and macOS pseudo-terminals

@@ -2306,6 +2306,19 @@ impl MavlinkEdgeAdapter {
         self.teleop_deadman_clamped
     }
 
+    /// Synchronizes externally-arbitrated command mode and teleop deadman clamp state (for
+    /// example from `BblinkTeleopArbiter`) so `0xB1` `HEARTBEAT` custom-mode reporting reflects
+    /// the actual active mode and deadman transitions rather than falling back to `HoldPosition`.
+    pub fn sync_external_command_state(
+        &mut self,
+        staged_mode: Option<CompanionMode>,
+        teleop_deadman_clamped: bool,
+    ) {
+        self.staged_mode = staged_mode;
+        self.teleop_deadman_clamped = teleop_deadman_clamped;
+        self.last_teleop_rx_us = None;
+    }
+
     /// Returns the most recent trunk-validated [`AttitudeObservation`], if fresh within
     /// `COMPANION_TIMEOUT_US` (`200_000 us`) at `now_us`, or [`AttitudeObservation::Unavailable`]
     /// otherwise.
@@ -2854,7 +2867,7 @@ impl MavlinkEdgeAdapter {
         }
         match cmd.command {
             MAV_CMD_COMPONENT_ARM_DISARM => {
-                // shortcut: deny both ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink until a dedicated GCS arm/disarm design settles async MCU ack feedback and RAS-A param2=21196 forced-disarm policy (#168)
+                // shortcut: deny both ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink UDP, upgrade when a dedicated MAVLink GCS arm/disarm design settles async MCU ack feedback and RAS-A param2=21196 forced-disarm policy (#168 uses bblink-ipc instead)
                 (MAV_RESULT_DENIED, None, None)
             }
             MAV_CMD_NAV_LOITER_UNLIM => {
