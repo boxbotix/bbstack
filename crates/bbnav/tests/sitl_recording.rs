@@ -638,8 +638,21 @@ struct BlockingLiveSink {
 struct BlockingLiveState {
     open: bool,
     entered: bool,
+    total_data: u64,
+    total_drops: u64,
     data_by_sysid: BTreeMap<u8, u64>,
     drops_by_sysid: BTreeMap<u8, u64>,
+}
+
+/// Ensures a closed [`BlockingLiveSink`] is reopened on unwind so `fg_thread` never strands.
+struct LiveSinkOpenGuard {
+    sink: Arc<BlockingLiveSink>,
+}
+
+impl Drop for LiveSinkOpenGuard {
+    fn drop(&mut self) {
+        self.sink.open();
+    }
 }
 
 impl BlockingLiveSink {
@@ -654,15 +667,51 @@ impl BlockingLiveSink {
         })
     }
 
-    fn wait_entered(&self) {
-        let mut s = self.state.lock().unwrap();
-        while !s.entered {
-            s = self.cv.wait(s).unwrap();
+    fn wait_entered(&self, timeout: Duration) -> Result<(), String> {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self
+            .cv
+            .wait_timeout_while(s, timeout, |s| !s.entered)
+            .unwrap();
+        if s.entered {
+            Ok(())
+        } else {
+            Err("timed out waiting for BlockingLiveSink::log entry".to_string())
         }
     }
 
+    fn total_data(&self) -> u64 {
+        self.state.lock().unwrap().total_data
+    }
+
+    fn wait_drained_to(&self, target_data: u64, timeout: Duration) -> Result<u64, String> {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self
+            .cv
+            .wait_timeout_while(s, timeout, |s| {
+                s.total_data < target_data && s.total_drops == 0
+            })
+            .unwrap();
+        if s.total_drops > 0 {
+            return Err(format!(
+                "unstalled Foxglove live sink reported {} dropped messages while syncing to {target_data} (drained {})",
+                s.total_drops, s.total_data
+            ));
+        }
+        if s.total_data < target_data {
+            return Err(format!(
+                "timed out waiting for Foxglove live sink to drain {target_data} messages (drained {})",
+                s.total_data
+            ));
+        }
+        Ok(s.total_data)
+    }
+
     fn open(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.open = true;
         self.cv.notify_all();
     }
@@ -687,17 +736,188 @@ impl foxglove::Sink for BlockingLiveSink {
             .unwrap();
         let mut s = self.state.lock().unwrap();
         s.entered = true;
-        self.cv.notify_all();
         if topic.ends_with(TOPIC_DROPS) {
             let v: serde_json::Value = serde_json::from_slice(msg).unwrap();
-            *s.drops_by_sysid.entry(sysid).or_default() += v["dropped"].as_u64().unwrap();
+            let dropped = v["dropped"].as_u64().unwrap();
+            *s.drops_by_sysid.entry(sysid).or_default() += dropped;
+            s.total_drops += dropped;
         } else {
             *s.data_by_sysid.entry(sysid).or_default() += 1;
+            s.total_data += 1;
         }
+        self.cv.notify_all();
         while !s.open {
             s = self.cv.wait(s).unwrap();
         }
         Ok(())
+    }
+}
+
+const MCAP_MAGIC_LEN: usize = 8;
+const MCAP_OP_CHUNK: u8 = 0x06;
+const MCAP_OP_MESSAGE_INDEX: u8 = 0x07;
+
+#[derive(Default)]
+struct McapFlushState {
+    flushed_messages: u64,
+    flushed_chunks: u64,
+}
+
+/// Shared condvar progress handle updated by [`ObservingMcapWriter`] whenever `mcap::Writer`
+/// finishes a chunk and emits its uncompressed `MessageIndex` records.
+struct McapFlushProgress {
+    state: Mutex<McapFlushState>,
+    cv: Condvar,
+}
+
+impl McapFlushProgress {
+    fn flushed_messages(&self) -> u64 {
+        self.state.lock().unwrap().flushed_messages
+    }
+
+    fn flushed_chunks(&self) -> u64 {
+        self.state.lock().unwrap().flushed_chunks
+    }
+
+    fn wait_in_flight_below(
+        &self,
+        total_produced: u64,
+        max_in_flight: u64,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self
+            .cv
+            .wait_timeout_while(s, timeout, |s| {
+                total_produced.saturating_sub(s.flushed_messages) >= max_in_flight
+            })
+            .unwrap();
+        if total_produced.saturating_sub(s.flushed_messages) >= max_in_flight {
+            return Err(format!(
+                "timed out waiting for MCAP writer to flush below {max_in_flight} in-flight messages (produced {total_produced}, flushed {} across {} chunks)",
+                s.flushed_messages, s.flushed_chunks
+            ));
+        }
+        Ok(s.flushed_messages)
+    }
+}
+
+/// In-memory `Write + Seek` sink that incrementally scans completed top-level MCAP `Chunk`
+/// (`0x06`) and `MessageIndex` (`0x07`) records to track exact flushed message counts without
+/// buffering overhead or timed sleeps.
+struct ObservingMcapWriter {
+    inner: Cursor<Vec<u8>>,
+    scan_pos: usize,
+    progress: Arc<McapFlushProgress>,
+}
+
+impl ObservingMcapWriter {
+    fn new() -> (Self, Arc<McapFlushProgress>) {
+        let progress = Arc::new(McapFlushProgress {
+            state: Mutex::new(McapFlushState::default()),
+            cv: Condvar::new(),
+        });
+        (
+            Self {
+                inner: Cursor::new(Vec::new()),
+                scan_pos: 0,
+                progress: Arc::clone(&progress),
+            },
+            progress,
+        )
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.inner.into_inner()
+    }
+
+    fn scan_completed_records(&mut self) {
+        let cursor_pos = usize::try_from(self.inner.position()).unwrap_or(usize::MAX);
+        let buf = self.inner.get_ref();
+        if buf.len() < MCAP_MAGIC_LEN {
+            return;
+        }
+        if self.scan_pos == 0 {
+            self.scan_pos = MCAP_MAGIC_LEN;
+        }
+
+        let mut messages_delta = 0u64;
+        let mut chunks_delta = 0u64;
+        while self.scan_pos + 9 <= buf.len() {
+            let op = buf[self.scan_pos];
+            let len = u64::from_le_bytes(
+                buf[self.scan_pos + 1..self.scan_pos + 9]
+                    .try_into()
+                    .unwrap(),
+            );
+            if len == u64::MAX {
+                // Open chunk placeholder length; wait until `ChunkWriter::finish` patches it.
+                break;
+            }
+            let Ok(len_usize) = usize::try_from(len) else {
+                break;
+            };
+            let Some(end) = self
+                .scan_pos
+                .checked_add(9)
+                .and_then(|p| p.checked_add(len_usize))
+            else {
+                break;
+            };
+            if end > buf.len() {
+                break;
+            }
+            if op == MCAP_OP_CHUNK && cursor_pos < end {
+                // Cursor is still rewound patching the chunk header before seeking back to End(0).
+                break;
+            }
+            if op == MCAP_OP_CHUNK {
+                chunks_delta += 1;
+            } else if op == MCAP_OP_MESSAGE_INDEX {
+                assert!(len_usize >= 6, "malformed MCAP MessageIndex record");
+                let body = &buf[self.scan_pos + 9..end];
+                let records_byte_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
+                assert_eq!(
+                    records_byte_len + 6,
+                    len_usize,
+                    "MCAP MessageIndex length mismatch"
+                );
+                assert_eq!(
+                    records_byte_len % 16,
+                    0,
+                    "MCAP MessageIndex entry alignment mismatch"
+                );
+                messages_delta += (records_byte_len / 16) as u64;
+            }
+            self.scan_pos = end;
+        }
+
+        if messages_delta > 0 || chunks_delta > 0 {
+            let mut s = self.progress.state.lock().unwrap();
+            s.flushed_messages += messages_delta;
+            s.flushed_chunks += chunks_delta;
+            self.progress.cv.notify_all();
+        }
+    }
+}
+
+impl std::io::Write for ObservingMcapWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.scan_completed_records();
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for ObservingMcapWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let pos = self.inner.seek(pos)?;
+        self.scan_completed_records();
+        Ok(pos)
     }
 }
 
@@ -727,14 +947,121 @@ fn make_telem(uptime_us: u64, domain: VehicleDomain) -> McuTelemetry {
 
 // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
 #[test]
+fn drain_sync_helpers_track_live_data_mcap_chunks_and_bound_waits() {
+    // 1. BlockingLiveSink bounds wait_entered and wait_drained_to and fails early on drop reports.
+    let ctx = foxglove::Context::new();
+    let sink = BlockingLiveSink::new(true);
+    ctx.add_sink(sink.clone());
+
+    assert!(sink.wait_entered(Duration::from_millis(15)).is_err());
+
+    let ch_telem = ctx
+        .channel_builder("/sysid/1/mcu/telemetry")
+        .message_encoding("json")
+        .build_raw()
+        .unwrap();
+    let ch_drops = ctx
+        .channel_builder("/sysid/1/bbnav/recorder_drops")
+        .message_encoding("json")
+        .build_raw()
+        .unwrap();
+
+    ch_telem.log(b"{}");
+    ch_telem.log(b"{}");
+    assert!(sink.wait_entered(Duration::from_millis(50)).is_ok());
+    assert_eq!(sink.wait_drained_to(2, Duration::from_millis(50)), Ok(2));
+    assert!(sink.wait_drained_to(3, Duration::from_millis(15)).is_err());
+
+    ch_drops.log(br#"{"consumer":"foxglove","dropped":4,"dropped_total":4}"#);
+    let drop_err = sink
+        .wait_drained_to(3, Duration::from_millis(50))
+        .expect_err("drop report must fail unstalled drain wait");
+    assert!(drop_err.contains("4 dropped"), "{drop_err}");
+
+    // 2. ObservingMcapWriter tracks exact flushed MessageIndex counts across > 64 KiB chunks and
+    //    bounds waits with timeout before a chunk flushes.
+    let (writer, progress) = ObservingMcapWriter::new();
+    let mut rec = McapRecorder::new_sitl(writer, &[1], 1_700_000_000_000, 0).unwrap();
+    assert_eq!(progress.flushed_messages(), 0);
+    assert_eq!(progress.flushed_chunks(), 0);
+    assert!(
+        progress
+            .wait_in_flight_below(192, 192, Duration::from_millis(15))
+            .is_err()
+    );
+
+    for seq in 0..200u64 {
+        rec.record_for(
+            0,
+            0,
+            &TrunkTapEvent::Telemetry {
+                rx_companion_us: 1_000 + seq * 4_000,
+                clock_offset_us: Some(1_000_000),
+                telemetry: make_telem(1_001_000 + seq * 4_000, VehicleDomain::Quadcopter),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        progress.flushed_chunks() >= 1,
+        "200 telemetry records (> 64 KiB) must flush at least one chunk before finish"
+    );
+    assert!(
+        progress.flushed_messages() > 0 && progress.flushed_messages() < 200,
+        "expected partial mid-stream flush count in (0, 200), got {}",
+        progress.flushed_messages()
+    );
+    assert!(
+        progress
+            .wait_in_flight_below(200, 192, Duration::from_millis(50))
+            .is_ok()
+    );
+
+    let (_writer, summary) = rec.finish_detailed().unwrap();
+    assert_eq!(summary.vehicles[0].data_messages, 200);
+    assert_eq!(progress.flushed_messages(), 200);
+    assert!(progress.flushed_chunks() >= 2);
+}
+
+// spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+#[test]
 fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_stalls() {
-    let domains = [
-        (1u8, VehicleDomain::Quadcopter, 96u64, 48u64),
-        (2u8, VehicleDomain::Rover, 56u64, 32u64),
-        (3u8, VehicleDomain::SurfaceBoat, 28u64, 20u64),
-    ];
+    // For `stall_mcap == true`, Foxglove logs every message directly into `BlockingLiveSink`, so
+    // keeping total in-flight messages below `LIVE_MAX_IN_FLIGHT` (< 16) prevents overflow on all
+    // six 16-slot broadcasts regardless of OS scheduling.
+    const LIVE_CHANNEL_CAP: usize = 16;
+    const LIVE_MAX_IN_FLIGHT: u64 = 8;
+
+    // For `stall_mcap == false`, `McapRecorder::new_sitl` chunks every `RECORDER_CHUNK_BYTES`
+    // (64 KiB, ~125-150 JSON messages) before emitting `Chunk` + `MessageIndex` records to `W`.
+    // Bounding total in-flight messages across all six channels below `MCAP_MAX_IN_FLIGHT` (192,
+    // which always exceeds 64 KiB so a chunk flush is guaranteed once drained) guarantees every
+    // individual 256-slot channel holds <= 197 < 256 unread items under any scheduling order,
+    // while the blocked Foxglove sink overflows all six channels by unequal positive counts.
+    const MCAP_CHANNEL_CAP: usize = 256;
+    const MCAP_MAX_IN_FLIGHT: u64 = 192;
 
     for stall_mcap in [true, false] {
+        let (channel_cap, domains) = if stall_mcap {
+            (
+                LIVE_CHANNEL_CAP,
+                [
+                    (1u8, VehicleDomain::Quadcopter, 96u64, 48u64),
+                    (2u8, VehicleDomain::Rover, 56u64, 32u64),
+                    (3u8, VehicleDomain::SurfaceBoat, 28u64, 20u64),
+                ],
+            )
+        } else {
+            (
+                MCAP_CHANNEL_CAP,
+                [
+                    (1u8, VehicleDomain::Quadcopter, 384u64, 320u64),
+                    (2u8, VehicleDomain::Rover, 336u64, 288u64),
+                    (3u8, VehicleDomain::SurfaceBoat, 288u64, 272u64),
+                ],
+            )
+        };
+
         let mut trunk_txs = Vec::new();
         let mut truth_txs = Vec::new();
         let mut mcap_subs = Vec::new();
@@ -742,8 +1069,8 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
         let mut produced = BTreeMap::new();
 
         for &(sysid, _, _, _) in &domains {
-            let (ttx, _) = broadcast::channel::<TrunkTapEvent>(16);
-            let (ptx, _) = broadcast::channel::<SimTruthPoseTap>(16);
+            let (ttx, _) = broadcast::channel::<TrunkTapEvent>(channel_cap);
+            let (ptx, _) = broadcast::channel::<SimTruthPoseTap>(channel_cap);
             mcap_subs.push(VehicleTapSubscription {
                 sysid,
                 trunk_boot_offset_us: u64::from(sysid) * 10,
@@ -763,12 +1090,15 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
 
         let live_ctx = foxglove::Context::new();
         let live_sink = BlockingLiveSink::new(stall_mcap);
+        let _open_guard = LiveSinkOpenGuard {
+            sink: Arc::clone(&live_sink),
+        };
         live_ctx.add_sink(live_sink.clone());
         let fg_thread = spawn_sitl_live_forwarder(&live_ctx, fg_subs).unwrap();
 
+        let (mcap_writer, mcap_progress) = ObservingMcapWriter::new();
         let recorder =
-            McapRecorder::new_sitl(Cursor::new(Vec::new()), &[1, 2, 3], 1_700_000_000_000, 0)
-                .unwrap();
+            McapRecorder::new_sitl(mcap_writer, &[1, 2, 3], 1_700_000_000_000, 0).unwrap();
         let (mcap_thread, deferred_mcap) = if stall_mcap {
             (None, Some((mcap_subs, recorder)))
         } else {
@@ -781,60 +1111,70 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
         };
 
         let health_snap = CompanionTrunkCore::new(200_000, 20_000, 500).snapshot(0);
-        let send_trunk = |produced: &mut BTreeMap<u8, u64>, idx: usize, seq: u64| {
-            let (sysid, dom, _, _) = domains[idx];
-            let offset = u64::from(sysid) * 1_000_000;
-            let ev = if seq.is_multiple_of(5) {
-                TrunkTapEvent::Health {
-                    companion_us: 1_000 + seq * 4_000,
-                    health: health_snap,
-                }
-            } else {
-                TrunkTapEvent::Telemetry {
-                    rx_companion_us: 1_000 + seq * 4_000,
-                    clock_offset_us: Some(i64::try_from(offset).unwrap()),
-                    telemetry: make_telem(offset + 1_000 + seq * 4_000, dom),
-                }
-            };
-            let _ = trunk_txs[idx].send(ev);
-            *produced.get_mut(&sysid).unwrap() += 1;
-        };
-        let send_truth =
-            |produced: &mut BTreeMap<u8, u64>, idx: usize, seq: u64, nonfinite: bool| {
+        let mut total_produced = 0u64;
+        let send_trunk =
+            |produced: &mut BTreeMap<u8, u64>, total: &mut u64, idx: usize, seq: u64| {
                 let (sysid, dom, _, _) = domains[idx];
                 let offset = u64::from(sysid) * 1_000_000;
-                let mut state = VehicleState::at_origin_rest();
-                state.pos_ned_m[0] = seq as f32 * 0.1;
-                if nonfinite {
-                    state.vel_ned_m_s[2] = f32::NAN;
-                    state.actuators[0] = f32::INFINITY;
-                }
-                let _ = truth_txs[idx].send(SimTruthPoseTap {
-                    companion_us: 500 + (seq + 1) * 20_000,
-                    mcu_us: offset + (seq + 1) * 20_000,
-                    mcu_offset_us: offset,
-                    sysid,
-                    domain: dom,
-                    armed: true,
-                    active_authority: ControlAuthority::CompanionTeleop,
-                    state,
-                    pose: Wgs84Pose {
-                        lat_deg_e7: 302_672_000,
-                        lon_deg_e7: -977_431_000,
-                        alt_mm: 150_000,
-                        relative_alt_mm: 0,
-                        hdg_cdeg: 0,
-                    },
-                });
+                let ev = if seq.is_multiple_of(5) {
+                    TrunkTapEvent::Health {
+                        companion_us: 1_000 + seq * 4_000,
+                        health: health_snap,
+                    }
+                } else {
+                    TrunkTapEvent::Telemetry {
+                        rx_companion_us: 1_000 + seq * 4_000,
+                        clock_offset_us: Some(i64::try_from(offset).unwrap()),
+                        telemetry: make_telem(offset + 1_000 + seq * 4_000, dom),
+                    }
+                };
+                let _ = trunk_txs[idx].send(ev);
                 *produced.get_mut(&sysid).unwrap() += 1;
+                *total += 1;
             };
+        let send_truth = |produced: &mut BTreeMap<u8, u64>,
+                          total: &mut u64,
+                          idx: usize,
+                          seq: u64,
+                          nonfinite: bool| {
+            let (sysid, dom, _, _) = domains[idx];
+            let offset = u64::from(sysid) * 1_000_000;
+            let mut state = VehicleState::at_origin_rest();
+            state.pos_ned_m[0] = seq as f32 * 0.1;
+            if nonfinite {
+                state.vel_ned_m_s[2] = f32::NAN;
+                state.actuators[0] = f32::INFINITY;
+            }
+            let _ = truth_txs[idx].send(SimTruthPoseTap {
+                companion_us: 500 + (seq + 1) * 20_000,
+                mcu_us: offset + (seq + 1) * 20_000,
+                mcu_offset_us: offset,
+                sysid,
+                domain: dom,
+                armed: true,
+                active_authority: ControlAuthority::CompanionTeleop,
+                state,
+                pose: Wgs84Pose {
+                    lat_deg_e7: 302_672_000,
+                    lon_deg_e7: -977_431_000,
+                    alt_mm: 150_000,
+                    relative_alt_mm: 0,
+                    hdg_cdeg: 0,
+                },
+            });
+            *produced.get_mut(&sysid).unwrap() += 1;
+            *total += 1;
+        };
 
         if !stall_mcap {
-            send_trunk(&mut produced, 0, 0);
-            live_sink.wait_entered();
+            send_trunk(&mut produced, &mut total_produced, 0, 0);
+            live_sink
+                .wait_entered(WAIT)
+                .expect("stalled Foxglove live sink did not block on first event");
         }
 
-        for step in 0..96u64 {
+        let max_steps = domains.iter().map(|&(_, _, t, p)| t.max(p)).max().unwrap();
+        for step in 0..max_steps {
             for (idx, &(_, _, n_trunk, n_truth)) in domains.iter().enumerate() {
                 if step < n_trunk {
                     let seq = if !stall_mcap && idx == 0 {
@@ -842,14 +1182,24 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
                     } else {
                         step
                     };
-                    send_trunk(&mut produced, idx, seq);
+                    send_trunk(&mut produced, &mut total_produced, idx, seq);
                 }
                 if step < n_truth {
-                    send_truth(&mut produced, idx, step, step == 0);
+                    send_truth(&mut produced, &mut total_produced, idx, step, step == 0);
                 }
             }
-            if step % 3 == 2 {
-                std::thread::sleep(Duration::from_millis(2));
+            if stall_mcap {
+                if total_produced.saturating_sub(live_sink.total_data()) >= LIVE_MAX_IN_FLIGHT {
+                    live_sink
+                        .wait_drained_to(total_produced, WAIT)
+                        .expect("unstalled Foxglove live sink failed to drain");
+                }
+            } else if total_produced.saturating_sub(mcap_progress.flushed_messages())
+                >= MCAP_MAX_IN_FLIGHT
+            {
+                mcap_progress
+                    .wait_in_flight_below(total_produced, MCAP_MAX_IN_FLIGHT, WAIT)
+                    .expect("unstalled MCAP writer failed to flush chunk");
             }
         }
 
@@ -860,7 +1210,7 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
         }
 
         let fg_summary = fg_thread.join().unwrap().unwrap();
-        let (cursor, mcap_summary) = match (mcap_thread, deferred_mcap) {
+        let (writer, mcap_summary) = match (mcap_thread, deferred_mcap) {
             (Some(h), None) => h.join().unwrap().unwrap(),
             (None, Some((subs, rec))) => {
                 spawn_sitl_mcap_recorder(subs, rec, |e| panic!("unexpected mcap error: {e}"))
@@ -871,8 +1221,14 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
             _ => unreachable!(),
         };
 
-        let rb = read_back_sitl(&cursor.into_inner());
-        let live_state = live_sink.state.lock().unwrap();
+        let rb = read_back_sitl(&writer.into_inner());
+        let (live_data_by_sysid, live_drops_by_sysid) = {
+            let live_state = live_sink.state.lock().unwrap();
+            (
+                live_state.data_by_sysid.clone(),
+                live_state.drops_by_sysid.clone(),
+            )
+        };
 
         for (idx, &(sysid, _, _, _)) in domains.iter().enumerate() {
             let prod = produced[&sysid];
@@ -898,8 +1254,8 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
             assert_eq!(vm.dropped, mcap_drops);
             assert_eq!(vm.data_messages + vm.dropped, prod);
 
-            let live_data = *live_state.data_by_sysid.get(&sysid).unwrap_or(&0);
-            let live_drops = *live_state.drops_by_sysid.get(&sysid).unwrap_or(&0);
+            let live_data = *live_data_by_sysid.get(&sysid).unwrap_or(&0);
+            let live_drops = *live_drops_by_sysid.get(&sysid).unwrap_or(&0);
             let vf = fg_summary.vehicles[idx];
             assert_eq!(vf.sysid, sysid);
             assert_eq!(vf.data_messages, live_data);
@@ -920,6 +1276,12 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
             assert!(fg_summary.vehicles[1].dropped > fg_summary.vehicles[2].dropped);
             assert!(fg_summary.vehicles[2].dropped > 0);
             assert_eq!(mcap_summary.total.dropped, 0);
+            assert_eq!(mcap_progress.flushed_messages(), total_produced);
+            assert!(
+                mcap_progress.flushed_chunks() >= 10,
+                "expected >= 10 flushed MCAP chunks across synchronization checkpoints, got {}",
+                mcap_progress.flushed_chunks()
+            );
             for (idx, &(sysid, _, _, _)) in domains.iter().enumerate() {
                 assert_eq!(mcap_summary.vehicles[idx].data_messages, produced[&sysid]);
             }
