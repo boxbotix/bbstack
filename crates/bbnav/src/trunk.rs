@@ -3071,61 +3071,71 @@ struct PurgeGuardedWriter<'a, W> {
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for PurgeGuardedWriter<'_, W> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let mut guard = self
+        let this = self.get_mut();
+        let mut guard = this
             .core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Sample companion time AFTER acquiring `core.lock()` so lock contention at expiry can
         // never let an expired ArmRequest or deadline-bounded command pass the write guard.
-        let now_us = elapsed_us(self.boot);
+        let now_us = elapsed_us(this.boot);
         guard.expire_if_stale(now_us);
         if guard.has_pending_stale_tx_purge() {
             drop(guard);
-            self.aborted_for_stale_purge = true;
+            this.aborted_for_stale_purge = true;
             return Poll::Ready(Err(std::io::Error::other("stale tx purge due")));
         }
-        if self
+        if this
             .expected_boot_epoch
             .is_some_and(|expected| expected != guard.boot_session_epoch())
         {
             drop(guard);
-            self.aborted_for_boot_epoch = true;
+            this.aborted_for_boot_epoch = true;
             return Poll::Ready(Err(std::io::Error::other("boot session epoch changed")));
         }
-        if let Some(arm_guard) = self.arm_guard
+        if let Some(arm_guard) = this.arm_guard
             && !guard.is_arm_write_guard_valid(now_us, arm_guard)
         {
             drop(guard);
-            self.aborted_for_arm_guard = true;
+            this.aborted_for_arm_guard = true;
             return Poll::Ready(Err(std::io::Error::other("arm request guard invalidated")));
         }
-        if self.cmd_deadline_us.is_some_and(|exp| now_us >= exp) {
+        if this.cmd_deadline_us.is_some_and(|exp| now_us >= exp) {
             drop(guard);
-            self.aborted_for_cmd_expired = true;
+            this.aborted_for_cmd_expired = true;
             return Poll::Ready(Err(std::io::Error::other(
                 "staged command deadline expired",
             )));
         }
-        if let Some((mode_rx, expected_mode)) = &self.staged_mode_guard
-            && mode_rx.borrow().map(|s| s.mode) != Some(*expected_mode)
-        {
-            drop(guard);
-            self.aborted_for_mode_superseded = true;
-            return Poll::Ready(Err(std::io::Error::other("staged command mode superseded")));
-        }
-        // Keep `core` locked across the synchronous nonblocking `poll_write` (released before
-        // returning `Poll`, never held across an `.await`) so a concurrent reader boot or lock
-        // invalidation cannot slip between the guard check and submitting bytes to the transport.
-        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        // Keep both `core` and the `mode_tx` watch read guard alive across the synchronous
+        // nonblocking `poll_write` (released before returning `Poll`, never held across an
+        // `.await`) so a concurrent reader boot/lock invalidation or `mode_tx.send(...)` staging
+        // clear/replacement cannot complete between the guard check and submitting bytes to the
+        // transport. Lock order is strictly `core` -> `mode_rx` watch -> `inner` (`mode_tx.send`
+        // and `inner` never acquire `core` or each other).
+        let mode_guard = if let Some((mode_rx, expected_mode)) = &this.staged_mode_guard {
+            let borrowed = mode_rx.borrow();
+            if borrowed.map(|s| s.mode) != Some(*expected_mode) {
+                drop(borrowed);
+                drop(guard);
+                this.aborted_for_mode_superseded = true;
+                return Poll::Ready(Err(std::io::Error::other("staged command mode superseded")));
+            }
+            Some(borrowed)
+        } else {
+            None
+        };
+        let poll = Pin::new(&mut *this.inner).poll_write(cx, buf);
+        drop(mode_guard);
         drop(guard);
         if let Poll::Ready(Ok(n)) = poll
             && n > 0
         {
-            self.wrote_any_bytes = true;
+            this.wrote_any_bytes = true;
         }
         poll
     }

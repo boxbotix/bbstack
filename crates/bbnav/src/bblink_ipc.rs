@@ -271,6 +271,12 @@ pub struct BblinkTeleopArbiter {
     /// with `PendingStop` until same-boot ordinary `McuTelemetry` confirms `armed == false` at or
     /// after `started_trunk_us + ARM_INTENT_MAX_COMPANION_AGE_US` or the MCU reboots.
     disarm_hold: Option<(u64, u64)>,
+    /// Qualifying same-boot `McuTelemetry` receipt timestamp `(boot_session_epoch, release_us)`
+    /// that released the latest `Disarm` hold. Any non-`Disarm` command whose local UDS read
+    /// (`rx_trunk_us`) or conservatively mapped RF receipt (`rf_rx_trunk_us`) is `<= release_us`
+    /// was received during the hold and is refused with `PendingStop`, even after a tick or
+    /// link-state update has already ended `disarm_hold`. Cleared on MCU boot change.
+    disarm_release_fence_trunk_us: Option<(u64, u64)>,
     /// Pre-EKF bench builds have no valid attitude observation (`AttitudeObservation::Unavailable`);
     /// set `true` when attitude fusion is active.
     attitude_valid: bool,
@@ -308,6 +314,7 @@ impl BblinkTeleopArbiter {
             staged_rigid_mode: None,
             motion_fence_trunk_us: 0,
             disarm_hold: None,
+            disarm_release_fence_trunk_us: None,
             attitude_valid: false,
         })
     }
@@ -382,6 +389,7 @@ impl BblinkTeleopArbiter {
         };
         if obs.boot_session_epoch != hold_boot_epoch {
             self.disarm_hold = None;
+            self.disarm_release_fence_trunk_us = None;
             return;
         }
         let min_release_us = started_trunk_us.saturating_add(ARM_INTENT_MAX_COMPANION_AGE_US);
@@ -390,7 +398,24 @@ impl BblinkTeleopArbiter {
             && telem_rx_us >= min_release_us
         {
             self.disarm_hold = None;
+            self.disarm_release_fence_trunk_us = Some((hold_boot_epoch, telem_rx_us));
         }
+    }
+
+    fn is_blocked_by_disarm_hold(
+        &self,
+        boot_epoch: u64,
+        rx_trunk_us: u64,
+        rf_rx_trunk_us: u64,
+    ) -> bool {
+        if self.disarm_hold.is_some() {
+            return true;
+        }
+        self.disarm_release_fence_trunk_us
+            .is_some_and(|(fence_boot, release_us)| {
+                fence_boot == boot_epoch
+                    && (rx_trunk_us <= release_us || rf_rx_trunk_us <= release_us)
+            })
     }
 
     fn sync_boot(&mut self) -> (TrunkStateObservation, Option<VehicleDomain>) {
@@ -398,6 +423,7 @@ impl BblinkTeleopArbiter {
         if obs.boot_session_epoch != self.observed_boot_epoch {
             self.observed_boot_epoch = obs.boot_session_epoch;
             self.disarm_hold = None;
+            self.disarm_release_fence_trunk_us = None;
             self.on_disconnect_or_reboot();
         }
         let loaded_domain = match obs.telemetry {
@@ -561,7 +587,7 @@ impl BblinkTeleopArbiter {
             return rej(BblinkRejectReason::InvalidFields);
         }
         self.maybe_release_disarm_hold(&obs);
-        if self.disarm_hold.is_some() {
+        if self.is_blocked_by_disarm_hold(obs.boot_session_epoch, rx_trunk_us, rf_rx_trunk_us) {
             return rej(BblinkRejectReason::PendingStop);
         }
         if rx_trunk_us < self.motion_fence_trunk_us || rf_rx_trunk_us < self.motion_fence_trunk_us {
@@ -731,7 +757,11 @@ impl BblinkTeleopArbiter {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
-                if self.disarm_hold.is_some() {
+                if self.is_blocked_by_disarm_hold(
+                    obs.boot_session_epoch,
+                    rx_trunk_us,
+                    rf_rx_trunk_us,
+                ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
                 let neutral_ok = if is_legged {
@@ -811,7 +841,11 @@ impl BblinkTeleopArbiter {
                 if msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
-                if self.disarm_hold.is_some() {
+                if self.is_blocked_by_disarm_hold(
+                    obs.boot_session_epoch,
+                    rx_trunk_us,
+                    rf_rx_trunk_us,
+                ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
@@ -849,7 +883,11 @@ impl BblinkTeleopArbiter {
                 if !is_legged || msg.param != 0.0 || self.policy.is_none() {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
-                if self.disarm_hold.is_some() {
+                if self.is_blocked_by_disarm_hold(
+                    obs.boot_session_epoch,
+                    rx_trunk_us,
+                    rf_rx_trunk_us,
+                ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
@@ -866,7 +904,11 @@ impl BblinkTeleopArbiter {
                 if !is_legged || msg.param != 0.0 || self.policy.is_none() {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
-                if self.disarm_hold.is_some() {
+                if self.is_blocked_by_disarm_hold(
+                    obs.boot_session_epoch,
+                    rx_trunk_us,
+                    rf_rx_trunk_us,
+                ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
@@ -882,7 +924,11 @@ impl BblinkTeleopArbiter {
                 if !is_legged || msg.param != 0.0 {
                     return rej(BblinkRejectReason::InvalidFields);
                 }
-                if self.disarm_hold.is_some() {
+                if self.is_blocked_by_disarm_hold(
+                    obs.boot_session_epoch,
+                    rx_trunk_us,
+                    rf_rx_trunk_us,
+                ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);

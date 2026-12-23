@@ -4700,6 +4700,22 @@ async fn blocked_tx_writer_same_mode_guard_aborts_superseded_and_expired_walk_fr
             )
             .unwrap()
             .targets;
+        // Under R3, the dropped nonzero tick retains its computed prev_action; the next zero-twist
+        // policy tick after Walk -> Stand -> Walk must match this exact 8-byte expected output!
+        let expected_first_zero_target = oracle
+            .step(
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                CommandedTwist::ZERO,
+                &wire_joint_telemetry(0),
+            )
+            .unwrap()
+            .targets;
+        assert_ne!(
+            expected_first_zero_target.pos_le[..8],
+            stale_nonzero_target.pos_le[..8],
+            "expected post-re-entry zero-twist target must differ from pre-exit nonzero target"
+        );
 
         {
             let mut st = gated.0.lock().unwrap();
@@ -4840,6 +4856,11 @@ async fn blocked_tx_writer_same_mode_guard_aborts_superseded_and_expired_walk_fr
         assert!(
             !emitted.is_empty(),
             "fresh post-re-entry zero-twist target must decode cleanly after COBS_ABORT_RESYNC"
+        );
+        assert_eq!(
+            emitted[0].pos_le[..8],
+            expected_first_zero_target.pos_le[..8],
+            "first decoded target after Walk -> Stand -> Walk must match exact expected R3 zero-twist output across all 4 i16 positions (8 bytes)"
         );
         for (i, t) in emitted.iter().enumerate() {
             assert_ne!(
@@ -5490,4 +5511,1006 @@ async fn uds_buffered_pre_loaded_supervisory_command_rejected_after_loaded_confi
     task.stop().await;
     let _ = handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: bblink-ipc / Single-slot stop cancellation and observable CmdReject refusal
+// spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
+#[tokio::test(start_paused = true)]
+async fn disarm_release_fence_rejects_pre_release_queued_commands_across_both_domains_and_queues() {
+    // === A. Rover: both queues (128-entry channel delay + pre-UDS read delay), tick releasing
+    //        hold before dequeue, LinkState release path, exact release tie, repeat Disarm,
+    //        fresh positive control, and MCU reboot reset ===
+    {
+        let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Rover);
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+        let mut mcu_us = 0u64;
+        let mut now_v = 110_000_000u64;
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            650,
+            false,
+        )
+        .await;
+        assert!(arbiter.handle_link_state([0xAA; 16], 2));
+        for raw_cmd in [2u8, 3, 1] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                if raw_cmd == 2 { 220 } else { 60 },
+                false,
+            )
+            .await;
+        }
+        assert!(node.mux_mut().is_armed());
+
+        // Accept Disarm at t=0; capture pre-release timestamps at +180 ms (Hold), +190 ms (Arm),
+        // and +195 ms (Velocity) while the hold is active.
+        assert_eq!(
+            arbiter.handle_supervisory_cmd(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 500_000,
+                    raw_cmd: 2, // Disarm
+                    param: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+        assert!(arbiter.is_disarm_held());
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            180,
+            false,
+        )
+        .await;
+        let hold_v_us = now_v;
+        let hold_trunk_us = handle.now_companion_us();
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            10,
+            false,
+        )
+        .await;
+        let arm_v_us = now_v;
+        let arm_trunk_us = handle.now_companion_us();
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            5,
+            false,
+        )
+        .await;
+        let vel_v_us = now_v;
+        let vel_trunk_us = handle.now_companion_us();
+        assert!(arbiter.is_disarm_held());
+
+        // Advance to +225 ms so a qualifying disarmed McuTelemetry arrives and arbiter.step_tick()
+        // releases disarm_hold BEFORE the delayed commands are dequeued!
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            30,
+            false,
+        )
+        .await;
+        assert!(
+            !arbiter.is_disarm_held(),
+            "tick must have released disarm_hold before dequeue"
+        );
+        assert!(!node.mux_mut().is_armed());
+        let after_release_trunk_us = handle.now_companion_us();
+
+        // Queue 1 (128-entry channel delay after UDS read): Hold (+180 ms), Arm (+190 ms), and
+        // Velocity (+195 ms) dequeued at +225 ms after tick release -> ALL refused PendingStop!
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: hold_v_us,
+                        deadline_mono_us: hold_v_us + 500_000,
+                        raw_cmd: 3, // Hold
+                        param: 0.0,
+                    },
+                    hold_v_us,
+                    hold_trunk_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: arm_v_us,
+                        deadline_mono_us: arm_v_us + 500_000,
+                        raw_cmd: 1, // Arm
+                        param: 0.0,
+                    },
+                    arm_v_us,
+                    arm_trunk_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity_at(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: vel_v_us,
+                        deadline_mono_us: vel_v_us + 250_000,
+                        frame: 1,
+                        vx_m_s: 1.5,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    vel_v_us,
+                    vel_trunk_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+
+        // Queue 2 (delay BEFORE UDS read: rx_trunk_us == +225 ms > release_us, while
+        // created_mono_us == +180/+190/+195 ms -> mapped rf_rx_trunk_us <= release_us!):
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: hold_v_us,
+                        deadline_mono_us: hold_v_us + 500_000,
+                        raw_cmd: 3, // Hold
+                        param: 0.0,
+                    },
+                    now_v,
+                    after_release_trunk_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: arm_v_us,
+                        deadline_mono_us: arm_v_us + 500_000,
+                        raw_cmd: 1, // Arm
+                        param: 0.0,
+                    },
+                    now_v,
+                    after_release_trunk_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+        assert_eq!(
+            arbiter
+                .handle_teleop_velocity_at(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: vel_v_us,
+                        deadline_mono_us: vel_v_us + 250_000,
+                        frame: 1,
+                        vx_m_s: 1.5,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    now_v,
+                    after_release_trunk_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+
+        // Pump 60 ms: ZERO ArmRequest frames on wire and Rover mux stays disarmed!
+        let (frames, _) = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            60,
+            false,
+        )
+        .await;
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, CompanionFrame::ArmRequest(_))),
+            "delayed pre-release Hold+Arm pair must emit ZERO ArmRequest frames"
+        );
+        assert!(
+            !node.mux_mut().is_armed(),
+            "Rover mux must stay disarmed after delayed pre-release Hold+Arm pair"
+        );
+
+        // Repeat Disarm with pre-release timestamp is STILL accepted (preserving repeat Disarm),
+        // and LinkState::Unavailable release path also records the release fence!
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: hold_v_us,
+                    deadline_mono_us: hold_v_us + 500_000,
+                    raw_cmd: 2, // Repeat Disarm
+                    param: 0.0,
+                },
+                now_v,
+                handle.now_companion_us(),
+            ),
+            None
+        );
+        assert!(arbiter.is_disarm_held());
+        let pre_link_release_v = now_v;
+        let pre_link_release_trunk = handle.now_companion_us();
+        // Step trunk + node ONLY (no arbiter.step_tick) for 220 ms so telemetry qualifies, then
+        // let handle_link_state(Unavailable) release the hold and record its exact release_us!
+        for _ in 0..220 {
+            let _ = pump_node_tick(&mut node, &mut mcu_io, mcu_us, false).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            mcu_us += 1_000;
+            now_v += 1_000;
+        }
+        let release_telem_rx_us = handle.observe_state().telemetry.unwrap().1;
+        assert!(arbiter.handle_link_state([0xAA; 16], 0xFF));
+        assert!(
+            !arbiter.is_disarm_held(),
+            "LinkState::Unavailable must release qualifying Disarm hold and record fence"
+        );
+        assert!(arbiter.handle_link_state([0xAA; 16], 2));
+        // Pre-release Hold AND exact release-timestamp tie MUST both be refused PendingStop!
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: pre_link_release_v,
+                        deadline_mono_us: pre_link_release_v + 500_000,
+                        raw_cmd: 3,
+                        param: 0.0,
+                    },
+                    pre_link_release_v,
+                    pre_link_release_trunk,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop
+        );
+        let tie_delta = handle
+            .now_companion_us()
+            .saturating_sub(release_telem_rx_us);
+        let tie_v = now_v.saturating_sub(tie_delta);
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: tie_v,
+                        deadline_mono_us: tie_v + 500_000,
+                        raw_cmd: 3,
+                        param: 0.0,
+                    },
+                    tie_v,
+                    release_telem_rx_us,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::PendingStop,
+            "exact tie at qualifying telemetry receipt timestamp must fail closed with PendingStop"
+        );
+
+        // Fresh positive control strictly after release_us: Hold -> Arm -> Velocity all succeed!
+        for raw_cmd in [3u8, 1] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                60,
+                false,
+            )
+            .await;
+        }
+        assert!(
+            node.mux_mut().is_armed(),
+            "fresh Hold+Arm strictly after release must arm Rover"
+        );
+        assert_eq!(
+            arbiter.handle_teleop_velocity(
+                BblinkVelocityCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 250_000,
+                    frame: 1,
+                    vx_m_s: 1.2,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+
+        // Reboot clears disarm_release_fence_trunk_us cleanly (boot 2 accepts fresh Hold).
+        let mut hbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let hwire = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame::current(0xCAFE_1234)),
+            &mut hbuf,
+        )
+        .unwrap();
+        mcu_io.write_all(hwire).await.unwrap();
+        for _ in 0..6 {
+            tokio::task::yield_now().await;
+        }
+        let _ = arbiter.step_tick(now_v);
+        assert!(!arbiter.is_disarm_held());
+        let _ = handle.shutdown().await;
+    }
+
+    // === B. Biped: both queues (128-entry channel delay + pre-UDS read delay) after tick
+    //        releases hold across Hold, CrouchSafe, Arm, Stand, Walk, and Velocity, asserting
+    //        zero ArmRequest + disarmed mux, plus repeat Disarm and fresh positive control ===
+    {
+        let (mut node, handle, mut mcu_io) = spawn_node_trunk(VehicleDomain::Biped);
+        let runner =
+            PolicyRunner::from_onnx_path(fixture_onnx_path(), fixture_4dof_policy_config())
+                .unwrap();
+        let sup = PolicySupervisor::new(runner, handle.command_handle());
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), Some(sup)).unwrap();
+        let mut mcu_us = 0u64;
+        let mut now_v = 111_000_000u64;
+
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            650,
+            true,
+        )
+        .await;
+        assert!(arbiter.handle_link_state([0xBB; 16], 2));
+        for raw_cmd in [2u8, 9, 1, 8] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                if raw_cmd == 2 { 220 } else { 60 },
+                true,
+            )
+            .await;
+        }
+        assert_eq!(
+            node.last_legged_output().unwrap().phase,
+            LeggedPosturePhase::CompanionActive
+        );
+
+        // Disarm while walking -> 700 ms crouch before mux disarms; capture pre-release stamps
+        // at +600 ms (still armed & crouching, so hold is active and 500 ms TTL stays live at +780 ms!).
+        assert_eq!(
+            arbiter.handle_supervisory_cmd(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 500_000,
+                    raw_cmd: 2, // Disarm
+                    param: 0.0,
+                },
+                now_v,
+            ),
+            None
+        );
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            600,
+            true,
+        )
+        .await;
+        assert!(arbiter.is_disarm_held());
+        let pre_v_us = now_v;
+        let pre_trunk_us = handle.now_companion_us();
+
+        // Advance another 180 ms (total 780 ms): crouch finishes, mux disarms, tick releases hold!
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            180,
+            true,
+        )
+        .await;
+        assert!(!node.mux_mut().is_armed());
+        assert!(!arbiter.is_disarm_held());
+        let after_trunk_us = handle.now_companion_us();
+
+        // Both Queue 1 (128-entry channel delay) AND Queue 2 (pre-UDS read delay) refuse
+        // Hold (3), CrouchSafe (9), Arm (1), Stand (7), Walk (8), and Velocity with PendingStop!
+        for (label, rx_v, rx_t) in [
+            ("queue_128", pre_v_us, pre_trunk_us),
+            ("uds_delay", now_v, after_trunk_us),
+        ] {
+            for raw_cmd in [3u8, 9, 1, 7, 8] {
+                assert_eq!(
+                    arbiter
+                        .handle_supervisory_cmd_at(
+                            BblinkSupervisoryCmd {
+                                sysid: 1,
+                                created_mono_us: pre_v_us,
+                                deadline_mono_us: pre_v_us + 500_000,
+                                raw_cmd,
+                                param: 0.0,
+                            },
+                            rx_v,
+                            rx_t,
+                        )
+                        .unwrap()
+                        .reason,
+                    BblinkRejectReason::PendingStop,
+                    "Biped {label} pre-release cmd={raw_cmd} must be refused PendingStop"
+                );
+            }
+            assert_eq!(
+                arbiter
+                    .handle_teleop_velocity_at(
+                        BblinkVelocityCmd {
+                            sysid: 1,
+                            created_mono_us: pre_v_us,
+                            deadline_mono_us: pre_v_us + 250_000,
+                            frame: 8,
+                            vx_m_s: 0.8,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                        rx_v,
+                        rx_t,
+                    )
+                    .unwrap()
+                    .reason,
+                BblinkRejectReason::PendingStop,
+                "Biped {label} pre-release Velocity must be refused PendingStop"
+            );
+        }
+
+        let (frames, _) = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            60,
+            true,
+        )
+        .await;
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, CompanionFrame::ArmRequest(_))),
+            "delayed pre-release Biped CrouchSafe+Arm must emit ZERO ArmRequest frames"
+        );
+        assert!(!node.mux_mut().is_armed());
+
+        // Fresh positive control strictly after release: CrouchSafe -> Arm -> Stand -> Walk!
+        for raw_cmd in [9u8, 1, 7, 8] {
+            assert_eq!(
+                arbiter.handle_supervisory_cmd(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: now_v,
+                        deadline_mono_us: now_v + 500_000,
+                        raw_cmd,
+                        param: 0.0,
+                    },
+                    now_v,
+                ),
+                None
+            );
+            let _ = step_world_ms(
+                &mut arbiter,
+                &mut node,
+                &mut mcu_io,
+                &mut mcu_us,
+                &mut now_v,
+                60,
+                true,
+            )
+            .await;
+        }
+        assert!(
+            node.mux_mut().is_armed(),
+            "fresh post-release CrouchSafe+Arm must arm Biped"
+        );
+        let _ = handle.shutdown().await;
+    }
+}
+
+// spec: policy-runner / Posture-gated bblink IPC teleop and supervisory integration in bbnav
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_between_polls() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::AsyncWrite;
+
+    #[derive(Default)]
+    struct SyncGateInner {
+        /// When > 0, `poll_write` accepts at most this many bytes then returns `Poll::Pending`.
+        partial_budget: usize,
+        /// When true (and `partial_budget == 0`), `poll_write` returns `Poll::Pending` and saves waker.
+        block_poll: bool,
+        /// When true on a non-blocked `poll_write` (of a command frame, `buf.len() > 40`), signal
+        /// `entered_final_poll` and wait until `release_final_poll` becomes true BEFORE accepting bytes!
+        pause_inside_poll: bool,
+        entered_final_poll: bool,
+        release_final_poll: bool,
+        waker: Option<Waker>,
+        tx_bytes: Vec<u8>,
+        all_tx_bytes: Vec<u8>,
+    }
+
+    #[derive(Clone, Default)]
+    struct SyncGateWriter(Arc<(Mutex<SyncGateInner>, Condvar)>);
+
+    impl AsyncWrite for SyncGateWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let (lock, cvar) = &*self.0;
+            let mut st = lock.lock().unwrap();
+            if st.block_poll {
+                if st.partial_budget > 0 && !buf.is_empty() {
+                    let take = st.partial_budget.min(buf.len());
+                    st.partial_budget -= take;
+                    st.tx_bytes.extend_from_slice(&buf[..take]);
+                    st.all_tx_bytes.extend_from_slice(&buf[..take]);
+                    return Poll::Ready(Ok(take));
+                }
+                st.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if st.pause_inside_poll {
+                st.pause_inside_poll = false;
+                st.entered_final_poll = true;
+                cvar.notify_all();
+                while !st.release_final_poll {
+                    st = cvar.wait(st).unwrap();
+                }
+            }
+            st.tx_bytes.extend_from_slice(buf);
+            st.all_tx_bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // Helper: establish a healthy trunk + armed Biped on a multi-thread runtime with SyncGateWriter.
+    async fn setup_mt_trunk() -> (
+        CompanionTrunkHandle,
+        SyncGateWriter,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (comp_rx, mut mcu_tx) = tokio::io::duplex(32_768);
+        let gated = SyncGateWriter::default();
+        let cfg = TrunkConfig {
+            baud_rate: 3_000_000,
+            sysid: 1,
+            ping_interval_us: 25_000,
+            command_interval_us: 20_000,
+            write_timeout_us: 500_000,
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rx, gated.clone(), cfg).unwrap();
+
+        // Background MCU responder keeps Hello/Pong/McuTelemetry alive on wall-clock time.
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let gated_bg = gated.clone();
+        let mcu_task = tokio::spawn(async move {
+            let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+                VehicleDomain::Biped,
+                RcPolicy::Optional,
+                SitlConfig::default(),
+            );
+            let mut mcu_us = 1_000u64;
+            let mut out_buf = Vec::new();
+            let mut jbuf = [0u8; MAX_WIRE_FRAME_LEN];
+            while !*stop_rx.borrow_and_update() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                mcu_us += 2_000;
+                let chunk = {
+                    let mut st = gated_bg.0.0.lock().unwrap();
+                    std::mem::take(&mut st.tx_bytes)
+                };
+                if !chunk.is_empty() {
+                    node.feed_companion_bytes(mcu_us, &chunk);
+                }
+                node.set_joint_telemetry(healthy_biped_joint_bus_telem(mcu_us));
+                let _ = node.step_1khz(mcu_us);
+                out_buf.clear();
+                node.poll_companion_tx(mcu_us, &mut out_buf);
+                if !out_buf.is_empty() {
+                    let _ = mcu_tx.write_all(&out_buf).await;
+                }
+                let jw = encode_mcu_frame(
+                    &McuFrame::JointTelemetry(wire_joint_telemetry(mcu_us)),
+                    &mut jbuf,
+                )
+                .unwrap();
+                let _ = mcu_tx.write_all(jw).await;
+            }
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let obs = handle.observe_state();
+            if obs.health.state == bbnav::LinkHealthState::Healthy
+                && obs.health.clock_locked
+                && obs.boot_loaded_confirmed_us.is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            handle.observe_state().health.state,
+            bbnav::LinkHealthState::Healthy
+        );
+        (handle, gated, mcu_task, stop_tx)
+    }
+
+    let sample_targets = bbwire::LeggedJointTargets {
+        active_mask: 0x000f,
+        pos_le: [0x22; 32],
+        vel_le: [0; 32],
+        trq_le: [0; 32],
+        kp_scale: [0x80; 16],
+        kd_scale: [0x40; 16],
+    };
+
+    // === Part A: Concurrent clear_staged_command_preserving_arm() AND concurrent replacement
+    //     cannot complete ahead of byte acceptance inside an in-progress synchronous poll_write! ===
+    for mutator_kind in ["clear", "replace"] {
+        let (handle, gated, mcu_task, stop_tx) = setup_mt_trunk().await;
+        let cmd = handle.command_handle();
+        let obs = cmd.observe_state();
+        let t_now = cmd.now_companion_us();
+
+        // Arm the writer to write 4 partial bytes of LeggedJointTargets then block, then pause
+        // inside the final synchronous inner poll_write!
+        {
+            let mut st = gated.0.0.lock().unwrap();
+            st.all_tx_bytes.clear();
+            st.block_poll = true;
+            st.partial_budget = 4;
+            st.pause_inside_poll = false;
+            st.entered_final_poll = false;
+            st.release_final_poll = false;
+        }
+        assert!(cmd.set_command_mode_for_boot_before(
+            obs.boot_session_epoch,
+            t_now,
+            t_now + 300_000,
+            CompanionMode::LeggedJointTargets(sample_targets),
+        ));
+
+        // Wait until the 4 partial bytes are written and poll_write is parked in Poll::Pending.
+        let wait_dl = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < wait_dl {
+            {
+                let st = gated.0.0.lock().unwrap();
+                if st.all_tx_bytes.len() == 4 && st.waker.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(gated.0.0.lock().unwrap().all_tx_bytes.len(), 4);
+
+        // Resume TX with pause_inside_poll = true so poll_write holds the watch read guard and
+        // pauses inside inner poll_write BEFORE accepting the remainder!
+        {
+            let mut st = gated.0.0.lock().unwrap();
+            st.block_poll = false;
+            st.pause_inside_poll = true;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+        // Wait for writer thread to enter the synchronous inner poll_write!
+        {
+            let (lock, cvar) = &*gated.0;
+            let mut st = lock.lock().unwrap();
+            while !st.entered_final_poll {
+                st = cvar.wait(st).unwrap();
+            }
+        }
+
+        // Spawn another OS thread calling clear_staged_command_preserving_arm() or replacement!
+        let mutator_started = Arc::new(AtomicBool::new(false));
+        let mutator_finished = Arc::new(AtomicBool::new(false));
+        let ms_clone = Arc::clone(&mutator_started);
+        let mf_clone = Arc::clone(&mutator_finished);
+        let cmd_clone = cmd.clone();
+        let boot_epoch = obs.boot_session_epoch;
+        let mutator_thread = std::thread::spawn(move || {
+            ms_clone.store(true, Ordering::Release);
+            if mutator_kind == "clear" {
+                cmd_clone.clear_staged_command_preserving_arm();
+            } else {
+                let now = cmd_clone.now_companion_us();
+                let _ =
+                    cmd_clone.set_command_mode_for_boot(boot_epoch, now, CompanionMode::Disarmed);
+            }
+            mf_clone.store(true, Ordering::Release);
+        });
+        while !mutator_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Give the mutator thread 35 ms to attempt acquiring the watch write lock: it MUST remain
+        // blocked because PurgeGuardedWriter::poll_write holds the watch read guard!
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            !mutator_finished.load(Ordering::Acquire),
+            "concurrent {mutator_kind} MUST block until in-progress synchronous inner poll_write completes"
+        );
+
+        // Release inner poll_write so it accepts the remainder and drops the watch read guard!
+        {
+            let (lock, cvar) = &*gated.0;
+            let mut st = lock.lock().unwrap();
+            st.release_final_poll = true;
+            cvar.notify_all();
+        }
+        mutator_thread.join().unwrap();
+        assert!(
+            mutator_finished.load(Ordering::Acquire),
+            "concurrent {mutator_kind} must complete cleanly once inner poll_write drops guard"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = mcu_task.await;
+        let _ = handle.shutdown().await;
+    }
+
+    // === Part B: Clear winning BETWEEN polls aborts immediately and emits COBS_ABORT_RESYNC
+    //     padding instead of the remainder; Part C: Same-mode refresh between polls succeeds! ===
+    {
+        let (handle, gated, mcu_task, stop_tx) = setup_mt_trunk().await;
+        let cmd = handle.command_handle();
+        let obs = cmd.observe_state();
+        let t_now = cmd.now_companion_us();
+
+        // Part B: 4 partial bytes of LeggedJointTargets then block -> clear between polls ->
+        // unblock + stage BellyFlopPerch -> COBS_ABORT_RESYNC replaces remainder, zero
+        // LeggedJointTargets decoded, BellyFlopPerch decoded cleanly!
+        {
+            let mut st = gated.0.0.lock().unwrap();
+            st.all_tx_bytes.clear();
+            st.block_poll = true;
+            st.partial_budget = 4;
+        }
+        assert!(cmd.set_command_mode_for_boot_before(
+            obs.boot_session_epoch,
+            t_now,
+            t_now + 300_000,
+            CompanionMode::LeggedJointTargets(sample_targets),
+        ));
+        let wait_dl = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < wait_dl {
+            {
+                let st = gated.0.0.lock().unwrap();
+                if st.all_tx_bytes.len() == 4 && st.waker.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(gated.0.0.lock().unwrap().all_tx_bytes.len(), 4);
+
+        // Clear between polls: returns immediately (no guard held across Poll::Pending!) and aborts!
+        cmd.clear_staged_command_preserving_arm();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut st = gated.0.0.lock().unwrap();
+            st.block_poll = false;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+        let t_crouch = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(
+            obs.boot_session_epoch,
+            t_crouch,
+            CompanionMode::BellyFlopPerch,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let all_b = gated.0.0.lock().unwrap().all_tx_bytes.clone();
+        let resync_run = all_b[4..].iter().take_while(|&&b| b != 0).count();
+        assert!(
+            resync_run >= MAX_COBS_BODY_LEN,
+            "clear winning between polls must emit COBS_ABORT_RESYNC padding instead of remainder (got run {resync_run})"
+        );
+        let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut modes = Vec::new();
+        for &b in &all_b {
+            if let Some(Ok(CompanionFrame::Command(c))) = dec.push_byte(b) {
+                modes.push(c.mode);
+            }
+        }
+        assert!(
+            !modes
+                .iter()
+                .any(|m| matches!(m, CompanionMode::LeggedJointTargets(_))),
+            "aborted LeggedJointTargets remainder must NEVER decode on wire"
+        );
+        assert!(
+            modes.contains(&CompanionMode::BellyFlopPerch),
+            "subsequent BellyFlopPerch must decode cleanly after COBS_ABORT_RESYNC"
+        );
+
+        // Part C: Same-mode refresh between polls succeeds cleanly without COBS_ABORT_RESYNC!
+        {
+            let mut st = gated.0.0.lock().unwrap();
+            st.all_tx_bytes.clear();
+            st.block_poll = true;
+            st.partial_budget = 4;
+        }
+        let t_refresh1 = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(
+            obs.boot_session_epoch,
+            t_refresh1,
+            CompanionMode::Disarmed,
+        ));
+        let wait_dl2 = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < wait_dl2 {
+            {
+                let st = gated.0.0.lock().unwrap();
+                if st.all_tx_bytes.len() == 4 && st.waker.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(gated.0.0.lock().unwrap().all_tx_bytes.len(), 4);
+
+        // Same-mode refresh between polls: must NOT abort!
+        let t_refresh2 = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(
+            obs.boot_session_epoch,
+            t_refresh2,
+            CompanionMode::Disarmed,
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        {
+            let mut st = gated.0.0.lock().unwrap();
+            st.block_poll = false;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let all_c = gated.0.0.lock().unwrap().all_tx_bytes.clone();
+        let resync_run_c = all_c[4..].iter().take_while(|&&b| b != 0).count();
+        assert!(
+            resync_run_c < MAX_COBS_BODY_LEN,
+            "same-mode refresh between polls must NOT trigger COBS_ABORT_RESYNC (got run {resync_run_c})"
+        );
+        let mut dec_c = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut modes_c = Vec::new();
+        for &b in &all_c {
+            if let Some(Ok(CompanionFrame::Command(c))) = dec_c.push_byte(b) {
+                modes_c.push(c.mode);
+            }
+        }
+        assert!(
+            modes_c.contains(&CompanionMode::Disarmed),
+            "same-mode refresh between polls must finish delivering Disarmed cleanly"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = mcu_task.await;
+        let _ = handle.shutdown().await;
+    }
 }
