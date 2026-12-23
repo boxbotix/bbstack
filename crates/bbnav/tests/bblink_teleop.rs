@@ -5900,19 +5900,116 @@ async fn disarm_release_fence_rejects_pre_release_queued_commands_across_both_do
             None
         );
 
-        // Reboot clears disarm_release_fence_trunk_us cleanly (boot 2 accepts fresh Hold).
-        let mut hbuf = [0u8; MAX_WIRE_FRAME_LEN];
-        let hwire = encode_mcu_frame(
-            &McuFrame::Hello(HelloFrame::current(0xCAFE_1234)),
-            &mut hbuf,
+        // Reboot clears disarm_release_fence_trunk_us cleanly; after relocking on boot 2,
+        // pre-reboot Hold is refused (InvalidFields) and fresh boot-2 Hold is accepted.
+        let boot1_epoch = handle.observe_state().boot_session_epoch;
+        let pre_reboot_v = now_v;
+        let pre_reboot_trunk = handle.now_companion_us();
+
+        // Reboot onto a freshly booted (disarmed) Rover MCU; its boot-2 Hello advances
+        // boot_session_epoch cleanly and clears disarm_release_fence_trunk_us on relock.
+        node = VirtualReflexNode::with_physics_and_rc_policy(
+            VehicleDomain::Rover,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
+        mcu_us = 1_000;
+        let _ = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            650,
+            false,
         )
-        .unwrap();
-        mcu_io.write_all(hwire).await.unwrap();
-        for _ in 0..6 {
-            tokio::task::yield_now().await;
-        }
-        let _ = arbiter.step_tick(now_v);
+        .await;
         assert!(!arbiter.is_disarm_held());
+        let boot2_obs = handle.observe_state();
+        assert_eq!(
+            boot2_obs.boot_session_epoch,
+            boot1_epoch + 1,
+            "reboot must advance boot_session_epoch cleanly to boot 2"
+        );
+        assert_eq!(boot2_obs.health.state, bbnav::LinkHealthState::Healthy);
+        assert!(boot2_obs.health.clock_locked);
+        let boot2_confirmed_us = boot2_obs
+            .boot_loaded_confirmed_us
+            .expect("boot 2 Loaded must be confirmed after relock");
+        assert!(boot2_confirmed_us > pre_reboot_trunk);
+        assert!(!node.mux_mut().is_armed());
+
+        // Pre-reboot Hold (still within 2 s supervisory TTL) MUST be refused on boot 2 via both
+        // delayed-channel and pre-UDS-delay receipt paths (boot confirmation fence -> InvalidFields).
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: pre_reboot_v,
+                        deadline_mono_us: pre_reboot_v + 2_000_000,
+                        raw_cmd: 3, // Hold
+                        param: 0.0,
+                    },
+                    pre_reboot_v,
+                    pre_reboot_trunk,
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields,
+            "pre-reboot Hold with boot-1 receipt timestamp must be refused on boot 2"
+        );
+        assert_eq!(
+            arbiter
+                .handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: pre_reboot_v,
+                        deadline_mono_us: pre_reboot_v + 2_000_000,
+                        raw_cmd: 3, // Hold
+                        param: 0.0,
+                    },
+                    now_v,
+                    handle.now_companion_us(),
+                )
+                .unwrap()
+                .reason,
+            BblinkRejectReason::InvalidFields,
+            "pre-reboot Hold delayed before UDS read must be refused on boot 2"
+        );
+
+        // Fresh boot-2 Hold strictly after boot-2 Loaded confirmation MUST be accepted and wire-emitted.
+        assert_eq!(
+            arbiter.handle_supervisory_cmd(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: now_v,
+                    deadline_mono_us: now_v + 500_000,
+                    raw_cmd: 3, // Hold
+                    param: 0.0,
+                },
+                now_v,
+            ),
+            None,
+            "fresh boot-2 Hold must be accepted after reboot relock"
+        );
+        let (boot2_frames, _) = step_world_ms(
+            &mut arbiter,
+            &mut node,
+            &mut mcu_io,
+            &mut mcu_us,
+            &mut now_v,
+            60,
+            false,
+        )
+        .await;
+        assert!(
+            boot2_frames.iter().any(|f| matches!(
+                f,
+                CompanionFrame::Command(c) if c.mode == CompanionMode::HoldPosition
+            )),
+            "fresh boot-2 Hold must emit CompanionMode::HoldPosition on wire"
+        );
         let _ = handle.shutdown().await;
     }
 
@@ -6124,17 +6221,52 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
     use std::task::{Context, Poll, Waker};
     use tokio::io::AsyncWrite;
 
+    const CONDVAR_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn decode_single_companion_frame(buf: &[u8]) -> Option<CompanionFrame> {
+        let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+        let mut decoded = None;
+        for (idx, &b) in buf.iter().enumerate() {
+            if let Some(res) = dec.push_byte(b) {
+                if idx + 1 != buf.len() {
+                    return None;
+                }
+                decoded = res.ok();
+            }
+        }
+        decoded
+    }
+
     #[derive(Default)]
     struct SyncGateInner {
-        /// When > 0, `poll_write` accepts at most this many bytes then returns `Poll::Pending`.
+        /// When set, the partial-write gate intercepts ONLY a complete wire frame decoding to
+        /// `CompanionFrame::Command` with this exact `CompanionMode`. Non-matching frames (such as
+        /// interleaved `Ping`s or `COBS_ABORT_RESYNC`) pass straight through unblocked.
+        intercept_mode: Option<CompanionMode>,
+        /// When > 0, `poll_write` accepts at most this many bytes of the matched target frame
+        /// before parking its remainder in `Poll::Pending`.
         partial_budget: usize,
-        /// When true (and `partial_budget == 0`), `poll_write` returns `Poll::Pending` and saves waker.
+        /// True once the matched target frame's prefix was accepted and its remainder is parked
+        /// or paused inside the final synchronous inner `poll_write`.
+        intercepted_active: bool,
+        /// Full wire bytes of the frame that triggered the gate so tests can decode and verify
+        /// the intercepted frame is the intended target command.
+        intercepted_frame_wire: Vec<u8>,
+        /// Byte offset inside `all_tx_bytes` where the intercepted prefix starts.
+        intercept_offset: Option<usize>,
+        /// Count of `CompanionFrame::Ping` frames that bypassed the armed gate while waiting for
+        /// the target command frame.
+        passed_pings_while_armed: usize,
+        /// When true and `intercepted_active` (with `partial_budget == 0`), `poll_write` returns
+        /// `Poll::Pending` and saves `waker`.
         block_poll: bool,
-        /// When true on a non-blocked `poll_write` (of a command frame, `buf.len() > 40`), signal
-        /// `entered_final_poll` and wait until `release_final_poll` becomes true BEFORE accepting bytes!
+        /// When true and `intercepted_active`, the next non-blocked `poll_write` (the remainder of
+        /// the intercepted command frame) signals `entered_final_poll` and waits (bounded by
+        /// `CONDVAR_WAIT_TIMEOUT`) until `release_final_poll` becomes true BEFORE accepting bytes.
         pause_inside_poll: bool,
         entered_final_poll: bool,
         release_final_poll: bool,
+        writer_wait_timed_out: bool,
         waker: Option<Waker>,
         tx_bytes: Vec<u8>,
         all_tx_bytes: Vec<u8>,
@@ -6142,6 +6274,52 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
 
     #[derive(Clone, Default)]
     struct SyncGateWriter(Arc<(Mutex<SyncGateInner>, Condvar)>);
+
+    impl SyncGateWriter {
+        fn arm_for_mode(&self, mode: CompanionMode, partial_budget: usize) {
+            let (lock, _) = &*self.0;
+            let mut st = lock.lock().unwrap();
+            st.all_tx_bytes.clear();
+            st.intercept_mode = Some(mode);
+            st.partial_budget = partial_budget;
+            st.intercepted_active = false;
+            st.intercepted_frame_wire.clear();
+            st.intercept_offset = None;
+            st.passed_pings_while_armed = 0;
+            st.block_poll = true;
+            st.pause_inside_poll = false;
+            st.entered_final_poll = false;
+            st.release_final_poll = false;
+            st.writer_wait_timed_out = false;
+            st.waker = None;
+        }
+
+        fn release_all(&self) {
+            let (lock, cvar) = &*self.0;
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.block_poll = false;
+            st.intercept_mode = None;
+            st.intercepted_active = false;
+            st.pause_inside_poll = false;
+            st.release_final_poll = true;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+            cvar.notify_all();
+        }
+    }
+
+    /// Always releases any blocked or paused `SyncGateWriter` on scope exit (including panic) so a
+    /// failing assertion cannot strand the multi-thread Tokio runtime.
+    struct SyncGateReleaseGuard<'a>(&'a SyncGateWriter);
+
+    impl Drop for SyncGateReleaseGuard<'_> {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
 
     impl AsyncWrite for SyncGateWriter {
         fn poll_write(
@@ -6152,6 +6330,24 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
             let (lock, cvar) = &*self.0;
             let mut st = lock.lock().unwrap();
             if st.block_poll {
+                if !st.intercepted_active {
+                    let decoded = decode_single_companion_frame(buf);
+                    let matched = matches!(
+                        (&decoded, st.intercept_mode),
+                        (Some(CompanionFrame::Command(cmd)), Some(target)) if cmd.mode == target
+                    );
+                    if !matched {
+                        if matches!(decoded, Some(CompanionFrame::Ping(_))) {
+                            st.passed_pings_while_armed += 1;
+                        }
+                        st.tx_bytes.extend_from_slice(buf);
+                        st.all_tx_bytes.extend_from_slice(buf);
+                        return Poll::Ready(Ok(buf.len()));
+                    }
+                    st.intercepted_active = true;
+                    st.intercepted_frame_wire = buf.to_vec();
+                    st.intercept_offset = Some(st.all_tx_bytes.len());
+                }
                 if st.partial_budget > 0 && !buf.is_empty() {
                     let take = st.partial_budget.min(buf.len());
                     st.partial_budget -= take;
@@ -6162,13 +6358,26 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
                 st.waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            if st.pause_inside_poll {
+            if st.pause_inside_poll && st.intercepted_active {
                 st.pause_inside_poll = false;
                 st.entered_final_poll = true;
                 cvar.notify_all();
+                let wait_deadline = std::time::Instant::now() + CONDVAR_WAIT_TIMEOUT;
                 while !st.release_final_poll {
-                    st = cvar.wait(st).unwrap();
+                    let Some(rem) = wait_deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        st.writer_wait_timed_out = true;
+                        break;
+                    };
+                    let (next_st, timeout_res) = cvar.wait_timeout(st, rem).unwrap();
+                    st = next_st;
+                    if timeout_res.timed_out() && !st.release_final_poll {
+                        st.writer_wait_timed_out = true;
+                        break;
+                    }
                 }
+                st.intercepted_active = false;
+                st.intercept_mode = None;
             }
             st.tx_bytes.extend_from_slice(buf);
             st.all_tx_bytes.extend_from_slice(buf);
@@ -6272,40 +6481,57 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
     //     cannot complete ahead of byte acceptance inside an in-progress synchronous poll_write! ===
     for mutator_kind in ["clear", "replace"] {
         let (handle, gated, mcu_task, stop_tx) = setup_mt_trunk().await;
+        let _release_guard = SyncGateReleaseGuard(&gated);
         let cmd = handle.command_handle();
         let obs = cmd.observe_state();
-        let t_now = cmd.now_companion_us();
+        let target_mode = CompanionMode::LeggedJointTargets(sample_targets);
 
-        // Arm the writer to write 4 partial bytes of LeggedJointTargets then block, then pause
-        // inside the final synchronous inner poll_write!
-        {
-            let mut st = gated.0.0.lock().unwrap();
-            st.all_tx_bytes.clear();
-            st.block_poll = true;
-            st.partial_budget = 4;
-            st.pause_inside_poll = false;
-            st.entered_final_poll = false;
-            st.release_final_poll = false;
-        }
+        // Arm the selective writer to write 4 partial bytes of ONLY LeggedJointTargets then block,
+        // then pause inside the final synchronous inner poll_write!
+        gated.arm_for_mode(target_mode, 4);
+        let t_now = cmd.now_companion_us();
         assert!(cmd.set_command_mode_for_boot_before(
             obs.boot_session_epoch,
             t_now,
             t_now + 300_000,
-            CompanionMode::LeggedJointTargets(sample_targets),
+            target_mode,
         ));
 
-        // Wait until the 4 partial bytes are written and poll_write is parked in Poll::Pending.
+        // Wait until the target command's 4 partial bytes are written and poll_write is parked.
         let wait_dl = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < wait_dl {
             {
                 let st = gated.0.0.lock().unwrap();
-                if st.all_tx_bytes.len() == 4 && st.waker.is_some() {
+                if st.intercepted_active && st.waker.is_some() {
                     break;
                 }
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(gated.0.0.lock().unwrap().all_tx_bytes.len(), 4);
+        let (intercepted, has_waker, offset, total_len, intercepted_wire) = {
+            let st = gated.0.0.lock().unwrap();
+            (
+                st.intercepted_active,
+                st.waker.is_some(),
+                st.intercept_offset,
+                st.all_tx_bytes.len(),
+                st.intercepted_frame_wire.clone(),
+            )
+        };
+        assert!(
+            intercepted && has_waker,
+            "selective gate must intercept LeggedJointTargets and park its remainder"
+        );
+        let offset = offset.expect("intercept_offset must be recorded");
+        let prefix_len = total_len - offset;
+        assert_eq!(prefix_len, 4);
+        assert!(
+            matches!(
+                decode_single_companion_frame(&intercepted_wire),
+                Some(CompanionFrame::Command(c)) if c.mode == target_mode
+            ),
+            "intercepted frame in Part A ({mutator_kind}) must decode to LeggedJointTargets"
+        );
 
         // Resume TX with pause_inside_poll = true so poll_write holds the watch read guard and
         // pauses inside inner poll_write BEFORE accepting the remainder!
@@ -6317,13 +6543,29 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
                 w.wake();
             }
         }
-        // Wait for writer thread to enter the synchronous inner poll_write!
-        {
+        // Bounded wait for writer thread to enter the synchronous inner poll_write!
+        let entered = {
             let (lock, cvar) = &*gated.0;
             let mut st = lock.lock().unwrap();
+            let enter_deadline = std::time::Instant::now() + CONDVAR_WAIT_TIMEOUT;
             while !st.entered_final_poll {
-                st = cvar.wait(st).unwrap();
+                let Some(rem) = enter_deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                let (next_st, timeout_res) = cvar.wait_timeout(st, rem).unwrap();
+                st = next_st;
+                if timeout_res.timed_out() {
+                    break;
+                }
             }
+            st.entered_final_poll
+        };
+        if !entered {
+            gated.release_all();
+            panic!(
+                "writer thread did not enter final poll_write within {CONDVAR_WAIT_TIMEOUT:?} ({mutator_kind})"
+            );
         }
 
         // Spawn another OS thread calling clear_staged_command_preserving_arm() or replacement!
@@ -6347,13 +6589,11 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
         while !mutator_started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        // Give the mutator thread 35 ms to attempt acquiring the watch write lock: it MUST remain
-        // blocked because PurgeGuardedWriter::poll_write holds the watch read guard!
+        // Give the mutator thread 35 ms to attempt acquiring the watch write lock, capture the
+        // observation, and ALWAYS release the paused writer BEFORE asserting so a failure cannot
+        // strand the multi-thread Tokio runtime.
         std::thread::sleep(Duration::from_millis(35));
-        assert!(
-            !mutator_finished.load(Ordering::Acquire),
-            "concurrent {mutator_kind} MUST block until in-progress synchronous inner poll_write completes"
-        );
+        let finished_while_paused = mutator_finished.load(Ordering::Acquire);
 
         // Release inner poll_write so it accepts the remainder and drops the watch read guard!
         {
@@ -6363,6 +6603,15 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
             cvar.notify_all();
         }
         mutator_thread.join().unwrap();
+        let writer_timed_out = gated.0.0.lock().unwrap().writer_wait_timed_out;
+        assert!(
+            !writer_timed_out,
+            "writer condvar wait must be released before timeout ({mutator_kind})"
+        );
+        assert!(
+            !finished_while_paused,
+            "concurrent {mutator_kind} MUST block until in-progress synchronous inner poll_write completes"
+        );
         assert!(
             mutator_finished.load(Ordering::Acquire),
             "concurrent {mutator_kind} must complete cleanly once inner poll_write drops guard"
@@ -6374,89 +6623,145 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
     }
 
     // === Part B: Clear winning BETWEEN polls aborts immediately and emits COBS_ABORT_RESYNC
-    //     padding instead of the remainder; Part C: Same-mode refresh between polls succeeds! ===
+    //     padding instead of the remainder (both immediately and after a delayed scheduling window
+    //     where an interleaved Ping passes through the armed gate);
+    //     Part C: Same-mode refresh between polls succeeds! ===
     {
         let (handle, gated, mcu_task, stop_tx) = setup_mt_trunk().await;
+        let _release_guard = SyncGateReleaseGuard(&gated);
         let cmd = handle.command_handle();
         let obs = cmd.observe_state();
-        let t_now = cmd.now_companion_us();
+        let target_mode = CompanionMode::LeggedJointTargets(sample_targets);
 
-        // Part B: 4 partial bytes of LeggedJointTargets then block -> clear between polls ->
-        // unblock + stage BellyFlopPerch -> COBS_ABORT_RESYNC replaces remainder, zero
-        // LeggedJointTargets decoded, BellyFlopPerch decoded cleanly!
-        {
-            let mut st = gated.0.0.lock().unwrap();
-            st.all_tx_bytes.clear();
-            st.block_poll = true;
-            st.partial_budget = 4;
-        }
-        assert!(cmd.set_command_mode_for_boot_before(
-            obs.boot_session_epoch,
-            t_now,
-            t_now + 300_000,
-            CompanionMode::LeggedJointTargets(sample_targets),
-        ));
-        let wait_dl = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < wait_dl {
-            {
+        // Part B: immediate staging AND delayed scheduling check (waiting past Ping interval so at
+        // least one Ping frame passes through unblocked before LeggedJointTargets is staged).
+        for wait_for_interleaved_ping in [false, true] {
+            if wait_for_interleaved_ping {
+                cmd.clear_staged_command_preserving_arm();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            gated.arm_for_mode(target_mode, 4);
+
+            if wait_for_interleaved_ping {
+                // Delay past the 25 ms Ping interval and confirm at least one Ping bypassed the
+                // armed 4-byte gate without consuming partial_budget or triggering interception.
+                let ping_dl = std::time::Instant::now() + Duration::from_millis(500);
+                let min_delay_until = std::time::Instant::now() + Duration::from_millis(35);
+                while std::time::Instant::now() < ping_dl {
+                    let pings = gated.0.0.lock().unwrap().passed_pings_while_armed;
+                    if pings >= 1 && std::time::Instant::now() >= min_delay_until {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let (passed_pings, intercepted_early, remaining_budget) = {
+                    let st = gated.0.0.lock().unwrap();
+                    (
+                        st.passed_pings_while_armed,
+                        st.intercepted_active,
+                        st.partial_budget,
+                    )
+                };
+                assert!(
+                    passed_pings >= 1,
+                    "delayed scheduling check must observe at least one interleaved Ping passing through the armed gate"
+                );
+                assert!(
+                    !intercepted_early && remaining_budget == 4,
+                    "interleaved Ping must NOT consume the 4-byte partial_budget or activate the gate"
+                );
+            }
+
+            let t_now = cmd.now_companion_us();
+            assert!(cmd.set_command_mode_for_boot_before(
+                obs.boot_session_epoch,
+                t_now,
+                t_now + 300_000,
+                target_mode,
+            ));
+            let wait_dl = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < wait_dl {
+                {
+                    let st = gated.0.0.lock().unwrap();
+                    if st.intercepted_active && st.waker.is_some() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let (intercepted, has_waker, offset, total_len, intercepted_wire) = {
                 let st = gated.0.0.lock().unwrap();
-                if st.all_tx_bytes.len() == 4 && st.waker.is_some() {
+                (
+                    st.intercepted_active,
+                    st.waker.is_some(),
+                    st.intercept_offset,
+                    st.all_tx_bytes.len(),
+                    st.intercepted_frame_wire.clone(),
+                )
+            };
+            assert!(
+                intercepted && has_waker,
+                "selective gate must intercept LeggedJointTargets (delayed={wait_for_interleaved_ping})"
+            );
+            let offset = offset.expect("intercept_offset must be recorded");
+            let prefix_len = total_len - offset;
+            assert_eq!(prefix_len, 4);
+            assert!(
+                matches!(
+                    decode_single_companion_frame(&intercepted_wire),
+                    Some(CompanionFrame::Command(c)) if c.mode == target_mode
+                ),
+                "intercepted frame in Part B (delayed={wait_for_interleaved_ping}) must decode to LeggedJointTargets, not Ping"
+            );
+
+            // Clear between polls: returns immediately (no guard held across Poll::Pending!) and aborts!
+            cmd.clear_staged_command_preserving_arm();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            gated.release_all();
+            let t_crouch = cmd.now_companion_us();
+            assert!(cmd.set_command_mode_for_boot(
+                obs.boot_session_epoch,
+                t_crouch,
+                CompanionMode::BellyFlopPerch,
+            ));
+
+            let decode_dl = std::time::Instant::now() + Duration::from_secs(1);
+            let mut all_b = Vec::new();
+            let mut modes = Vec::new();
+            while std::time::Instant::now() < decode_dl {
+                all_b = gated.0.0.lock().unwrap().all_tx_bytes.clone();
+                modes.clear();
+                let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                for &b in &all_b[offset..] {
+                    if let Some(Ok(CompanionFrame::Command(c))) = dec.push_byte(b) {
+                        modes.push(c.mode);
+                    }
+                }
+                if modes.contains(&CompanionMode::BellyFlopPerch) {
                     break;
                 }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert_eq!(gated.0.0.lock().unwrap().all_tx_bytes.len(), 4);
 
-        // Clear between polls: returns immediately (no guard held across Poll::Pending!) and aborts!
-        cmd.clear_staged_command_preserving_arm();
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        {
-            let mut st = gated.0.0.lock().unwrap();
-            st.block_poll = false;
-            if let Some(w) = st.waker.take() {
-                w.wake();
-            }
+            let resync_run = all_b[offset + 4..].iter().take_while(|&&b| b != 0).count();
+            assert!(
+                resync_run >= MAX_COBS_BODY_LEN,
+                "clear winning between polls (delayed={wait_for_interleaved_ping}) must emit COBS_ABORT_RESYNC padding instead of remainder (got run {resync_run})"
+            );
+            assert!(
+                !modes
+                    .iter()
+                    .any(|m| matches!(m, CompanionMode::LeggedJointTargets(_))),
+                "aborted LeggedJointTargets remainder must NEVER decode on wire (delayed={wait_for_interleaved_ping})"
+            );
+            assert!(
+                modes.contains(&CompanionMode::BellyFlopPerch),
+                "subsequent BellyFlopPerch must decode cleanly after COBS_ABORT_RESYNC (delayed={wait_for_interleaved_ping})"
+            );
         }
-        let t_crouch = cmd.now_companion_us();
-        assert!(cmd.set_command_mode_for_boot(
-            obs.boot_session_epoch,
-            t_crouch,
-            CompanionMode::BellyFlopPerch,
-        ));
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        let all_b = gated.0.0.lock().unwrap().all_tx_bytes.clone();
-        let resync_run = all_b[4..].iter().take_while(|&&b| b != 0).count();
-        assert!(
-            resync_run >= MAX_COBS_BODY_LEN,
-            "clear winning between polls must emit COBS_ABORT_RESYNC padding instead of remainder (got run {resync_run})"
-        );
-        let mut dec = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
-        let mut modes = Vec::new();
-        for &b in &all_b {
-            if let Some(Ok(CompanionFrame::Command(c))) = dec.push_byte(b) {
-                modes.push(c.mode);
-            }
-        }
-        assert!(
-            !modes
-                .iter()
-                .any(|m| matches!(m, CompanionMode::LeggedJointTargets(_))),
-            "aborted LeggedJointTargets remainder must NEVER decode on wire"
-        );
-        assert!(
-            modes.contains(&CompanionMode::BellyFlopPerch),
-            "subsequent BellyFlopPerch must decode cleanly after COBS_ABORT_RESYNC"
-        );
 
         // Part C: Same-mode refresh between polls succeeds cleanly without COBS_ABORT_RESYNC!
-        {
-            let mut st = gated.0.0.lock().unwrap();
-            st.all_tx_bytes.clear();
-            st.block_poll = true;
-            st.partial_budget = 4;
-        }
+        gated.arm_for_mode(CompanionMode::Disarmed, 4);
         let t_refresh1 = cmd.now_companion_us();
         assert!(cmd.set_command_mode_for_boot(
             obs.boot_session_epoch,
@@ -6467,13 +6772,36 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
         while std::time::Instant::now() < wait_dl2 {
             {
                 let st = gated.0.0.lock().unwrap();
-                if st.all_tx_bytes.len() == 4 && st.waker.is_some() {
+                if st.intercepted_active && st.waker.is_some() {
                     break;
                 }
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(gated.0.0.lock().unwrap().all_tx_bytes.len(), 4);
+        let (intercepted_c, has_waker_c, offset_c, total_len_c, intercepted_wire_c) = {
+            let st = gated.0.0.lock().unwrap();
+            (
+                st.intercepted_active,
+                st.waker.is_some(),
+                st.intercept_offset,
+                st.all_tx_bytes.len(),
+                st.intercepted_frame_wire.clone(),
+            )
+        };
+        assert!(
+            intercepted_c && has_waker_c,
+            "selective gate must intercept Disarmed in Part C"
+        );
+        let offset_c = offset_c.expect("intercept_offset must be recorded");
+        let prefix_len_c = total_len_c - offset_c;
+        assert_eq!(prefix_len_c, 4);
+        assert!(
+            matches!(
+                decode_single_companion_frame(&intercepted_wire_c),
+                Some(CompanionFrame::Command(c)) if c.mode == CompanionMode::Disarmed
+            ),
+            "intercepted frame in Part C must decode to Disarmed, not Ping or BellyFlopPerch"
+        );
 
         // Same-mode refresh between polls: must NOT abort!
         let t_refresh2 = cmd.now_companion_us();
@@ -6483,27 +6811,33 @@ async fn purge_guarded_writer_holds_watch_guard_across_poll_write_and_resyncs_be
             CompanionMode::Disarmed,
         ));
         tokio::time::sleep(Duration::from_millis(10)).await;
-        {
-            let mut st = gated.0.0.lock().unwrap();
-            st.block_poll = false;
-            if let Some(w) = st.waker.take() {
-                w.wake();
+        gated.release_all();
+
+        let decode_dl_c = std::time::Instant::now() + Duration::from_secs(1);
+        let mut all_c = Vec::new();
+        let mut modes_c = Vec::new();
+        while std::time::Instant::now() < decode_dl_c {
+            all_c = gated.0.0.lock().unwrap().all_tx_bytes.clone();
+            modes_c.clear();
+            let mut dec_c = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            for &b in &all_c[offset_c..] {
+                if let Some(Ok(CompanionFrame::Command(c))) = dec_c.push_byte(b) {
+                    modes_c.push(c.mode);
+                }
             }
+            if modes_c.contains(&CompanionMode::Disarmed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let all_c = gated.0.0.lock().unwrap().all_tx_bytes.clone();
-        let resync_run_c = all_c[4..].iter().take_while(|&&b| b != 0).count();
+        let resync_run_c = all_c[offset_c + 4..]
+            .iter()
+            .take_while(|&&b| b != 0)
+            .count();
         assert!(
             resync_run_c < MAX_COBS_BODY_LEN,
             "same-mode refresh between polls must NOT trigger COBS_ABORT_RESYNC (got run {resync_run_c})"
         );
-        let mut dec_c = CompanionFrameDecoder::<MAX_COBS_BODY_LEN>::new();
-        let mut modes_c = Vec::new();
-        for &b in &all_c {
-            if let Some(Ok(CompanionFrame::Command(c))) = dec_c.push_byte(b) {
-                modes_c.push(c.mode);
-            }
-        }
         assert!(
             modes_c.contains(&CompanionMode::Disarmed),
             "same-mode refresh between polls must finish delivering Disarmed cleanly"
