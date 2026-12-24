@@ -138,7 +138,7 @@ When `CommandMux::update_crsf` evaluates a clean RC-switch arm transition with `
 - **THEN** `aux_posture_stand(&map)` and `to_crsf_input(&map)` set `aux_posture_stand` inclusively at threshold, force `false` whenever `link_quality == 0` even with the last switch sample high, and invalid maps fail construction with `RcChannelMapError`
 
 ### Requirement: MCU-side IMU stationary proxy for network arming
-`bbcore::imu::StationaryDetector` (`#![no_std]`, zero-`libm`) SHALL gate network arming on `>= 500 ms` quiet IMU dwell (`<= 20 ms` age, `|gyro| <= 0.08 rad/s`, `||a||` within `±0.5 m/s²` of `g`, spread `<= 0.5 m/s²`), failing closed on faults or absent IMU. When `JointBus` is active (`Biped` `DxlUartBus`), `JointBusTelemetry::is_stationary` SHALL also require fresh (`<= 20 ms`) finite joint velocities `<= 0.08 rad/s` on all configured joints.
+`bbcore::imu::StationaryDetector` (`#![no_std]`, zero-`libm`) SHALL gate network arming on `>= 500 ms` quiet IMU dwell (`<= 20 ms` age, `|gyro| <= 0.08 rad/s`, `||a||` within `±0.5 m/s²` of `g`, spread `<= 0.5 m/s²`), failing closed on faults or absent IMU. When a `JointBus` is active (such as `bbsim::VirtualReflexNode` or an MCU `JointBus` driver), `JointBusTelemetry::is_stationary` SHALL also require fresh (`<= 20 ms`) finite joint velocities `<= 0.08 rad/s` on all configured joints.
 
 #### Scenario: StationaryDetector enforces dwell, freshness, slope-agnostic gravity norm, and fault resets
 - **WHEN** `StationaryDetector` runs across `499_999` vs `500_000 us` dwell, `20_000` vs `20_001 us` age, `0.08` vs `0.081 rad/s` gyro, level and statically tilted `1 g` rest, freefall, launch acceleration, slow tilt, vibration (`> 0.5 m/s²` spread), `None`, `NaN`, and rollback
