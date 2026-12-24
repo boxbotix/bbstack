@@ -52,6 +52,7 @@ pub enum PolicyTickReject {
     StaleOrInvalidImu,
     StaleJointTelemetry,
     InvalidTwist,
+    ExpiredTwist,
     BootSessionChangedDuringInference,
     StagingRejected,
     Policy(PolicyError),
@@ -70,6 +71,7 @@ impl PolicyTickReject {
             Self::StaleOrInvalidImu => "stale_or_invalid_imu",
             Self::StaleJointTelemetry => "stale_joint_telemetry",
             Self::InvalidTwist => "invalid_twist",
+            Self::ExpiredTwist => "expired_twist",
             Self::BootSessionChangedDuringInference => "boot_session_changed_during_inference",
             Self::StagingRejected => "staging_rejected",
             Self::Policy(err) => err.tag(),
@@ -294,6 +296,7 @@ pub struct PolicySupervisor {
     runner: PolicyRunner,
     cmd: TrunkCommandHandle,
     observed_boot_epoch: u64,
+    enforce_zero_twist_deadline: bool,
 }
 
 impl PolicySupervisor {
@@ -304,7 +307,16 @@ impl PolicySupervisor {
             runner,
             cmd,
             observed_boot_epoch,
+            enforce_zero_twist_deadline: false,
         }
+    }
+
+    /// When enabled (single-process `--dxl-serial` `U2D2` `Walk` mode), preserves any supplied
+    /// `twist_deadline_companion_us` even for zero-twist / pre-first-velocity ticks and fails
+    /// closed with [`PolicyTickReject::ExpiredTwist`] at or past the deadline instead of falling
+    /// back to indefinite zero-twist staging.
+    pub fn set_enforce_zero_twist_deadline(&mut self, enabled: bool) {
+        self.enforce_zero_twist_deadline = enabled;
     }
 
     #[inline]
@@ -429,11 +441,30 @@ impl PolicySupervisor {
         };
 
         let (resolved_twist, mut active_twist_deadline_us) = match twist_deadline_companion_us {
-            Some(dl) if entry_us >= dl => (CommandedTwist::ZERO, None),
+            Some(dl) if entry_us >= dl => {
+                if self.enforce_zero_twist_deadline {
+                    return self.fail_closed(
+                        PolicyTickReject::ExpiredTwist,
+                        mcu_uptime_us,
+                        jt_uptime_us,
+                        None,
+                        None,
+                        0,
+                    );
+                }
+                (CommandedTwist::ZERO, None)
+            }
             dl => match resolve_twist(entry_us, twist) {
                 Ok(t) => {
                     let is_zero = t == CommandedTwist::ZERO;
-                    (t, if is_zero { None } else { dl })
+                    (
+                        t,
+                        if is_zero && !self.enforce_zero_twist_deadline {
+                            None
+                        } else {
+                            dl
+                        },
+                    )
                 }
                 Err(reject) => {
                     return self.fail_closed(reject, mcu_uptime_us, jt_uptime_us, None, None, 0);
@@ -465,12 +496,23 @@ impl PolicySupervisor {
 
         post_infer_hook();
 
-        // If a nonzero twist's absolute deadline elapsed during inference, suppress the expired
-        // nonzero targets, restore pre-tick `prev_action`, and immediately compute zero-twist
-        // targets at expiry so expired nonzero motion can never reach the trunk.
+        // If a twist's absolute deadline elapsed during inference, suppress the expired targets:
+        // in `U2D2` `Walk` mode (`enforce_zero_twist_deadline`), fail closed (`ExpiredTwist`) so
+        // the caller immediately enters `CrouchSafe` without staging stale/zero-twist targets; in
+        // non-U2D2 mode, restore pre-tick `prev_action` and compute zero-twist targets at expiry.
         if let Some(dl) = active_twist_deadline_us
             && self.cmd.now_companion_us() >= dl
         {
+            if self.enforce_zero_twist_deadline {
+                return self.fail_closed(
+                    PolicyTickReject::ExpiredTwist,
+                    mcu_uptime_us,
+                    jt_uptime_us,
+                    Some(&step_out.observation),
+                    Some(&step_out.raw_action),
+                    inference_us,
+                );
+            }
             if let Some(saved) = saved_prev_action.as_deref() {
                 self.runner.restore_prev_action(saved);
             }

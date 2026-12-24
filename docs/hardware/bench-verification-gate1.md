@@ -22,9 +22,9 @@ Evidence labels strictly follow [`.agents/rules/safety-path.md`](../../.agents/r
 ### Mandatory Stock-Firmware & Host Prerequisites Before Physical Checks
 Confirm each prerequisite against FMU startup logs, CM5 sysfs/I²C devices, and captured frames before executing the corresponding check:
 
-1. **`HighSpeed3M` UART7 Baud Provisioning (gates Checks 1, 3, and 4 at `3,000,000` bps):**
+1. **`HighSpeed3M` UART7 Baud Provisioning (gates Checks 1–4 when run at `3,000,000` bps):**
    - `bbcore::param` defaults to `921,600` bps (`crates/bbcore/src/param.rs:233-246`).
-   - Provision `TrunkBaudProfile::HighSpeed3M` (`3,000,000` bps) into FMU flash parameters before running `bbnav hitl-soak --baud 3000000` or `bbnav trunk --baud 3000000`, and verify FMU startup `Hello` + `McuTelemetry` confirm `ParamLoadStatus::Loaded` at `3,000,000` bps.
+   - Provision `TrunkBaudProfile::HighSpeed3M` (`3,000,000` bps) into FMU flash parameters before running `bbnav hitl-soak --baud 3000000` or `bbnav trunk --baud 3000000` (including Check 2 below; omit `--baud 3000000` in Check 2 to run at the stock `921,600` bps default), and verify FMU startup `Hello` + `McuTelemetry` confirm `ParamLoadStatus::Loaded` at the selected baud rate.
 2. **CM5 FTDI `latency_timer = 1 ms` & `/dev/i2c-1` (`ARK 12S PAB` `INA238`) Setup (gates Checks 2, 3, and 4):**
    - Because `bbnav trunk --dxl-serial /dev/ttyUSB0` owns the `100 Hz` `U2D2` `JointBus` directly in-process (`#216`), STM32 `JointTelemetry` emission is **no longer** a prerequisite for Checks 2–4.
    - Install the udev rule in [`docs/hardware/bench-wiring.md`](bench-wiring.md) so `/sys/bus/usb-serial/devices/ttyUSB0/latency_timer` reads `1` without requiring root write access (`bbnav` fails closed before starting the bus loop or creating `.mcap` if `latency_timer != 1`), and enable `dtparam=i2c_arm=on` + `i2c-dev` for `/dev/i2c-1` (`0x45`).
@@ -91,10 +91,10 @@ Unconfigured `bblink` (zero arguments) stays passive, opens zero sockets, and ex
 - **Measured hardware record:** *Pending physical bench capture (`#168`). Record commit SHA, FMU ELF SHA-256, CM5 binary SHA-256, confirmed `HighSpeed3M` flash preset, and verbatim `bbnav hitl-soak:` summary line here.*
 
 ### Check 2 — CM5 `U2D2` `1 ms`-Latency `100 Hz` `XL430` Soak & Dual Power Telemetry (`ARK 12S PAB` + `XL430`)
-- **Host baseline (`modelled` / `compile-checked`):** `crates/bbdxl` encodes/decodes single-transaction `19 B` `Sync Read (Addr 128..=146)` (`~2.8 ms` wire occupancy at `2,000,000` bps + `1 ms` FTDI timer inside `10.0 ms` `100 Hz`), `crates/bbnav/src/dxl_u2d2.rs` enforces read-only or verified `latency_timer = 1 ms` fail-closed before loop or `.mcap` start, `crates/bbnav/src/power.rs` samples `ARK 12S PAB` (`TI INA238` `0x45`, `0.1 mΩ` shunt) on `/dev/i2c-1`, and `crates/bbnav/tests/u2d2_jointbus.rs` validates both `/trunk/health` and `/joint/telemetry` `.mcap` / read-only Foxglove schemas.
+- **Host baseline (`modelled` / `compile-checked`):** `crates/bbdxl` encodes/decodes single-transaction `19 B` `Sync Read (Addr 128..=146)` (`~2.8 ms` wire occupancy at `2,000,000` bps + `1 ms` FTDI timer inside `10.0 ms` `100 Hz`), `crates/bbnav/src/dxl_u2d2.rs` enforces read-only or verified `latency_timer = 1 ms` fail-closed before loop or `.mcap` start, `crates/bbnav/src/power.rs` samples `ARK 12S PAB` (`TI INA238` `0x45`, `0.1 mΩ` shunt) on `/dev/i2c-1`, and `crates/bbnav/tests/u2d2_jointbus.rs` subscribes a real Foxglove client and reads `.mcap` to validate actual `/trunk/health` (`ARK 12S PAB` board power) and `/joint/telemetry` (`XL430` servo rail voltage/temperature) payloads against their embedded/advertised JSON schemas.
 - **Physical bench procedure (CM5 + `U2D2` + passive `11.1 V` Power Hub + `13x XL430-W250-T`, stock disarmed `bbpilot`):**
   1. Confirm `cat /sys/bus/usb-serial/devices/ttyUSB0/latency_timer` reads `1` and `/dev/i2c-1` exposes `0x45` (`ARK 12S PAB`).
-  2. Run a `60 s` passive torque-off soak recording both board and servo power telemetry:
+  2. Run a `60 s` passive torque-off soak recording both board and servo power telemetry (pass `--baud 3000000` after `HighSpeed3M` provisioning, or omit `--baud` for stock `921,600` bps):
      ```sh
      /home/bbnav/bin/bbnav trunk \
        --serial-port /dev/ttyAMA3 \
@@ -110,7 +110,7 @@ Unconfigured `bblink` (zero arguments) stays passive, opens zero sockets, and ex
 - **Prerequisites (must be verified before running):**
   1. FMU provisioned for `HighSpeed3M` (`3,000,000` bps) and `VehicleDomain::Biped` (`ParamLoadStatus::Loaded`).
   2. Check 2 passing (`latency_timer = 1 ms` on `/dev/ttyUSB0`, `/dev/i2c-1` `ARK 12S PAB` live, all `13` `XL430` servos responding at `100 Hz`).
-- **Host baseline (`modelled` / `compile-checked`):** `crates/bbpolicy` golden-tensor `tract-onnx` parity (`<= 1e-5`), `crates/bbnav/tests/policy_supervisor.rs` and `crates/bbnav/tests/u2d2_jointbus.rs` (`49_995 us` raw / `50_000 us` bounded passes vs `49_996 us` raw / `50_001 us` bounded fails at entry and staging across `+500 s` MCU clock offset, plus `U2D2` `>= 300 ms` `Walk` silence -> `CrouchSafe`), and `crates/bbnav/tests/bblink_teleop.rs` Rover parity all pass on host.
+- **Host baseline (`modelled` / `compile-checked`):** `crates/bbpolicy` golden-tensor `tract-onnx` parity (`<= 1e-5`), `crates/bbnav/tests/policy_supervisor.rs` and `crates/bbnav/tests/u2d2_jointbus.rs` (active policy-to-bus staging boundary at `49_995 us` raw / `50_000 us` bounded pass with golden targets vs `49_996 us` raw / `50_001 us` bounded fail with runner reset even when newer healthy feedback arrives before staging across `+500 s` MCU clock offset, active mock-bus bounded shutdown, and `U2D2` `>= 300 ms` `Walk` silence -> locked `CrouchSafe` across first-packet silence, repeated `Walk`, late refresh, zero twist, delayed inference, and offset `50/100 Hz` ticks), and `crates/bbnav/tests/bblink_teleop.rs` Rover parity all pass on host.
 - **Physical bench command (CM5 with local vehicle `bblink --vehicle-ipc /run/bblink-vehicle.sock` running):**
   ```sh
   /home/bbnav/bin/bbnav trunk \

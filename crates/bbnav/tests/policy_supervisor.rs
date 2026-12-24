@@ -563,6 +563,9 @@ fn duplex_readiness_monotonic_stamp_and_coalesced_rx_helpers_match_literal_oracl
         joint_telemetry_clock: Some(JointClockDomain::Mcu),
         clock_sync_bounds: Some(bounds),
         health: healthy_snapshot,
+        ark_stop_event_seq: 0,
+        local_disarm_stop_seq: 0,
+        local_posture_stop_seq: 0,
     };
 
     // 1. `is_healthy_locked_peer` requires all 5 preconditions (1 positive + 5 single-field negatives).

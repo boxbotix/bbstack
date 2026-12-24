@@ -71,6 +71,18 @@ async fn run_trunk_session<S>(cfg: &TrunkConfig, handle: CompanionTrunkHandle, s
 where
     S: std::future::Future<Output = ()>,
 {
+    run_trunk_session_with_dxl(cfg, handle, stop, None).await
+}
+
+async fn run_trunk_session_with_dxl<S>(
+    cfg: &TrunkConfig,
+    handle: CompanionTrunkHandle,
+    stop: S,
+    dxl_override: Option<bbnav::TrunkDxlU2d2Task>,
+) -> ExitCode
+where
+    S: std::future::Future<Output = ()>,
+{
     // Take the recorder's receiver first: the first one sees every tap event since spawn.
     let recorder_rx = cfg.mcap_out.as_ref().map(|_| {
         handle
@@ -87,32 +99,43 @@ where
                 Ok(live) => Some(live),
                 Err(err) => {
                     eprintln!("bbnav trunk --foxglove-listen {addr} error: {err}");
+                    if let Some(dxl) = dxl_override
+                        && let Err(stop_err) = dxl.stop_graceful().await
+                    {
+                        eprintln!("bbnav dxl-u2d2 rollback error: {stop_err}");
+                    }
+                    let _ = handle.shutdown().await;
                     return ExitCode::FAILURE;
                 }
             }
         }
     };
-    let dxl_task = match &cfg.dxl_serial {
-        Some(path) => match start_trunk_dxl_u2d2(path, &handle) {
-            Ok(task) => Some(task),
-            Err(err) => {
-                eprintln!("bbnav trunk --dxl-serial {path} error: {err}");
-                let _ = handle.shutdown().await;
-                if let Some(live) = live {
-                    let _ = live.stop().await;
+    let dxl_task = match dxl_override {
+        Some(task) => Some(task),
+        None => match &cfg.dxl_serial {
+            Some(path) => match start_trunk_dxl_u2d2(path, &handle) {
+                Ok(task) => Some(task),
+                Err(err) => {
+                    eprintln!("bbnav trunk --dxl-serial {path} error: {err}");
+                    let _ = handle.shutdown().await;
+                    if let Some(live) = live {
+                        let _ = live.stop().await;
+                    }
+                    return ExitCode::FAILURE;
                 }
-                return ExitCode::FAILURE;
-            }
+            },
+            None => None,
         },
-        None => None,
     };
     let mavlink_edge = if cfg.mavlink_udp.is_some() {
         match start_trunk_mavlink_udp(cfg, &handle).await {
             Ok(edge) => Some(edge),
             Err(err) => {
                 eprintln!("bbnav trunk --mavlink-udp error: {err}");
-                if let Some(dxl) = dxl_task {
-                    dxl.stop_graceful().await;
+                if let Some(dxl) = dxl_task
+                    && let Err(stop_err) = dxl.stop_graceful().await
+                {
+                    eprintln!("bbnav dxl-u2d2 rollback error: {stop_err}");
                 }
                 let _ = handle.shutdown().await;
                 if let Some(live) = live {
@@ -129,8 +152,10 @@ where
             Ok(task) => Some(task),
             Err(err) => {
                 eprintln!("bbnav trunk --bblink-ipc error: {err}");
-                if let Some(dxl) = dxl_task {
-                    dxl.stop_graceful().await;
+                if let Some(dxl) = dxl_task
+                    && let Err(stop_err) = dxl.stop_graceful().await
+                {
+                    eprintln!("bbnav dxl-u2d2 rollback error: {stop_err}");
                 }
                 let _ = handle.shutdown().await;
                 if let Some(edge) = mavlink_edge {
@@ -156,8 +181,10 @@ where
                     Ok(task) => Some(task),
                     Err(err) => {
                         eprintln!("bbnav trunk --policy-onnx error: {err}");
-                        if let Some(dxl) = dxl_task {
-                            dxl.stop_graceful().await;
+                        if let Some(dxl) = dxl_task
+                            && let Err(stop_err) = dxl.stop_graceful().await
+                        {
+                            eprintln!("bbnav dxl-u2d2 rollback error: {stop_err}");
                         }
                         let _ = handle.shutdown().await;
                         if let Some(edge) = mavlink_edge {
@@ -179,8 +206,10 @@ where
                 Ok(f) => BufWriter::new(f),
                 Err(err) => {
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
-                    if let Some(dxl) = dxl_task {
-                        dxl.stop_graceful().await;
+                    if let Some(dxl) = dxl_task
+                        && let Err(err) = dxl.stop_graceful().await
+                    {
+                        eprintln!("bbnav dxl-u2d2 error: {err}");
                     }
                     let _ = handle.shutdown().await;
                     if let Some(bblink) = bblink_task {
@@ -212,8 +241,10 @@ where
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
                     // This run created the file; remove it so the path can be retried.
                     let _ = std::fs::remove_file(path);
-                    if let Some(dxl) = dxl_task {
-                        dxl.stop_graceful().await;
+                    if let Some(dxl) = dxl_task
+                        && let Err(err) = dxl.stop_graceful().await
+                    {
+                        eprintln!("bbnav dxl-u2d2 error: {err}");
                     }
                     let _ = handle.shutdown().await;
                     if let Some(bblink) = bblink_task {
@@ -238,10 +269,14 @@ where
         _ => None,
     };
 
+    let mut dxl_ok = true;
     let outcome =
         drive_trunk_until_exit_with_pre_shutdown(handle, cfg.duration_ms, stop, || async {
-            if let Some(dxl) = dxl_task {
-                dxl.stop_graceful().await;
+            if let Some(dxl) = dxl_task
+                && let Err(err) = dxl.stop_graceful().await
+            {
+                eprintln!("bbnav dxl-u2d2 error: {err}");
+                dxl_ok = false;
             }
         })
         .await;
@@ -319,7 +354,7 @@ where
         snap.mcu_imu_fault_count,
         power_str,
     );
-    if outcome.healthy && recording_ok {
+    if outcome.healthy && recording_ok && dxl_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -955,5 +990,93 @@ mod tests {
             path.display()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: dxl-bus / Single-process Linux `U2D2` `100 Hz` `Biped` `JointBus` runner and FTDI `1 ms` latency (`crates/bbnav`)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_trunk_session_surfaces_dxl_shutdown_disable_failure_as_cli_failure() {
+        struct AlwaysFailWriter;
+        impl tokio::io::AsyncWrite for AlwaysFailWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected U2D2 disable write failure",
+                )))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let cfg = TrunkConfig {
+            duration_ms: Some(40),
+            ..TrunkConfig::default()
+        };
+        let (handle, mut mcu) = duplex_trunk(&cfg);
+        let peer = tokio::spawn(async move {
+            let mut ep: bbwire::McuTrunkEndpoint = bbwire::McuTrunkEndpoint::new();
+            let mut rx = [0u8; 512];
+            let mut tx = [0u8; bbwire::MAX_WIRE_FRAME_LEN];
+            let hello = bbwire::McuFrame::Hello(bbwire::HelloFrame {
+                wire_version: bbwire::WIRE_PROTOCOL_VERSION,
+                schema_hash: bbwire::WIRE_SCHEMA_HASH,
+                build_id: 1,
+                session_nonce: ep.session_nonce(),
+                last_arm_seq: None,
+            });
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut mcu,
+                bbwire::encode_mcu_frame(&hello, &mut tx).unwrap(),
+            )
+            .await;
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(500) {
+                if let Ok(Ok(n)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(10),
+                    tokio::io::AsyncReadExt::read(&mut mcu, &mut rx),
+                )
+                .await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    let now_m = u64::try_from(start.elapsed().as_micros()).unwrap_or(0) + 10_000;
+                    let _ = ep.ingest_rx_bytes(now_m, &rx[..n]);
+                    while let Ok(Some(pb)) = ep.encode_next_pong(now_m, &mut tx) {
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut mcu, pb).await;
+                    }
+                }
+            }
+        });
+        let (dxl_host, _dxl_bus) = tokio::io::duplex(2048);
+        let (dxl_rx, _unused_tx) = tokio::io::split(dxl_host);
+        let dxl_task = bbnav::spawn_u2d2_jointbus_io(
+            dxl_rx,
+            AlwaysFailWriter,
+            &handle,
+            1,
+            bbcore::LeggedSupervisorConfig::phonebot_biped_default(),
+        );
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            run_trunk_session_with_dxl(&cfg, handle, std::future::pending(), Some(dxl_task)),
+        )
+        .await
+        .expect("shutdown with failing disable writer must terminate boundedly");
+        peer.abort();
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }
