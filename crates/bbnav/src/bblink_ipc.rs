@@ -362,6 +362,8 @@ impl BblinkTeleopArbiter {
             policy.reset_runner();
         }
         self.legged_posture = LeggedTeleopPosture::CrouchSafe;
+        self.cmd
+            .set_walk_liveness_deadline(obs.boot_session_epoch, None);
         let _ = self.cmd.set_command_mode_for_boot(
             obs.boot_session_epoch,
             now_us,
@@ -429,6 +431,7 @@ impl BblinkTeleopArbiter {
         self.walk_deadline_trunk_us = None;
         self.active_rover_vel = None;
         self.motion_fence_trunk_us = 0;
+        self.cmd.set_walk_liveness_deadline(cur_boot, None);
         if preserve_disarm {
             self.cmd.cancel_pending_arm();
             self.has_command_since_boot = true;
@@ -576,6 +579,8 @@ impl BblinkTeleopArbiter {
                             policy.reset_runner();
                         }
                         self.legged_posture = LeggedTeleopPosture::CrouchSafe;
+                        self.cmd
+                            .set_walk_liveness_deadline(obs.boot_session_epoch, None);
                         self.cmd.record_local_posture_stop();
                         let _ = self.cmd.set_command_mode_for_boot(
                             obs.boot_session_epoch,
@@ -718,6 +723,10 @@ impl BblinkTeleopArbiter {
                 twist,
             });
             self.walk_deadline_trunk_us = None;
+            if self.u2d2_deadman_crouch {
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, Some(deadline_trunk_us));
+            }
             self.teleop_deadman_clamped = false;
             self.has_command_since_boot = true;
             return None;
@@ -911,6 +920,8 @@ impl BblinkTeleopArbiter {
                 self.active_rover_vel = None;
                 self.teleop_deadman_clamped = false;
                 self.disarm_hold = Some((obs.boot_session_epoch, trunk_now));
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, None);
                 if let Some(policy) = &mut self.policy {
                     policy.reset_runner();
                 }
@@ -944,6 +955,8 @@ impl BblinkTeleopArbiter {
                 self.walk_deadline_trunk_us = None;
                 self.active_rover_vel = None;
                 self.teleop_deadman_clamped = false;
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, None);
                 if is_legged {
                     if let Some(policy) = &mut self.policy {
                         policy.reset_runner();
@@ -982,9 +995,14 @@ impl BblinkTeleopArbiter {
                 ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
+                if self.expire_u2d2_walk_if_due(&obs, trunk_now) {
+                    return rej(BblinkRejectReason::PendingStop);
+                }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.walk_deadline_trunk_us = None;
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, None);
                 self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Stand;
                 self.cmd.clear_staged_command_preserving_arm();
@@ -1019,6 +1037,12 @@ impl BblinkTeleopArbiter {
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.walk_deadline_trunk_us = Some(preserved_deadline);
+                if self.u2d2_deadman_crouch {
+                    self.cmd.set_walk_liveness_deadline(
+                        obs.boot_session_epoch,
+                        Some(preserved_deadline),
+                    );
+                }
                 self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Walk;
                 self.cmd.clear_staged_command_preserving_arm();
@@ -1040,6 +1064,8 @@ impl BblinkTeleopArbiter {
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
                 self.walk_deadline_trunk_us = None;
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, None);
                 self.teleop_deadman_clamped = false;
                 if let Some(policy) = &mut self.policy {
                     policy.reset_runner();

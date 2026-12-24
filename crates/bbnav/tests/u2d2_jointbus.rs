@@ -126,8 +126,10 @@ fn make_obs(
     let telem = make_biped_telem(500_100_000, armed, authority);
     TrunkStateObservation {
         boot_session_epoch: boot_epoch,
+        clock_lock_epoch: 1,
         boot_loaded_confirmed_us: Some(1_000),
         telemetry: Some((telem, 100_000)),
+        telemetry_in_current_lock_session: state == LinkHealthState::Healthy,
         joint_telemetry: None,
         joint_telemetry_clock: None,
         clock_sync_bounds: (state == LinkHealthState::Healthy).then_some(ClockSyncBounds {
@@ -139,6 +141,7 @@ fn make_obs(
         ark_stop_event_seq: 0,
         local_disarm_stop_seq: 0,
         local_posture_stop_seq: 0,
+        walk_liveness_deadline_us: None,
     }
 }
 
@@ -1253,6 +1256,7 @@ async fn lock_duplex_biped_trunk(
         let obs = handle.observe_state();
         if obs.health.state == LinkHealthState::Healthy
             && obs.health.clock_locked
+            && obs.telemetry_in_current_lock_session
             && obs.boot_loaded_confirmed_us.is_some()
         {
             return ep;
@@ -1557,12 +1561,13 @@ async fn run_mock_xl430_bus(
             if buf.len() < total {
                 break;
             }
-            let frame: Vec<u8> = buf.drain(..total).collect();
-            let expected_crc = crc16(&frame[..total - 2]);
-            let actual_crc = u16::from_le_bytes([frame[total - 2], frame[total - 1]]);
+            let expected_crc = crc16(&buf[..total - 2]);
+            let actual_crc = u16::from_le_bytes([buf[total - 2], buf[total - 1]]);
             if expected_crc != actual_crc {
+                buf.drain(..4);
                 continue;
             }
+            let frame: Vec<u8> = buf.drain(..total).collect();
             let inst = frame[7];
             let params = &frame[8..total - 2];
             if inst == DXL_INST_SYNC_WRITE && params.len() >= 4 {
@@ -2122,6 +2127,7 @@ async fn lock_duplex_biped_trunk_disarmed(
         let obs = handle.observe_state();
         if obs.health.state == LinkHealthState::Healthy
             && obs.health.clock_locked
+            && obs.telemetry_in_current_lock_session
             && obs.boot_loaded_confirmed_us.is_some()
         {
             return ep;
@@ -3114,8 +3120,9 @@ async fn u2d2_walk_expiry_source_age_and_offset_bus_dispatch() {
                 .all(|&(_, ticks)| ticks == 2374)
         );
 
-        // Advance past 25 ms expiry + 50 ms (no refresh): goals MUST immediately crouch away from
-        // 2374 (towards -0.6 rad -> 1657 ticks), NEVER holding 2374 past expiry!
+        // Advance past 25 ms expiry + 50 ms (no refresh): the VERY FIRST post-expiry goal write
+        // MUST immediately start crouching from measured 0.0 rad (2048 ticks) toward -0.6 rad
+        // (1657 ticks), with ZERO stale 2374-tick goals written after expiry!
         pump_duplex_biped_mcu(
             &h2,
             &mut mcu2,
@@ -3129,6 +3136,21 @@ async fn u2d2_walk_expiry_source_age_and_offset_bus_dispatch() {
         {
             let goals = goal_log.lock().unwrap();
             let post_expiry = &goals[pre_expiry_goals..];
+            assert!(
+                !post_expiry.is_empty(),
+                "expected post-expiry crouch goal writes"
+            );
+            assert!(
+                post_expiry[0].iter().all(|&(_, ticks)| ticks <= 2048),
+                "very first post-expiry goal must immediately crouch from 2048, not hold 2374: {:?}",
+                post_expiry[0]
+            );
+            assert!(
+                post_expiry
+                    .iter()
+                    .all(|b| b.iter().all(|&(_, ticks)| ticks != 2374)),
+                "no post-expiry goal may repeat expired 2374 ticks"
+            );
             assert!(
                 post_expiry.iter().any(|b| b.iter().all(|&(_, t)| t < 2000)),
                 "post-expiry ticks must crouch toward rest rather than holding 2374"
@@ -3249,7 +3271,6 @@ async fn u2d2_active_policy_to_bus_staging_boundary_and_bounded_shutdown() {
     .await;
 
     let (pcfg, onnx_path) = fixture_4dof_policy();
-    let mut oracle_runner = PolicyRunner::from_onnx_path(&onnx_path, pcfg.clone()).unwrap();
     let mut sup = PolicySupervisor::new(
         PolicyRunner::from_onnx_path(&onnx_path, pcfg).unwrap(),
         cmd.clone(),
@@ -3271,19 +3292,18 @@ async fn u2d2_active_policy_to_bus_staging_boundary_and_bounded_shutdown() {
         .unwrap()
     };
 
+    // Independent hand-derived literal expectations for `mlp_4dof.onnx` with level gravity
+    // `[0, 0, -1]`, all other inputs zero, `action_scale = 0.25`, wire `i16` quantization
+    // `round(pos * 32767 / (2*pi))`, and XL430 ticks `round(pos * 4096 / (2*pi)) + 2048`
+    // (derived independently from `crates/bbpolicy/tests/golden_policy.rs:123-148`).
+    const GOLDEN_4DOF_POS_CODES: [i16; 4] = [-79, -285, 551, 18];
+    const GOLDEN_4DOF_XL430_TICKS: [u32; 4] = [2038, 2012, 2117, 2050];
+
     // 1. Exact 49_995 us raw elapsed (50_000 us bounded at 100 ppm) at staging PASSES and stages
-    //    exact golden targets onto the active mock XL430 bus!
+    //    exact literal golden targets onto the active mock XL430 bus!
     let t_pass_entry = cmd.now_companion_us();
     let jt_pass = make_local_jt(t_pass_entry - 45_000, 0.0);
     cmd.update_local_joint_telemetry(jt_pass, t_pass_entry);
-    let expected_step = oracle_runner
-        .step(
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0; 3],
-            bbpolicy::CommandedTwist::ZERO,
-            &jt_pass,
-        )
-        .unwrap();
 
     let pass_outcome = sup.step_tick_with_post_infer_hook(None, || {
         // Advance 4_995 us during inference -> original local sample is exactly 49_995 us raw old
@@ -3291,12 +3311,16 @@ async fn u2d2_active_policy_to_bus_staging_boundary_and_bounded_shutdown() {
         advance_paused_sync(Duration::from_micros(4_995));
     });
     let golden_targets = match pass_outcome {
-        PolicyTickOutcome::Applied { output, .. } => {
-            assert_eq!(output.targets, expected_step.targets);
-            output.targets
-        }
+        PolicyTickOutcome::Applied { output, .. } => output.targets,
         other => panic!("expected Applied at 49_995 us raw / 50_000 us bounded, got {other:?}"),
     };
+    let pos_codes = bbwire::unpack_i16_slab_le(&golden_targets.pos_le);
+    assert_eq!(
+        &pos_codes[..4],
+        &GOLDEN_4DOF_POS_CODES,
+        "staged wire position codes must match independent literal oracle"
+    );
+    assert_eq!(&pos_codes[4..], &[0i16; MAX_JOINTS - 4]);
     assert!(
         sup.runner().prev_action().iter().any(|&v| v.abs() > 1e-6),
         "applied golden step must populate non-zero prev_action"
@@ -3326,14 +3350,12 @@ async fn u2d2_active_policy_to_bus_staging_boundary_and_bounded_shutdown() {
             vec![1, 2, 3, 4],
             "only 4 active policy axes may be written"
         );
-        let decoded_pos = golden_targets.pos_rad();
-        for (idx, &(id, ticks)) in last_goal.iter().enumerate() {
-            let expected_ticks = bbdxl::xl430_rad_to_ticks(decoded_pos[idx]).unwrap();
-            assert_eq!(
-                ticks, expected_ticks,
-                "ID {id} goal ticks must match golden policy output"
-            );
-        }
+        let goal_ticks: Vec<u32> = last_goal.iter().map(|&(_, ticks)| ticks).collect();
+        assert_eq!(
+            goal_ticks,
+            GOLDEN_4DOF_XL430_TICKS.to_vec(),
+            "mock XL430 bus Goal Position ticks must match independent literal oracle"
+        );
         let torques = torque_log.lock().unwrap();
         let last_torque = torques.last().unwrap();
         assert!(
@@ -3401,4 +3423,1181 @@ async fn u2d2_active_policy_to_bus_staging_boundary_and_bounded_shutdown() {
 
     mock_task.abort();
     let _ = handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 review regression tests (Findings 1, 2, 3, 4, 5)
+// ---------------------------------------------------------------------------
+
+// spec: dxl-bus / `U2D2` `Biped` active-stop crouch outcomes and crash boundary (`crates/bbnav`)
+#[test]
+fn u2d2_relock_cannot_reuse_cached_pre_relock_disarm_and_accepts_fresh_post_relock_disarm() {
+    let lock_core = |core: &mut CompanionTrunkCore, ep: &mut McuTrunkEndpoint, base_t: u64| {
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut ping_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let h = encode_mcu_frame(
+            &McuFrame::Hello(HelloFrame {
+                wire_version: bbwire::WIRE_PROTOCOL_VERSION,
+                schema_hash: bbwire::WIRE_SCHEMA_HASH,
+                build_id: 1,
+                session_nonce: ep.session_nonce(),
+                last_arm_seq: None,
+            }),
+            &mut wire,
+        )
+        .unwrap();
+        core.ingest_rx_bytes(base_t, h);
+        for k in 0..4u64 {
+            let t1 = base_t + 1_000 + k * 2_000;
+            let ping = core.encode_ping(t1, &mut ping_buf).unwrap();
+            let _ = ep.ingest_rx_bytes(500_000_000 + t1 + 100, ping);
+            let pong = ep
+                .encode_next_pong(500_000_000 + t1 + 200, &mut wire)
+                .unwrap()
+                .unwrap();
+            core.ingest_rx_bytes(t1 + 300, pong);
+        }
+    };
+
+    // 1. Exact reviewer probe: disarmed at 30 ms -> stale at 240 ms -> same-boot Hello/Pong
+    //    relock at 250 ms (cached 30 ms disarm still in core) -> first new telemetry at 260 ms is
+    //    armed=true -> MUST NOT arm into ArmedIdle or CompanionActive!
+    for with_fresh_disarm_after_relock in [false, true] {
+        let mut core = CompanionTrunkCore::new(200_000, 5_000, 500);
+        let mut ep: McuTrunkEndpoint = McuTrunkEndpoint::new();
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut ctrl = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+
+        // Lock session 1 at 10..20 ms, receive clean disarmed at 30 ms.
+        lock_core(&mut core, &mut ep, 10_000);
+        let t_disarm = encode_mcu_frame(
+            &McuFrame::Telemetry(make_biped_telem(
+                500_030_000,
+                false,
+                ControlAuthority::CompanionAutonomous,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        core.ingest_rx_bytes(30_000, t_disarm);
+        let obs30 = core.observe_state(30_000);
+        assert!(obs30.telemetry_in_current_lock_session);
+        let _ = ctrl.step(
+            30_000,
+            &obs30,
+            None,
+            &make_joint_bus_telem(30_000, 0.0, 0.0, 11_200),
+            false,
+        );
+
+        // Stale at 240 ms (210 ms since last RX > 200 ms timeout).
+        core.expire_if_stale(240_000);
+        let obs240 = core.observe_state(240_000);
+        assert_eq!(obs240.health.state, LinkHealthState::Stale);
+        assert!(!obs240.telemetry_in_current_lock_session);
+        let _ = ctrl.step(
+            240_000,
+            &obs240,
+            None,
+            &make_joint_bus_telem(240_000, 0.0, 0.0, 11_200),
+            false,
+        );
+
+        // Same-boot Hello/Pong relock at 250 ms with NO new McuTelemetry yet!
+        lock_core(&mut core, &mut ep, 242_000);
+        let obs250 = core.observe_state(250_000);
+        assert_eq!(obs250.health.state, LinkHealthState::Healthy);
+        assert!(obs250.health.clock_locked);
+        assert!(
+            !obs250.telemetry_in_current_lock_session,
+            "cached pre-relock disarm must not count as telemetry in the new lock session"
+        );
+        let _ = ctrl.step(
+            250_000,
+            &obs250,
+            Some(staged_snap(250_000, CompanionMode::BellyFlopPerch)),
+            &make_joint_bus_telem(250_000, 0.0, 0.0, 11_200),
+            false,
+        );
+
+        let mut next_t = 260_000u64;
+        if with_fresh_disarm_after_relock {
+            let fresh_d = encode_mcu_frame(
+                &McuFrame::Telemetry(make_biped_telem(
+                    500_260_000,
+                    false,
+                    ControlAuthority::CompanionAutonomous,
+                )),
+                &mut wire,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(next_t, fresh_d);
+            let obs_fd = core.observe_state(next_t);
+            assert!(obs_fd.telemetry_in_current_lock_session);
+            let _ = ctrl.step(
+                next_t,
+                &obs_fd,
+                Some(staged_snap(next_t, CompanionMode::BellyFlopPerch)),
+                &make_joint_bus_telem(next_t, 0.0, 0.0, 11_200),
+                false,
+            );
+            next_t += 10_000;
+        }
+
+        // First armed observation in the recovered lock session.
+        let armed_f = encode_mcu_frame(
+            &McuFrame::Telemetry(make_biped_telem(
+                500_000_000 + next_t,
+                true,
+                ControlAuthority::CompanionAutonomous,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        core.ingest_rx_bytes(next_t, armed_f);
+        let obs_a = core.observe_state(next_t);
+        assert!(obs_a.telemetry_in_current_lock_session);
+        let s_a = ctrl.step(
+            next_t,
+            &obs_a,
+            Some(staged_snap(next_t, CompanionMode::BellyFlopPerch)),
+            &make_joint_bus_telem(next_t, 0.0, 0.0, 11_200),
+            false,
+        );
+        if with_fresh_disarm_after_relock {
+            assert!(s_a.mux_armed_after);
+            assert_eq!(s_a.supervisor_out.phase, LeggedPosturePhase::ArmedIdle);
+        } else {
+            assert!(
+                !s_a.mux_armed_after,
+                "without fresh post-relock disarm, armed frame must stay Disarmed"
+            );
+            let s_tgt = ctrl.step(
+                next_t + 10_000,
+                &obs_a,
+                Some(staged_snap(next_t + 10_000, active_biped_targets(0.4))),
+                &make_joint_bus_telem(next_t + 10_000, 0.0, 0.0, 11_200),
+                false,
+            );
+            assert!(!s_tgt.mux_armed_after);
+            assert_eq!(s_tgt.supervisor_out.phase, LeggedPosturePhase::Disarmed);
+        }
+    }
+
+    // 2. Sync-age expiry (> 1_000_000 us without Pong while telemetry kept RX alive) + relock
+    //    without fresh post-relock disarmed telemetry MUST also refuse arming.
+    {
+        let mut core = CompanionTrunkCore::new(200_000, 5_000, 500);
+        let mut ep: McuTrunkEndpoint = McuTrunkEndpoint::new();
+        let mut wire = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut ctrl = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+        lock_core(&mut core, &mut ep, 10_000);
+        let d1 = encode_mcu_frame(
+            &McuFrame::Telemetry(make_biped_telem(
+                500_030_000,
+                false,
+                ControlAuthority::CompanionAutonomous,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        core.ingest_rx_bytes(30_000, d1);
+        let _ = ctrl.step(
+            30_000,
+            &core.observe_state(30_000),
+            None,
+            &make_joint_bus_telem(30_000, 0.0, 0.0, 11_200),
+            false,
+        );
+        // Keep RX alive past > 1 s sync-age expiry with no Pong, then relock without new disarm.
+        for k in 1..=7u64 {
+            let t = 30_000 + k * 150_000;
+            let keep = encode_mcu_frame(
+                &McuFrame::Telemetry(make_biped_telem(
+                    500_000_000 + t,
+                    false,
+                    ControlAuthority::CompanionAutonomous,
+                )),
+                &mut wire,
+            )
+            .unwrap();
+            core.ingest_rx_bytes(t, keep);
+        }
+        assert!(!core.observe_state(1_080_000).health.clock_locked);
+        lock_core(&mut core, &mut ep, 1_090_000);
+        let obs_relocked = core.observe_state(1_100_000);
+        assert!(obs_relocked.health.clock_locked);
+        assert!(!obs_relocked.telemetry_in_current_lock_session);
+        let _ = ctrl.step(
+            1_100_000,
+            &obs_relocked,
+            None,
+            &make_joint_bus_telem(1_100_000, 0.0, 0.0, 11_200),
+            false,
+        );
+        let arm_after = encode_mcu_frame(
+            &McuFrame::Telemetry(make_biped_telem(
+                501_110_000,
+                true,
+                ControlAuthority::CompanionAutonomous,
+            )),
+            &mut wire,
+        )
+        .unwrap();
+        core.ingest_rx_bytes(1_110_000, arm_after);
+        let s_ref = ctrl.step(
+            1_110_000,
+            &core.observe_state(1_110_000),
+            Some(staged_snap(1_110_000, CompanionMode::BellyFlopPerch)),
+            &make_joint_bus_telem(1_110_000, 0.0, 0.0, 11_200),
+            false,
+        );
+        assert!(
+            !s_ref.mux_armed_after,
+            "sync-age relock must require fresh disarmed telemetry in the new lock session"
+        );
+    }
+}
+
+// spec: dxl-bus / Single-process Linux `U2D2` `100 Hz` `Biped` `JointBus` runner and FTDI `1 ms` latency (`crates/bbnav`)
+// spec: dxl-bus / `U2D2` `Biped` active-stop crouch outcomes and crash boundary (`crates/bbnav`)
+#[tokio::test(start_paused = true)]
+async fn u2d2_mask_shrink_failed_goals_and_first_write_failure_never_energize_excluded_axes() {
+    let make_id2_rejected_targets = || {
+        let mut pos = [0.4f32; MAX_JOINTS];
+        // 3.5 rad is valid in wire/policy range (±2pi) but rejected by XL430 planner (> pi).
+        pos[1] = 3.5;
+        CompanionMode::LeggedJointTargets(
+            LeggedJointTargets::from_physical(
+                0x000F,
+                &pos,
+                &[0.0; MAX_JOINTS],
+                &[0.0; MAX_JOINTS],
+                &[1.0; MAX_JOINTS],
+                &[1.0; MAX_JOINTS],
+            )
+            .unwrap(),
+        )
+    };
+
+    // Case A (Finding 2): IDs 1..=4 enabled -> ID 2 becomes 3.5 rad AND Goal Position writes
+    // time out for 50 ms -> mock bus MUST receive Torque Enable disabling ID 2 (keeping 1,3,4 on)
+    // rather than leaving all 4 enabled!
+    {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (trunk_rx, trunk_tx) = tokio::io::split(comp);
+        let handle = spawn_companion_trunk_io(trunk_rx, trunk_tx, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&handle, &mut mcu, 500_000_000).await;
+
+        let (dxl_host, dxl_bus) = tokio::io::duplex(16_384);
+        let (dxl_rx, dxl_tx_raw) = tokio::io::split(dxl_host);
+        let torque_log = Arc::new(Mutex::new(Vec::new()));
+        let goal_log = Arc::new(Mutex::new(Vec::new()));
+        let mock_task = tokio::spawn(run_mock_xl430_bus(
+            dxl_bus,
+            Arc::clone(&torque_log),
+            Arc::clone(&goal_log),
+            112,
+            34,
+        ));
+
+        let fail_goals = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_goals_w = Arc::clone(&fail_goals);
+        let dxl_tx = FaultInjectingWriter::new(dxl_tx_raw, move |buf| {
+            if classify_dxl_sync_write(buf) == Some(XL430_ADDR_GOAL_POSITION)
+                && fail_goals_w.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                WriteFaultAction::FailTimedOut
+            } else {
+                WriteFaultAction::Allow
+            }
+        });
+        let dxl_task = spawn_u2d2_jointbus_io(dxl_rx, dxl_tx, &handle, 1, non_trivial_biped_cfg());
+        let cmd = handle.command_handle();
+
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            false,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        let boot = handle.observe_state().boot_session_epoch;
+        let now = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(boot, now, active_masked_targets(0x000F, 0.4)));
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        assert!(
+            torque_log
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .iter()
+                .all(|&(id, en)| en == (id <= 4)),
+            "precondition: IDs 1..=4 enabled"
+        );
+
+        // Now reject ID 2 (3.5 rad) AND fail Goal Position writes for 50 ms!
+        fail_goals.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t_shrink = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(boot, t_shrink, make_id2_rejected_targets()));
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            50,
+        )
+        .await;
+        {
+            let torques = torque_log.lock().unwrap();
+            let last = torques.last().unwrap();
+            let enabled_ids: Vec<u8> = last
+                .iter()
+                .filter_map(|&(id, en)| en.then_some(id))
+                .collect();
+            assert_eq!(
+                enabled_ids,
+                vec![1, 3, 4],
+                "ID 2 disable must still be transmitted despite Goal Position timeouts"
+            );
+        }
+
+        // Shutdown crouch MUST touch ONLY IDs [1, 3, 4], never re-enabling ID 2!
+        fail_goals.store(false, std::sync::atomic::Ordering::SeqCst);
+        let pre_stop_goals = goal_log.lock().unwrap().len();
+        dxl_task.stop_graceful().await.unwrap();
+        {
+            let goals = goal_log.lock().unwrap();
+            assert!(goals.len() > pre_stop_goals);
+            for batch in &goals[pre_stop_goals..] {
+                let ids: Vec<u8> = batch.iter().map(|&(id, _)| id).collect();
+                assert_eq!(ids, vec![1, 3, 4], "crouch must not re-enable dropped ID 2");
+            }
+            assert!(
+                torque_log
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .all(|&(_, en)| !en)
+            );
+        }
+        mock_task.abort();
+        let _ = handle.shutdown().await;
+    }
+
+    // Case B (Finding 5): First Goal Position write fails when starting from none enabled, then
+    // shutdown is requested before any goal succeeds -> ZERO axes may be energized during shutdown!
+    {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (trunk_rx, trunk_tx) = tokio::io::split(comp);
+        let handle = spawn_companion_trunk_io(trunk_rx, trunk_tx, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&handle, &mut mcu, 500_000_000).await;
+
+        let (dxl_host, dxl_bus) = tokio::io::duplex(16_384);
+        let (dxl_rx, dxl_tx_raw) = tokio::io::split(dxl_host);
+        let torque_log = Arc::new(Mutex::new(Vec::new()));
+        let goal_log = Arc::new(Mutex::new(Vec::new()));
+        let mock_task = tokio::spawn(run_mock_xl430_bus(
+            dxl_bus,
+            Arc::clone(&torque_log),
+            Arc::clone(&goal_log),
+            112,
+            34,
+        ));
+
+        let fail_first_goal = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_w = Arc::clone(&fail_first_goal);
+        let dxl_tx = FaultInjectingWriter::new(dxl_tx_raw, move |buf| {
+            if classify_dxl_sync_write(buf) == Some(XL430_ADDR_GOAL_POSITION)
+                && fail_w.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                WriteFaultAction::FailTimedOut
+            } else {
+                WriteFaultAction::Allow
+            }
+        });
+        let dxl_task = spawn_u2d2_jointbus_io(dxl_rx, dxl_tx, &handle, 1, non_trivial_biped_cfg());
+        let cmd = handle.command_handle();
+
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            false,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        let boot = handle.observe_state().boot_session_epoch;
+        let now = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(boot, now, active_masked_targets(0x000F, 0.4)));
+        // Run exactly 10 ms so the first Goal Position write fires and fails, then shut down!
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            10,
+        )
+        .await;
+        dxl_task.stop_graceful().await.unwrap();
+        {
+            assert!(
+                goal_log.lock().unwrap().is_empty(),
+                "failed first goal + immediate shutdown must never emit crouch Goal Positions"
+            );
+            for batch in torque_log.lock().unwrap().iter() {
+                assert!(
+                    batch.iter().all(|&(_, en)| !en),
+                    "no axis may ever be enabled after failed first goal + shutdown: {batch:?}"
+                );
+            }
+        }
+        mock_task.abort();
+        let _ = handle.shutdown().await;
+    }
+
+    // Case C (Finding 2 persistent mixed torque failure): shrinking mask while mixed torque fails
+    // preserves pending disable across subsequent ticks and fails shutdown if disable never succeeds.
+    {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (trunk_rx, trunk_tx) = tokio::io::split(comp);
+        let handle = spawn_companion_trunk_io(trunk_rx, trunk_tx, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&handle, &mut mcu, 500_000_000).await;
+
+        let (dxl_host, dxl_bus) = tokio::io::duplex(16_384);
+        let (dxl_rx, dxl_tx_raw) = tokio::io::split(dxl_host);
+        let torque_log = Arc::new(Mutex::new(Vec::new()));
+        let goal_log = Arc::new(Mutex::new(Vec::new()));
+        let mock_task = tokio::spawn(run_mock_xl430_bus(
+            dxl_bus,
+            Arc::clone(&torque_log),
+            Arc::clone(&goal_log),
+            112,
+            34,
+        ));
+
+        let fail_all_torques = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_tw = Arc::clone(&fail_all_torques);
+        let dxl_tx = FaultInjectingWriter::new(dxl_tx_raw, move |buf| {
+            if classify_dxl_sync_write(buf) == Some(XL430_ADDR_TORQUE_ENABLE)
+                && fail_tw.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                WriteFaultAction::FailTimedOut
+            } else {
+                WriteFaultAction::Allow
+            }
+        });
+        let dxl_task = spawn_u2d2_jointbus_io(dxl_rx, dxl_tx, &handle, 1, non_trivial_biped_cfg());
+        let cmd = handle.command_handle();
+
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            false,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        let boot = handle.observe_state().boot_session_epoch;
+        let now = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(boot, now, active_masked_targets(0x000F, 0.4)));
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+
+        // Fail torque writes while shrinking mask (ID 2 = 3.5 rad), then request valid 0x000F again:
+        // pending disable for ID 2 MUST keep ID 2 out of Goal Positions while disable is unconfirmed,
+        // and shutdown MUST return Err(ShutdownDisableFailed).
+        fail_all_torques.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t_s = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(boot, t_s, make_id2_rejected_targets()));
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            20,
+        )
+        .await;
+        let pre_reapply = goal_log.lock().unwrap().len();
+        let t_r = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot(boot, t_r, active_masked_targets(0x000F, 0.4)));
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            20,
+        )
+        .await;
+        {
+            let goals = goal_log.lock().unwrap();
+            for batch in &goals[pre_reapply..] {
+                let ids: Vec<u8> = batch.iter().map(|&(id, _)| id).collect();
+                assert_eq!(
+                    ids,
+                    vec![1, 3, 4],
+                    "pending disable on ID 2 must prevent re-enabling ID 2 before disable confirms"
+                );
+            }
+        }
+        let res = dxl_task.stop_graceful().await;
+        assert!(
+            matches!(res, Err(U2d2Error::ShutdownDisableFailed { .. })),
+            "persistent disable failure must fail shutdown, got {res:?}"
+        );
+        mock_task.abort();
+        let _ = handle.shutdown().await;
+    }
+}
+
+// spec: policy-runner / Companion-clock local `U2D2` `JointTelemetry` fusion into `50 Hz` `PolicySupervisor` and `U2D2` `Biped` deadman crouch
+// spec: dxl-bus / `U2D2` `Biped` active-stop crouch outcomes and crash boundary (`crates/bbnav`)
+#[tokio::test(start_paused = true)]
+async fn u2d2_round2_atomic_snapshot_stand_after_walk_expiry_cleared_staging_and_live_walk_bridge()
+{
+    let make_local_jt = |sample_c_us: u64, pos: f32| {
+        JointTelemetry::from_physical(
+            sample_c_us,
+            0x000F,
+            &[pos; MAX_JOINTS],
+            &[0.0; MAX_JOINTS],
+            &[0.0; MAX_JOINTS],
+            &[0.0; MAX_JOINTS],
+            &[0.0; MAX_JOINTS],
+            [11_200, 0],
+            [30; MAX_JOINTS],
+            [0; MAX_JOINTS],
+        )
+        .unwrap()
+    };
+
+    // 1. Finding 3 (atomic observe_state_and_staged): CrouchSafe -> Stand -> policy tick never
+    //    produces a snapshot where Stand targets are visible with stale stop_seq == 0.
+    {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (rx, tx) = tokio::io::split(comp);
+        let handle = spawn_companion_trunk_io(rx, tx, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&handle, &mut mcu, 500_000_000).await;
+        let cmd = handle.command_handle();
+        let (pcfg, onnx) = fixture_4dof_policy();
+        let sup = PolicySupervisor::new(
+            PolicyRunner::from_onnx_path(&onnx, pcfg).unwrap(),
+            cmd.clone(),
+        );
+        let mut arbiter = BblinkTeleopArbiter::new(1, cmd.clone(), Some(sup)).unwrap();
+        arbiter.set_u2d2_deadman_crouch(true);
+        assert!(arbiter.handle_link_state([0xEE; 16], 2));
+
+        let mut ctrl = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+        let (t0, obs0, st0) = cmd.observe_state_and_staged();
+        let _ = ctrl.step(
+            t0,
+            &obs0,
+            st0,
+            &make_joint_bus_telem(t0, 0.0, 0.0, 11_200),
+            false,
+        );
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            20,
+        )
+        .await;
+        let (t1, obs1, st1) = cmd.observe_state_and_staged();
+        assert!(
+            ctrl.step(
+                t1,
+                &obs1,
+                st1,
+                &make_joint_bus_telem(t1, 0.0, 0.0, 11_200),
+                false
+            )
+            .mux_armed_after
+        );
+
+        let boot = obs1.boot_session_epoch;
+        assert!(cmd.set_command_mode_for_boot(boot, t1, active_masked_targets(0x000F, 0.5)));
+        let (t2, obs2, st2) = cmd.observe_state_and_staged();
+        let s2 = ctrl.step(
+            t2,
+            &obs2,
+            st2,
+            &make_joint_bus_telem(t2, 0.5, 0.0, 11_200),
+            false,
+        );
+        assert_eq!(s2.supervisor_out.phase, LeggedPosturePhase::CompanionActive);
+
+        // Execute CrouchSafe -> Stand -> policy tick before calling observe_state_and_staged().
+        tokio::time::advance(Duration::from_millis(2)).await;
+        let t_cs = cmd.now_companion_us();
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: t_cs,
+                    deadline_mono_us: t_cs + 1_000_000,
+                    raw_cmd: 9,
+                    param: 0.0,
+                },
+                t_cs,
+                t_cs,
+            ),
+            None
+        );
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: t_cs,
+                    deadline_mono_us: t_cs + 1_000_000,
+                    raw_cmd: 7,
+                    param: 0.0,
+                },
+                t_cs,
+                t_cs,
+            ),
+            None
+        );
+        cmd.update_local_joint_telemetry(make_local_jt(t_cs, 0.5), t_cs);
+        let _ = arbiter.step_tick(t_cs);
+        let (t3, obs3, st3) = cmd.observe_state_and_staged();
+        assert!(obs3.local_posture_stop_seq > obs2.local_posture_stop_seq);
+        assert!(matches!(
+            st3,
+            Some(StagedCommandSnapshot {
+                mode: CompanionMode::LeggedJointTargets(_),
+                ..
+            })
+        ));
+        let s3 = ctrl.step(
+            t3,
+            &obs3,
+            st3,
+            &make_joint_bus_telem(t3, 0.5, 0.0, 11_200),
+            false,
+        );
+        assert!(matches!(
+            s3.supervisor_out.phase,
+            LeggedPosturePhase::Crouching {
+                lock_until_disarm: true,
+                ..
+            }
+        ));
+        let _ = handle.shutdown().await;
+    }
+
+    // 2. Finding 4a: Stand arriving at >= 300_000 us of Walk silence BEFORE the due tick MUST be
+    //    rejected with PendingStop, enter CrouchSafe, and increment local_posture_stop_seq!
+    //    Stand arriving at +299_999 us succeeds cleanly.
+    {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (rx, tx) = tokio::io::split(comp);
+        let handle = spawn_companion_trunk_io(rx, tx, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&handle, &mut mcu, 500_000_000).await;
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        let cmd = handle.command_handle();
+        let (pcfg, onnx) = fixture_4dof_policy();
+        let sup = PolicySupervisor::new(
+            PolicyRunner::from_onnx_path(&onnx, pcfg).unwrap(),
+            cmd.clone(),
+        );
+        let mut arbiter = BblinkTeleopArbiter::new(1, cmd.clone(), Some(sup)).unwrap();
+        arbiter.set_u2d2_deadman_crouch(true);
+        assert!(arbiter.handle_link_state([0xEF; 16], 2));
+
+        // Walk -> Stand at +299_999 us succeeds.
+        let t_w1 = cmd.now_companion_us();
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: t_w1,
+                    deadline_mono_us: t_w1 + 1_000_000,
+                    raw_cmd: 8,
+                    param: 0.0,
+                },
+                t_w1,
+                t_w1,
+            ),
+            None
+        );
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            250,
+        )
+        .await;
+        let rem_ok = (t_w1 + 299_999)
+            .checked_sub(cmd.now_companion_us())
+            .unwrap();
+        tokio::time::advance(Duration::from_micros(rem_ok)).await;
+        let t_ok = cmd.now_companion_us();
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: t_ok,
+                    deadline_mono_us: t_ok + 1_000_000,
+                    raw_cmd: 7,
+                    param: 0.0,
+                },
+                t_ok,
+                t_ok,
+            ),
+            None
+        );
+        assert_eq!(arbiter.legged_posture(), LeggedTeleopPosture::Stand);
+
+        // Walk -> Stand at exact +300_000 us BEFORE step_tick -> PendingStop + CrouchSafe + stop seq!
+        let seq_before = handle.observe_state().local_posture_stop_seq;
+        let t_w2 = cmd.now_companion_us();
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: t_w2,
+                    deadline_mono_us: t_w2 + 1_000_000,
+                    raw_cmd: 8,
+                    param: 0.0,
+                },
+                t_w2,
+                t_w2,
+            ),
+            None
+        );
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            250,
+        )
+        .await;
+        let rem_exp = (t_w2 + 300_000)
+            .checked_sub(cmd.now_companion_us())
+            .unwrap();
+        tokio::time::advance(Duration::from_micros(rem_exp)).await;
+        let t_exp = cmd.now_companion_us();
+        let rej = arbiter.handle_supervisory_cmd_at(
+            BblinkSupervisoryCmd {
+                sysid: 1,
+                created_mono_us: t_exp,
+                deadline_mono_us: t_exp + 1_000_000,
+                raw_cmd: 7,
+                param: 0.0,
+            },
+            t_exp,
+            t_exp,
+        );
+        assert_eq!(rej.map(|r| r.reason), Some(BblinkRejectReason::PendingStop));
+        assert_eq!(arbiter.legged_posture(), LeggedTeleopPosture::CrouchSafe);
+        assert!(handle.observe_state().local_posture_stop_seq > seq_before);
+
+        // 3. Finding 4c: Live Walk liveness vs individual target expiry at +299,999 / +300,000 us!
+        //    (a) Timely velocity refresh at +299_999 us BEFORE bus tick at +300_000 us (policy
+        //        tick hasn't run yet!): controller MUST NOT trigger irreversible crouch AND MUST
+        //        NOT extend the expired 0.5 rad target (holds measured 0.2 rad instead), then
+        //        tracks new policy target cleanly!
+        let mut ctrl = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+        let t_base = cmd.now_companion_us();
+        let (_, obs_a, _) = cmd.observe_state_and_staged();
+        let mut disarmed_o = obs_a;
+        disarmed_o.telemetry.as_mut().unwrap().0.armed = false;
+        let _ = ctrl.step(
+            t_base,
+            &disarmed_o,
+            None,
+            &make_joint_bus_telem(t_base, 0.2, 0.0, 11_200),
+            false,
+        );
+        assert!(
+            ctrl.step(
+                t_base + 10_000,
+                &obs_a,
+                None,
+                &make_joint_bus_telem(t_base + 10_000, 0.2, 0.0, 11_200),
+                false,
+            )
+            .mux_armed_after
+        );
+
+        // Enter Walk, stage target #1 (0.5 rad) expiring at t_walk + 300_000.
+        let t_walk = cmd.now_companion_us();
+        assert_eq!(
+            arbiter.handle_supervisory_cmd_at(
+                BblinkSupervisoryCmd {
+                    sysid: 1,
+                    created_mono_us: t_walk,
+                    deadline_mono_us: t_walk + 1_000_000,
+                    raw_cmd: 8,
+                    param: 0.0,
+                },
+                t_walk,
+                t_walk,
+            ),
+            None
+        );
+        let boot = handle.observe_state().boot_session_epoch;
+        let dl1 = t_walk + 300_000;
+        let s_t1 = StagedCommandSnapshot {
+            revision: 1,
+            staged_at_companion_us: dl1 - 20_000,
+            source_companion_us: dl1 - 20_000,
+            boot_session_epoch: Some(boot),
+            expires_at_companion_us: Some(dl1),
+            mode: active_masked_targets(0x000F, 0.5),
+        };
+        let mut obs_pre = handle.observe_state();
+        obs_pre.walk_liveness_deadline_us = Some(dl1);
+        let step_pre = ctrl.step(
+            dl1 - 10_000,
+            &obs_pre,
+            Some(s_t1),
+            &make_joint_bus_telem(dl1 - 10_000, 0.2, 0.0, 11_200),
+            false,
+        );
+        assert_eq!(
+            step_pre.supervisor_out.phase,
+            LeggedPosturePhase::CompanionActive
+        );
+        assert!((step_pre.supervisor_out.command.targets[0].pos_rad - 0.5).abs() < 1e-3);
+
+        // Timely fresh velocity arrives at dl1 - 1 (+299_999 us), extending walk_liveness_deadline_us
+        // to dl1 - 1 + 300_000 = dl1 + 299_999!
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            250,
+        )
+        .await;
+        let rem_299 = (dl1 - 1).checked_sub(cmd.now_companion_us()).unwrap();
+        tokio::time::advance(Duration::from_micros(rem_299)).await;
+        let t_299 = cmd.now_companion_us();
+        assert_eq!(t_299, dl1 - 1);
+        assert_eq!(
+            arbiter.handle_teleop_velocity_at(
+                BblinkVelocityCmd {
+                    sysid: 1,
+                    created_mono_us: t_299,
+                    deadline_mono_us: t_299 + 300_000,
+                    frame: 8,
+                    vx_m_s: 0.25,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+                t_299,
+                t_299,
+            ),
+            None
+        );
+
+        // Bus ticks at exact dl1 (+300_000 us) BEFORE the 50 Hz policy tick!
+        tokio::time::advance(Duration::from_micros(1)).await;
+        let t_300 = cmd.now_companion_us();
+        assert_eq!(t_300, dl1);
+        let obs_300 = handle.observe_state();
+        assert_eq!(obs_300.walk_liveness_deadline_us, Some(t_299 + 300_000));
+        let step_bridge = ctrl.step(
+            t_300,
+            &obs_300,
+            Some(s_t1),
+            &make_joint_bus_telem(t_300, 0.2, 0.0, 11_200),
+            false,
+        );
+        assert_eq!(
+            step_bridge.supervisor_out.phase,
+            LeggedPosturePhase::CompanionActive,
+            "timely refresh at +299_999 us must NOT falsely trigger irreversible crouch at +300_000 us"
+        );
+        assert!(
+            (step_bridge.supervisor_out.command.targets[0].pos_rad - 0.2).abs() < 1e-3,
+            "bridge tick must hold measured 0.2 rad, NEVER extending expired 0.5 rad target: {}",
+            step_bridge.supervisor_out.command.targets[0].pos_rad
+        );
+
+        // Next policy ticks at +150 ms and dl2 - 10_000 (each within 200 ms watchdog) ->
+        // controller tracks fresh target #2 cleanly, then at exact dl2 (no refresh) locks crouch!
+        let dl2 = t_299 + 300_000;
+        let s_t2_mid = StagedCommandSnapshot {
+            revision: 2,
+            staged_at_companion_us: t_300 + 150_000,
+            source_companion_us: t_300 + 150_000,
+            boot_session_epoch: Some(boot),
+            expires_at_companion_us: Some(dl2),
+            mode: active_masked_targets(0x000F, 0.35),
+        };
+        let step_mid = ctrl.step(
+            t_300 + 150_000,
+            &obs_300,
+            Some(s_t2_mid),
+            &make_joint_bus_telem(t_300 + 150_000, 0.2, 0.0, 11_200),
+            false,
+        );
+        assert_eq!(
+            step_mid.supervisor_out.phase,
+            LeggedPosturePhase::CompanionActive
+        );
+        assert!((step_mid.supervisor_out.command.targets[0].pos_rad - 0.35).abs() < 1e-3);
+
+        let s_t2 = StagedCommandSnapshot {
+            revision: 3,
+            staged_at_companion_us: dl2 - 10_000,
+            source_companion_us: dl2 - 10_000,
+            boot_session_epoch: Some(boot),
+            expires_at_companion_us: Some(dl2),
+            mode: active_masked_targets(0x000F, 0.35),
+        };
+        let step_next = ctrl.step(
+            dl2 - 10_000,
+            &obs_300,
+            Some(s_t2),
+            &make_joint_bus_telem(dl2 - 10_000, 0.2, 0.0, 11_200),
+            false,
+        );
+        assert_eq!(
+            step_next.supervisor_out.phase,
+            LeggedPosturePhase::CompanionActive
+        );
+        assert!((step_next.supervisor_out.command.targets[0].pos_rad - 0.35).abs() < 1e-3);
+
+        // (b) Without refresh: at exact dl2 (10 ms after s_t2, well inside 200 ms watchdog),
+        //     walk_liveness_deadline_us is reached (now_us < dl2 is false) -> locks crouch!
+        let step_exp = ctrl.step(
+            dl2,
+            &obs_300,
+            Some(s_t2),
+            &make_joint_bus_telem(dl2, 0.2, 0.0, 11_200),
+            false,
+        );
+        assert!(matches!(
+            step_exp.supervisor_out.phase,
+            LeggedPosturePhase::Crouching {
+                lock_until_disarm: true,
+                ..
+            }
+        ));
+
+        // (c) Clock-lock epoch bump alone while CompanionActive also immediately locks crouch!
+        let mut ctrl_lock = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+        let t_la = bring_controller_to_active(&mut ctrl_lock, 100_000, 0.4);
+        let mut obs_relock = make_obs(
+            1,
+            LinkHealthState::Healthy,
+            true,
+            ControlAuthority::CompanionAutonomous,
+        );
+        obs_relock.clock_lock_epoch = 2;
+        let step_relock = ctrl_lock.step(
+            t_la + 10_000,
+            &obs_relock,
+            Some(staged_snap(t_la + 10_000, active_biped_targets(0.4))),
+            &make_joint_bus_telem(t_la + 10_000, 0.4, 0.0, 11_200),
+            false,
+        );
+        assert!(matches!(
+            step_relock.supervisor_out.phase,
+            LeggedPosturePhase::Crouching {
+                lock_until_disarm: true,
+                ..
+            }
+        ));
+
+        let _ = handle.shutdown().await;
+    }
+
+    // 4. Finding 4b: Clearing staging at +20 ms on a 25 ms deadline fixture MUST STILL expire the
+    //    retained mux command at +25 ms (ZERO stale 2374 ticks at +30 ms and +40 ms)!
+    {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (r, w) = tokio::io::split(comp);
+        let h = spawn_companion_trunk_io(r, w, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&h, &mut mcu, 500_000_000).await;
+        let (dxl_host, dxl_bus) = tokio::io::duplex(16_384);
+        let (dxl_rx, dxl_tx) = tokio::io::split(dxl_host);
+        let torque_log = Arc::new(Mutex::new(Vec::new()));
+        let goal_log = Arc::new(Mutex::new(Vec::new()));
+        let mock_task = tokio::spawn(run_mock_xl430_bus(
+            dxl_bus,
+            Arc::clone(&torque_log),
+            Arc::clone(&goal_log),
+            112,
+            34,
+        ));
+        let dxl_task = spawn_u2d2_jointbus_io(dxl_rx, dxl_tx, &h, 1, non_trivial_biped_cfg());
+        let cmd = h.command_handle();
+
+        pump_duplex_biped_mcu(
+            &h,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            false,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        pump_duplex_biped_mcu(
+            &h,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+
+        let boot = h.observe_state().boot_session_epoch;
+        let t_stage = cmd.now_companion_us();
+        assert!(cmd.set_command_mode_for_boot_before(
+            boot,
+            t_stage,
+            t_stage + 25_000,
+            active_masked_targets(0x000F, 0.5),
+        ));
+        pump_duplex_biped_mcu(
+            &h,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            20,
+        )
+        .await;
+        let pre_clear_goals = goal_log.lock().unwrap().len();
+        assert!(pre_clear_goals >= 1);
+        assert!(goal_log.lock().unwrap()[0].iter().all(|&(_, t)| t == 2374));
+
+        // Clear staging watch slot at +20 ms BEFORE 25 ms expiry!
+        cmd.clear_staged_command_preserving_arm();
+        pump_duplex_biped_mcu(
+            &h,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            750,
+        )
+        .await;
+        {
+            let goals = goal_log.lock().unwrap();
+            let post_clear = &goals[pre_clear_goals..];
+            assert!(!post_clear.is_empty());
+            assert!(
+                post_clear[0].iter().all(|&(_, ticks)| ticks <= 2048),
+                "first goal after cleared-staging 25 ms expiry must immediately crouch (<= 2048), got {:?}",
+                post_clear[0]
+            );
+            assert!(
+                post_clear
+                    .iter()
+                    .all(|b| b.iter().all(|&(_, ticks)| ticks != 2374)),
+                "no goal after cleared-staging expiry may emit stale 2374 ticks"
+            );
+            assert!(
+                torque_log
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .all(|&(_, en)| !en),
+                "cleared-staging expiry must complete crouch to Torque Enable = 0"
+            );
+        }
+        dxl_task.stop_graceful().await.unwrap();
+        mock_task.abort();
+        let _ = h.shutdown().await;
+    }
 }

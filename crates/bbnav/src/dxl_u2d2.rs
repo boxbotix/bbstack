@@ -38,8 +38,8 @@ use bbdxl::{
     encode_sync_write_goal_position, encode_sync_write_torque_enable, plan_xl430_writes,
 };
 use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, JointTelemetry, MAX_JOINTS, ParamLoadStatus,
-    VehicleDomain,
+    CompanionCommand, CompanionMode, ControlAuthority, JointTelemetry, LeggedJointTargets,
+    MAX_JOINTS, ParamLoadStatus, VehicleDomain,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -352,6 +352,7 @@ pub struct BipedU2d2Controller {
     cmd_seq: u32,
     arm_seq: u32,
     observed_boot_epoch: Option<u64>,
+    observed_clock_lock_epoch: Option<u64>,
     seen_clean_ark_disarm: bool,
     local_mux_primed_disarm: bool,
     shutdown_requested: bool,
@@ -359,6 +360,9 @@ pub struct BipedU2d2Controller {
     consumed_disarm_stop_seq: u64,
     consumed_posture_stop_seq: u64,
     enabled_axis_mask: u16,
+    active_target_expires_at_us: Option<u64>,
+    last_valid_target_producer_us: u64,
+    last_valid_target_source_age_us: u64,
 }
 
 impl Default for BipedU2d2Controller {
@@ -383,6 +387,7 @@ impl BipedU2d2Controller {
             cmd_seq: 0,
             arm_seq: 0,
             observed_boot_epoch: None,
+            observed_clock_lock_epoch: None,
             seen_clean_ark_disarm: false,
             local_mux_primed_disarm: false,
             shutdown_requested: false,
@@ -390,7 +395,16 @@ impl BipedU2d2Controller {
             consumed_disarm_stop_seq: 0,
             consumed_posture_stop_seq: 0,
             enabled_axis_mask: 0,
+            active_target_expires_at_us: None,
+            last_valid_target_producer_us: 0,
+            last_valid_target_source_age_us: 0,
         }
+    }
+
+    /// Synchronizes the controller's crouch-eligible axis subset with the mask actually validated
+    /// by the `XL430` planner and confirmed enabled on the bus.
+    pub fn record_bus_confirmed_enabled_mask(&mut self, mask: u16) {
+        self.enabled_axis_mask = mask & self.supervisor.config().joint_mask();
     }
 
     /// Requests graceful shutdown (`SIGINT`/`SIGTERM`), blocking new motion targets immediately
@@ -513,6 +527,10 @@ impl BipedU2d2Controller {
             .observed_boot_epoch
             .is_some_and(|prev| prev != obs.boot_session_epoch);
         self.observed_boot_epoch = Some(obs.boot_session_epoch);
+        let lock_epoch_changed = self
+            .observed_clock_lock_epoch
+            .is_some_and(|prev| prev != obs.clock_lock_epoch);
+        self.observed_clock_lock_epoch = Some(obs.clock_lock_epoch);
 
         let latched_ark_stop = obs.ark_stop_event_seq != self.consumed_ark_stop_seq;
         let latched_disarm_stop = obs.local_disarm_stop_seq != self.consumed_disarm_stop_seq;
@@ -525,6 +543,7 @@ impl BipedU2d2Controller {
             self.seen_clean_ark_disarm = false;
             self.local_mux_primed_disarm = false;
             self.enabled_axis_mask = 0;
+            self.active_target_expires_at_us = None;
             self.local_mux.update_crsf(CrsfInput {
                 last_frame_us: now_us,
                 last_link_stats_us: now_us,
@@ -559,6 +578,15 @@ impl BipedU2d2Controller {
         } else {
             staged_same_boot
         };
+        let retained_target_expired = self.local_mux.is_armed()
+            && valid_staged.is_none()
+            && self
+                .active_target_expires_at_us
+                .is_some_and(|exp| now_us >= exp);
+        let target_expired = staged_expired || retained_target_expired;
+        let walk_still_live = obs.walk_liveness_deadline_us.is_some_and(|dl| now_us < dl);
+        let walk_bridge_hold = self.local_mux.is_armed() && target_expired && walk_still_live;
+        let expired_without_live_walk = target_expired && !walk_still_live;
 
         let trunk_healthy = obs.health.state == LinkHealthState::Healthy
             && obs.health.clock_locked
@@ -568,7 +596,8 @@ impl BipedU2d2Controller {
             obs.telemetry,
             Some((t, _)) if t.param_status == ParamLoadStatus::Loaded && t.domain == Some(VehicleDomain::Biped)
         );
-        let valid_ark_biped = trunk_healthy && ark_loaded_biped;
+        let valid_ark_biped =
+            trunk_healthy && obs.telemetry_in_current_lock_session && ark_loaded_biped;
         let ark_override = valid_ark_biped
             && obs
                 .telemetry
@@ -584,9 +613,15 @@ impl BipedU2d2Controller {
             && obs.telemetry.is_some_and(|(t, _)| !t.armed);
         let vbus_healthy = joint_telem.vbus_mv[0] > PHONEBOT_3S_VBUS_CUTOFF_MV;
 
-        // Session loss/change, override/failsafe, or any latched ARK stop invalidates prior
-        // disarm permission until a fresh explicit valid disarmed Biped observation is seen.
-        if !valid_ark_biped || ark_override || ark_failsafe || latched_ark_stop {
+        // Session loss/change (including clock-lock epoch relock), override/failsafe, or any
+        // latched ARK stop invalidates prior disarm permission until a fresh explicit valid
+        // disarmed Biped observation is received in the current clock-lock session.
+        if !valid_ark_biped
+            || lock_epoch_changed
+            || ark_override
+            || ark_failsafe
+            || latched_ark_stop
+        {
             self.seen_clean_ark_disarm = false;
         }
 
@@ -607,12 +642,13 @@ impl BipedU2d2Controller {
 
         let active_stop_trigger = self.shutdown_requested
             || in_locked_crouch
+            || lock_epoch_changed
             || !ark_armed
             || ark_override
             || ark_failsafe
             || latched_ark_stop
             || latched_disarm_stop
-            || staged_expired
+            || expired_without_live_walk
             || matches!(valid_staged.map(|s| s.mode), Some(CompanionMode::Disarmed))
             || (in_active_control
                 && (latched_posture_stop
@@ -622,6 +658,7 @@ impl BipedU2d2Controller {
                     )));
 
         if !self.local_mux.is_armed() {
+            self.active_target_expires_at_us = None;
             if ark_disarmed_clean {
                 self.seen_clean_ark_disarm = true;
             }
@@ -681,17 +718,52 @@ impl BipedU2d2Controller {
         // (blocking new motion targets immediately and letting `step_legged_reflex` run the
         // existing 700 ms `P1_CROUCH_SAFE` cosine descent -> `Torque Enable = 0` -> local disarm).
         if active_stop_trigger {
+            self.active_target_expires_at_us = None;
             let stop_cmd = self.next_cmd(now_us, 0, CompanionMode::Disarmed);
             self.local_mux.update_companion_command(now_us, stop_cmd);
+        } else if walk_bridge_hold {
+            // An individual older Walk target expired, but a timely fresh Walk velocity already
+            // extended live Walk liveness before the next 50 Hz policy tick: hold current measured
+            // joint positions (never extending the expired target and preserving the prior
+            // producer timestamp so the 200 ms watchdog still enforces policy liveness).
+            if self.enabled_axis_mask != 0 {
+                if let Some(hold_targets) = LeggedJointTargets::from_physical(
+                    self.enabled_axis_mask,
+                    &joint_telem.pos_rad,
+                    &[0.0; MAX_JOINTS],
+                    &[0.0; MAX_JOINTS],
+                    &[1.0; MAX_JOINTS],
+                    &[1.0; MAX_JOINTS],
+                ) {
+                    let producer_us = self.last_valid_target_producer_us.min(now_us);
+                    let cmd = self.next_cmd(
+                        producer_us,
+                        self.last_valid_target_source_age_us,
+                        CompanionMode::LeggedJointTargets(hold_targets),
+                    );
+                    self.local_mux.update_companion_command(now_us, cmd);
+                } else {
+                    self.active_target_expires_at_us = None;
+                    let stop_cmd = self.next_cmd(now_us, 0, CompanionMode::Disarmed);
+                    self.local_mux.update_companion_command(now_us, stop_cmd);
+                }
+            } else {
+                let idle_cmd = self.next_cmd(now_us, 0, CompanionMode::BellyFlopPerch);
+                self.local_mux.update_companion_command(now_us, idle_cmd);
+            }
         } else if let Some(staged_cmd) = valid_staged {
             let producer_us = staged_cmd.staged_at_companion_us.min(now_us);
             let source_age_us = producer_us.saturating_sub(staged_cmd.source_companion_us);
+            self.active_target_expires_at_us = staged_cmd.expires_at_companion_us;
+            self.last_valid_target_producer_us = producer_us;
+            self.last_valid_target_source_age_us = source_age_us;
             let cmd = self.next_cmd(producer_us, source_age_us, staged_cmd.mode);
             self.local_mux.update_companion_command(now_us, cmd);
         } else if self.supervisor.phase() == LeggedPosturePhase::ArmedIdle {
             // Keep ArmedIdle alive (torque-off, subject to CommandMux's 10 s idle auto-disarm)
             // while waiting for Stand/Walk targets; if already CompanionActive and staging clears,
-            // withhold commands so `COMPANION_TIMEOUT_US` trips `McuFailsafe(CrouchSafe)`.
+            // withhold commands so `COMPANION_TIMEOUT_US` or retained target expiry trips stop.
+            self.active_target_expires_at_us = None;
             let idle_cmd = self.next_cmd(now_us, 0, CompanionMode::BellyFlopPerch);
             self.local_mux.update_companion_command(now_us, idle_cmd);
         }
@@ -858,16 +930,20 @@ pub fn start_trunk_dxl_u2d2(
     ))
 }
 
-async fn transmit_torque_disable_all<W: AsyncWrite + Unpin>(
+async fn transmit_torque_mask<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    torque_mask: u16,
     tx_buf: &mut [u8; DXL_MAX_FRAME_LEN],
 ) -> Result<(), String> {
-    let entries: [(u8, bool); BIPED_SERVO_COUNT] = BIPED_SERVO_IDS.map(|id| (id, false));
+    let mut entries = [(0u8, false); BIPED_SERVO_COUNT];
+    for (idx, &id) in BIPED_SERVO_IDS.iter().enumerate() {
+        entries[idx] = (id, (torque_mask & (1u16 << idx)) != 0);
+    }
     let len = encode_sync_write_torque_enable(&entries, tx_buf)
-        .map_err(|e| format!("torque-disable encode error: {e:?}"))?;
+        .map_err(|e| format!("torque-enable encode error: {e:?}"))?;
     write_frame_bounded(writer, &tx_buf[..len])
         .await
-        .map_err(|e| format!("torque-disable write error: {e}"))
+        .map_err(|e| format!("torque-enable write error: {e}"))
 }
 
 async fn run_u2d2_bus_loop<R, W>(
@@ -887,8 +963,10 @@ where
     let mut last_joint_telem = JointBusTelemetry::empty();
     let mut last_servo_vbus = [0u16; MAX_JOINTS];
     let mut tx_buf = [0u8; DXL_MAX_FRAME_LEN];
-    let mut pending_disable = false;
-    let mut active_energized_mask = 0u16;
+    let mut confirmed_enabled_mask = 0u16;
+    let mut uncertain_energized_mask = 0u16;
+    let mut pending_disable_mask = 0u16;
+    let mut pending_disable_all = false;
     let mut last_disable_err: Option<String> = None;
     let mut shutdown_started_at: Option<Instant> = None;
     let mut ticker =
@@ -911,9 +989,7 @@ where
             shutdown_started_at.get_or_insert_with(Instant::now);
         }
 
-        let now_us = cmd.now_companion_us();
-        let obs = cmd.observe_state();
-        let staged = cmd.latest_staged_command();
+        let (now_us, obs, staged) = cmd.observe_state_and_staged();
 
         let step = controller.step(now_us, &obs, staged, &last_joint_telem, false);
         let bus_cmd = step.supervisor_out.command;
@@ -923,29 +999,50 @@ where
             *slot = bus_cmd.targets[i].pos_rad;
         }
         let plan = plan_xl430_writes(&BIPED_SERVO_IDS, energized, bus_cmd.active_mask, &pos_arr);
+        let validated_on = plan.torque_mask;
+
+        // Preserve every dropped disable bit (including axes rejected by the XL430 planner or
+        // unconfirmed mixed torque writes) until a torque frame confirms those axes are off.
+        let dropped_bits = (confirmed_enabled_mask | uncertain_energized_mask) & !validated_on;
+        pending_disable_mask |= dropped_bits;
+        let desired_on = if pending_disable_all {
+            0
+        } else {
+            validated_on & !pending_disable_mask
+        };
 
         // Safe wire ordering & error gating:
-        // - If a prior disable failed (`pending_disable`) or `plan.torque_mask == 0`, transmit
-        //   `Torque Enable = 0` and preserve `pending_disable` on any encode/write/flush error.
-        // - On enable/motion (`plan.torque_mask != 0 && !pending_disable`), gate `Torque Enable`
-        //   strictly on confirmed `Goal Position` encode, write, and flush completion so servos
-        //   never energize onto a stale goal after a failed, partial, or stalled goal write.
-        if plan.torque_mask == 0 || pending_disable {
-            match transmit_torque_disable_all(&mut writer, &mut tx_buf).await {
+        // - Full disable (`desired_on == 0`): transmit all-13 `Torque Enable = 0` and preserve
+        //   `pending_disable_all` on any failure.
+        // - Active enable/motion (`desired_on != 0`): gate any new axis enable on confirmed
+        //   `Goal Position` write/flush; if Goal Position fails while `pending_disable_mask != 0`,
+        //   still transmit a torque frame keeping ONLY already-confirmed still-desired axes ON
+        //   and disabling every dropped/unconfirmed axis without enabling any new axis.
+        if desired_on == 0 {
+            match transmit_torque_mask(&mut writer, 0, &mut tx_buf).await {
                 Ok(()) => {
-                    pending_disable = false;
-                    active_energized_mask = 0;
+                    confirmed_enabled_mask = 0;
+                    uncertain_energized_mask = 0;
+                    pending_disable_mask = 0;
+                    pending_disable_all = false;
                     last_disable_err = None;
                 }
                 Err(err) => {
-                    pending_disable = true;
+                    confirmed_enabled_mask = 0;
+                    pending_disable_all = true;
+                    pending_disable_mask |= uncertain_energized_mask;
                     last_disable_err = Some(err);
                 }
             }
         } else {
-            let goal_ok = if plan.goal_count > 0 {
+            let active_plan = if desired_on == plan.torque_mask {
+                plan
+            } else {
+                plan_xl430_writes(&BIPED_SERVO_IDS, true, desired_on, &pos_arr)
+            };
+            let goal_ok = if active_plan.goal_count > 0 {
                 match encode_sync_write_goal_position(
-                    &plan.goal_entries[..plan.goal_count],
+                    &active_plan.goal_entries[..active_plan.goal_count],
                     &mut tx_buf,
                 ) {
                     Ok(len) => write_frame_bounded(&mut writer, &tx_buf[..len])
@@ -957,42 +1054,71 @@ where
                 false
             };
             if goal_ok {
-                match encode_sync_write_torque_enable(&plan.torque_entries, &mut tx_buf) {
-                    Ok(len) => match write_frame_bounded(&mut writer, &tx_buf[..len]).await {
-                        Ok(()) => {
-                            active_energized_mask = plan.torque_mask;
-                        }
-                        Err(_) => {
-                            // Conservatively retain union so shutdown enforces confirmed disable.
-                            active_energized_mask |= plan.torque_mask;
-                        }
-                    },
-                    Err(_) => {
-                        active_energized_mask |= plan.torque_mask;
+                match transmit_torque_mask(&mut writer, active_plan.torque_mask, &mut tx_buf).await
+                {
+                    Ok(()) => {
+                        confirmed_enabled_mask = active_plan.torque_mask;
+                        uncertain_energized_mask = active_plan.torque_mask;
+                        pending_disable_mask = 0;
+                        last_disable_err = None;
                     }
+                    Err(err) => {
+                        // Mixed torque write outcome is uncertain: union into uncertain_energized
+                        // for shutdown disable retries, keep only previously confirmed & still-
+                        // desired axes crouch-eligible, and preserve all requested disable bits.
+                        uncertain_energized_mask |= active_plan.torque_mask;
+                        confirmed_enabled_mask &= active_plan.torque_mask;
+                        pending_disable_mask |= (confirmed_enabled_mask | uncertain_energized_mask)
+                            & !active_plan.torque_mask;
+                        last_disable_err = Some(err);
+                    }
+                }
+            } else {
+                let safe_keep_mask = confirmed_enabled_mask & active_plan.torque_mask;
+                if pending_disable_mask != 0 {
+                    match transmit_torque_mask(&mut writer, safe_keep_mask, &mut tx_buf).await {
+                        Ok(()) => {
+                            confirmed_enabled_mask = safe_keep_mask;
+                            uncertain_energized_mask = safe_keep_mask;
+                            pending_disable_mask = 0;
+                            last_disable_err = None;
+                        }
+                        Err(err) => {
+                            confirmed_enabled_mask = safe_keep_mask;
+                            last_disable_err = Some(err);
+                        }
+                    }
+                } else {
+                    confirmed_enabled_mask = safe_keep_mask;
                 }
             }
         }
+        controller.record_bus_confirmed_enabled_mask(confirmed_enabled_mask);
 
         if controller.shutdown_requested() && controller.is_shutdown_settled() {
-            let mut disable_attempts: u8 = u8::from(pending_disable || active_energized_mask != 0);
-            if pending_disable || active_energized_mask != 0 {
+            let needs_disable =
+                pending_disable_all || pending_disable_mask != 0 || uncertain_energized_mask != 0;
+            let mut disable_attempts: u8 = u8::from(needs_disable);
+            if needs_disable {
                 let deadline = shutdown_started_at.unwrap_or_else(Instant::now)
                     + Duration::from_micros(DXL_U2D2_SHUTDOWN_TIMEOUT_US);
-                while (pending_disable || active_energized_mask != 0)
+                while (pending_disable_all
+                    || pending_disable_mask != 0
+                    || uncertain_energized_mask != 0)
                     && disable_attempts < DXL_U2D2_SHUTDOWN_DISABLE_MAX_RETRIES
                     && Instant::now() < deadline
                 {
                     disable_attempts = disable_attempts.saturating_add(1);
-                    match transmit_torque_disable_all(&mut writer, &mut tx_buf).await {
+                    match transmit_torque_mask(&mut writer, 0, &mut tx_buf).await {
                         Ok(()) => {
-                            pending_disable = false;
-                            active_energized_mask = 0;
+                            uncertain_energized_mask = 0;
+                            pending_disable_mask = 0;
+                            pending_disable_all = false;
                             last_disable_err = None;
                             break;
                         }
                         Err(err) => {
-                            pending_disable = true;
+                            pending_disable_all = true;
                             last_disable_err = Some(err);
                             if disable_attempts < DXL_U2D2_SHUTDOWN_DISABLE_MAX_RETRIES
                                 && Instant::now() < deadline
@@ -1010,7 +1136,7 @@ where
                 step.supervisor_out.phase,
                 latency_timer_ms,
             );
-            if pending_disable || active_energized_mask != 0 {
+            if pending_disable_all || pending_disable_mask != 0 || uncertain_energized_mask != 0 {
                 return Err(U2d2Error::ShutdownDisableFailed {
                     attempts: disable_attempts.max(1),
                     last_error: last_disable_err

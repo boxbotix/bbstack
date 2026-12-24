@@ -557,8 +557,10 @@ fn duplex_readiness_monotonic_stamp_and_coalesced_rx_helpers_match_literal_oracl
     let jt = make_jt(2_100_500, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
     let base_obs = TrunkStateObservation {
         boot_session_epoch: 1,
+        clock_lock_epoch: 1,
         boot_loaded_confirmed_us: Some(90_000),
         telemetry: Some((telem, 100_000)),
+        telemetry_in_current_lock_session: true,
         joint_telemetry: Some((jt, 100_500)),
         joint_telemetry_clock: Some(JointClockDomain::Mcu),
         clock_sync_bounds: Some(bounds),
@@ -566,6 +568,7 @@ fn duplex_readiness_monotonic_stamp_and_coalesced_rx_helpers_match_literal_oracl
         ark_stop_event_seq: 0,
         local_disarm_stop_seq: 0,
         local_posture_stop_seq: 0,
+        walk_liveness_deadline_us: None,
     };
 
     // 1. `is_healthy_locked_peer` requires all 5 preconditions (1 positive + 5 single-field negatives).
