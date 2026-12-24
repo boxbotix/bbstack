@@ -253,7 +253,6 @@ pub fn open_u2d2_serial(path: &str) -> Result<(tokio_serial::SerialStream, u8), 
     }
     #[cfg(target_os = "linux")]
     {
-        use tokio_serial::SerialPort;
         let latency_ms =
             verify_or_set_ftdi_latency_timer(Path::new(path), Path::new(LINUX_FTDI_SYSFS_ROOT))?;
         let builder = build_u2d2_serial_port_builder(path);
