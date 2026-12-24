@@ -38,8 +38,8 @@ use bbdxl::{
     encode_sync_write_goal_position, encode_sync_write_torque_enable, plan_xl430_writes,
 };
 use bbwire::{
-    CompanionCommand, CompanionMode, ControlAuthority, JointTelemetry, LeggedJointTargets,
-    MAX_JOINTS, ParamLoadStatus, VehicleDomain,
+    CompanionCommand, CompanionMode, ControlAuthority, JointTelemetry, MAX_JOINTS, ParamLoadStatus,
+    VehicleDomain,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -360,9 +360,6 @@ pub struct BipedU2d2Controller {
     consumed_disarm_stop_seq: u64,
     consumed_posture_stop_seq: u64,
     enabled_axis_mask: u16,
-    active_target_expires_at_us: Option<u64>,
-    last_valid_target_producer_us: u64,
-    last_valid_target_source_age_us: u64,
 }
 
 impl Default for BipedU2d2Controller {
@@ -395,9 +392,6 @@ impl BipedU2d2Controller {
             consumed_disarm_stop_seq: 0,
             consumed_posture_stop_seq: 0,
             enabled_axis_mask: 0,
-            active_target_expires_at_us: None,
-            last_valid_target_producer_us: 0,
-            last_valid_target_source_age_us: 0,
         }
     }
 
@@ -543,7 +537,6 @@ impl BipedU2d2Controller {
             self.seen_clean_ark_disarm = false;
             self.local_mux_primed_disarm = false;
             self.enabled_axis_mask = 0;
-            self.active_target_expires_at_us = None;
             self.local_mux.update_crsf(CrsfInput {
                 last_frame_us: now_us,
                 last_link_stats_us: now_us,
@@ -571,22 +564,9 @@ impl BipedU2d2Controller {
             s.boot_session_epoch
                 .is_none_or(|epoch| epoch == obs.boot_session_epoch)
         });
-        let staged_expired = staged_same_boot
-            .is_some_and(|s| s.expires_at_companion_us.is_some_and(|exp| now_us >= exp));
-        let valid_staged = if staged_expired {
-            None
-        } else {
-            staged_same_boot
-        };
-        let retained_target_expired = self.local_mux.is_armed()
-            && valid_staged.is_none()
-            && self
-                .active_target_expires_at_us
-                .is_some_and(|exp| now_us >= exp);
-        let target_expired = staged_expired || retained_target_expired;
-        let walk_still_live = obs.walk_liveness_deadline_us.is_some_and(|dl| now_us < dl);
-        let walk_bridge_hold = self.local_mux.is_armed() && target_expired && walk_still_live;
-        let expired_without_live_walk = target_expired && !walk_still_live;
+        let valid_staged =
+            staged_same_boot.filter(|s| s.expires_at_companion_us.is_none_or(|exp| now_us < exp));
+        let walk_liveness_expired = obs.walk_liveness_deadline_us.is_some_and(|dl| now_us >= dl);
 
         let trunk_healthy = obs.health.state == LinkHealthState::Healthy
             && obs.health.clock_locked
@@ -648,7 +628,7 @@ impl BipedU2d2Controller {
             || ark_failsafe
             || latched_ark_stop
             || latched_disarm_stop
-            || expired_without_live_walk
+            || walk_liveness_expired
             || matches!(valid_staged.map(|s| s.mode), Some(CompanionMode::Disarmed))
             || (in_active_control
                 && (latched_posture_stop
@@ -658,7 +638,6 @@ impl BipedU2d2Controller {
                     )));
 
         if !self.local_mux.is_armed() {
-            self.active_target_expires_at_us = None;
             if ark_disarmed_clean {
                 self.seen_clean_ark_disarm = true;
             }
@@ -718,52 +697,19 @@ impl BipedU2d2Controller {
         // (blocking new motion targets immediately and letting `step_legged_reflex` run the
         // existing 700 ms `P1_CROUCH_SAFE` cosine descent -> `Torque Enable = 0` -> local disarm).
         if active_stop_trigger {
-            self.active_target_expires_at_us = None;
             let stop_cmd = self.next_cmd(now_us, 0, CompanionMode::Disarmed);
             self.local_mux.update_companion_command(now_us, stop_cmd);
-        } else if walk_bridge_hold {
-            // An individual older Walk target expired, but a timely fresh Walk velocity already
-            // extended live Walk liveness before the next 50 Hz policy tick: hold current measured
-            // joint positions (never extending the expired target and preserving the prior
-            // producer timestamp so the 200 ms watchdog still enforces policy liveness).
-            if self.enabled_axis_mask != 0 {
-                if let Some(hold_targets) = LeggedJointTargets::from_physical(
-                    self.enabled_axis_mask,
-                    &joint_telem.pos_rad,
-                    &[0.0; MAX_JOINTS],
-                    &[0.0; MAX_JOINTS],
-                    &[1.0; MAX_JOINTS],
-                    &[1.0; MAX_JOINTS],
-                ) {
-                    let producer_us = self.last_valid_target_producer_us.min(now_us);
-                    let cmd = self.next_cmd(
-                        producer_us,
-                        self.last_valid_target_source_age_us,
-                        CompanionMode::LeggedJointTargets(hold_targets),
-                    );
-                    self.local_mux.update_companion_command(now_us, cmd);
-                } else {
-                    self.active_target_expires_at_us = None;
-                    let stop_cmd = self.next_cmd(now_us, 0, CompanionMode::Disarmed);
-                    self.local_mux.update_companion_command(now_us, stop_cmd);
-                }
-            } else {
-                let idle_cmd = self.next_cmd(now_us, 0, CompanionMode::BellyFlopPerch);
-                self.local_mux.update_companion_command(now_us, idle_cmd);
-            }
         } else if let Some(staged_cmd) = valid_staged {
             let producer_us = staged_cmd.staged_at_companion_us.min(now_us);
             let source_age_us = producer_us.saturating_sub(staged_cmd.source_companion_us);
-            self.active_target_expires_at_us = staged_cmd.expires_at_companion_us;
-            self.last_valid_target_producer_us = producer_us;
-            self.last_valid_target_source_age_us = source_age_us;
             let cmd = self.next_cmd(producer_us, source_age_us, staged_cmd.mode);
             self.local_mux.update_companion_command(now_us, cmd);
         } else if self.supervisor.phase() == LeggedPosturePhase::ArmedIdle {
             // Keep ArmedIdle alive (torque-off, subject to CommandMux's 10 s idle auto-disarm)
-            // while waiting for Stand/Walk targets; if already CompanionActive and staging clears,
-            // withhold commands so `COMPANION_TIMEOUT_US` or retained target expiry trips stop.
-            self.active_target_expires_at_us = None;
+            // while waiting for Stand/Walk targets; if already Standing/CompanionActive and staging
+            // is expired or cleared, forward nothing so the local mux keeps its last accepted
+            // command until the next staged target, bounded by the unmodified 200 ms
+            // `COMPANION_TIMEOUT_US` producer watchdog.
             let idle_cmd = self.next_cmd(now_us, 0, CompanionMode::BellyFlopPerch);
             self.local_mux.update_companion_command(now_us, idle_cmd);
         }
