@@ -32,6 +32,17 @@ Portions of `bbcore`, `bbdrv`, `bbcrsf`, and `bbnav` incorporate mathematical de
      Copyright (c) 2023 PX4 Development Team. All rights reserved.
      Copyright (C) 2024 PX4 Development Team. All rights reserved.
      Copyright (c) 2024-2026 PX4 Development Team. All rights reserved.
+   - `ARK 12S PAB Power Module` TI `INA238` register map and calibration helpers
+     (`crates/bbdrv/src/ina238.rs`):
+     `PX4/PX4-Autopilot` `src/drivers/power_monitor/ina238/ina238.h`,
+     `src/drivers/power_monitor/ina238/ina238.cpp`
+     @ `8fe762a4514b410efb20b5c9d3b86a7601638aaf`
+     Copyright (c) 2026 PX4 Development Team. All rights reserved.
+     Hardware calibration constants (`0x45`, `0.1 mOhm` shunt, `10-75 V`, `100 A`
+     continuous) cross-checked against ARK Electronics `ARK 12S PAB Power Module`
+     Datasheet Rev 3.1 (`ARK-Electronics/ark-hardware`
+     `datasheets/products/ARK_12S_PAB_Power_Module.toml`
+     @ `74ebbc204bb85dac2eff9c8e958e091cac9680e7`) and TI `INA238` datasheet.
 
    Redistribution and use in source and binary forms, with or without
    modification, are permitted provided that the following conditions are met:

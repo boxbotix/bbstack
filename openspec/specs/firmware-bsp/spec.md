@@ -103,10 +103,10 @@ On `bsp-ark-h7`, `firmware/bbpilot` SHALL configure `USART6` (`420,000` baud: 1-
 - **WHEN** `task check:firmware` builds dev and release ELFs for `bsp-ark-h7` on `thumbv7em-none-eabihf`
 - **THEN** `firmware/bbpilot` wires `ARM_REQUEST_SIGNAL`, `trunk::matches_recent_sent_pong`, and `ImuSession`-fed `StationaryDetector` through `bbcore::reflex::step_inputs` with zero warnings, the ELFs link within Bank 1 (`< 0x0810_0000`), and `PE6` (`nARMED`) + all 9 PWM pins remain locked disarmed
 
-### Requirement: `ARK FPV` `USART1` `2 Mbps` `DxlUartBus` break-before-make DMA driver (`bsp-ark-h7`)
-On `bsp-ark-h7`, `firmware/bbpilot/src/bsp/ark_h7.rs` SHALL implement `DxlUartBus` on `USART1` (`2 Mbps` `8N1`, `PB6` TX `DMA1_CH6`, `PB7` RX `DMA1_CH7` `Pull::Up`, `PB8` `nTX_EN` & `PB9` `nRX_EN` break-before-make with `ISR.TC` wait, `D1 AXISRAM` buffers, `PB8=HIGH` in `emergency_safe_actuators()`), spawning its `200 Hz` `IDs 1..=13` task (`trq = 0`, `vbus_mv = [0, 0]`) only on `Biped` while keeping `board.enforce_disarmed()`.
+### Requirement: `ARK FPV` `GPS` header (`USART1`/`I2C1`, `PB6`–`PB9`) free across all domains (`bsp-ark-h7`)
+On `bsp-ark-h7`, `firmware/bbpilot` SHALL omit `DxlUartBus`, `USART1`/`DMA1_CH6`/`DMA1_CH7` bindings, emergency `PB8`/`PB9` pin writes, and the `bbdxl` crate dependency, leaving `GPS` (`USART1`/`I2C1`, `PB6`–`PB9`) unconfigured across all domains and keeping `Biped` fail-closed disarmed (`PE6` high-Z, all 9 PWM pins `0 V` LOW) until companion `U2D2` ownership lands in `#216`.
 
-#### Scenario: `bsp-ark-h7` links dev and release ELFs cleanly with `USART1` `DxlUartBus` in `D1 AXISRAM` and disarmed safety preserved
-- **WHEN** `task check:firmware` builds and inspects dev and release ELFs for `bsp-ark-h7` on `thumbv7em-none-eabihf`
-- **THEN** `firmware/bbpilot` compiles and links cleanly within Bank 1 (`< 0x0810_0000`) with zero warnings, binds `USART1`/`DMA1_STREAM6`/`DMA1_STREAM7`, places `USART1` DMA buffers in `D1 AXISRAM`, and tri-states `PB8=HIGH` in `emergency_safe_actuators()`
-- **AND** `DxlUartBus` enforces `idle RX` (`PB8=HIGH, PB9=LOW`) and `TX` (`PB9=HIGH -> PB8=LOW -> DMA TX + ISR.TC -> PB8=HIGH -> PB9=LOW`), spawns only on `Biped` (`PB6`–`PB9` untouched on other domains), and keeps `PE6` high-Z and DXL torque off while `board.enforce_disarmed()` remains active
+#### Scenario: `bsp-ark-h7` links cleanly with `GPS` (`PB6`–`PB9`) untouched and `Biped` disarmed fail-closed
+- **WHEN** `task check:firmware` builds and verifies dev and release `bsp-ark-h7` ELFs on `thumbv7em-none-eabihf` and `task check:nostd` + `cargo test -p bbdxl -p bbcore -p bbsim` run
+- **THEN** `firmware/bbpilot` compiles and links cleanly within Bank 1 (`< 0x0810_0000`) with zero warnings, no `DxlUartBus` symbols and no dedicated `USART1`/`DMA1_STREAM6`/`DMA1_STREAM7` handler or driver (preserving only vector-table `DefaultHandler` aliases), `PB6`–`PB9` untouched across all domains, and `PE6` (`nARMED`) locked disarmed
+- **AND** `crates/bbdxl`, `crates/bbcore::legged`, Wire v7 `bbwire` joint frames, and `bbsim::VirtualReflexNode` continue passing without modification

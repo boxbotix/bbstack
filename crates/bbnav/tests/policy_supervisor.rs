@@ -540,6 +540,7 @@ fn duplex_readiness_monotonic_stamp_and_coalesced_rx_helpers_match_literal_oracl
         mcu_imu_latest_ok: true,
         mcu_imu_sample_age_us: Some(500),
         mcu_imu_fault_count: 0,
+        power: bbnav::PowerTelemetry::Unavailable,
     };
     let bounds = ClockSyncBounds {
         offset_us: 2_000_000,

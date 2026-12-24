@@ -18,9 +18,11 @@ use crate::mcap_log::{
     BoundFoxgloveServer, FoxgloveLive, McapRecorder, MultiSinkSummary, SimTruthPoseTap,
     VehicleTapSubscription, create_recording, spawn_sitl_mcap_recorder,
 };
+#[cfg(test)]
+use crate::trunk::spawn_companion_trunk_io;
 use crate::trunk::{
     DEFAULT_TAP_CAPACITY, LinkHealthState, TrunkConfig, TrunkHealthSnapshot,
-    spawn_companion_trunk_io,
+    spawn_companion_trunk_io_with_power,
 };
 use bbcrsf::{
     CRSF_MAX_PACKET_LEN, CRSF_TICKS_MID, CRSF_TICKS_MIN, LinkStatistics, encode_link_statistics,
@@ -864,8 +866,13 @@ pub async fn start_sitl(cfg: &SitlRunConfig) -> Result<SitlRunner, String> {
             tap_capacity: Some(DEFAULT_TAP_CAPACITY),
             ..TrunkConfig::default()
         };
-        let trunk =
-            spawn_companion_trunk_io(comp_rd, comp_wr, trunk_cfg).map_err(|e| e.to_string())?;
+        let trunk = spawn_companion_trunk_io_with_power(
+            comp_rd,
+            comp_wr,
+            trunk_cfg,
+            bbsim::simulated_power_telemetry(domain),
+        )
+        .map_err(|e| e.to_string())?;
         let now = Instant::now();
         let base_us =
             u64::try_from(now.saturating_duration_since(base).as_micros()).unwrap_or(u64::MAX);
@@ -1869,5 +1876,34 @@ mod tests {
             assert_eq!(s.domain, VehicleDomain::SurfaceBoat);
             assert_eq!(s.mcu_offset_us, offset);
         }
+    }
+
+    // spec: wire-link / Companion-side `ARK 12S PAB` (`INA238`) power telemetry on trunk health and SITL
+    #[tokio::test]
+    async fn start_sitl_populates_deterministic_domain_power_telemetry_on_trunk_health() {
+        let cfg = SitlRunConfig {
+            vehicles: vec![VehicleDomain::Biped, VehicleDomain::Rover],
+            mavlink_udp: "127.0.0.1:0".to_string(),
+            duration_ms: None,
+            ..SitlRunConfig::default()
+        };
+        let sitl = start_sitl(&cfg).await.expect("start_sitl");
+        let h0 = *sitl.trunk_health(0).borrow();
+        let h1 = *sitl.trunk_health(1).borrow();
+        assert_eq!(
+            h0.power,
+            bbdrv::ina238::PowerTelemetry::Sample {
+                voltage_mv: 11_100,
+                current_ma: Some(1_200),
+            }
+        );
+        assert_eq!(
+            h1.power,
+            bbdrv::ina238::PowerTelemetry::Sample {
+                voltage_mv: 16_000,
+                current_ma: Some(1_000),
+            }
+        );
+        sitl.shutdown().await;
     }
 }

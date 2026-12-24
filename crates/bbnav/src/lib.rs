@@ -5,9 +5,13 @@ pub mod mavlink;
 pub mod mavlink_udp;
 pub mod mcap_log;
 pub mod policy;
+pub mod power;
 pub mod sitl;
 pub mod soak;
 pub mod trunk;
+
+pub use bbdrv::ina238::PowerTelemetry;
+pub use power::{DEFAULT_POWER_I2C_DEV, DEFAULT_POWER_POLL_INTERVAL_US, Ina238Bus, Ina238Monitor};
 
 pub use bblink_ipc::{
     BblinkClientKey, BblinkCmdReject, BblinkRejectReason, BblinkSupervisoryCmd,

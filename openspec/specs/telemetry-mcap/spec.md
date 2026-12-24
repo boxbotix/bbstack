@@ -57,3 +57,10 @@ Each message SHALL carry `log_time` = companion monotonic time at receipt or, fo
 - **WHEN** interleaved multi-vehicle trunk and `50 Hz` `/sim/truth_pose` broadcasts (including a non-finite float fixture) feed both `.mcap` and Foxglove sinks, and one sink is stalled while vehicles publish at unequal rates so the other sink keeps up (tested with each sink stalled separately)
 - **THEN** producers never block, non-finite floats serialize as `null` matching the embedded `jsonschema`, and after draining each `(sysid, sink)` satisfies produced events during subscription equal data events written or forwarded (excluding generated drop reports) plus the sum of that sink's loss increments
 - **AND** the stalled sink records the exact per-vehicle unequal loss increments on `/sysid/<n>/bbnav/recorder_drops` while the unaffected sink independently retains zero loss and all data events for every vehicle
+
+### Requirement: Derived board power telemetry fields on `/trunk/health` `.mcap` and Foxglove channels
+`bbnav::mcap_log` SHALL derive `power_available: bool`, `battery_voltage_mv: Option<u32>`, and `battery_current_ma: Option<i32>` directly from `TrunkHealthSnapshot.power` on `/trunk/health` (`TrunkHealthRecord`) with embedded `jsonschema` across both `McapRecorder` and read-only `FoxgloveLive`, leaving `/mcu/telemetry` unchanged at Wire v7.
+
+#### Scenario: Independent MCAP reader and read-only Foxglove client validate derived `Unavailable`, voltage-only, and full `/trunk/health` power fields
+- **WHEN** a simulated trunk run records and streams `/trunk/health` snapshots carrying `PowerTelemetry::Unavailable`, `Sample { voltage_mv, current_ma: None }`, and `Sample { voltage_mv, current_ma: Some(i32) }` via `--mcap-out` and `--foxglove-listen 127.0.0.1:0`
+- **THEN** every `/trunk/health` record validates against its embedded `jsonschema` in both the `.mcap` file and the live Foxglove WebSocket stream, keeping `power_available == battery_voltage_mv.is_some()` and serializing absent voltage/current as `null` while preserving exact `mV`/`mA` integers and advertising zero Foxglove client-publish, parameter, or service capabilities

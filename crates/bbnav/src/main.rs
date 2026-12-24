@@ -3,10 +3,10 @@
 use bbnav::mcap_log::{McapRecorder, create_recording, spawn_mcap_recorder, start_foxglove_live};
 use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
-    CompanionTrunkHandle, HitlSoakConfig, SimulatedLink, TrunkConfig, drive_trunk_until_exit_or,
-    format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args, parse_trunk_args,
-    run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk, start_trunk_bblink_ipc,
-    start_trunk_mavlink_udp, start_trunk_policy,
+    CompanionTrunkHandle, HitlSoakConfig, PowerTelemetry, SimulatedLink, TrunkConfig,
+    drive_trunk_until_exit_or, format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args,
+    parse_trunk_args, run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk,
+    start_trunk_bblink_ipc, start_trunk_mavlink_udp, start_trunk_policy,
 };
 use std::io::BufWriter;
 use std::process::ExitCode;
@@ -254,8 +254,9 @@ where
     let param_status_str = snap
         .mcu_param_status
         .map_or_else(|| "none".to_string(), |s| format!("{s:?}"));
+    let power_str = format_power_summary(snap.power);
     println!(
-        "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_domain={} mcu_param_status={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={}",
+        "bbnav trunk: port={} baud={} bench_hold={} state={:?} transport_closed={} clock_locked={} offset_us={} rtt_us={} rx_ok={} rx_telem={} rx_err={} rx_mismatch={} tx_pings={} tx_hellos={} tx_cmds={} mcu_domain={} mcu_param_status={} mcu_crc_err={} mcu_schema_err={} mcu_failsafes={} mcu_imu_avail={} mcu_imu_ok={} mcu_imu_age_us={} mcu_imu_faults={} {}",
         cfg.serial_port,
         cfg.baud_rate,
         cfg.bench_hold,
@@ -280,12 +281,28 @@ where
         snap.mcu_imu_latest_ok,
         imu_age_str,
         snap.mcu_imu_fault_count,
+        power_str,
     );
     if outcome.healthy && recording_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn format_power_summary(power: PowerTelemetry) -> String {
+    let vbat = power
+        .voltage_mv()
+        .map_or_else(|| "none".to_string(), |v| v.to_string());
+    let ibat = power
+        .current_ma()
+        .map_or_else(|| "none".to_string(), |c| c.to_string());
+    format!(
+        "power_avail={} vbat_mv={} ibat_ma={}",
+        power.is_available(),
+        vbat,
+        ibat,
+    )
 }
 
 fn run_sitl_cli(cfg: &SitlRunConfig) -> ExitCode {
@@ -840,5 +857,35 @@ mod tests {
         assert_eq!(run_sitl_cli(&cfg), ExitCode::FAILURE);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // spec: wire-link / Companion-side `ARK 12S PAB` (`INA238`) power telemetry on trunk health and SITL
+    #[test]
+    fn format_power_summary_derives_availability_and_nullable_mv_ma() {
+        assert_eq!(
+            format_power_summary(PowerTelemetry::Unavailable),
+            "power_avail=false vbat_mv=none ibat_ma=none"
+        );
+        assert_eq!(
+            format_power_summary(PowerTelemetry::Sample {
+                voltage_mv: 11_100,
+                current_ma: None,
+            }),
+            "power_avail=true vbat_mv=11100 ibat_ma=none"
+        );
+        assert_eq!(
+            format_power_summary(PowerTelemetry::Sample {
+                voltage_mv: 50_400,
+                current_ma: Some(-12_500),
+            }),
+            "power_avail=true vbat_mv=50400 ibat_ma=-12500"
+        );
+        assert_eq!(
+            format_power_summary(PowerTelemetry::Sample {
+                voltage_mv: 75_000,
+                current_ma: Some(100_000),
+            }),
+            "power_avail=true vbat_mv=75000 ibat_ma=100000"
+        );
     }
 }

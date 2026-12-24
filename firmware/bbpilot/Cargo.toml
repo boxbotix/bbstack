@@ -7,7 +7,6 @@ license = "Apache-2.0 OR MIT"
 [dependencies]
 bbcore = { path = "../../crates/bbcore" }
 bbdrv = { path = "../../crates/bbdrv" }
-bbdxl = { path = "../../crates/bbdxl" }
 bbwire = { path = "../../crates/bbwire" }
 bbcrsf = { path = "../../crates/bbcrsf" }
 cortex-m = { version = "0.7.6", features = ["inline-asm", "critical-section-single-core"] }

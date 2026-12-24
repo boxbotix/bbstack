@@ -365,6 +365,9 @@ pub struct TrunkHealthRecord {
     pub mcu_imu_latest_ok: bool,
     pub mcu_imu_sample_age_us: Option<u64>,
     pub mcu_imu_fault_count: u32,
+    pub power_available: bool,
+    pub battery_voltage_mv: Option<u32>,
+    pub battery_current_ma: Option<i32>,
 }
 
 impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
@@ -405,6 +408,9 @@ impl From<&TrunkHealthSnapshot> for TrunkHealthRecord {
             mcu_imu_latest_ok: h.mcu_imu_latest_ok,
             mcu_imu_sample_age_us: h.mcu_imu_sample_age_us,
             mcu_imu_fault_count: h.mcu_imu_fault_count,
+            power_available: h.power.is_available(),
+            battery_voltage_mv: h.power.voltage_mv(),
+            battery_current_ma: h.power.current_ma(),
         }
     }
 }

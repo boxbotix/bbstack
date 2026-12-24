@@ -18,6 +18,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
+use bbdrv::ina238::PowerTelemetry;
 use bbwire::{
     ArmRequestFrame, ClockSync, CompanionCommand, CompanionFrame, CompanionMode,
     DEFAULT_HELLO_INTERVAL_US, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US,
@@ -475,6 +476,7 @@ pub struct TrunkHealthSnapshot {
     pub mcu_imu_latest_ok: bool,
     pub mcu_imu_sample_age_us: Option<u64>,
     pub mcu_imu_fault_count: u32,
+    pub power: PowerTelemetry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -696,6 +698,21 @@ impl ArmRequestIntent {
 }
 
 #[derive(Debug)]
+enum PowerSource {
+    Fixed(PowerTelemetry),
+    Watch(watch::Receiver<PowerTelemetry>),
+}
+
+impl PowerSource {
+    fn current(&self) -> PowerTelemetry {
+        match self {
+            Self::Fixed(power) => *power,
+            Self::Watch(rx) => *rx.borrow(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct CompanionTrunkCore {
     core_instance_id: u64,
     arm_cancel_epoch: u64,
@@ -731,6 +748,7 @@ pub struct CompanionTrunkCore {
     latest_joint_telemetry: Option<JointTelemetry>,
     latest_joint_telemetry_rx_companion_us: Option<u64>,
     current_boot_loaded_confirmed_us: Option<u64>,
+    power: PowerSource,
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
     rx_pong_frames: u64,
@@ -798,6 +816,7 @@ impl CompanionTrunkCore {
             latest_joint_telemetry: None,
             latest_joint_telemetry_rx_companion_us: None,
             current_boot_loaded_confirmed_us: None,
+            power: PowerSource::Fixed(PowerTelemetry::Unavailable),
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
             rx_pong_frames: 0,
@@ -1740,7 +1759,19 @@ impl CompanionTrunkCore {
             mcu_imu_latest_ok,
             mcu_imu_sample_age_us,
             mcu_imu_fault_count,
+            power: self.current_power(),
         }
+    }
+
+    #[inline]
+    fn current_power(&self) -> PowerTelemetry {
+        self.power.current()
+    }
+
+    /// Binds the companion-side `ARK 12S PAB` [`PowerTelemetry`] source read directly at every
+    /// [`Self::snapshot`] construction without maintaining a separate stale cache.
+    fn set_power_source(&mut self, power: PowerSource) {
+        self.power = power;
     }
 
     /// Synthesizes an atomic [`TrunkStateObservation`] pairing the current `boot_session_epoch`,
@@ -2166,11 +2197,13 @@ pub struct CompanionTrunkHandle {
     bench_hold: bool,
     command_interval_us: u64,
     telemetry_rx: watch::Receiver<Option<McuTelemetry>>,
+    health_tx: watch::Sender<TrunkHealthSnapshot>,
     health_rx: watch::Receiver<TrunkHealthSnapshot>,
     tap: Option<TrunkTap>,
     shutdown_guard: ShutdownOnDrop,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
+    power_task: Option<JoinHandle<()>>,
 }
 
 impl CompanionTrunkHandle {
@@ -2317,10 +2350,19 @@ impl CompanionTrunkHandle {
             .latest_joint_telemetry()
     }
 
-    /// Returns the most recently published [`TrunkHealthSnapshot`].
+    /// Returns the most recently published [`TrunkHealthSnapshot`], refreshed with the latest
+    /// companion-side [`PowerTelemetry`] source value so a failed power poll is never masked by a
+    /// stale trunk-health cache.
     #[must_use]
     pub fn latest_health(&self) -> TrunkHealthSnapshot {
-        *self.health_rx.borrow()
+        let mut snap = *self.health_rx.borrow();
+        snap.power = self
+            .cmd
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_power();
+        snap
     }
 
     /// Returns `true` when this trunk handle was configured with `--bench-hold` (`50 Hz`
@@ -2334,20 +2376,35 @@ impl CompanionTrunkHandle {
     /// final [`TrunkHealthSnapshot`].
     pub async fn shutdown(self) -> TrunkHealthSnapshot {
         let Self {
-            cmd: _,
+            cmd,
             bench_hold: _,
             command_interval_us: _,
             telemetry_rx: _,
+            health_tx,
             health_rx,
             tap: _,
             shutdown_guard,
             reader_task,
             writer_task,
+            power_task,
         } = self;
         drop(shutdown_guard);
         let _ = reader_task.await;
         let _ = writer_task.await;
-        *health_rx.borrow()
+        // Preserve the last published serial health right after both serial tasks stop so waiting
+        // for any in-flight blocking power poll cannot age serial link metrics past
+        // `stale_timeout_us`.
+        let mut snapshot = *health_rx.borrow();
+        if let Some(task) = power_task {
+            let _ = task.await;
+        }
+        snapshot.power = cmd
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_power();
+        let _ = health_tx.send(snapshot);
+        snapshot
     }
 }
 
@@ -2371,6 +2428,81 @@ where
     spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, || Ok(()))
 }
 
+#[cfg(test)]
+type TestPowerPollerFactory =
+    Box<dyn FnOnce(watch::Receiver<bool>) -> (watch::Receiver<PowerTelemetry>, JoinHandle<()>)>;
+
+enum TrunkPowerInput {
+    Fixed(PowerTelemetry),
+    HostPoller,
+    #[cfg(test)]
+    Watch(watch::Receiver<PowerTelemetry>),
+    #[cfg(test)]
+    CustomPoller(TestPowerPollerFactory),
+}
+
+pub(crate) fn spawn_companion_trunk_io_with_power<R, W>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    initial_power: PowerTelemetry,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        || Ok(()),
+        TrunkPowerInput::Fixed(initial_power),
+    )
+}
+
+#[cfg(test)]
+fn spawn_companion_trunk_io_with_power_watch_and_tx_discard<R, W, F>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    on_tx_discard: F,
+    power_rx: watch::Receiver<PowerTelemetry>,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: FnMut() -> std::io::Result<()> + Send + 'static,
+{
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        on_tx_discard,
+        TrunkPowerInput::Watch(power_rx),
+    )
+}
+
+#[cfg(test)]
+fn spawn_companion_trunk_io_with_power_poller<R, W, P>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    spawn_poller: P,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    P: FnOnce(watch::Receiver<bool>) -> (watch::Receiver<PowerTelemetry>, JoinHandle<()>) + 'static,
+{
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        || Ok(()),
+        TrunkPowerInput::CustomPoller(Box::new(spawn_poller)),
+    )
+}
+
 /// Spawns split async COBS reader and scheduled `Ping` + `CompanionCommand` writer tasks with an
 /// `on_tx_discard` callback invoked whenever the link crosses `stale_timeout_us` (latched across
 /// short reconnects between writer ticks while `!transport_closed`) or encounters a bounded TX
@@ -2380,10 +2512,31 @@ where
 /// writer marks `transport_closed` and
 /// stops immediately so unpurged pre-blackout bytes cannot be followed by fresh frames.
 pub fn spawn_companion_trunk_io_with_tx_discard<R, W, F>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    on_tx_discard: F,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: FnMut() -> std::io::Result<()> + Send + 'static,
+{
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        on_tx_discard,
+        TrunkPowerInput::Fixed(PowerTelemetry::Unavailable),
+    )
+}
+
+fn spawn_companion_trunk_io_internal<R, W, F>(
     mut reader: R,
     mut writer: W,
     cfg: TrunkConfig,
     mut on_tx_discard: F,
+    power_input: TrunkPowerInput,
 ) -> Result<CompanionTrunkHandle, TrunkError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -2395,12 +2548,33 @@ where
     let boot = Instant::now();
     let bench_hold = cfg.bench_hold;
     let command_interval_us = cfg.command_interval_us;
-    let core = Arc::new(Mutex::new(CompanionTrunkCore::with_session_nonce(
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (power_source, power_task) = match power_input {
+        TrunkPowerInput::Fixed(power) => (PowerSource::Fixed(power), None),
+        TrunkPowerInput::HostPoller => {
+            let (rx, task) = crate::power::spawn_host_power_poller(
+                crate::power::DEFAULT_POWER_I2C_DEV,
+                crate::power::DEFAULT_POWER_POLL_INTERVAL_US,
+                shutdown_rx.clone(),
+            );
+            (PowerSource::Watch(rx), Some(task))
+        }
+        #[cfg(test)]
+        TrunkPowerInput::Watch(rx) => (PowerSource::Watch(rx), None),
+        #[cfg(test)]
+        TrunkPowerInput::CustomPoller(spawn_poller) => {
+            let (rx, task) = spawn_poller(shutdown_rx.clone());
+            (PowerSource::Watch(rx), Some(task))
+        }
+    };
+    let mut initial_core = CompanionTrunkCore::with_session_nonce(
         cfg.stale_timeout_us,
         cfg.max_rtt_us,
         cfg.max_slew_us,
         next_companion_session_nonce(),
-    )));
+    );
+    initial_core.set_power_source(power_source);
+    let core = Arc::new(Mutex::new(initial_core));
     let initial_health = core
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2421,7 +2595,7 @@ where
     let arm_wake = Arc::new(Notify::new());
     let (telemetry_tx, telemetry_rx) = watch::channel(None);
     let (health_tx, health_rx) = watch::channel(initial_health);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle_health_tx = health_tx.clone();
     let (purge_tx, purge_rx) = watch::channel(0u64);
     let handle_purge_tx = purge_tx.clone();
     let cmd_wake = Arc::new(Notify::new());
@@ -2975,11 +3149,13 @@ where
         bench_hold,
         command_interval_us,
         telemetry_rx,
+        health_tx: handle_health_tx,
         health_rx,
         tap,
         shutdown_guard: ShutdownOnDrop(shutdown_tx),
         reader_task,
         writer_task,
+        power_task,
     })
 }
 
@@ -3422,12 +3598,18 @@ pub fn spawn_serial_trunk_stream(
     let reader = SharedSerialHalf(Arc::clone(&shared));
     let writer = SharedSerialHalf(Arc::clone(&shared));
     let discard_port = shared;
-    spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, move || {
-        let guard = discard_port
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SerialPort::clear(&*guard, ClearBuffer::Output).map_err(std::io::Error::other)
-    })
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        move || {
+            let guard = discard_port
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            SerialPort::clear(&*guard, ClearBuffer::Output).map_err(std::io::Error::other)
+        },
+        TrunkPowerInput::HostPoller,
+    )
 }
 
 /// Opens the configured OS serial port (`8N1` + hardware `RTS`/`CTS`, exclusive lock on Unix) and
@@ -15009,5 +15191,451 @@ mod tests {
         );
         assert_eq!(decoded_frames.len(), 1);
         assert!(matches!(decoded_frames[0], CompanionFrame::Ping(_)));
+    }
+
+    // spec: wire-link / Companion-side `ARK 12S PAB` (`INA238`) power telemetry on trunk health and SITL
+    #[tokio::test]
+    async fn power_watch_unavailable_propagates_across_observe_eof_fatal_tx_and_shutdown() {
+        let sample = PowerTelemetry::Sample {
+            voltage_mv: 50_400,
+            current_ma: Some(10_000),
+        };
+        let base_cfg = TrunkConfig {
+            // Long intervals guarantee zero intervening RX/TX writer ticks between the power watch
+            // transition and EOF / fatal TX / shutdown.
+            ping_interval_us: 60_000_000,
+            command_interval_us: 60_000_000,
+            stale_timeout_us: 60_000_000,
+            write_timeout_us: 100_000,
+            tap_capacity: Some(32),
+            ..TrunkConfig::default()
+        };
+
+        // 1. Reader EOF: Sample -> Unavailable with zero intervening traffic.
+        {
+            let (power_tx, power_rx) = watch::channel(sample);
+            let (comp_rx, mcu_tx) = tokio::io::duplex(1024);
+            let (comp_tx, _mcu_rx) = tokio::io::duplex(1024);
+            let handle = spawn_companion_trunk_io_with_power_watch_and_tx_discard(
+                comp_rx,
+                comp_tx,
+                base_cfg.clone(),
+                || Ok(()),
+                power_rx,
+            )
+            .unwrap();
+            let mut health_rx = handle.health_receiver();
+            let mut tap_rx = handle.tap_receiver().unwrap();
+            assert_eq!(handle.observe_state().health.power, sample);
+            assert_eq!(handle.latest_health().power, sample);
+
+            power_tx.send(PowerTelemetry::Unavailable).unwrap();
+            assert_eq!(
+                handle.observe_state().health.power,
+                PowerTelemetry::Unavailable
+            );
+            assert_eq!(handle.latest_health().power, PowerTelemetry::Unavailable);
+
+            drop(mcu_tx);
+            loop {
+                let snap = *health_rx.borrow_and_update();
+                if snap.transport_closed {
+                    assert_eq!(snap.power, PowerTelemetry::Unavailable);
+                    break;
+                }
+                health_rx.changed().await.unwrap();
+            }
+            let mut saw_terminal_tap = false;
+            while let Ok(ev) = tap_rx.try_recv() {
+                if let TrunkTapEvent::Health { health, .. } = ev
+                    && health.transport_closed
+                {
+                    assert_eq!(health.power, PowerTelemetry::Unavailable);
+                    saw_terminal_tap = true;
+                }
+            }
+            assert!(saw_terminal_tap, "EOF must emit terminal tap health event");
+            let final_snap = handle.shutdown().await;
+            assert!(final_snap.transport_closed);
+            assert_eq!(final_snap.power, PowerTelemetry::Unavailable);
+        }
+
+        // 2. Fatal TX I/O error: Sample -> Unavailable with zero intervening traffic.
+        {
+            let (power_tx, power_rx) = watch::channel(sample);
+            let (comp_rx, _mcu_tx) = tokio::io::duplex(1024);
+            let (comp_tx, mcu_rx) = tokio::io::duplex(1024);
+            let cfg_tx = TrunkConfig {
+                ping_interval_us: 20_000,
+                command_interval_us: 60_000_000,
+                stale_timeout_us: 60_000_000,
+                write_timeout_us: 100_000,
+                tap_capacity: Some(32),
+                ..TrunkConfig::default()
+            };
+            let handle = spawn_companion_trunk_io_with_power_watch_and_tx_discard(
+                comp_rx,
+                comp_tx,
+                cfg_tx,
+                || Ok(()),
+                power_rx,
+            )
+            .unwrap();
+            let mut health_rx = handle.health_receiver();
+            let mut tap_rx = handle.tap_receiver().unwrap();
+            // Let initial Ping deliver so the writer has published Sample into health_rx.
+            loop {
+                let snap = *health_rx.borrow_and_update();
+                if snap.tx_pings_sent >= 1 {
+                    assert_eq!(snap.power, sample);
+                    break;
+                }
+                health_rx.changed().await.unwrap();
+            }
+
+            power_tx.send(PowerTelemetry::Unavailable).unwrap();
+            assert_eq!(
+                handle.observe_state().health.power,
+                PowerTelemetry::Unavailable
+            );
+            drop(mcu_rx);
+            loop {
+                let snap = *health_rx.borrow_and_update();
+                if snap.transport_closed {
+                    assert_eq!(snap.power, PowerTelemetry::Unavailable);
+                    break;
+                }
+                health_rx.changed().await.unwrap();
+            }
+            let mut saw_terminal_tap = false;
+            while let Ok(ev) = tap_rx.try_recv() {
+                if let TrunkTapEvent::Health { health, .. } = ev
+                    && health.transport_closed
+                {
+                    assert_eq!(health.power, PowerTelemetry::Unavailable);
+                    saw_terminal_tap = true;
+                }
+            }
+            assert!(
+                saw_terminal_tap,
+                "fatal TX must emit terminal tap health event"
+            );
+            let final_snap = handle.shutdown().await;
+            assert!(final_snap.transport_closed);
+            assert_eq!(final_snap.power, PowerTelemetry::Unavailable);
+        }
+
+        // 2b. Writer purge (`on_tx_discard`) failure on TX write timeout: Sample -> Unavailable
+        //     with no intervening RX/TX traffic must publish Unavailable in terminal health + tap.
+        {
+            let (power_tx, power_rx) = watch::channel(sample);
+            let (comp_rx, _mcu_tx) = tokio::io::duplex(1024);
+            // Tiny 1-byte duplex buffer with unread peer forces a bounded write timeout -> on_tx_discard Err.
+            let (comp_tx, _mcu_rx_unread) = tokio::io::duplex(1);
+            let cfg_purge = TrunkConfig {
+                ping_interval_us: 20_000,
+                command_interval_us: 60_000_000,
+                stale_timeout_us: 60_000_000,
+                write_timeout_us: 15_000,
+                tap_capacity: Some(32),
+                ..TrunkConfig::default()
+            };
+            let power_tx_cb = power_tx.clone();
+            let handle = spawn_companion_trunk_io_with_power_watch_and_tx_discard(
+                comp_rx,
+                comp_tx,
+                cfg_purge,
+                move || {
+                    // Transition watch right before purge fails, with zero intervening RX/TX.
+                    let _ = power_tx_cb.send(PowerTelemetry::Unavailable);
+                    Err(std::io::Error::other("simulated serial purge failure"))
+                },
+                power_rx,
+            )
+            .unwrap();
+            let mut health_rx = handle.health_receiver();
+            let mut tap_rx = handle.tap_receiver().unwrap();
+            loop {
+                let snap = *health_rx.borrow_and_update();
+                if snap.transport_closed {
+                    assert_eq!(snap.power, PowerTelemetry::Unavailable);
+                    break;
+                }
+                health_rx.changed().await.unwrap();
+            }
+            let mut saw_terminal_tap = false;
+            while let Ok(ev) = tap_rx.try_recv() {
+                if let TrunkTapEvent::Health { health, .. } = ev
+                    && health.transport_closed
+                {
+                    assert_eq!(health.power, PowerTelemetry::Unavailable);
+                    saw_terminal_tap = true;
+                }
+            }
+            assert!(
+                saw_terminal_tap,
+                "purge failure must emit terminal tap health event"
+            );
+            let final_snap = handle.shutdown().await;
+            assert!(final_snap.transport_closed);
+            assert_eq!(final_snap.power, PowerTelemetry::Unavailable);
+            drop(power_tx);
+        }
+
+        // 3. Explicit shutdown: Sample -> Unavailable with zero intervening RX/TX traffic.
+        {
+            let (power_tx, power_rx) = watch::channel(sample);
+            let (comp_rx, _mcu_tx) = tokio::io::duplex(1024);
+            let (comp_tx, _mcu_rx) = tokio::io::duplex(1024);
+            let handle = spawn_companion_trunk_io_with_power_watch_and_tx_discard(
+                comp_rx,
+                comp_tx,
+                base_cfg.clone(),
+                || Ok(()),
+                power_rx,
+            )
+            .unwrap();
+            let health_rx = handle.health_receiver();
+            assert_eq!(handle.observe_state().health.power, sample);
+
+            power_tx.send(PowerTelemetry::Unavailable).unwrap();
+            assert_eq!(
+                handle.observe_state().health.power,
+                PowerTelemetry::Unavailable
+            );
+            assert_eq!(handle.latest_health().power, PowerTelemetry::Unavailable);
+
+            let final_snap = handle.shutdown().await;
+            assert_eq!(final_snap.power, PowerTelemetry::Unavailable);
+            assert_eq!(health_rx.borrow().power, PowerTelemetry::Unavailable);
+        }
+
+        // 4. Fixed SITL power retains its fixed sample across observe_state, EOF, and shutdown.
+        {
+            let (comp_rx, mcu_tx) = tokio::io::duplex(1024);
+            let (comp_tx, _mcu_rx) = tokio::io::duplex(1024);
+            let handle =
+                spawn_companion_trunk_io_with_power(comp_rx, comp_tx, base_cfg, sample).unwrap();
+            let mut health_rx = handle.health_receiver();
+            assert_eq!(handle.observe_state().health.power, sample);
+            assert_eq!(handle.latest_health().power, sample);
+            drop(mcu_tx);
+            loop {
+                let snap = *health_rx.borrow_and_update();
+                if snap.transport_closed {
+                    assert_eq!(snap.power, sample);
+                    break;
+                }
+                health_rx.changed().await.unwrap();
+            }
+            let final_snap = handle.shutdown().await;
+            assert_eq!(final_snap.power, sample);
+        }
+    }
+
+    // spec: wire-link / Companion-side `ARK 12S PAB` (`INA238`) power telemetry on trunk health and SITL
+    #[tokio::test(start_paused = true)]
+    async fn slow_power_task_join_past_stale_timeout_preserves_healthy_stop_and_reports_unavailable()
+     {
+        let sample = PowerTelemetry::Sample {
+            voltage_mv: 50_400,
+            current_ma: Some(10_000),
+        };
+        let cfg = TrunkConfig::default(); // stale_timeout_us = 200_000
+
+        // Helper driving a duplex McuTrunkEndpoint until ClockSync locks and Healthy is reached.
+        async fn run_to_healthy(
+            mcu_rx: &mut tokio::io::DuplexStream,
+            mcu_tx: &mut tokio::io::DuplexStream,
+            ep: &mut McuTrunkEndpoint<8>,
+            health_rx: &mut watch::Receiver<TrunkHealthSnapshot>,
+            mcu_time_us: &mut u64,
+        ) {
+            let mut out_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut rx_buf = [0u8; 2048];
+            let hello = ep.encode_hello(*mcu_time_us, &mut out_buf).unwrap();
+            mcu_tx.write_all(hello).await.unwrap();
+            for _ in 0..40 {
+                let telem = sample_mcu_telemetry(*mcu_time_us, ControlAuthority::McuFailsafe, 0, 0);
+                let telem_wire = ep.encode_telemetry(telem, &mut out_buf).unwrap();
+                mcu_tx.write_all(telem_wire).await.unwrap();
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(30), mcu_rx.read(&mut rx_buf)).await
+                    && n > 0
+                {
+                    let step = ep.ingest_rx_bytes(*mcu_time_us, &rx_buf[..n]);
+                    if step.pongs_queued > 0
+                        && let Ok(Some(pong_wire)) = ep.encode_next_pong(*mcu_time_us, &mut out_buf)
+                    {
+                        mcu_tx.write_all(pong_wire).await.unwrap();
+                    }
+                }
+                tokio::task::yield_now().await;
+                let snap = *health_rx.borrow_and_update();
+                if snap.state == LinkHealthState::Healthy && snap.clock_locked {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                *mcu_time_us += 25_000;
+            }
+            panic!("duplex trunk must reach Healthy + clock_locked");
+        }
+
+        // 1. Healthy stop with a real power_task finishing an in-flight poll 250 ms (> 200 ms
+        //    stale_timeout_us) after stop with Unavailable: final serial state, last_rx_age_us,
+        //    clock_locked, and CLI outcome.healthy must stay preserved while both the returned
+        //    snapshot and cloned health_rx observe Unavailable.
+        {
+            let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+            let handle = spawn_companion_trunk_io_with_power_poller(
+                comp_rx,
+                comp_tx,
+                cfg.clone(),
+                move |mut shutdown_rx| {
+                    let (power_tx, power_rx) = watch::channel(sample);
+                    let task = tokio::spawn(async move {
+                        let _ = shutdown_rx.changed().await;
+                        // Simulate an in-flight blocking I²C poll finishing 250 ms (> 200 ms)
+                        // after serial tasks have stopped, publishing Unavailable on failure.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let _ = power_tx.send(PowerTelemetry::Unavailable);
+                    });
+                    (power_rx, task)
+                },
+            )
+            .unwrap();
+
+            let mut health_rx = handle.health_receiver();
+            let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(91);
+            let mut mcu_time_us = 100_000u64;
+            run_to_healthy(
+                &mut mcu_rx,
+                &mut mcu_tx,
+                &mut ep,
+                &mut health_rx,
+                &mut mcu_time_us,
+            )
+            .await;
+
+            let pre_stop = handle.latest_health();
+            assert_eq!(pre_stop.state, LinkHealthState::Healthy);
+            assert!(pre_stop.clock_locked);
+            assert!(!pre_stop.transport_closed);
+            assert_eq!(pre_stop.power, sample);
+            assert!(
+                pre_stop
+                    .last_rx_age_us
+                    .is_some_and(|age| age < cfg.stale_timeout_us)
+            );
+
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let driver = tokio::spawn(drive_trunk_until_exit_or(handle, None, async move {
+                let _ = stop_rx.await;
+            }));
+            stop_tx.send(()).unwrap();
+            let outcome = driver.await.unwrap();
+
+            assert!(
+                outcome.healthy,
+                "delayed power task join past 200 ms must not turn a healthy stop into failure"
+            );
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Healthy);
+            assert!(!outcome.snapshot.transport_closed);
+            assert!(outcome.snapshot.clock_locked);
+            assert!(
+                outcome
+                    .snapshot
+                    .last_rx_age_us
+                    .is_some_and(|age| age < cfg.stale_timeout_us),
+                "last_rx_age_us must reflect serial stop time, not power-task join delay: {:?}",
+                outcome.snapshot.last_rx_age_us
+            );
+            assert_eq!(outcome.snapshot.power, PowerTelemetry::Unavailable);
+
+            let sub_snap = *health_rx.borrow();
+            assert_eq!(sub_snap.state, LinkHealthState::Healthy);
+            assert_eq!(sub_snap.power, PowerTelemetry::Unavailable);
+            assert_eq!(sub_snap.last_rx_age_us, outcome.snapshot.last_rx_age_us);
+        }
+
+        // 2. Actual stale link (MCU silent > 200 ms BEFORE stop) must still fail even with fast
+        //    power_task shutdown.
+        {
+            let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+            let handle = spawn_companion_trunk_io_with_power_poller(
+                comp_rx,
+                comp_tx,
+                cfg.clone(),
+                move |mut shutdown_rx| {
+                    let (_power_tx, power_rx) = watch::channel(sample);
+                    let task = tokio::spawn(async move {
+                        let _ = shutdown_rx.changed().await;
+                    });
+                    (power_rx, task)
+                },
+            )
+            .unwrap();
+
+            let mut health_rx = handle.health_receiver();
+            let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(92);
+            let mut mcu_time_us = 100_000u64;
+            run_to_healthy(
+                &mut mcu_rx,
+                &mut mcu_tx,
+                &mut ep,
+                &mut health_rx,
+                &mut mcu_time_us,
+            )
+            .await;
+
+            // Stop MCU traffic and let the running trunk cross stale_timeout_us naturally.
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            let outcome = drive_trunk_until_exit_or(handle, None, async {}).await;
+            assert!(!outcome.healthy, "actual stale link must still fail");
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
+            assert!(!outcome.snapshot.transport_closed);
+            assert_eq!(outcome.snapshot.power, sample);
+        }
+
+        // 3. Actual EOF before stop must still fail with transport_closed + Offline + Unavailable.
+        {
+            let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+            let handle = spawn_companion_trunk_io_with_power_poller(
+                comp_rx,
+                comp_tx,
+                cfg,
+                move |mut shutdown_rx| {
+                    let (power_tx, power_rx) = watch::channel(sample);
+                    let task = tokio::spawn(async move {
+                        let _ = shutdown_rx.changed().await;
+                        let _ = power_tx.send(PowerTelemetry::Unavailable);
+                    });
+                    (power_rx, task)
+                },
+            )
+            .unwrap();
+
+            let mut health_rx = handle.health_receiver();
+            let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(93);
+            let mut mcu_time_us = 100_000u64;
+            run_to_healthy(
+                &mut mcu_rx,
+                &mut mcu_tx,
+                &mut ep,
+                &mut health_rx,
+                &mut mcu_time_us,
+            )
+            .await;
+
+            drop(mcu_tx);
+            let outcome = drive_trunk_until_exit_or(handle, None, std::future::pending()).await;
+            assert!(!outcome.healthy, "EOF must fail");
+            assert!(outcome.snapshot.transport_closed);
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
+            assert_eq!(outcome.snapshot.power, PowerTelemetry::Unavailable);
+        }
     }
 }
