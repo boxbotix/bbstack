@@ -4,6 +4,7 @@ Track: `design` (safety-path changes in `firmware/bbpilot/src/**` and `crates/bb
 Addresses: #215
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:625518e13007
 
 ## Decisions you are making by approving
 
