@@ -2381,7 +2381,7 @@ impl CompanionTrunkHandle {
             command_interval_us: _,
             telemetry_rx: _,
             health_tx,
-            health_rx: _,
+            health_rx,
             tap: _,
             shutdown_guard,
             reader_task,
@@ -2391,14 +2391,18 @@ impl CompanionTrunkHandle {
         drop(shutdown_guard);
         let _ = reader_task.await;
         let _ = writer_task.await;
+        // Preserve the last published serial health right after both serial tasks stop so waiting
+        // for any in-flight blocking power poll cannot age serial link metrics past
+        // `stale_timeout_us`.
+        let mut snapshot = *health_rx.borrow();
         if let Some(task) = power_task {
             let _ = task.await;
         }
-        let snapshot = cmd
+        snapshot.power = cmd
             .core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot(elapsed_us(cmd.boot));
+            .current_power();
         let _ = health_tx.send(snapshot);
         snapshot
     }
@@ -2424,11 +2428,17 @@ where
     spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, || Ok(()))
 }
 
+#[cfg(test)]
+type TestPowerPollerFactory =
+    Box<dyn FnOnce(watch::Receiver<bool>) -> (watch::Receiver<PowerTelemetry>, JoinHandle<()>)>;
+
 enum TrunkPowerInput {
     Fixed(PowerTelemetry),
     HostPoller,
     #[cfg(test)]
     Watch(watch::Receiver<PowerTelemetry>),
+    #[cfg(test)]
+    CustomPoller(TestPowerPollerFactory),
 }
 
 pub(crate) fn spawn_companion_trunk_io_with_power<R, W>(
@@ -2469,6 +2479,27 @@ where
         cfg,
         on_tx_discard,
         TrunkPowerInput::Watch(power_rx),
+    )
+}
+
+#[cfg(test)]
+fn spawn_companion_trunk_io_with_power_poller<R, W, P>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    spawn_poller: P,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    P: FnOnce(watch::Receiver<bool>) -> (watch::Receiver<PowerTelemetry>, JoinHandle<()>) + 'static,
+{
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        || Ok(()),
+        TrunkPowerInput::CustomPoller(Box::new(spawn_poller)),
     )
 }
 
@@ -2530,6 +2561,11 @@ where
         }
         #[cfg(test)]
         TrunkPowerInput::Watch(rx) => (PowerSource::Watch(rx), None),
+        #[cfg(test)]
+        TrunkPowerInput::CustomPoller(spawn_poller) => {
+            let (rx, task) = spawn_poller(shutdown_rx.clone());
+            (PowerSource::Watch(rx), Some(task))
+        }
     };
     let mut initial_core = CompanionTrunkCore::with_session_nonce(
         cfg.stale_timeout_us,
@@ -15394,6 +15430,212 @@ mod tests {
             }
             let final_snap = handle.shutdown().await;
             assert_eq!(final_snap.power, sample);
+        }
+    }
+
+    // spec: wire-link / Companion-side `ARK 12S PAB` (`INA238`) power telemetry on trunk health and SITL
+    #[tokio::test(start_paused = true)]
+    async fn slow_power_task_join_past_stale_timeout_preserves_healthy_stop_and_reports_unavailable()
+     {
+        let sample = PowerTelemetry::Sample {
+            voltage_mv: 50_400,
+            current_ma: Some(10_000),
+        };
+        let cfg = TrunkConfig::default(); // stale_timeout_us = 200_000
+
+        // Helper driving a duplex McuTrunkEndpoint until ClockSync locks and Healthy is reached.
+        async fn run_to_healthy(
+            mcu_rx: &mut tokio::io::DuplexStream,
+            mcu_tx: &mut tokio::io::DuplexStream,
+            ep: &mut McuTrunkEndpoint<8>,
+            health_rx: &mut watch::Receiver<TrunkHealthSnapshot>,
+            mcu_time_us: &mut u64,
+        ) {
+            let mut out_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut rx_buf = [0u8; 2048];
+            let hello = ep.encode_hello(*mcu_time_us, &mut out_buf).unwrap();
+            mcu_tx.write_all(hello).await.unwrap();
+            for _ in 0..40 {
+                let telem = sample_mcu_telemetry(*mcu_time_us, ControlAuthority::McuFailsafe, 0, 0);
+                let telem_wire = ep.encode_telemetry(telem, &mut out_buf).unwrap();
+                mcu_tx.write_all(telem_wire).await.unwrap();
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(30), mcu_rx.read(&mut rx_buf)).await
+                    && n > 0
+                {
+                    let step = ep.ingest_rx_bytes(*mcu_time_us, &rx_buf[..n]);
+                    if step.pongs_queued > 0
+                        && let Ok(Some(pong_wire)) = ep.encode_next_pong(*mcu_time_us, &mut out_buf)
+                    {
+                        mcu_tx.write_all(pong_wire).await.unwrap();
+                    }
+                }
+                tokio::task::yield_now().await;
+                let snap = *health_rx.borrow_and_update();
+                if snap.state == LinkHealthState::Healthy && snap.clock_locked {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                *mcu_time_us += 25_000;
+            }
+            panic!("duplex trunk must reach Healthy + clock_locked");
+        }
+
+        // 1. Healthy stop with a real power_task finishing an in-flight poll 250 ms (> 200 ms
+        //    stale_timeout_us) after stop with Unavailable: final serial state, last_rx_age_us,
+        //    clock_locked, and CLI outcome.healthy must stay preserved while both the returned
+        //    snapshot and cloned health_rx observe Unavailable.
+        {
+            let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+            let handle = spawn_companion_trunk_io_with_power_poller(
+                comp_rx,
+                comp_tx,
+                cfg.clone(),
+                move |mut shutdown_rx| {
+                    let (power_tx, power_rx) = watch::channel(sample);
+                    let task = tokio::spawn(async move {
+                        let _ = shutdown_rx.changed().await;
+                        // Simulate an in-flight blocking I²C poll finishing 250 ms (> 200 ms)
+                        // after serial tasks have stopped, publishing Unavailable on failure.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let _ = power_tx.send(PowerTelemetry::Unavailable);
+                    });
+                    (power_rx, task)
+                },
+            )
+            .unwrap();
+
+            let mut health_rx = handle.health_receiver();
+            let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(91);
+            let mut mcu_time_us = 100_000u64;
+            run_to_healthy(
+                &mut mcu_rx,
+                &mut mcu_tx,
+                &mut ep,
+                &mut health_rx,
+                &mut mcu_time_us,
+            )
+            .await;
+
+            let pre_stop = handle.latest_health();
+            assert_eq!(pre_stop.state, LinkHealthState::Healthy);
+            assert!(pre_stop.clock_locked);
+            assert!(!pre_stop.transport_closed);
+            assert_eq!(pre_stop.power, sample);
+            assert!(
+                pre_stop
+                    .last_rx_age_us
+                    .is_some_and(|age| age < cfg.stale_timeout_us)
+            );
+
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let driver = tokio::spawn(drive_trunk_until_exit_or(handle, None, async move {
+                let _ = stop_rx.await;
+            }));
+            stop_tx.send(()).unwrap();
+            let outcome = driver.await.unwrap();
+
+            assert!(
+                outcome.healthy,
+                "delayed power task join past 200 ms must not turn a healthy stop into failure"
+            );
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Healthy);
+            assert!(!outcome.snapshot.transport_closed);
+            assert!(outcome.snapshot.clock_locked);
+            assert!(
+                outcome
+                    .snapshot
+                    .last_rx_age_us
+                    .is_some_and(|age| age < cfg.stale_timeout_us),
+                "last_rx_age_us must reflect serial stop time, not power-task join delay: {:?}",
+                outcome.snapshot.last_rx_age_us
+            );
+            assert_eq!(outcome.snapshot.power, PowerTelemetry::Unavailable);
+
+            let sub_snap = *health_rx.borrow();
+            assert_eq!(sub_snap.state, LinkHealthState::Healthy);
+            assert_eq!(sub_snap.power, PowerTelemetry::Unavailable);
+            assert_eq!(sub_snap.last_rx_age_us, outcome.snapshot.last_rx_age_us);
+        }
+
+        // 2. Actual stale link (MCU silent > 200 ms BEFORE stop) must still fail even with fast
+        //    power_task shutdown.
+        {
+            let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+            let handle = spawn_companion_trunk_io_with_power_poller(
+                comp_rx,
+                comp_tx,
+                cfg.clone(),
+                move |mut shutdown_rx| {
+                    let (_power_tx, power_rx) = watch::channel(sample);
+                    let task = tokio::spawn(async move {
+                        let _ = shutdown_rx.changed().await;
+                    });
+                    (power_rx, task)
+                },
+            )
+            .unwrap();
+
+            let mut health_rx = handle.health_receiver();
+            let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(92);
+            let mut mcu_time_us = 100_000u64;
+            run_to_healthy(
+                &mut mcu_rx,
+                &mut mcu_tx,
+                &mut ep,
+                &mut health_rx,
+                &mut mcu_time_us,
+            )
+            .await;
+
+            // Stop MCU traffic and let the running trunk cross stale_timeout_us naturally.
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            let outcome = drive_trunk_until_exit_or(handle, None, async {}).await;
+            assert!(!outcome.healthy, "actual stale link must still fail");
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
+            assert!(!outcome.snapshot.transport_closed);
+            assert_eq!(outcome.snapshot.power, sample);
+        }
+
+        // 3. Actual EOF before stop must still fail with transport_closed + Offline + Unavailable.
+        {
+            let (comp_rx, mut mcu_tx) = tokio::io::duplex(4096);
+            let (comp_tx, mut mcu_rx) = tokio::io::duplex(4096);
+            let handle = spawn_companion_trunk_io_with_power_poller(
+                comp_rx,
+                comp_tx,
+                cfg,
+                move |mut shutdown_rx| {
+                    let (power_tx, power_rx) = watch::channel(sample);
+                    let task = tokio::spawn(async move {
+                        let _ = shutdown_rx.changed().await;
+                        let _ = power_tx.send(PowerTelemetry::Unavailable);
+                    });
+                    (power_rx, task)
+                },
+            )
+            .unwrap();
+
+            let mut health_rx = handle.health_receiver();
+            let mut ep = McuTrunkEndpoint::<8>::with_session_nonce(93);
+            let mut mcu_time_us = 100_000u64;
+            run_to_healthy(
+                &mut mcu_rx,
+                &mut mcu_tx,
+                &mut ep,
+                &mut health_rx,
+                &mut mcu_time_us,
+            )
+            .await;
+
+            drop(mcu_tx);
+            let outcome = drive_trunk_until_exit_or(handle, None, std::future::pending()).await;
+            assert!(!outcome.healthy, "EOF must fail");
+            assert!(outcome.snapshot.transport_closed);
+            assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
+            assert_eq!(outcome.snapshot.power, PowerTelemetry::Unavailable);
         }
     }
 }
