@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::trunk::{
-    ClockSyncBounds, CompanionTrunkHandle, LinkHealthState, PolicyActionTap, PolicyObservationTap,
-    TrunkCommandHandle,
+    ClockSyncBounds, CompanionTrunkHandle, JointClockDomain, LinkHealthState, PolicyActionTap,
+    PolicyObservationTap, TrunkCommandHandle,
 };
 
 /// Policy loop cadence (`20_000 us` = `50 Hz`).
@@ -180,6 +180,35 @@ pub fn validate_feedback_at(
     jt: &JointTelemetry,
     jt_rx_us: u64,
 ) -> Result<(u64, [f32; 3]), PolicyTickReject> {
+    validate_feedback_with_clock_at(
+        now_companion_us,
+        clock_bounds,
+        telem,
+        telem_rx_us,
+        jt,
+        jt_rx_us,
+        JointClockDomain::Mcu,
+    )
+}
+
+/// Validates domain, IMU readiness (`latest_read_ok` + `McuTelemetry::fresh_body_rates`), and the
+/// fixed `50_000 us` bounded feedback budget at `now_companion_us` for either MCU-clock
+/// ([`JointClockDomain::Mcu`]) or local companion-clock ([`JointClockDomain::Companion`])
+/// [`JointTelemetry`].
+///
+/// For [`JointClockDomain::Companion`], validates the original local monotonic sample timestamp
+/// `jt.uptime_us` directly against `now_companion_us` with no synthetic MCU clock offset: under
+/// `scale_interval_upper_bound_us` (`100 ppm`), `50_000 us` bounded age (`49_995 us` raw elapsed)
+/// passes and `50_001 us` bounded age (`49_996 us` raw elapsed) fails closed.
+pub fn validate_feedback_with_clock_at(
+    now_companion_us: u64,
+    clock_bounds: ClockSyncBounds,
+    telem: &McuTelemetry,
+    telem_rx_us: u64,
+    jt: &JointTelemetry,
+    jt_rx_us: u64,
+    jt_clock: JointClockDomain,
+) -> Result<(u64, [f32; 3]), PolicyTickReject> {
     if telem.param_status != ParamLoadStatus::Loaded || !is_legged_domain(telem.domain) {
         return Err(PolicyTickReject::NonLeggedOrUnloadedDomain);
     }
@@ -209,34 +238,45 @@ pub fn validate_feedback_at(
     else {
         return Err(PolicyTickReject::StaleOrInvalidImu);
     };
-    let Some(jt_mapped_us) =
-        mcu_to_companion_lower_bound_us(jt.uptime_us, now_companion_us, clock_bounds)
-    else {
-        return Err(PolicyTickReject::StaleJointTelemetry);
-    };
 
-    // Causal receipt upper bounds: a sample cannot be younger than its own delivery receipt or
-    // the MCU-clock lead of a newer peer frame's delivery receipt. Reject pre-epoch underflow.
+    // Causal receipt upper bounds: a sample cannot be younger than its own delivery receipt.
     let Some(imu_receipt_bound_us) = telem_rx_us.checked_sub(imu_mcu_age_us) else {
         return Err(PolicyTickReject::StaleOrInvalidImu);
     };
     let mut imu_source_us = imu_mapped_us.min(imu_receipt_bound_us);
-    if jt.uptime_us >= imu_sample_mcu_us {
-        let imu_lag_behind_jt_us = jt.uptime_us - imu_sample_mcu_us;
-        let Some(imu_from_jt_bound_us) = jt_rx_us.checked_sub(imu_lag_behind_jt_us) else {
-            return Err(PolicyTickReject::StaleOrInvalidImu);
-        };
-        imu_source_us = imu_source_us.min(imu_from_jt_bound_us);
-    }
 
-    let mut jt_source_us = jt_mapped_us.min(jt_rx_us);
-    if telem.uptime_us >= jt.uptime_us {
-        let jt_lag_behind_telem_us = telem.uptime_us - jt.uptime_us;
-        let Some(jt_from_telem_bound_us) = telem_rx_us.checked_sub(jt_lag_behind_telem_us) else {
-            return Err(PolicyTickReject::StaleJointTelemetry);
-        };
-        jt_source_us = jt_source_us.min(jt_from_telem_bound_us);
-    }
+    let jt_source_us = match jt_clock {
+        JointClockDomain::Mcu => {
+            let Some(jt_mapped_us) =
+                mcu_to_companion_lower_bound_us(jt.uptime_us, now_companion_us, clock_bounds)
+            else {
+                return Err(PolicyTickReject::StaleJointTelemetry);
+            };
+            if jt.uptime_us >= imu_sample_mcu_us {
+                let imu_lag_behind_jt_us = jt.uptime_us - imu_sample_mcu_us;
+                let Some(imu_from_jt_bound_us) = jt_rx_us.checked_sub(imu_lag_behind_jt_us) else {
+                    return Err(PolicyTickReject::StaleOrInvalidImu);
+                };
+                imu_source_us = imu_source_us.min(imu_from_jt_bound_us);
+            }
+            let mut source_us = jt_mapped_us.min(jt_rx_us);
+            if telem.uptime_us >= jt.uptime_us {
+                let jt_lag_behind_telem_us = telem.uptime_us - jt.uptime_us;
+                let Some(jt_from_telem_bound_us) = telem_rx_us.checked_sub(jt_lag_behind_telem_us)
+                else {
+                    return Err(PolicyTickReject::StaleJointTelemetry);
+                };
+                source_us = source_us.min(jt_from_telem_bound_us);
+            }
+            source_us
+        }
+        JointClockDomain::Companion => {
+            if jt.uptime_us > jt_rx_us {
+                return Err(PolicyTickReject::StaleJointTelemetry);
+            }
+            jt.uptime_us
+        }
+    };
 
     if scale_interval_upper_bound_us(now_companion_us - imu_source_us) > POLICY_FEEDBACK_BUDGET_US {
         return Err(PolicyTickReject::StaleOrInvalidImu);
@@ -371,14 +411,16 @@ impl PolicySupervisor {
                 0,
             );
         };
+        let jt_clock = obs.joint_telemetry_clock.unwrap_or(JointClockDomain::Mcu);
 
-        let (_entry_source_us, body_rates_frd) = match validate_feedback_at(
+        let (_entry_source_us, body_rates_frd) = match validate_feedback_with_clock_at(
             entry_us,
             orig_clock_bounds,
             &telem,
             telem_rx_us,
             &jt,
             jt_rx_us,
+            jt_clock,
         ) {
             Ok(v) => v,
             Err(reject) => {
@@ -492,13 +534,14 @@ impl PolicySupervisor {
 
         // Original inputs must remain within the 50 ms budget at staging under the entry
         // conservative clock bounds; bind wire staging to the oldest source timestamp.
-        let (source_companion_us, _) = match validate_feedback_at(
+        let (source_companion_us, _) = match validate_feedback_with_clock_at(
             stage_us,
             orig_clock_bounds,
             &telem,
             telem_rx_us,
             &jt,
             jt_rx_us,
+            jt_clock,
         ) {
             Ok(v) => v,
             Err(reject) => {
@@ -534,13 +577,17 @@ impl PolicySupervisor {
                 inference_us,
             );
         };
-        if let Err(reject) = validate_feedback_at(
+        let cur_jt_clock = stage_obs
+            .joint_telemetry_clock
+            .unwrap_or(JointClockDomain::Mcu);
+        if let Err(reject) = validate_feedback_with_clock_at(
             stage_us,
             orig_clock_bounds,
             &cur_telem,
             cur_telem_rx_us,
             &cur_jt,
             cur_jt_rx_us,
+            cur_jt_clock,
         ) {
             return self.fail_closed(
                 reject,

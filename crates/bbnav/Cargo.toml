@@ -10,6 +10,7 @@ homepage.workspace = true
 bbcore = { path = "../bbcore" }
 bbcrsf = { path = "../bbcrsf" }
 bbdrv = { path = "../bbdrv" }
+bbdxl = { path = "../bbdxl" }
 bbpolicy = { path = "../bbpolicy" }
 bbsim = { path = "../bbsim" }
 bbwire = { path = "../bbwire" }

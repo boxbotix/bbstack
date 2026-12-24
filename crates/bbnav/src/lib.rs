@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod bblink_ipc;
+pub mod dxl_u2d2;
 pub mod mavlink;
 pub mod mavlink_udp;
 pub mod mcap_log;
@@ -11,6 +12,13 @@ pub mod soak;
 pub mod trunk;
 
 pub use bbdrv::ina238::PowerTelemetry;
+pub use dxl_u2d2::{
+    BIPED_JOINT_MASK, BIPED_SERVO_COUNT, BIPED_SERVO_IDS, BipedU2d2Controller, DXL_U2D2_PERIOD_US,
+    DXL_U2D2_RX_DEADLINE_US, DXL_U2D2_SHUTDOWN_TIMEOUT_US, FTDI_REQUIRED_LATENCY_MS,
+    LINUX_FTDI_SYSFS_ROOT, TrunkDxlU2d2Task, U2d2Error, build_u2d2_serial_port_builder,
+    joint_bus_to_wire_telemetry, open_u2d2_serial, spawn_u2d2_jointbus_io, start_trunk_dxl_u2d2,
+    supervisor_phase_label, verify_or_set_ftdi_latency_timer, xl430_read_to_joint_bus_telemetry,
+};
 pub use power::{DEFAULT_POWER_I2C_DEV, DEFAULT_POWER_POLL_INTERVAL_US, Ina238Bus, Ina238Monitor};
 
 pub use bblink_ipc::{
@@ -41,7 +49,7 @@ pub use mavlink_udp::{MAVLINK_EDGE_PERIOD_US, TrunkMavlinkEdge, start_trunk_mavl
 pub use policy::{
     POLICY_FEEDBACK_BUDGET_US, POLICY_MAX_JOINTS, POLICY_PERIOD_US, PolicySupervisor,
     PolicyTickOutcome, PolicyTickReject, StampedTwist, TrunkPolicyTask, resolve_twist,
-    start_trunk_policy, validate_feedback_at,
+    start_trunk_policy, validate_feedback_at, validate_feedback_with_clock_at,
 };
 pub use soak::{
     BlackoutCycleBracket, BracketRejectReason, CampaignReport, DEFAULT_HITL_BLACKOUT_INTERVAL_S,
@@ -56,9 +64,10 @@ pub use trunk::{
     ARM_INTENT_MAX_COMPANION_AGE_US, ArmRequestIntent, ClockSyncBounds, CompanionTrunkCore,
     CompanionTrunkHandle, DEFAULT_COMMAND_INTERVAL_US, DEFAULT_PING_INTERVAL_US,
     DEFAULT_SERIAL_PORT, DEFAULT_SYSID, DEFAULT_TAP_CAPACITY, DEFAULT_WRITE_TIMEOUT_US,
-    LinkHealthState, MAX_INFLIGHT_PINGS, PolicyActionTap, PolicyObservationTap, TrunkCommandHandle,
-    TrunkConfig, TrunkError, TrunkHealthSnapshot, TrunkRunOutcome, TrunkStateObservation,
-    TrunkTapEvent, build_serial_port_builder, drive_trunk_until_exit, drive_trunk_until_exit_or,
+    JointClockDomain, JointTelemetryTap, LinkHealthState, MAX_INFLIGHT_PINGS, PolicyActionTap,
+    PolicyObservationTap, TrunkCommandHandle, TrunkConfig, TrunkError, TrunkHealthSnapshot,
+    TrunkRunOutcome, TrunkStateObservation, TrunkTapEvent, build_serial_port_builder,
+    drive_trunk_until_exit, drive_trunk_until_exit_or, drive_trunk_until_exit_with_pre_shutdown,
     open_serial_trunk, parse_trunk_args, spawn_companion_trunk_io,
     spawn_companion_trunk_io_with_tx_discard, spawn_serial_trunk, spawn_serial_trunk_stream,
 };

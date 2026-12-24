@@ -61,8 +61,25 @@ pub const XL430_ADDR_PRESENT_VELOCITY: u16 = 128;
 /// XL430-W250-T RAM `Present Position` register address (`4` bytes LE, `0..=4095`).
 pub const XL430_ADDR_PRESENT_POSITION: u16 = 132;
 
+/// XL430-W250-T RAM `Present Input Voltage` register address (`2` bytes LE, `0.1 V/LSB`).
+pub const XL430_ADDR_PRESENT_INPUT_VOLTAGE: u16 = 144;
+
+/// XL430-W250-T RAM `Present Temperature` register address (`1` byte, `1 °C/LSB`).
+pub const XL430_ADDR_PRESENT_TEMPERATURE: u16 = 146;
+
 /// Combined `Sync Read` byte count for `Present Velocity` (`4 B`) + `Present Position` (`4 B`).
 pub const XL430_SYNC_READ_LEN: u16 = 8;
+
+/// Combined `Sync Read` byte count for `Addr 128..=146` (`Present Velocity` `4 B` +
+/// `Present Position` `4 B` + trajectories `8 B` + `Present Input Voltage` `2 B` +
+/// `Present Temperature` `1 B`).
+pub const XL430_SYNC_READ_TELEM_LEN: u16 = 19;
+
+/// Maximum raw `Present Input Voltage` value (`655` = `65.5 V` = `65_500 mV`) representable in `u16`.
+pub const XL430_VBUS_MAX_RAW: u16 = 655;
+
+/// Maximum raw `Present Temperature` value (`127 °C`) representable in `i8`.
+pub const XL430_TEMP_MAX_RAW: u8 = 127;
 
 /// Minimum XL430-W250-T single-turn position tick (`0` = `-pi rad`).
 pub const XL430_POS_MIN_TICKS: i32 = 0;
@@ -184,6 +201,22 @@ pub fn xl430_raw_vel_to_rad_s(raw_vel: i32) -> Result<f32, DxlError> {
     }
     let rad_s = (raw_vel as f64) * XL430_VEL_RPM_PER_LSB * core::f64::consts::TAU / 60.0;
     Ok(canonical_zero(rad_s as f32))
+}
+
+/// Converts an XL430-W250-T `Present Input Voltage` raw register (`0..=655`, `0.1 V/LSB`) to `mV`.
+pub const fn xl430_raw_voltage_to_mv(raw_0p1v: u16) -> Result<u16, DxlError> {
+    if raw_0p1v > XL430_VBUS_MAX_RAW {
+        return Err(DxlError::OutOfRange);
+    }
+    Ok(raw_0p1v * 100)
+}
+
+/// Converts an XL430-W250-T `Present Temperature` raw register (`0..=127`, `1 °C/LSB`) to `°C`.
+pub const fn xl430_raw_temp_to_c(raw_temp: u8) -> Result<i8, DxlError> {
+    if raw_temp > XL430_TEMP_MAX_RAW {
+        return Err(DxlError::OutOfRange);
+    }
+    Ok(raw_temp as i8)
 }
 
 fn validate_unique_ids(ids: impl Iterator<Item = u8>, count: usize) -> Result<(), DxlError> {
@@ -332,16 +365,37 @@ pub fn encode_sync_write_goal_position(
     w.finish()
 }
 
-/// Encodes a Protocol 2.0 `Sync Read (0x82)` packet reading `Present Velocity` + `Present Position`
-/// (`Addr 128`, `8 B x N`).
-pub fn encode_sync_read_present_vel_pos(ids: &[u8], out: &mut [u8]) -> Result<usize, DxlError> {
+fn encode_sync_read_block(
+    start_addr: u16,
+    data_len: u16,
+    ids: &[u8],
+    out: &mut [u8],
+) -> Result<usize, DxlError> {
     validate_unique_ids(ids.iter().copied(), ids.len())?;
     let mut w = StuffedWriter::new(out, DXL_BROADCAST_ID)?;
     w.push_byte(DXL_INST_SYNC_READ)?;
-    w.push_slice(&XL430_ADDR_PRESENT_VELOCITY.to_le_bytes())?;
-    w.push_slice(&XL430_SYNC_READ_LEN.to_le_bytes())?;
+    w.push_slice(&start_addr.to_le_bytes())?;
+    w.push_slice(&data_len.to_le_bytes())?;
     w.push_slice(ids)?;
     w.finish()
+}
+
+/// Encodes a Protocol 2.0 `Sync Read (0x82)` packet reading `Present Velocity` + `Present Position`
+/// (`Addr 128`, `8 B x N`).
+pub fn encode_sync_read_present_vel_pos(ids: &[u8], out: &mut [u8]) -> Result<usize, DxlError> {
+    encode_sync_read_block(XL430_ADDR_PRESENT_VELOCITY, XL430_SYNC_READ_LEN, ids, out)
+}
+
+/// Encodes a Protocol 2.0 `Sync Read (0x82)` packet reading `Addr 128..=146` (`19 B x N`):
+/// `Present Velocity`, `Present Position`, trajectories (ignored), `Present Input Voltage`, and
+/// `Present Temperature` in a single bus transaction.
+pub fn encode_sync_read_present_telemetry(ids: &[u8], out: &mut [u8]) -> Result<usize, DxlError> {
+    encode_sync_read_block(
+        XL430_ADDR_PRESENT_VELOCITY,
+        XL430_SYNC_READ_TELEM_LEN,
+        ids,
+        out,
+    )
 }
 
 /// Decoded Protocol 2.0 `Status (0x55)` frame with unstuffed parameter bytes.
@@ -402,6 +456,43 @@ impl DxlStatusFrame {
         Ok((
             xl430_raw_vel_to_rad_s(vel_raw)?,
             xl430_ticks_to_rad(pos_ticks)?,
+        ))
+    }
+
+    /// Decodes a 19-byte XL430-W250-T `Sync Read (Addr 128, 19 B)` status payload into
+    /// `(present_velocity_raw, present_position_ticks, present_input_voltage_0p1v, present_temp_c)`
+    /// after validating all XL430 bounds (ignoring trajectory bytes `8..16`).
+    pub fn parse_xl430_telemetry_raw(&self) -> Result<(i32, i32, u16, u8), DxlError> {
+        let p = self.params();
+        if p.len() != XL430_SYNC_READ_TELEM_LEN as usize {
+            return Err(DxlError::UnexpectedParamLen {
+                expected: XL430_SYNC_READ_TELEM_LEN as usize,
+                actual: p.len(),
+            });
+        }
+        let vel_raw = i32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        let pos_ticks = i32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let vbus_raw = u16::from_le_bytes([p[16], p[17]]);
+        let temp_raw = p[18];
+        if !(-XL430_VEL_MAX_RAW..=XL430_VEL_MAX_RAW).contains(&vel_raw)
+            || !(XL430_POS_MIN_TICKS..=XL430_POS_MAX_TICKS).contains(&pos_ticks)
+            || vbus_raw > XL430_VBUS_MAX_RAW
+            || temp_raw > XL430_TEMP_MAX_RAW
+        {
+            return Err(DxlError::OutOfRange);
+        }
+        Ok((vel_raw, pos_ticks, vbus_raw, temp_raw))
+    }
+
+    /// Decodes a 19-byte XL430-W250-T `Sync Read (Addr 128, 19 B)` status payload directly into
+    /// `(vel_rad_s, pos_rad, vbus_mv, temp_c)`.
+    pub fn parse_xl430_telemetry_si(&self) -> Result<(f32, f32, u16, i8), DxlError> {
+        let (vel_raw, pos_ticks, vbus_raw, temp_raw) = self.parse_xl430_telemetry_raw()?;
+        Ok((
+            xl430_raw_vel_to_rad_s(vel_raw)?,
+            xl430_ticks_to_rad(pos_ticks)?,
+            xl430_raw_voltage_to_mv(vbus_raw)?,
+            xl430_raw_temp_to_c(temp_raw)?,
         ))
     }
 }
@@ -682,24 +773,68 @@ pub fn drain_stale_rx<S: DxlRxSource>(
     }
 }
 
-/// Collects `Sync Read` `Status (0x55)` replies for `servo_ids` up to absolute `deadline_us`,
-/// checking absolute time BEFORE every read/retry AND BEFORE accepting returned bytes, and
-/// marking every missing servo with [`DXL_FAULT_TIMEOUT_BIT`].
-pub async fn collect_xl430_sync_read<const N: usize, S: DxlRxSource>(
+/// Decoded extended `Sync Read (Addr 128, 19 B)` telemetry summary across `N` servos for one
+/// bounded response window, carrying per-servo input voltage (`mV`) and temperature (`°C`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Xl430TelemetrySyncReadResult<const N: usize> {
+    pub seen_mask: u16,
+    pub vel_rad_s: [f32; N],
+    pub pos_rad: [f32; N],
+    pub vbus_mv: [u16; N],
+    pub temp_c: [i8; N],
+    pub fault: [u8; N],
+}
+
+impl<const N: usize> Xl430TelemetrySyncReadResult<N> {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            seen_mask: 0,
+            vel_rad_s: [0.0; N],
+            pos_rad: [0.0; N],
+            vbus_mv: [0; N],
+            temp_c: [0; N],
+            fault: [0; N],
+        }
+    }
+
+    /// Returns the lowest valid `Present Input Voltage` (`mV`) across servos that responded in
+    /// this cycle, or `0 mV` when zero expected servos responded (never substituting stale data).
+    #[must_use]
+    pub fn min_seen_vbus_mv(&self) -> u16 {
+        let mut min_mv: Option<u16> = None;
+        for i in 0..N {
+            let bit = 1u16.checked_shl(i as u32).unwrap_or(0);
+            if (self.seen_mask & bit) != 0 {
+                let v = self.vbus_mv[i];
+                min_mv = Some(match min_mv {
+                    Some(cur) => cur.min(v),
+                    None => v,
+                });
+            }
+        }
+        min_mv.unwrap_or(0)
+    }
+}
+
+async fn collect_xl430_frames<const N: usize, S: DxlRxSource, F>(
     source: &mut S,
     parser: &mut DxlStatusParser,
     servo_ids: &[u8; N],
     deadline_us: u64,
-) -> Xl430SyncReadResult<N> {
+    seen_mask: &mut u16,
+    fault: &mut [u8; N],
+    mut on_frame: F,
+) where
+    F: FnMut(usize, &DxlStatusFrame) -> bool,
+{
     let mut expected_mask = 0u16;
     for k in 0..N {
         expected_mask |= 1u16.checked_shl(k as u32).unwrap_or(0);
     }
 
-    let mut result = Xl430SyncReadResult::<N>::empty();
     let mut rx_chunk = [0u8; 64];
-
-    while result.seen_mask != expected_mask {
+    while *seen_mask != expected_mask {
         if source.now_us() >= deadline_us {
             break;
         }
@@ -714,12 +849,10 @@ pub async fn collect_xl430_sync_read<const N: usize, S: DxlRxSource>(
                     if let Ok(frame) = outcome {
                         for (idx, &sid) in servo_ids.iter().enumerate() {
                             if sid == frame.id {
-                                result.fault[idx] = frame.error;
-                                if let Ok((vel_rad_s, pos_rad)) = frame.parse_xl430_vel_pos_si() {
+                                fault[idx] = frame.error;
+                                if on_frame(idx, &frame) {
                                     let bit = 1u16.checked_shl(idx as u32).unwrap_or(0);
-                                    result.seen_mask |= bit;
-                                    result.vel_rad_s[idx] = vel_rad_s;
-                                    result.pos_rad[idx] = pos_rad;
+                                    *seen_mask |= bit;
                                 }
                                 break;
                             }
@@ -734,12 +867,83 @@ pub async fn collect_xl430_sync_read<const N: usize, S: DxlRxSource>(
         }
     }
 
-    for i in 0..N {
+    for (i, slot) in fault.iter_mut().enumerate().take(N) {
         let bit = 1u16.checked_shl(i as u32).unwrap_or(0);
-        if (result.seen_mask & bit) == 0 {
-            result.fault[i] |= DXL_FAULT_TIMEOUT_BIT;
+        if (*seen_mask & bit) == 0 {
+            *slot |= DXL_FAULT_TIMEOUT_BIT;
         }
     }
+}
+
+/// Collects `Sync Read` `Status (0x55)` replies for `servo_ids` up to absolute `deadline_us`,
+/// checking absolute time BEFORE every read/retry AND BEFORE accepting returned bytes, and
+/// marking every missing servo with [`DXL_FAULT_TIMEOUT_BIT`].
+pub async fn collect_xl430_sync_read<const N: usize, S: DxlRxSource>(
+    source: &mut S,
+    parser: &mut DxlStatusParser,
+    servo_ids: &[u8; N],
+    deadline_us: u64,
+) -> Xl430SyncReadResult<N> {
+    let mut result = Xl430SyncReadResult::<N>::empty();
+    let mut seen_mask = 0u16;
+    let mut fault = [0u8; N];
+    collect_xl430_frames(
+        source,
+        parser,
+        servo_ids,
+        deadline_us,
+        &mut seen_mask,
+        &mut fault,
+        |idx, frame| {
+            if let Ok((vel_rad_s, pos_rad)) = frame.parse_xl430_vel_pos_si() {
+                result.vel_rad_s[idx] = vel_rad_s;
+                result.pos_rad[idx] = pos_rad;
+                true
+            } else {
+                false
+            }
+        },
+    )
+    .await;
+    result.seen_mask = seen_mask;
+    result.fault = fault;
+    result
+}
+
+/// Collects extended `19 B` `Sync Read (Addr 128..=146)` `Status (0x55)` replies for `servo_ids`
+/// up to absolute `deadline_us`, decoding velocity, position, input voltage (`mV`), and
+/// temperature (`°C`) while marking every missing or invalid servo with [`DXL_FAULT_TIMEOUT_BIT`].
+pub async fn collect_xl430_telemetry_sync_read<const N: usize, S: DxlRxSource>(
+    source: &mut S,
+    parser: &mut DxlStatusParser,
+    servo_ids: &[u8; N],
+    deadline_us: u64,
+) -> Xl430TelemetrySyncReadResult<N> {
+    let mut result = Xl430TelemetrySyncReadResult::<N>::empty();
+    let mut seen_mask = 0u16;
+    let mut fault = [0u8; N];
+    collect_xl430_frames(
+        source,
+        parser,
+        servo_ids,
+        deadline_us,
+        &mut seen_mask,
+        &mut fault,
+        |idx, frame| {
+            if let Ok((vel_rad_s, pos_rad, vbus_mv, temp_c)) = frame.parse_xl430_telemetry_si() {
+                result.vel_rad_s[idx] = vel_rad_s;
+                result.pos_rad[idx] = pos_rad;
+                result.vbus_mv[idx] = vbus_mv;
+                result.temp_c[idx] = temp_c;
+                true
+            } else {
+                false
+            }
+        },
+    )
+    .await;
+    result.seen_mask = seen_mask;
+    result.fault = fault;
     result
 }
 
@@ -1466,8 +1670,8 @@ mod tests {
         ));
         assert_eq!(r1.seen_mask, 0x0FFF);
         assert_eq!(r1.fault[12] & DXL_FAULT_TIMEOUT_BIT, DXL_FAULT_TIMEOUT_BIT);
-        for i in 0..12 {
-            assert_eq!(r1.fault[i], 0);
+        for &f in &r1.fault[..12] {
+            assert_eq!(f, 0);
         }
 
         // 2. Expiry coinciding with a ready read (`at_us == deadline_us`): late reply MUST be
@@ -1536,6 +1740,278 @@ mod tests {
             let expected_vel = xl430_raw_vel_to_rad_s((i as i32) + 1).unwrap();
             assert!((r4.pos_rad[i] - expected_pos).abs() < 1e-6);
             assert!((r4.vel_rad_s[i] - expected_vel).abs() < 1e-6);
+        }
+    }
+
+    fn encode_xl430_telem_status_frame(
+        id: u8,
+        error: u8,
+        vel_raw: i32,
+        pos_ticks: i32,
+        traj_bytes: [u8; 8],
+        vbus_raw: u16,
+        temp_raw: u8,
+    ) -> ([u8; 40], usize) {
+        let mut params = [0u8; 20];
+        params[0] = error;
+        params[1..5].copy_from_slice(&vel_raw.to_le_bytes());
+        params[5..9].copy_from_slice(&pos_ticks.to_le_bytes());
+        params[9..17].copy_from_slice(&traj_bytes);
+        params[17..19].copy_from_slice(&vbus_raw.to_le_bytes());
+        params[19] = temp_raw;
+        let mut out = [0u8; 40];
+        let len = encode_instruction_packet(id, DXL_INST_STATUS, &params, &mut out).unwrap();
+        (out, len)
+    }
+
+    // spec: dxl-bus / `XL430-W250-T` voltage and temperature `Sync Read` decoding (`crates/bbdxl`)
+    #[test]
+    fn sync_read_19b_telemetry_matches_bitwise_crc16_oracle_and_decodes_voltage_temp_bounds() {
+        let ids: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let mut wire = [0u8; 64];
+        let n = encode_sync_read_present_telemetry(&ids, &mut wire).unwrap();
+        // Header (4) + ID=0xFE (1) + LEN=20 (2) + INST=0x82 (1) + ADDR=128 (2) + DATA_LEN=19 (2) + 13 IDs + CRC (2) = 27 B.
+        assert_eq!(n, 27);
+        let expected_body: [u8; 25] = [
+            0xFF, 0xFF, 0xFD, 0x00, 0xFE, 0x14, 0x00, 0x82, 0x80, 0x00, 0x13, 0x00, 1, 2, 3, 4, 5,
+            6, 7, 8, 9, 10, 11, 12, 13,
+        ];
+        assert_eq!(&wire[..25], &expected_body);
+        let expected_crc = bitwise_crc16_oracle(&expected_body);
+        assert_eq!(u16::from_le_bytes([wire[25], wire[26]]), expected_crc);
+
+        // Literal-oracle voltage (`0.1 V/LSB -> mV`) and temperature (`1 C/LSB -> i8`) bounds.
+        assert_eq!(xl430_raw_voltage_to_mv(0), Ok(0));
+        assert_eq!(xl430_raw_voltage_to_mv(102), Ok(10_200));
+        assert_eq!(xl430_raw_voltage_to_mv(111), Ok(11_100));
+        assert_eq!(xl430_raw_voltage_to_mv(655), Ok(65_500));
+        assert_eq!(xl430_raw_voltage_to_mv(656), Err(DxlError::OutOfRange));
+        assert_eq!(xl430_raw_voltage_to_mv(u16::MAX), Err(DxlError::OutOfRange));
+
+        assert_eq!(xl430_raw_temp_to_c(0), Ok(0));
+        assert_eq!(xl430_raw_temp_to_c(25), Ok(25));
+        assert_eq!(xl430_raw_temp_to_c(80), Ok(80));
+        assert_eq!(xl430_raw_temp_to_c(127), Ok(127));
+        assert_eq!(xl430_raw_temp_to_c(128), Err(DxlError::OutOfRange));
+        assert_eq!(xl430_raw_temp_to_c(u8::MAX), Err(DxlError::OutOfRange));
+
+        // 19 B Status packet containing byte-stuffed `0xFF 0xFF 0xFD` inside ignored trajectory bytes.
+        let (frame_bytes, frame_len) = encode_xl430_telem_status_frame(
+            5,
+            0x00,
+            -100,
+            3072,
+            [0xFF, 0xFF, 0xFD, 0x11, 0x22, 0x33, 0x44, 0x55],
+            111,
+            42,
+        );
+        let mut parser = DxlStatusParser::new();
+        let mut decoded = None;
+        parser.push_bytes(&frame_bytes[..frame_len], |res| {
+            decoded = Some(res.unwrap());
+        });
+        let frame = decoded.unwrap();
+        assert_eq!(frame.parse_xl430_telemetry_raw(), Ok((-100, 3072, 111, 42)));
+        let (vel, pos, vbus_mv, temp_c) = frame.parse_xl430_telemetry_si().unwrap();
+        assert!((vel - (-100.0 * 0.229 * core::f64::consts::TAU / 60.0) as f32).abs() < 1e-5);
+        assert!((pos - core::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert_eq!(vbus_mv, 11_100);
+        assert_eq!(temp_c, 42);
+
+        // Wrong length (8 B instead of 19 B) and out-of-range voltage/temp fail closed.
+        let (short_bytes, short_len) = encode_xl430_status_frame(5, 0, 0, 2048);
+        let mut short_frame = None;
+        parser.push_bytes(&short_bytes[..short_len], |res| {
+            short_frame = Some(res.unwrap());
+        });
+        assert_eq!(
+            short_frame.unwrap().parse_xl430_telemetry_raw(),
+            Err(DxlError::UnexpectedParamLen {
+                expected: 19,
+                actual: 8,
+            })
+        );
+
+        let (bad_v, bad_v_len) = encode_xl430_telem_status_frame(5, 0, 0, 2048, [0; 8], 656, 25);
+        let mut bad_v_frame = None;
+        parser.push_bytes(&bad_v[..bad_v_len], |res| {
+            bad_v_frame = Some(res.unwrap());
+        });
+        assert_eq!(
+            bad_v_frame.unwrap().parse_xl430_telemetry_raw(),
+            Err(DxlError::OutOfRange)
+        );
+
+        let (bad_t, bad_t_len) = encode_xl430_telem_status_frame(5, 0, 0, 2048, [0; 8], 111, 128);
+        let mut bad_t_frame = None;
+        parser.push_bytes(&bad_t[..bad_t_len], |res| {
+            bad_t_frame = Some(res.unwrap());
+        });
+        assert_eq!(
+            bad_t_frame.unwrap().parse_xl430_telemetry_raw(),
+            Err(DxlError::OutOfRange)
+        );
+
+        // Inclusive upper bounds (`vbus_raw = 655`, `temp_raw = 127`) succeed, while out-of-range
+        // `vel_raw` (`1024`) and `pos_ticks` (`4096`) each fail closed independently.
+        let (max_ok, max_ok_len) =
+            encode_xl430_telem_status_frame(5, 0, 1023, 4095, [0; 8], 655, 127);
+        let mut max_ok_frame = None;
+        parser.push_bytes(&max_ok[..max_ok_len], |res| {
+            max_ok_frame = Some(res.unwrap());
+        });
+        assert_eq!(
+            max_ok_frame.unwrap().parse_xl430_telemetry_raw(),
+            Ok((1023, 4095, 655, 127))
+        );
+
+        for (vel, pos) in [(1024, 2048), (-1024, 2048), (0, 4096), (0, -1)] {
+            let (bad_k, bad_k_len) =
+                encode_xl430_telem_status_frame(5, 0, vel, pos, [0; 8], 111, 30);
+            let mut bad_k_frame = None;
+            parser.push_bytes(&bad_k[..bad_k_len], |res| {
+                bad_k_frame = Some(res.unwrap());
+            });
+            assert_eq!(
+                bad_k_frame.unwrap().parse_xl430_telemetry_raw(),
+                Err(DxlError::OutOfRange)
+            );
+        }
+    }
+
+    struct MockTelemRx {
+        now_us: u64,
+        events: [([u8; 40], usize, u64); 16],
+        event_count: usize,
+        event_idx: usize,
+    }
+
+    impl MockTelemRx {
+        fn new(now_us: u64) -> Self {
+            Self {
+                now_us,
+                events: [([0u8; 40], 0, 0); 16],
+                event_count: 0,
+                event_idx: 0,
+            }
+        }
+
+        fn push(&mut self, data: [u8; 40], len: usize, at_us: u64) {
+            self.events[self.event_count] = (data, len, at_us);
+            self.event_count += 1;
+        }
+    }
+
+    impl DxlRxSource for MockTelemRx {
+        type Error = ();
+
+        fn now_us(&self) -> u64 {
+            self.now_us
+        }
+
+        fn try_drain_rx(&mut self, _buf: &mut [u8]) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn restart_rx(&mut self) {}
+
+        async fn read_until_deadline(
+            &mut self,
+            buf: &mut [u8],
+            deadline_us: u64,
+        ) -> Option<Result<usize, Self::Error>> {
+            if self.now_us >= deadline_us || self.event_idx >= self.event_count {
+                self.now_us = deadline_us;
+                return None;
+            }
+            let (data, len, at_us) = self.events[self.event_idx];
+            self.event_idx += 1;
+            self.now_us = at_us;
+            buf[..len].copy_from_slice(&data[..len]);
+            Some(Ok(len))
+        }
+    }
+
+    // spec: dxl-bus / `XL430-W250-T` voltage and temperature `Sync Read` decoding (`crates/bbdxl`)
+    #[test]
+    fn collect_xl430_telemetry_aggregates_min_seen_vbus_and_marks_missing_or_invalid_servos() {
+        let ids: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let mut parser = DxlStatusParser::new();
+
+        // 1. All 13 healthy with one servo sagging to 10.1 V (10_100 mV) while others are 11.2+ V.
+        let mut rx_sag = MockTelemRx::new(1_000);
+        for id in 1..=13u8 {
+            let v_raw = if id == 7 {
+                101
+            } else {
+                112 + u16::from(id) % 3
+            };
+            let (f, l) =
+                encode_xl430_telem_status_frame(id, 0, i32::from(id), 2048, [0; 8], v_raw, 30 + id);
+            rx_sag.push(f, l, 1_000 + u64::from(id) * 100);
+        }
+        let res_sag = block_on_ready(collect_xl430_telemetry_sync_read(
+            &mut rx_sag,
+            &mut parser,
+            &ids,
+            5_000,
+        ));
+        assert_eq!(res_sag.seen_mask, 0x1FFF);
+        assert_eq!(res_sag.min_seen_vbus_mv(), 10_100);
+        assert_eq!(res_sag.vbus_mv[6], 10_100);
+        assert_eq!(res_sag.temp_c[6], 37);
+        assert_eq!(res_sag.fault, [0; 13]);
+
+        // 2. Partial timeout (ID 13 silent) + invalid out-of-range voltage on ID 12 (raw 656):
+        //    only IDs 1..=11 count as seen (`min = 11_300 mV`); IDs 12 and 13 carry TIMEOUT bit.
+        let mut rx_partial = MockTelemRx::new(10_000);
+        for id in 1..=11u8 {
+            let (f, l) = encode_xl430_telem_status_frame(
+                id,
+                0,
+                0,
+                2048,
+                [0; 8],
+                113 + u16::from(id) % 2,
+                35,
+            );
+            rx_partial.push(f, l, 10_000 + u64::from(id) * 100);
+        }
+        let (bad12, bad12_len) =
+            encode_xl430_telem_status_frame(12, 0x00, 0, 2048, [0; 8], 656, 35);
+        rx_partial.push(bad12, bad12_len, 11_200);
+        let res_partial = block_on_ready(collect_xl430_telemetry_sync_read(
+            &mut rx_partial,
+            &mut parser,
+            &ids,
+            15_000,
+        ));
+        assert_eq!(res_partial.seen_mask, 0x07FF);
+        assert_eq!(res_partial.min_seen_vbus_mv(), 11_300);
+        assert_eq!(
+            res_partial.fault[11] & DXL_FAULT_TIMEOUT_BIT,
+            DXL_FAULT_TIMEOUT_BIT
+        );
+        assert_eq!(
+            res_partial.fault[12] & DXL_FAULT_TIMEOUT_BIT,
+            DXL_FAULT_TIMEOUT_BIT
+        );
+        for &f in &res_partial.fault[..11] {
+            assert_eq!(f, 0);
+        }
+
+        // 3. All silent -> seen_mask == 0, min_seen_vbus_mv() == 0, all 13 carry TIMEOUT bit.
+        let mut rx_empty = MockTelemRx::new(20_000);
+        let res_empty = block_on_ready(collect_xl430_telemetry_sync_read(
+            &mut rx_empty,
+            &mut parser,
+            &ids,
+            25_000,
+        ));
+        assert_eq!(res_empty.seen_mask, 0);
+        assert_eq!(res_empty.min_seen_vbus_mv(), 0);
+        for &f in &res_empty.fault {
+            assert_eq!(f & DXL_FAULT_TIMEOUT_BIT, DXL_FAULT_TIMEOUT_BIT);
         }
     }
 }

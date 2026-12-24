@@ -39,7 +39,8 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::trunk::{
-    LinkHealthState, PolicyActionTap, PolicyObservationTap, TrunkHealthSnapshot, TrunkTapEvent,
+    JointClockDomain, JointTelemetryTap, LinkHealthState, PolicyActionTap, PolicyObservationTap,
+    TrunkHealthSnapshot, TrunkTapEvent,
 };
 
 /// Decoded MCU telemetry frames.
@@ -54,6 +55,8 @@ pub const TOPIC_DROPS: &str = "/bbnav/recorder_drops";
 pub const TOPIC_POLICY_OBSERVATION: &str = "/policy/observation";
 /// Policy tick raw/clamped actions, joint targets, inference latency, and fail-closed status.
 pub const TOPIC_POLICY_ACTION: &str = "/policy/action";
+/// Joint bus telemetry (kinematics, rail/per-servo voltage, temperature, faults, supervisor phase).
+pub const TOPIC_JOINT_TELEMETRY: &str = "/joint/telemetry";
 /// Simulated vehicle ground-truth state and WGS84 pose (`bbnav sitl`).
 pub const TOPIC_TRUTH_POSE: &str = "/sim/truth_pose";
 
@@ -585,9 +588,66 @@ impl From<&SimTruthPoseTap> for SimTruthPoseRecord {
     }
 }
 
-/// The six trunk recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub enum JointClockDomainRecord {
+    Mcu,
+    Companion,
+}
+
+impl From<JointClockDomain> for JointClockDomainRecord {
+    fn from(d: JointClockDomain) -> Self {
+        match d {
+            JointClockDomain::Mcu => Self::Mcu,
+            JointClockDomain::Companion => Self::Companion,
+        }
+    }
+}
+
+/// One `/joint/telemetry` message: true-joint kinematics, active-rail and optional per-servo
+/// voltage (`mV`), per-servo temperatures (`°C`), fault masks, and optional supervisor phase /
+/// FTDI latency metadata. Non-finite floats serialize as JSON `null`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct JointTelemetryRecord {
+    pub tick_companion_us: u64,
+    pub clock_offset_us: Option<i64>,
+    pub uptime_us: u64,
+    pub clock_domain: JointClockDomainRecord,
+    pub active_mask: u16,
+    pub pos_rad: [Option<f32>; MAX_JOINTS],
+    pub vel_rad_s: [Option<f32>; MAX_JOINTS],
+    pub trq_nm: [Option<f32>; MAX_JOINTS],
+    pub vbus_mv: [u16; 2],
+    pub servo_vbus_mv: Option<[u16; MAX_JOINTS]>,
+    pub temp_c: [i8; MAX_JOINTS],
+    pub fault: [u8; MAX_JOINTS],
+    pub supervisor_phase: Option<String>,
+    pub latency_timer_ms: Option<u8>,
+}
+
+impl From<&JointTelemetryTap> for JointTelemetryRecord {
+    fn from(jt: &JointTelemetryTap) -> Self {
+        Self {
+            tick_companion_us: jt.tick_companion_us,
+            clock_offset_us: jt.clock_offset_us,
+            uptime_us: jt.uptime_us,
+            clock_domain: jt.clock_domain.into(),
+            active_mask: jt.active_mask,
+            pos_rad: jt.pos_rad.map(|v| v.and_then(finite)),
+            vel_rad_s: jt.vel_rad_s.map(|v| v.and_then(finite)),
+            trq_nm: jt.trq_nm.map(|v| v.and_then(finite)),
+            vbus_mv: jt.vbus_mv,
+            servo_vbus_mv: jt.servo_vbus_mv,
+            temp_c: jt.temp_c,
+            fault: jt.fault,
+            supervisor_phase: jt.supervisor_phase.clone(),
+            latency_timer_ms: jt.latency_timer_ms,
+        }
+    }
+}
+
+/// The seven trunk recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
 #[must_use]
-pub fn channel_specs() -> [ChannelSpec; 6] {
+pub fn channel_specs() -> [ChannelSpec; TRUNK_CHANNEL_COUNT] {
     [
         ChannelSpec {
             topic: TOPIC_TELEMETRY,
@@ -619,6 +679,11 @@ pub fn channel_specs() -> [ChannelSpec; 6] {
             schema_name: "bbnav.PolicyActionRecord",
             schema_json: json_schema::<PolicyActionRecord>(),
         },
+        ChannelSpec {
+            topic: TOPIC_JOINT_TELEMETRY,
+            schema_name: "bbnav.JointTelemetryRecord",
+            schema_json: json_schema::<JointTelemetryRecord>(),
+        },
     ]
 }
 
@@ -638,13 +703,15 @@ const CH_HEALTH: usize = 2;
 const CH_DROPS: usize = 3;
 const CH_POLICY_OBSERVATION: usize = 4;
 const CH_POLICY_ACTION: usize = 5;
-const CH_TRUTH_POSE: usize = 6;
-const SITL_CHANNEL_COUNT: usize = 7;
+const CH_JOINT_TELEMETRY: usize = 6;
+const TRUNK_CHANNEL_COUNT: usize = 7;
+const CH_TRUTH_POSE: usize = 7;
+const SITL_CHANNEL_COUNT: usize = 8;
 
 /// A tap item serialized for one channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedMessage {
-    /// Index into [`channel_specs`] (or `6` for [`truth_pose_channel_spec`]).
+    /// Index into [`channel_specs`] (or `7` for [`truth_pose_channel_spec`]).
     pub channel: usize,
     pub log_time_ns: u64,
     pub publish_time_ns: u64,
@@ -771,6 +838,21 @@ pub fn encode_tap_event(event: &TrunkTapEvent) -> EncodedMessage {
                 log_time_ns,
                 publish_time_ns: log_time_ns,
                 data: to_json(&PolicyActionRecord::from(act.as_ref())),
+            }
+        }
+        TrunkTapEvent::JointTelemetry(jt) => {
+            let log_time_ns = us_to_ns(jt.tick_companion_us);
+            let publish_time_ns = match jt.clock_domain {
+                JointClockDomain::Mcu => {
+                    mcu_us_to_companion_ns(jt.uptime_us, jt.clock_offset_us, log_time_ns)
+                }
+                JointClockDomain::Companion => us_to_ns(jt.uptime_us),
+            };
+            EncodedMessage {
+                channel: CH_JOINT_TELEMETRY,
+                log_time_ns,
+                publish_time_ns,
+                data: to_json(&JointTelemetryRecord::from(jt.as_ref())),
             }
         }
     }
@@ -1117,7 +1199,8 @@ impl<W: Write + Seek> McapRecorder<W> {
             }
             TrunkTapEvent::CommandSent { .. }
             | TrunkTapEvent::PolicyObservation(_)
-            | TrunkTapEvent::PolicyAction(_) => {}
+            | TrunkTapEvent::PolicyAction(_)
+            | TrunkTapEvent::JointTelemetry(_) => {}
         }
         let msg = shift_encoded_time(encode_tap_event(event), trunk_boot_offset_us);
         self.write_encoded_for(vehicle_idx, &msg, false)
@@ -1745,7 +1828,7 @@ fn register_foxglove_channels(
     let mut channels = Vec::with_capacity(if include_truth_pose {
         SITL_CHANNEL_COUNT
     } else {
-        6
+        TRUNK_CHANNEL_COUNT
     });
     for spec in channel_specs() {
         let topic = prefixed_topic(topic_prefix, spec.topic);

@@ -149,6 +149,7 @@ dependencies = [
  "bbcore",
  "bbcrsf",
  "bbdrv",
+ "bbdxl",
  "bbpolicy",
  "bbsim",
  "bbwire",

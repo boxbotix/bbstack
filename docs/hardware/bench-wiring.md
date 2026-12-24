@@ -369,7 +369,7 @@ Matches standard Pixhawk Debug Mini (`JST-SH` 1.0 mm pitch; pairs directly with 
      #dtoverlay=imx708,cam0
      #dtoverlay=imx708
 
-     # I2C1 (GPIO2/GPIO3 on Molex POWER Pins 3-4 for ARK PAB Power INA226; add i2c-dev to /etc/modules-load.d/ for /dev/i2c-1)
+     # I2C1 (GPIO2/GPIO3 on Molex POWER Pins 3-4 for ARK 12S PAB Power Module TI INA238 @ 0x45; add i2c-dev to /etc/modules-load.d/ for /dev/i2c-1)
      dtparam=i2c_arm=on
 
      # UART0 3.3V debug console (GPIO14/15 -> /dev/ttyAMA0)
@@ -401,7 +401,15 @@ Matches standard Pixhawk Debug Mini (`JST-SH` 1.0 mm pitch; pairs directly with 
      dtparam=pwr_led_trigger=default-on
      ```
 5. **First boot & device check:**
-   * Safely eject `bootfs`, **unplug the 4-pin `USB` flashing cable**, power-cycle the **6-pin Molex `POWER` cable**, wait ~30 s for rootfs expansion, SSH in (`ssh <user>@bbnav-bench.local`), and confirm `/dev/ttyAMA3` (`ls -l /dev/ttyAMA*`) and `ETH1`/`ETH2` link state (`ip link`).
+   * Safely eject `bootfs`, **unplug the 4-pin `USB` flashing cable**, power-cycle the **6-pin Molex `POWER` cable**, wait ~30 s for rootfs expansion, SSH in (`ssh <user>@bbnav-bench.local`), and confirm `/dev/ttyAMA3` (`ls -l /dev/ttyAMA*`), `/dev/i2c-1` (`ARK 12S PAB` `TI INA238` at `0x45`), and `ETH1`/`ETH2` link state (`ip link`).
+6. **Gate-1 `PhoneBot` `U2D2` USB & Passive `11.1 V` Power Hub (`#216`):**
+   * Connect the ROBOTIS `U2D2` (`FT232H`) USB adapter to the CM5 USB host port (`/dev/ttyUSB*`) and wire its 3-pin TTL port to the passive `11.1 V` 3S Power Hub feeding `13x XL430-W250-T` (`IDs 1..=13`, `Return Delay Time = 5` / `10 µs`). Leave `ARK FPV` `GPS` (`USART1`/`I2C1`, `PB6`–`PB9`) free.
+   * Install the persistent FTDI `1 ms` latency udev rule so `bbnav trunk --dxl-serial /dev/ttyUSB0` accepts `/sys/bus/usb-serial/devices/ttyUSB0/latency_timer == 1` read-only without root privileges:
+     ```sh
+     echo 'ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"' | sudo tee /etc/udev/rules.d/99-u2d2-latency.rules
+     sudo udevadm control --reload-rules && sudo udevadm trigger
+     ```
+   * Keep the physical `11.1 V` Power Hub switch immediately accessible during tethered testing: an unhandled `kill -9 bbnav`, CM5 kernel freeze, or USB disconnect leaves `XL430` servos holding their last `Goal Position` until the hub switch is cut.
 
 ---
 

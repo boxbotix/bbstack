@@ -4,9 +4,10 @@ use bbnav::mcap_log::{McapRecorder, create_recording, spawn_mcap_recorder, start
 use bbnav::sitl::{SitlRunConfig, parse_sitl_args, start_sitl};
 use bbnav::{
     CompanionTrunkHandle, HitlSoakConfig, PowerTelemetry, SimulatedLink, TrunkConfig,
-    drive_trunk_until_exit_or, format_hitl_soak_summary, parse_hitl_soak_args, parse_soak_args,
-    parse_trunk_args, run_fault_campaign, run_hitl_soak, run_soak, spawn_serial_trunk,
-    start_trunk_bblink_ipc, start_trunk_mavlink_udp, start_trunk_policy,
+    drive_trunk_until_exit_with_pre_shutdown, format_hitl_soak_summary, parse_hitl_soak_args,
+    parse_soak_args, parse_trunk_args, run_fault_campaign, run_hitl_soak, run_soak,
+    spawn_serial_trunk, start_trunk_bblink_ipc, start_trunk_dxl_u2d2, start_trunk_mavlink_udp,
+    start_trunk_policy,
 };
 use std::io::BufWriter;
 use std::process::ExitCode;
@@ -91,11 +92,28 @@ where
             }
         }
     };
+    let dxl_task = match &cfg.dxl_serial {
+        Some(path) => match start_trunk_dxl_u2d2(path, &handle) {
+            Ok(task) => Some(task),
+            Err(err) => {
+                eprintln!("bbnav trunk --dxl-serial {path} error: {err}");
+                let _ = handle.shutdown().await;
+                if let Some(live) = live {
+                    let _ = live.stop().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let mavlink_edge = if cfg.mavlink_udp.is_some() {
         match start_trunk_mavlink_udp(cfg, &handle).await {
             Ok(edge) => Some(edge),
             Err(err) => {
                 eprintln!("bbnav trunk --mavlink-udp error: {err}");
+                if let Some(dxl) = dxl_task {
+                    dxl.stop_graceful().await;
+                }
                 let _ = handle.shutdown().await;
                 if let Some(live) = live {
                     let _ = live.stop().await;
@@ -111,6 +129,9 @@ where
             Ok(task) => Some(task),
             Err(err) => {
                 eprintln!("bbnav trunk --bblink-ipc error: {err}");
+                if let Some(dxl) = dxl_task {
+                    dxl.stop_graceful().await;
+                }
                 let _ = handle.shutdown().await;
                 if let Some(edge) = mavlink_edge {
                     edge.stop().await;
@@ -135,6 +156,9 @@ where
                     Ok(task) => Some(task),
                     Err(err) => {
                         eprintln!("bbnav trunk --policy-onnx error: {err}");
+                        if let Some(dxl) = dxl_task {
+                            dxl.stop_graceful().await;
+                        }
                         let _ = handle.shutdown().await;
                         if let Some(edge) = mavlink_edge {
                             edge.stop().await;
@@ -155,6 +179,9 @@ where
                 Ok(f) => BufWriter::new(f),
                 Err(err) => {
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
+                    if let Some(dxl) = dxl_task {
+                        dxl.stop_graceful().await;
+                    }
                     let _ = handle.shutdown().await;
                     if let Some(bblink) = bblink_task {
                         bblink.stop().await;
@@ -185,6 +212,9 @@ where
                     eprintln!("bbnav trunk --mcap-out {} error: {err}", path.display());
                     // This run created the file; remove it so the path can be retried.
                     let _ = std::fs::remove_file(path);
+                    if let Some(dxl) = dxl_task {
+                        dxl.stop_graceful().await;
+                    }
                     let _ = handle.shutdown().await;
                     if let Some(bblink) = bblink_task {
                         bblink.stop().await;
@@ -208,7 +238,13 @@ where
         _ => None,
     };
 
-    let outcome = drive_trunk_until_exit_or(handle, cfg.duration_ms, stop).await;
+    let outcome =
+        drive_trunk_until_exit_with_pre_shutdown(handle, cfg.duration_ms, stop, || async {
+            if let Some(dxl) = dxl_task {
+                dxl.stop_graceful().await;
+            }
+        })
+        .await;
     if let Some(bblink) = bblink_task {
         bblink.stop().await;
     }
@@ -887,5 +923,37 @@ mod tests {
             }),
             "power_avail=true vbat_mv=75000 ibat_ma=100000"
         );
+    }
+
+    // spec: wire-link / Opt-in `bbnav trunk --dxl-serial` CLI validation, exclusivity, and companion-clock `JointTelemetry` observation
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_dxl_serial_fails_before_recording_and_leaves_no_partial_mcap() {
+        let dir = std::env::temp_dir().join(format!("bbnav-dxl-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flight.mcap");
+        let _ = std::fs::remove_file(&path);
+
+        let cfg = TrunkConfig {
+            mcap_out: Some(path.clone()),
+            dxl_serial: Some("/dev/bbstack-nonexistent-u2d2-test".to_string()),
+            foxglove_listen: Some("127.0.0.1:0".parse().unwrap()),
+            tap_capacity: Some(64),
+            duration_ms: Some(100),
+            ..TrunkConfig::default()
+        };
+        let (handle, _mcu) = duplex_trunk(&cfg);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_trunk_session(&cfg, handle, std::future::pending()),
+        )
+        .await
+        .expect("bad --dxl-serial startup with live server must not hang");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            !path.exists(),
+            "failed --dxl-serial start left {}",
+            path.display()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
