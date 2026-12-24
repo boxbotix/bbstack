@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Record proposal approval
   - Premise: `.agents/protocol.md:19,35-43`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/ark-pdb-power-215/{proposal.md,design.md,specs/{firmware-bsp,crsf-mux,wire-link,telemetry-mcap}/spec.md}` (planned gate files in `tasks.md`: `none`; design questions resolved per judge `issuecomment-8034780319` and owner `issuecomment-8036660773`). Acceptance: owner or eligible proposal judge records `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Retire `ARK FPV` `USART1` `DxlUartBus` (`firmware/bbpilot`)
