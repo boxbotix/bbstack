@@ -4,6 +4,7 @@ Track: `design` (safety-path changes in `crates/bbnav/src/trunk.rs` and biped ar
 Addresses: #216
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:235aa3aeca08
 
 ## Decisions you are making by approving
 

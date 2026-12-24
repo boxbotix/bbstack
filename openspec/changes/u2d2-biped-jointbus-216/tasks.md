@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal approved by judge
   - Premise: `.agents/protocol.md:19,35-43`, `.agents/rules/safety-path.md:10-13`, `openspec/changes/u2d2-biped-jointbus-216/{proposal.md,design.md,specs/{dxl-bus,policy-runner,wire-link,telemetry-mcap}/spec.md}` (planned gate files in `tasks.md`: `none`; design questions `OPEN-Q-1..OPEN-Q-4` resolved per judge ruling `issuecomment-8040121410`). Acceptance: owner or eligible proposal judge records `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. `crates/bbdxl` Extended `19 B` `Sync Read` Voltage & Temperature Telemetry
