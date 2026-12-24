@@ -6,4 +6,5 @@
 //! separated from the pure-math [`bbcore`] crate.
 
 pub mod imu;
+pub mod ina238;
 pub mod stm32h7;

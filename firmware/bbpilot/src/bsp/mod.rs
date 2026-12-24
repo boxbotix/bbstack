@@ -7,8 +7,7 @@ compile_error!("Enable a supported board feature: `bsp-ark-h7` (default).");
 pub mod ark_h7;
 #[cfg(feature = "bsp-ark-h7")]
 pub use ark_h7::{
-    ArkDxlJointBusHandle, BOARD_NAME, Board, DxlUartBus, HSE_FREQ_HZ, ImuHealth, ParamFlashError,
-    emergency_safe_actuators, init,
+    BOARD_NAME, Board, HSE_FREQ_HZ, ImuHealth, ParamFlashError, emergency_safe_actuators, init,
 };
 
 use bbdrv::stm32h7::{STACK_GUARD_SIZE_BYTES, STM32H7_PLL1_Q_DIV, stm32h7_pll1_vco_matches};

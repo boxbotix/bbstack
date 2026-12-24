@@ -1452,3 +1452,201 @@ async fn delayed_command_write_logs_completion_window_and_excludes_timeouts() {
         );
     }
 }
+
+// spec: telemetry-mcap / Derived board power telemetry fields on `/trunk/health` `.mcap` and Foxglove channels
+#[tokio::test]
+async fn trunk_health_power_telemetry_validates_mcap_and_readonly_foxglove_schemas() {
+    use bbnav::{LinkHealthState, PowerTelemetry, TrunkTapEvent};
+    use tokio::sync::broadcast;
+
+    let base_snap = |power: PowerTelemetry| TrunkHealthSnapshot {
+        state: LinkHealthState::Healthy,
+        transport_closed: false,
+        clock_locked: true,
+        offset_us: Some(100_000),
+        last_rtt_us: Some(400),
+        valid_clock_samples: 5,
+        rejected_clock_samples: 0,
+        rx_frames_ok: 20,
+        rx_telemetry_frames: 15,
+        rx_pong_frames: 4,
+        rx_hello_frames: 1,
+        rx_decode_errors: 0,
+        rx_schema_mismatches: 0,
+        rx_wrong_direction: 0,
+        unmatched_pongs: 0,
+        tx_pings_sent: 4,
+        tx_hellos_sent: 1,
+        tx_commands_sent: 0,
+        tx_write_timeouts: 0,
+        last_rx_age_us: Some(1_000),
+        peer_build_id: Some(0xABCD_1234),
+        mcu_domain: Some(VehicleDomain::Biped),
+        mcu_param_status: Some(bbwire::ParamLoadStatus::Loaded),
+        mcu_crc_error_count: 0,
+        mcu_schema_mismatch_count: 0,
+        mcu_failsafe_count: 0,
+        mcu_max_loop_dt_us: 1_000,
+        mcu_imu_available: true,
+        mcu_imu_latest_ok: true,
+        mcu_imu_sample_age_us: Some(500),
+        mcu_imu_fault_count: 0,
+        power,
+    };
+
+    let fixtures = [
+        PowerTelemetry::Unavailable,
+        PowerTelemetry::Sample {
+            voltage_mv: 11_100,
+            current_ma: None,
+        },
+        PowerTelemetry::Sample {
+            voltage_mv: 50_400,
+            current_ma: Some(-12_500),
+        },
+        PowerTelemetry::Sample {
+            voltage_mv: 75_000,
+            current_ma: Some(100_000),
+        },
+        PowerTelemetry::Sample {
+            voltage_mv: 16_000,
+            current_ma: Some(0),
+        },
+    ];
+
+    let (tap_tx, mcap_rx) = broadcast::channel::<TrunkTapEvent>(64);
+    let fg_rx = tap_tx.subscribe();
+
+    let live = start_foxglove_live("127.0.0.1:0".parse().unwrap(), fg_rx)
+        .await
+        .expect("start read-only foxglove server");
+    let mut ws = foxglove_client(live.port()).await;
+
+    // Read serverInfo and channel advertisement; assert zero client-publish/param/service caps.
+    let mut health_channel_id: Option<u64> = None;
+    let mut health_schema: Option<serde_json::Value> = None;
+    let mut saw_server_info = false;
+    while !saw_server_info || health_channel_id.is_none() {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("foxglove handshake timeout")
+            .expect("ws stream open")
+            .expect("ws frame");
+        if let Message::Text(txt) = msg {
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("valid ws json");
+            match v["op"].as_str() {
+                Some("serverInfo") => {
+                    saw_server_info = true;
+                    let caps = v["capabilities"].as_array().expect("capabilities array");
+                    for forbidden in [
+                        "clientPublish",
+                        "parameters",
+                        "parametersSubscribe",
+                        "services",
+                    ] {
+                        assert!(
+                            !caps.iter().any(|c| c.as_str() == Some(forbidden)),
+                            "read-only Foxglove must not advertise {forbidden}"
+                        );
+                    }
+                }
+                Some("advertise") => {
+                    for ch in v["channels"].as_array().expect("channels array") {
+                        if ch["topic"].as_str() == Some(TOPIC_HEALTH) {
+                            health_channel_id = ch["id"].as_u64();
+                            let schema_str = ch["schema"].as_str().expect("health schema");
+                            health_schema =
+                                Some(serde_json::from_str(schema_str).expect("health schema json"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let ch_id = health_channel_id.expect("/trunk/health advertised");
+    let fg_validator = jsonschema::validator_for(health_schema.as_ref().unwrap())
+        .expect("compile foxglove /trunk/health schema");
+
+    // Subscribe to /trunk/health before publishing fixtures.
+    ws.send(Message::Text(
+        serde_json::json!({
+            "op": "subscribe",
+            "subscriptions": [{ "id": 1, "channelId": ch_id }]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("subscribe /trunk/health");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 1_700_000_000_000_000_000, 0)
+        .expect("new mcap recorder");
+    let rec_handle = spawn_mcap_recorder(mcap_rx, recorder, |err| {
+        panic!("unexpected mcap error: {err}")
+    });
+
+    for (idx, &power) in fixtures.iter().enumerate() {
+        let _ = tap_tx.send(TrunkTapEvent::Health {
+            companion_us: 100_000 + (idx as u64) * 20_000,
+            health: base_snap(power),
+        });
+    }
+
+    // Collect all 5 /trunk/health binary messages from Foxglove WS and validate against schema.
+    let mut fg_records = Vec::new();
+    while fg_records.len() < fixtures.len() {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("foxglove message timeout")
+            .expect("ws open")
+            .expect("ws frame");
+        if let Message::Binary(bin) = msg
+            && bin.first() == Some(&1u8)
+            && bin.len() > 13
+        {
+            let sub_id = u32::from_le_bytes(bin[1..5].try_into().unwrap());
+            if sub_id == 1 {
+                let json: serde_json::Value =
+                    serde_json::from_slice(&bin[13..]).expect("valid /trunk/health json");
+                fg_validator
+                    .validate(&json)
+                    .expect("foxglove /trunk/health must match embedded jsonschema");
+                fg_records.push(json);
+            }
+        }
+    }
+
+    drop(tap_tx);
+    let _ = ws.close(None).await;
+    let _ = live.stop().await;
+    let (cursor, summary) = rec_handle.join().unwrap().unwrap();
+    assert_eq!(summary.dropped, 0);
+
+    // Independent MCAP reader validates every message against embedded jsonschema.
+    let rb = read_back(&cursor.into_inner());
+    let mcap_records = &rb.by_topic[TOPIC_HEALTH];
+    assert_eq!(mcap_records.len(), fixtures.len());
+
+    let expected: [(bool, Option<u64>, Option<i64>); 5] = [
+        (false, None, None),
+        (true, Some(11_100), None),
+        (true, Some(50_400), Some(-12_500)),
+        (true, Some(75_000), Some(100_000)),
+        (true, Some(16_000), Some(0)),
+    ];
+
+    for (idx, (exp_avail, exp_v, exp_i)) in expected.iter().enumerate() {
+        for json in [&mcap_records[idx].2, &fg_records[idx]] {
+            assert_eq!(json["power_available"].as_bool(), Some(*exp_avail));
+            assert_eq!(json["battery_voltage_mv"].as_u64(), *exp_v);
+            assert_eq!(json["battery_current_ma"].as_i64(), *exp_i);
+            assert_eq!(
+                json["power_available"].as_bool().unwrap(),
+                json["battery_voltage_mv"].is_u64(),
+                "power_available must always agree with battery_voltage_mv presence"
+            );
+        }
+    }
+}

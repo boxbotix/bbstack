@@ -148,6 +148,7 @@ version = "0.1.0"
 dependencies = [
  "bbcore",
  "bbcrsf",
+ "bbdrv",
  "bbpolicy",
  "bbsim",
  "bbwire",
@@ -183,6 +184,7 @@ version = "0.1.0"
 dependencies = [
  "bbcore",
  "bbcrsf",
+ "bbdrv",
  "bbdxl",
  "bbwire",
  "crc",

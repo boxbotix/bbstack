@@ -18,6 +18,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bbcore::{COMPANION_TIMEOUT_US, mode_is_finite};
+use bbdrv::ina238::PowerTelemetry;
 use bbwire::{
     ArmRequestFrame, ClockSync, CompanionCommand, CompanionFrame, CompanionMode,
     DEFAULT_HELLO_INTERVAL_US, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US,
@@ -475,6 +476,7 @@ pub struct TrunkHealthSnapshot {
     pub mcu_imu_latest_ok: bool,
     pub mcu_imu_sample_age_us: Option<u64>,
     pub mcu_imu_fault_count: u32,
+    pub power: PowerTelemetry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,6 +733,7 @@ pub struct CompanionTrunkCore {
     latest_joint_telemetry: Option<JointTelemetry>,
     latest_joint_telemetry_rx_companion_us: Option<u64>,
     current_boot_loaded_confirmed_us: Option<u64>,
+    power: PowerTelemetry,
     rx_frames_ok: u64,
     rx_telemetry_frames: u64,
     rx_pong_frames: u64,
@@ -798,6 +801,7 @@ impl CompanionTrunkCore {
             latest_joint_telemetry: None,
             latest_joint_telemetry_rx_companion_us: None,
             current_boot_loaded_confirmed_us: None,
+            power: PowerTelemetry::Unavailable,
             rx_frames_ok: 0,
             rx_telemetry_frames: 0,
             rx_pong_frames: 0,
@@ -1740,7 +1744,14 @@ impl CompanionTrunkCore {
             mcu_imu_latest_ok,
             mcu_imu_sample_age_us,
             mcu_imu_fault_count,
+            power: self.power,
         }
+    }
+
+    /// Updates the companion-side `ARK 12S PAB` [`PowerTelemetry`] value reported in subsequent
+    /// [`TrunkHealthSnapshot`]s without affecting wire state or `CommandMux`.
+    pub(crate) fn set_power_telemetry(&mut self, power: PowerTelemetry) {
+        self.power = power;
     }
 
     /// Synthesizes an atomic [`TrunkStateObservation`] pairing the current `boot_session_epoch`,
@@ -2171,6 +2182,7 @@ pub struct CompanionTrunkHandle {
     shutdown_guard: ShutdownOnDrop,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
+    power_task: Option<JoinHandle<()>>,
 }
 
 impl CompanionTrunkHandle {
@@ -2343,10 +2355,14 @@ impl CompanionTrunkHandle {
             shutdown_guard,
             reader_task,
             writer_task,
+            power_task,
         } = self;
         drop(shutdown_guard);
         let _ = reader_task.await;
         let _ = writer_task.await;
+        if let Some(task) = power_task {
+            let _ = task.await;
+        }
         *health_rx.borrow()
     }
 }
@@ -2371,6 +2387,19 @@ where
     spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, || Ok(()))
 }
 
+pub(crate) fn spawn_companion_trunk_io_with_power<R, W>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    initial_power: PowerTelemetry,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_companion_trunk_io_internal(reader, writer, cfg, || Ok(()), initial_power, false)
+}
+
 /// Spawns split async COBS reader and scheduled `Ping` + `CompanionCommand` writer tasks with an
 /// `on_tx_discard` callback invoked whenever the link crosses `stale_timeout_us` (latched across
 /// short reconnects between writer ticks while `!transport_closed`) or encounters a bounded TX
@@ -2380,10 +2409,33 @@ where
 /// writer marks `transport_closed` and
 /// stops immediately so unpurged pre-blackout bytes cannot be followed by fresh frames.
 pub fn spawn_companion_trunk_io_with_tx_discard<R, W, F>(
+    reader: R,
+    writer: W,
+    cfg: TrunkConfig,
+    on_tx_discard: F,
+) -> Result<CompanionTrunkHandle, TrunkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: FnMut() -> std::io::Result<()> + Send + 'static,
+{
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        on_tx_discard,
+        PowerTelemetry::Unavailable,
+        false,
+    )
+}
+
+fn spawn_companion_trunk_io_internal<R, W, F>(
     mut reader: R,
     mut writer: W,
     cfg: TrunkConfig,
     mut on_tx_discard: F,
+    initial_power: PowerTelemetry,
+    enable_host_power_poller: bool,
 ) -> Result<CompanionTrunkHandle, TrunkError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -2395,12 +2447,14 @@ where
     let boot = Instant::now();
     let bench_hold = cfg.bench_hold;
     let command_interval_us = cfg.command_interval_us;
-    let core = Arc::new(Mutex::new(CompanionTrunkCore::with_session_nonce(
+    let mut initial_core = CompanionTrunkCore::with_session_nonce(
         cfg.stale_timeout_us,
         cfg.max_rtt_us,
         cfg.max_slew_us,
         next_companion_session_nonce(),
-    )));
+    );
+    initial_core.set_power_telemetry(initial_power);
+    let core = Arc::new(Mutex::new(initial_core));
     let initial_health = core
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2425,6 +2479,18 @@ where
     let (purge_tx, purge_rx) = watch::channel(0u64);
     let handle_purge_tx = purge_tx.clone();
     let cmd_wake = Arc::new(Notify::new());
+    let (power_rx, power_task) = if enable_host_power_poller {
+        let (rx, task) = crate::power::spawn_host_power_poller(
+            crate::power::DEFAULT_POWER_I2C_DEV,
+            crate::power::DEFAULT_POWER_POLL_INTERVAL_US,
+            shutdown_rx.clone(),
+        );
+        (Some(rx), Some(task))
+    } else {
+        (None, None)
+    };
+    let reader_power_rx = power_rx.clone();
+    let writer_power_rx = power_rx;
 
     let reader_core = Arc::clone(&core);
     let reader_health_tx = health_tx.clone();
@@ -2499,9 +2565,12 @@ where
                                 let _ = telemetry_tx.send(None);
                             }
                             {
-                                let guard = reader_core
+                                let mut guard = reader_core
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(rx) = &reader_power_rx {
+                                    guard.set_power_telemetry(*rx.borrow());
+                                }
                                 let _ = reader_health_tx.send(guard.snapshot(elapsed_us(boot)));
                             }
                         }
@@ -2951,6 +3020,9 @@ where
                 let mut guard = writer_core
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rx) = &writer_power_rx {
+                    guard.set_power_telemetry(*rx.borrow());
+                }
                 // Sampled under the lock so a concurrent reader-EOF publication cannot land
                 // between this stamp and its publication.
                 let now_post_us = elapsed_us(boot);
@@ -2980,6 +3052,7 @@ where
         shutdown_guard: ShutdownOnDrop(shutdown_tx),
         reader_task,
         writer_task,
+        power_task,
     })
 }
 
@@ -3422,12 +3495,19 @@ pub fn spawn_serial_trunk_stream(
     let reader = SharedSerialHalf(Arc::clone(&shared));
     let writer = SharedSerialHalf(Arc::clone(&shared));
     let discard_port = shared;
-    spawn_companion_trunk_io_with_tx_discard(reader, writer, cfg, move || {
-        let guard = discard_port
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SerialPort::clear(&*guard, ClearBuffer::Output).map_err(std::io::Error::other)
-    })
+    spawn_companion_trunk_io_internal(
+        reader,
+        writer,
+        cfg,
+        move || {
+            let guard = discard_port
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            SerialPort::clear(&*guard, ClearBuffer::Output).map_err(std::io::Error::other)
+        },
+        PowerTelemetry::Unavailable,
+        true,
+    )
 }
 
 /// Opens the configured OS serial port (`8N1` + hardware `RTS`/`CTS`, exclusive lock on Unix) and

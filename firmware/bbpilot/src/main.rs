@@ -9,9 +9,8 @@ pub mod trunk;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bbcore::{
-    BootParamStatus, CommandMux, ImuTelemetryTracker, JointBus, JointBusCommand, JointBusTelemetry,
-    LEGGED_STATIONARY_JOINT_VEL_RAD_S, LEGGED_STATIONARY_MAX_AGE_US, LeggedSupervisorConfig,
-    NetworkArmRequest, StationaryDetector, await_step_servicing_rc, decode_vehicle_domain,
+    BootParamStatus, CommandMux, ImuTelemetryTracker, NetworkArmRequest, StationaryDetector,
+    await_step_servicing_rc, decode_vehicle_domain,
 };
 use bbcrsf::CRSF_BAUDRATE;
 use bbdrv::imu::ImuVariant;
@@ -117,23 +116,14 @@ fn step_mux_with_inputs(
     >,
     stationary: &StationaryDetector,
     configured_domain: Option<VehicleDomain>,
-    biped_dxl: &mut Option<bsp::ArkDxlJointBusHandle>,
-    board_armed: bool,
     now_mcu_us: u64,
 ) -> (bbcore::MuxOutput, Option<VehicleDomain>, u32) {
     // Decoded RC snapshots were already applied directly to `CommandMux::update_crsf` in wire
-    // arrival order under `RC_STATE`; now read the latest non-blocking joint telemetry, apply
-    // the newest `CompanionCommand` since the last step, then at most one pending one-shot
-    // `ArmRequestFrame` evaluated against MCU sent-`Pong` echo membership/age, `ImuSession`-fed
-    // `StationaryDetector`, and (on `Biped`) `DxlUartBus` zero-joint-velocity stationary gating,
-    // then run the shared post-mux legged supervisor step (`Biped` & `Quadruped`) inside
-    // `rc::step_mux` BEFORE reporting state or writing joint outputs.
-    let dxl_telem = biped_dxl
-        .as_mut()
-        .map_or_else(JointBusTelemetry::empty, |bus| {
-            let Ok(telem) = bus.read_telemetry();
-            telem
-        });
+    // arrival order under `RC_STATE`; apply the newest `CompanionCommand` since the last step,
+    // then at most one pending one-shot `ArmRequestFrame` evaluated against MCU sent-`Pong` echo
+    // membership/age and `ImuSession`-fed `StationaryDetector` (keeping `Biped`/`Quadruped`
+    // fail-closed disarmed on MCU while no local `JointBus` is attached), then run the shared
+    // post-mux step inside `rc::step_mux` BEFORE reporting state.
     let latest_cmd = cmd_rx
         .try_changed()
         .map(|stamped| (stamped.rx_mcu_us, stamped.command));
@@ -143,17 +133,10 @@ fn step_mux_with_inputs(
             stamped.request.sync_ping_seq,
             stamped.request.sync_t3_mcu_us,
         );
-        let joints_stationary = if configured_domain == Some(VehicleDomain::Biped) {
-            biped_dxl.is_some()
-                && dxl_telem.is_stationary(
-                    LeggedSupervisorConfig::phonebot_biped_default().joint_mask(),
-                    LEGGED_STATIONARY_JOINT_VEL_RAD_S,
-                    now_mcu_us,
-                    LEGGED_STATIONARY_MAX_AGE_US,
-                )
-        } else {
-            true
-        };
+        let joints_stationary = !matches!(
+            configured_domain,
+            Some(VehicleDomain::Biped | VehicleDomain::Quadruped)
+        );
         (
             stamped.rx_mcu_us,
             NetworkArmRequest {
@@ -164,26 +147,15 @@ fn step_mux_with_inputs(
             },
         )
     });
-    let (mux_out, legged_out, mux_domain, mux_failsafe_count, arm_outcome) =
-        rc::step_mux(latest_cmd, latest_arm, Some(&dxl_telem), now_mcu_us);
-    // Enforce bench torque-off separately at the actuator output rather than forging `rc_arm_low`
-    // into `LeggedPostureSupervisor`, keeping logical supervisor state truthful across both 1 kHz
-    // ticks and RC wakeups while `PE6` remains hardware-disarmed.
-    if let Some(dxl_bus) = biped_dxl.as_mut() {
-        let wire_cmd = if board_armed {
-            legged_out.map_or_else(JointBusCommand::torque_off, |out| out.command)
-        } else {
-            JointBusCommand::torque_off()
-        };
-        let _ = dxl_bus.write_command(&wire_cmd);
-    }
+    let (mux_out, _legged_out, mux_domain, mux_failsafe_count, arm_outcome) =
+        rc::step_mux(latest_cmd, latest_arm, None, now_mcu_us);
     if let Some(outcome) = arm_outcome {
         match outcome {
             Ok(()) if mux_out.armed => defmt::info!(
                 "bbpilot network arm accepted in CommandMux (PE6 remains hardware-disarmed)"
             ),
             Ok(()) => defmt::warn!(
-                "bbpilot network arm accepted in CommandMux but immediately disarmed by legged supervisor (e.g. unmeasured/low VBUS; PE6 remains hardware-disarmed)"
+                "bbpilot network arm accepted in CommandMux but immediately disarmed by legged supervisor (no local JointBus; PE6 remains hardware-disarmed)"
             ),
             Err(reject) => defmt::warn!(
                 "bbpilot network arm rejected: {}",
@@ -223,12 +195,6 @@ async fn main(spawner: Spawner) {
     rc::install_command_mux(CommandMux::from_boot_params(boot_params));
     publish_board_arm_inhibit(&board, Instant::now().as_micros());
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
-    let mut biped_dxl =
-        if configured_domain == Some(VehicleDomain::Biped) && board.spawn_dxl_joint_bus(spawner) {
-            Some(bsp::ArkDxlJointBusHandle::new())
-        } else {
-            None
-        };
 
     let (trunk_online, trunk_nonce) = match board.boot_session_entropy() {
         Ok(entropy_words) => {
@@ -305,8 +271,6 @@ async fn main(spawner: Spawner) {
                         &mut cmd_rx,
                         &stationary_detector,
                         configured_domain,
-                        &mut biped_dxl,
-                        false,
                         wake_us,
                     );
                 })
@@ -322,8 +286,6 @@ async fn main(spawner: Spawner) {
                         &mut cmd_rx,
                         &stationary_detector,
                         configured_domain,
-                        &mut biped_dxl,
-                        board.is_armed(),
                         wake_us,
                     );
                     publish_board_arm_inhibit(&board, wake_us);
@@ -343,14 +305,12 @@ async fn main(spawner: Spawner) {
         last_step_mcu_us = Some(now_mcu_us);
         max_loop_dt_us = max_loop_dt_us.max(loop_dt_us);
 
-        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM/DXL outputs stay disarmed, wire bbcore::mix_safe_envelope and a tested physical arming path once bench hardware and M2.1 EKF attitude fusion arrive
+        // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM outputs stay disarmed, wire bbcore::mix_safe_envelope and a tested physical arming path once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
         let (mux_out, mux_domain, mux_failsafe_count) = step_mux_with_inputs(
             &mut cmd_rx,
             &stationary_detector,
             configured_domain,
-            &mut biped_dxl,
-            board.is_armed(),
             now_mcu_us,
         );
         let safe = mux_out.safe_envelope();
