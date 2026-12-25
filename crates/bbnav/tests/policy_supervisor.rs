@@ -9,16 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bbnav::mcap_log::{
-    McapRecorder, TOPIC_COMMAND, TOPIC_DROPS, TOPIC_HEALTH, TOPIC_POLICY_ACTION,
-    TOPIC_POLICY_OBSERVATION, TOPIC_TELEMETRY, channel_specs, run_mcap_recorder,
-    start_foxglove_live,
+    McapRecorder, TOPIC_COMMAND, TOPIC_DROPS, TOPIC_HEALTH, TOPIC_JOINT_TELEMETRY,
+    TOPIC_POLICY_ACTION, TOPIC_POLICY_OBSERVATION, TOPIC_TELEMETRY, channel_specs,
+    run_mcap_recorder, start_foxglove_live,
 };
 use bbnav::{
-    ClockSyncBounds, CompanionTrunkCore, LinkHealthState, POLICY_FEEDBACK_BUDGET_US,
-    PolicyActionTap, PolicyObservationTap, PolicySupervisor, PolicyTickOutcome, PolicyTickReject,
-    StampedTwist, TrunkConfig, TrunkHealthSnapshot, TrunkStateObservation, TrunkTapEvent,
-    parse_trunk_args, resolve_twist, spawn_companion_trunk_io, start_trunk_policy,
-    validate_feedback_at,
+    ClockSyncBounds, CompanionTrunkCore, JointClockDomain, LinkHealthState,
+    POLICY_FEEDBACK_BUDGET_US, PolicyActionTap, PolicyObservationTap, PolicySupervisor,
+    PolicyTickOutcome, PolicyTickReject, StampedTwist, TrunkConfig, TrunkHealthSnapshot,
+    TrunkStateObservation, TrunkTapEvent, parse_trunk_args, resolve_twist,
+    spawn_companion_trunk_io, start_trunk_policy, validate_feedback_at,
 };
 use bbpolicy::{CommandedTwist, PolicyConfig, PolicyError, PolicyRunner};
 use bbwire::{
@@ -557,11 +557,18 @@ fn duplex_readiness_monotonic_stamp_and_coalesced_rx_helpers_match_literal_oracl
     let jt = make_jt(2_100_500, SPARSE_MASK_4DOF, [0; MAX_JOINTS]);
     let base_obs = TrunkStateObservation {
         boot_session_epoch: 1,
+        clock_lock_epoch: 1,
         boot_loaded_confirmed_us: Some(90_000),
         telemetry: Some((telem, 100_000)),
+        telemetry_in_current_lock_session: true,
         joint_telemetry: Some((jt, 100_500)),
+        joint_telemetry_clock: Some(JointClockDomain::Mcu),
         clock_sync_bounds: Some(bounds),
         health: healthy_snapshot,
+        ark_stop_event_seq: 0,
+        local_disarm_stop_seq: 0,
+        local_posture_stop_seq: 0,
+        walk_liveness_deadline_us: None,
     };
 
     // 1. `is_healthy_locked_peer` requires all 5 preconditions (1 positive + 5 single-field negatives).
@@ -3101,6 +3108,7 @@ async fn policy_observations_actions_and_fail_closed_ticks_record_to_mcap_and_st
             TOPIC_DROPS,
             TOPIC_POLICY_OBSERVATION,
             TOPIC_POLICY_ACTION,
+            TOPIC_JOINT_TELEMETRY,
         ]
     );
     let cmd_schema: serde_json::Value = serde_json::from_slice(&specs[1].schema_json).unwrap();

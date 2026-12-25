@@ -280,6 +280,13 @@ pub struct BblinkTeleopArbiter {
     /// Pre-EKF bench builds have no valid attitude observation (`AttitudeObservation::Unavailable`);
     /// set `true` when attitude fusion is active.
     attitude_valid: bool,
+    /// When `true` (`--dxl-serial` single-process `U2D2` `Biped` mode), `>= 300 ms` `Walk`
+    /// velocity silence or `LinkState::Unavailable`/disconnect transitions immediately to
+    /// `CrouchSafe` (`BellyFlopPerch`) so the active `U2D2` runner executes `700 ms`
+    /// `P1_CROUCH_SAFE` -> `Torque Enable = 0`, while preserving `Stand` without a `Walk` stream
+    /// and non-`U2D2` `#168` behavior.
+    u2d2_deadman_crouch: bool,
+    walk_deadline_trunk_us: Option<u64>,
 }
 
 impl BblinkTeleopArbiter {
@@ -316,7 +323,51 @@ impl BblinkTeleopArbiter {
             disarm_hold: None,
             disarm_release_fence_trunk_us: None,
             attitude_valid: false,
+            u2d2_deadman_crouch: false,
+            walk_deadline_trunk_us: None,
         })
+    }
+
+    /// Enables or disables `U2D2` `Biped` `>= 300 ms` `Walk` silence and `LinkState::Unavailable`
+    /// crouch-on-deadman behavior (off by default to preserve non-`U2D2` `#168` parity).
+    pub fn set_u2d2_deadman_crouch(&mut self, enabled: bool) {
+        self.u2d2_deadman_crouch = enabled;
+        if let Some(policy) = &mut self.policy {
+            policy.set_enforce_zero_twist_deadline(enabled);
+        }
+    }
+
+    fn u2d2_walk_deadline_us(&self) -> Option<u64> {
+        self.active_twist
+            .map(|at| at.deadline_trunk_us)
+            .or(self.walk_deadline_trunk_us)
+    }
+
+    /// Checks whether `U2D2` `Walk` has expired (`>= 300 ms` silence or link not `MeshHighRate`)
+    /// at `now_us` BEFORE replacing input or staging policy targets. Transitions immediately to
+    /// `CrouchSafe` (`BellyFlopPerch`) and returns `true` when expired.
+    fn expire_u2d2_walk_if_due(&mut self, obs: &TrunkStateObservation, now_us: u64) -> bool {
+        if !self.u2d2_deadman_crouch || self.legged_posture != LeggedTeleopPosture::Walk {
+            return false;
+        }
+        let link_down = self.link_tier != Some(LinkTier::MeshHighRate);
+        let expired = self.u2d2_walk_deadline_us().is_some_and(|dl| now_us >= dl);
+        if !(link_down || expired) {
+            return false;
+        }
+        self.active_twist = None;
+        self.walk_deadline_trunk_us = None;
+        self.teleop_deadman_clamped = true;
+        if let Some(policy) = &mut self.policy {
+            policy.reset_runner();
+        }
+        self.legged_posture = LeggedTeleopPosture::CrouchSafe;
+        let _ = self.cmd.set_command_mode_for_boot(
+            obs.boot_session_epoch,
+            now_us,
+            CompanionMode::BellyFlopPerch,
+        );
+        true
     }
 
     #[must_use]
@@ -358,24 +409,46 @@ impl BblinkTeleopArbiter {
     /// `CompanionMode::Disarmed` staged (still cancelling any pending `Arm`); an MCU reboot or
     /// disconnect outside a `Disarm` hold clears trunk staging immediately.
     pub fn on_disconnect_or_reboot(&mut self) {
-        let cur_boot = self.cmd.observe_state().boot_session_epoch;
+        let obs = self.cmd.observe_state();
+        let cur_boot = obs.boot_session_epoch;
         let preserve_disarm = self
             .disarm_hold
             .is_some_and(|(hold_boot, _)| hold_boot == cur_boot);
+        let u2d2_active_disconnect_crouch = self.u2d2_deadman_crouch
+            && !preserve_disarm
+            && cur_boot == self.observed_boot_epoch
+            && matches!(
+                self.legged_posture,
+                LeggedTeleopPosture::Stand | LeggedTeleopPosture::Walk
+            );
         if let Some(policy) = &mut self.policy {
             policy.reset_runner();
         }
         self.teleop_deadman_clamped = false;
         self.active_twist = None;
+        self.walk_deadline_trunk_us = None;
         self.active_rover_vel = None;
         self.motion_fence_trunk_us = 0;
         if preserve_disarm {
+            self.cmd.set_walk_liveness_deadline(cur_boot, None);
             self.cmd.cancel_pending_arm();
             self.has_command_since_boot = true;
             self.legged_posture = LeggedTeleopPosture::Disarmed;
             self.staged_rigid_mode = Some(CompanionMode::Disarmed);
+        } else if u2d2_active_disconnect_crouch {
+            let trunk_now = self.cmd.now_companion_us();
+            self.disarm_hold = None;
+            self.has_command_since_boot = true;
+            self.legged_posture = LeggedTeleopPosture::CrouchSafe;
+            self.staged_rigid_mode = None;
+            let _ = self.cmd.set_command_mode_for_boot(
+                cur_boot,
+                trunk_now,
+                CompanionMode::BellyFlopPerch,
+            );
         } else {
             self.disarm_hold = None;
+            self.cmd.set_walk_liveness_deadline(cur_boot, None);
             self.cmd.clear_command_mode();
             self.has_command_since_boot = false;
             self.legged_posture = LeggedTeleopPosture::CrouchSafe;
@@ -498,9 +571,23 @@ impl BblinkTeleopArbiter {
                         LeggedTeleopPosture::Stand | LeggedTeleopPosture::Walk
                     )
                 {
-                    // R2-A: Biped link loss clears staging without cancelling a pending Arm so any
-                    // blocked Walk/Stand target frame aborts immediately.
-                    self.cmd.clear_staged_command_preserving_arm();
+                    if self.u2d2_deadman_crouch {
+                        self.walk_deadline_trunk_us = None;
+                        self.teleop_deadman_clamped = true;
+                        if let Some(policy) = &mut self.policy {
+                            policy.reset_runner();
+                        }
+                        self.legged_posture = LeggedTeleopPosture::CrouchSafe;
+                        let _ = self.cmd.set_command_mode_for_boot(
+                            obs.boot_session_epoch,
+                            trunk_now,
+                            CompanionMode::BellyFlopPerch,
+                        );
+                    } else {
+                        // R2-A: Biped link loss clears staging without cancelling a pending Arm so any
+                        // blocked Walk/Stand target frame aborts immediately.
+                        self.cmd.clear_staged_command_preserving_arm();
+                    }
                 }
             }
         }
@@ -596,6 +683,9 @@ impl BblinkTeleopArbiter {
 
         let is_legged = matches!(domain, VehicleDomain::Biped | VehicleDomain::Quadruped);
         if is_legged {
+            if self.expire_u2d2_walk_if_due(&obs, now_trunk_us) {
+                return rej(BblinkRejectReason::PendingStop);
+            }
             let source_trunk_us = deadline_trunk_us
                 .saturating_sub(TELEOP_DEADMAN_US)
                 .min(now_trunk_us);
@@ -628,6 +718,11 @@ impl BblinkTeleopArbiter {
                 source_trunk_us,
                 twist,
             });
+            self.walk_deadline_trunk_us = None;
+            if self.u2d2_deadman_crouch {
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, Some(deadline_trunk_us));
+            }
             self.teleop_deadman_clamped = false;
             self.has_command_since_boot = true;
             return None;
@@ -817,6 +912,7 @@ impl BblinkTeleopArbiter {
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.walk_deadline_trunk_us = None;
                 self.active_rover_vel = None;
                 self.teleop_deadman_clamped = false;
                 self.disarm_hold = Some((obs.boot_session_epoch, trunk_now));
@@ -850,6 +946,7 @@ impl BblinkTeleopArbiter {
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.walk_deadline_trunk_us = None;
                 self.active_rover_vel = None;
                 self.teleop_deadman_clamped = false;
                 if is_legged {
@@ -890,8 +987,14 @@ impl BblinkTeleopArbiter {
                 ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
+                if self.expire_u2d2_walk_if_due(&obs, trunk_now) {
+                    return rej(BblinkRejectReason::PendingStop);
+                }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.walk_deadline_trunk_us = None;
+                self.cmd
+                    .set_walk_liveness_deadline(obs.boot_session_epoch, None);
                 self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Stand;
                 self.cmd.clear_staged_command_preserving_arm();
@@ -911,8 +1014,27 @@ impl BblinkTeleopArbiter {
                 ) {
                     return rej(BblinkRejectReason::PendingStop);
                 }
+                if self.expire_u2d2_walk_if_due(&obs, trunk_now) {
+                    return rej(BblinkRejectReason::PendingStop);
+                }
+                let next_walk_deadline = trunk_now.saturating_add(TELEOP_DEADMAN_US);
+                let preserved_deadline = if self.u2d2_deadman_crouch
+                    && self.legged_posture == LeggedTeleopPosture::Walk
+                {
+                    self.u2d2_walk_deadline_us()
+                        .map_or(next_walk_deadline, |prev| prev.min(next_walk_deadline))
+                } else {
+                    next_walk_deadline
+                };
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.walk_deadline_trunk_us = Some(preserved_deadline);
+                if self.u2d2_deadman_crouch {
+                    self.cmd.set_walk_liveness_deadline(
+                        obs.boot_session_epoch,
+                        Some(preserved_deadline),
+                    );
+                }
                 self.teleop_deadman_clamped = false;
                 self.legged_posture = LeggedTeleopPosture::Walk;
                 self.cmd.clear_staged_command_preserving_arm();
@@ -933,6 +1055,7 @@ impl BblinkTeleopArbiter {
                 }
                 self.motion_fence_trunk_us = self.motion_fence_trunk_us.max(rx_trunk_us);
                 self.active_twist = None;
+                self.walk_deadline_trunk_us = None;
                 self.teleop_deadman_clamped = false;
                 if let Some(policy) = &mut self.policy {
                     policy.reset_runner();
@@ -1003,37 +1126,52 @@ impl BblinkTeleopArbiter {
                         }
                     }
                     LeggedTeleopPosture::Walk => {
-                        let (twist_arg, twist_dl) = match self.active_twist {
-                            Some(at) if trunk_now < at.deadline_trunk_us => (
-                                Some(StampedTwist {
-                                    rx_companion_us: at.source_trunk_us.min(trunk_now),
-                                    twist: at.twist,
-                                }),
-                                Some(at.deadline_trunk_us),
-                            ),
-                            Some(_) => {
-                                // Age >= 300 ms (even with no next packet): clear & supply zero twist.
+                        if self.expire_u2d2_walk_if_due(&obs, trunk_now) {
+                            reported_mode = Some(CompanionMode::BellyFlopPerch);
+                        } else {
+                            let (twist_arg, twist_dl) = match self.active_twist {
+                                Some(at) if trunk_now < at.deadline_trunk_us => (
+                                    Some(StampedTwist {
+                                        rx_companion_us: at.source_trunk_us.min(trunk_now),
+                                        twist: at.twist,
+                                    }),
+                                    Some(at.deadline_trunk_us),
+                                ),
+                                Some(_) => {
+                                    // Non-U2D2 mode: age >= 300 ms clears twist & supplies zero twist.
+                                    self.active_twist = None;
+                                    self.teleop_deadman_clamped = true;
+                                    (None, None)
+                                }
+                                None => (
+                                    None,
+                                    if self.u2d2_deadman_crouch {
+                                        self.walk_deadline_trunk_us
+                                    } else {
+                                        None
+                                    },
+                                ),
+                            };
+                            if let Some(policy) = &mut self.policy
+                                && let PolicyTickOutcome::Applied { output, .. } = policy
+                                    .step_tick_with_deadline_and_post_infer_hook(
+                                        twist_arg,
+                                        twist_dl,
+                                        post_infer_hook,
+                                    )
+                            {
+                                reported_mode =
+                                    Some(CompanionMode::LeggedJointTargets(output.targets));
+                            }
+                            let post_now = self.cmd.now_companion_us();
+                            if self.expire_u2d2_walk_if_due(&obs, post_now) {
+                                reported_mode = Some(CompanionMode::BellyFlopPerch);
+                            } else if let Some(at) = self.active_twist
+                                && post_now >= at.deadline_trunk_us
+                            {
                                 self.active_twist = None;
                                 self.teleop_deadman_clamped = true;
-                                (None, None)
                             }
-                            None => (None, None),
-                        };
-                        if let Some(policy) = &mut self.policy
-                            && let PolicyTickOutcome::Applied { output, .. } = policy
-                                .step_tick_with_deadline_and_post_infer_hook(
-                                    twist_arg,
-                                    twist_dl,
-                                    post_infer_hook,
-                                )
-                        {
-                            reported_mode = Some(CompanionMode::LeggedJointTargets(output.targets));
-                        }
-                        if let Some(at) = self.active_twist
-                            && self.cmd.now_companion_us() >= at.deadline_trunk_us
-                        {
-                            self.active_twist = None;
-                            self.teleop_deadman_clamped = true;
                         }
                     }
                 }
@@ -1374,6 +1512,7 @@ async fn start_trunk_bblink_ipc_inner(
 
     let reader_cmd = handle.command_handle();
     let mut arbiter = BblinkTeleopArbiter::new(cfg.sysid, handle.command_handle(), policy)?;
+    arbiter.set_u2d2_deadman_crouch(cfg.dxl_serial.is_some());
     let (stop, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let (mut reader, mut writer) = stream.into_split();

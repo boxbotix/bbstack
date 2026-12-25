@@ -140,6 +140,11 @@ pub struct TrunkConfig {
     /// `--bblink-server-pubkey`: 64-hex-character `Ed25519` public key of the local vehicle
     /// `bblink` server paired with `--bblink-ipc`.
     pub bblink_server_pubkey: Option<String>,
+    /// `--dxl-serial`: optional Linux FTDI `U2D2` USB serial device path (e.g. `/dev/ttyUSB0`)
+    /// enabling the single-process `100 Hz` `Biped` `JointBus` runner (mutually exclusive with
+    /// `--bench-hold` and `--mavlink-udp`; combinable with `--policy-onnx`/`--policy-config`,
+    /// `--bblink-ipc`, `--mcap-out`, and `--foxglove-listen`, or standalone passive soak).
+    pub dxl_serial: Option<String>,
 }
 
 impl Default for TrunkConfig {
@@ -167,6 +172,7 @@ impl Default for TrunkConfig {
             bblink_ipc: None,
             bblink_client_key: None,
             bblink_server_pubkey: None,
+            dxl_serial: None,
         }
     }
 }
@@ -300,6 +306,17 @@ impl TrunkConfig {
             let _ = crate::bblink_ipc::parse_pubkey_hex(pubkey_hex)?;
             let _ = crate::bblink_ipc::load_0600_client_key(key_path)?;
         }
+        if let Some(dxl_path) = &self.dxl_serial {
+            if dxl_path.trim().is_empty() {
+                return Err("--dxl-serial must not be empty".to_string());
+            }
+            if self.bench_hold {
+                return Err("--dxl-serial cannot be combined with --bench-hold".to_string());
+            }
+            if self.mavlink_udp.is_some() {
+                return Err("--dxl-serial cannot be combined with --mavlink-udp".to_string());
+            }
+        }
         Ok(())
     }
 }
@@ -410,6 +427,12 @@ pub fn parse_trunk_args(args: &[String]) -> Result<TrunkConfig, String> {
                 };
                 cfg.bblink_server_pubkey = Some(val.clone());
             }
+            "--dxl-serial" => {
+                let Some(val) = iter.next() else {
+                    return Err("missing value for --dxl-serial".to_string());
+                };
+                cfg.dxl_serial = Some(val.clone());
+            }
             unknown => {
                 return Err(format!("unknown argument '{unknown}'"));
             }
@@ -509,18 +532,69 @@ pub struct ClockSyncBounds {
     pub last_accepted_t4_us: u64,
 }
 
+/// Clock domain of the newest [`JointTelemetry`] sample exposed on [`TrunkStateObservation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JointClockDomain {
+    /// Timestamped on the MCU monotonic clock (`McuFrame::JointTelemetry` over `UART7`), requiring
+    /// [`ClockSyncBounds`] translation into companion time.
+    Mcu,
+    /// Timestamped directly on the companion monotonic clock (local CM5 `U2D2` `JointBus`),
+    /// validated directly against `now_companion_us` with no synthetic MCU clock offset.
+    Companion,
+}
+
 /// Atomic point-in-time observation of the trunk's current MCU boot session, first `Loaded`
 /// known-domain confirmation timestamp for that boot, newest `McuTelemetry` and `JointTelemetry`
-/// samples (each paired with its companion monotonic receive timestamp), locked `ClockSync`
-/// causal bounds, and link health snapshot.
+/// samples (each paired with its companion monotonic receive timestamp and joint clock domain),
+/// latched stop-event sequences (`ark_stop_event_seq`, `local_disarm_stop_seq`,
+/// `local_posture_stop_seq`), locked `ClockSync` causal bounds, and link health snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrunkStateObservation {
     pub boot_session_epoch: u64,
+    pub clock_lock_epoch: u64,
     pub boot_loaded_confirmed_us: Option<u64>,
     pub telemetry: Option<(McuTelemetry, u64)>,
+    pub telemetry_in_current_lock_session: bool,
     pub joint_telemetry: Option<(JointTelemetry, u64)>,
+    pub joint_telemetry_clock: Option<JointClockDomain>,
     pub clock_sync_bounds: Option<ClockSyncBounds>,
     pub health: TrunkHealthSnapshot,
+    pub ark_stop_event_seq: u64,
+    pub local_disarm_stop_seq: u64,
+    pub local_posture_stop_seq: u64,
+    pub walk_liveness_deadline_us: Option<u64>,
+}
+
+/// Snapshot of the most recently staged companion command on [`TrunkCommandHandle`], preserving
+/// original `source_companion_us`, staging time, boot epoch, and optional absolute deadline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StagedCommandSnapshot {
+    pub revision: u64,
+    pub staged_at_companion_us: u64,
+    pub source_companion_us: u64,
+    pub boot_session_epoch: Option<u64>,
+    pub expires_at_companion_us: Option<u64>,
+    pub mode: CompanionMode,
+}
+
+/// Non-blocking tap payload carrying one `/joint/telemetry` sample (`100 Hz` local `U2D2`
+/// `XL430` telemetry or MCU `JointTelemetry`) for `.mcap` and read-only Foxglove recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointTelemetryTap {
+    pub tick_companion_us: u64,
+    pub clock_offset_us: Option<i64>,
+    pub uptime_us: u64,
+    pub clock_domain: JointClockDomain,
+    pub active_mask: u16,
+    pub pos_rad: [Option<f32>; MAX_JOINTS],
+    pub vel_rad_s: [Option<f32>; MAX_JOINTS],
+    pub trq_nm: [Option<f32>; MAX_JOINTS],
+    pub vbus_mv: [u16; 2],
+    pub servo_vbus_mv: Option<[u16; MAX_JOINTS]>,
+    pub temp_c: [i8; MAX_JOINTS],
+    pub fault: [u8; MAX_JOINTS],
+    pub supervisor_phase: Option<String>,
+    pub latency_timer_ms: Option<u8>,
 }
 
 /// Non-blocking tap payload carrying one policy tick's observation (or fail-closed rejection)
@@ -586,6 +660,9 @@ pub enum TrunkTapEvent {
     PolicyObservation(Arc<PolicyObservationTap>),
     /// A policy tick action / target / fail-closed rejection for `/policy/action`.
     PolicyAction(Arc<PolicyActionTap>),
+    /// A joint telemetry sample (per-servo kinematics, voltage, temperature, faults) for
+    /// `/joint/telemetry`.
+    JointTelemetry(Arc<JointTelemetryTap>),
 }
 
 /// Maximum companion-clock elapsed age (`199_980 us`) whose `100 ppm` skew upper bound remains
@@ -745,8 +822,10 @@ pub struct CompanionTrunkCore {
     stream_closed: bool,
     latest_telemetry: Option<McuTelemetry>,
     latest_telemetry_rx_companion_us: Option<u64>,
+    latest_telemetry_lock_epoch: Option<u64>,
     latest_joint_telemetry: Option<JointTelemetry>,
     latest_joint_telemetry_rx_companion_us: Option<u64>,
+    latest_joint_telemetry_clock: Option<JointClockDomain>,
     current_boot_loaded_confirmed_us: Option<u64>,
     power: PowerSource,
     rx_frames_ok: u64,
@@ -766,6 +845,11 @@ pub struct CompanionTrunkCore {
     pending_tap_command: Option<(CompanionCommand, Option<i64>)>,
     last_tap_health_us: u64,
     last_tap_policy_us: u64,
+    last_tap_joint_us: u64,
+    ark_stop_event_seq: u64,
+    local_disarm_stop_seq: u64,
+    local_posture_stop_seq: u64,
+    walk_liveness_deadline_us: Option<(u64, u64)>,
 }
 
 impl CompanionTrunkCore {
@@ -813,8 +897,10 @@ impl CompanionTrunkCore {
             stream_closed: false,
             latest_telemetry: None,
             latest_telemetry_rx_companion_us: None,
+            latest_telemetry_lock_epoch: None,
             latest_joint_telemetry: None,
             latest_joint_telemetry_rx_companion_us: None,
+            latest_joint_telemetry_clock: None,
             current_boot_loaded_confirmed_us: None,
             power: PowerSource::Fixed(PowerTelemetry::Unavailable),
             rx_frames_ok: 0,
@@ -834,6 +920,11 @@ impl CompanionTrunkCore {
             pending_tap_command: None,
             last_tap_health_us: 0,
             last_tap_policy_us: 0,
+            last_tap_joint_us: 0,
+            ark_stop_event_seq: 0,
+            local_disarm_stop_seq: 0,
+            local_posture_stop_seq: 0,
+            walk_liveness_deadline_us: None,
         }
     }
 
@@ -939,10 +1030,14 @@ impl CompanionTrunkCore {
         self.last_pong_mcu_t3_us = None;
         self.latest_telemetry = None;
         self.latest_telemetry_rx_companion_us = None;
+        self.latest_telemetry_lock_epoch = None;
         self.latest_joint_telemetry = None;
         self.latest_joint_telemetry_rx_companion_us = None;
+        self.latest_joint_telemetry_clock = None;
         self.current_boot_loaded_confirmed_us = None;
         self.boot_session_epoch = self.boot_session_epoch.wrapping_add(1);
+        self.ark_stop_event_seq = self.ark_stop_event_seq.wrapping_add(1);
+        self.walk_liveness_deadline_us = None;
     }
 
     /// Invalidates any prior `ClockSync` lock and pre-stale `Ping` correlation slots once the
@@ -1027,6 +1122,50 @@ impl CompanionTrunkCore {
         self.publish_tap(TrunkTapEvent::PolicyAction(Arc::new(payload)));
     }
 
+    /// Publishes one `/joint/telemetry` event onto the opt-in tap with a monotonic companion
+    /// timestamp. Does zero work when no tap is attached.
+    pub fn publish_tap_joint_telemetry(
+        &mut self,
+        companion_us: u64,
+        build: impl FnOnce(u64, Option<i64>) -> JointTelemetryTap,
+    ) {
+        if self.tap.is_none() {
+            return;
+        }
+        let stamp_us = companion_us.max(self.last_tap_joint_us);
+        self.last_tap_joint_us = stamp_us;
+        let offset = self.locked_clock_offset_us();
+        let mut payload = build(stamp_us, offset);
+        payload.tick_companion_us = stamp_us;
+        payload.clock_offset_us = offset;
+        self.publish_tap(TrunkTapEvent::JointTelemetry(Arc::new(payload)));
+    }
+
+    /// Publishes a locally sampled companion-clock [`JointTelemetry`] snapshot (e.g. from the
+    /// single-process Linux `U2D2` runner) tagged with [`JointClockDomain::Companion`].
+    pub fn publish_local_joint_telemetry(&mut self, jt: JointTelemetry, rx_companion_us: u64) {
+        self.latest_joint_telemetry = Some(jt);
+        self.latest_joint_telemetry_rx_companion_us = Some(rx_companion_us);
+        self.latest_joint_telemetry_clock = Some(JointClockDomain::Companion);
+    }
+
+    pub(crate) fn record_local_disarm_stop(&mut self) {
+        self.local_disarm_stop_seq = self.local_disarm_stop_seq.wrapping_add(1);
+        self.walk_liveness_deadline_us = None;
+    }
+
+    pub(crate) fn record_local_posture_stop(&mut self) {
+        self.local_posture_stop_seq = self.local_posture_stop_seq.wrapping_add(1);
+        self.walk_liveness_deadline_us = None;
+    }
+
+    pub(crate) fn set_walk_liveness_deadline(&mut self, boot_epoch: u64, deadline_us: Option<u64>) {
+        if boot_epoch != self.boot_session_epoch {
+            return;
+        }
+        self.walk_liveness_deadline_us = deadline_us.map(|dl| (boot_epoch, dl));
+    }
+
     pub fn expire_if_stale(&mut self, now_companion_us: u64) {
         if !self.stale_invalidated
             && let Some(last_rx_us) = self.last_rx_companion_us
@@ -1034,6 +1173,7 @@ impl CompanionTrunkCore {
         {
             self.invalidate_clock_session();
             self.stale_invalidated = true;
+            self.ark_stop_event_seq = self.ark_stop_event_seq.wrapping_add(1);
             if !self.stream_closed {
                 self.stale_purge_epoch = self.stale_purge_epoch.wrapping_add(1);
                 self.pending_stale_tx_purge = true;
@@ -1047,6 +1187,7 @@ impl CompanionTrunkCore {
             self.clock_sync.clear_lock();
             self.clock_lock_started_companion_us = None;
             self.last_accepted_pong = None;
+            self.ark_stop_event_seq = self.ark_stop_event_seq.wrapping_add(1);
         }
     }
 
@@ -1528,9 +1669,30 @@ impl CompanionTrunkCore {
                             if regressed {
                                 self.invalidate_boot_session();
                             }
+                            let prev_telem = self.latest_telemetry;
+                            let prev_armed = prev_telem.is_some_and(|prev| prev.armed);
+                            let prev_loaded_biped = prev_telem.is_some_and(|prev| {
+                                prev.param_status == ParamLoadStatus::Loaded
+                                    && prev.domain == Some(VehicleDomain::Biped)
+                            });
+                            let cur_loaded_biped = telem.param_status == ParamLoadStatus::Loaded
+                                && telem.domain == Some(VehicleDomain::Biped);
+                            if telem.active_authority
+                                == bbwire::ControlAuthority::DirectCrsfOverride
+                                || telem.active_authority == bbwire::ControlAuthority::McuFailsafe
+                                || (prev_armed && !telem.armed)
+                                || (prev_loaded_biped && !cur_loaded_biped)
+                            {
+                                self.ark_stop_event_seq = self.ark_stop_event_seq.wrapping_add(1);
+                            }
                             self.last_mcu_telem_uptime_us = Some(telem.uptime_us);
                             self.latest_telemetry = Some(telem);
                             self.latest_telemetry_rx_companion_us = Some(rx_companion_us);
+                            self.latest_telemetry_lock_epoch = if self.clock_sync.is_locked() {
+                                Some(self.clock_lock_epoch)
+                            } else {
+                                None
+                            };
                             if telem.param_status == ParamLoadStatus::Loaded
                                 && telem.domain.is_some()
                                 && self.current_boot_loaded_confirmed_us.is_none()
@@ -1592,6 +1754,7 @@ impl CompanionTrunkCore {
                             self.last_mcu_telem_uptime_us = Some(jt.uptime_us);
                             self.latest_joint_telemetry = Some(jt);
                             self.latest_joint_telemetry_rx_companion_us = Some(rx_companion_us);
+                            self.latest_joint_telemetry_clock = Some(JointClockDomain::Mcu);
                         }
                     }
                 }
@@ -1799,17 +1962,30 @@ impl CompanionTrunkCore {
         } else {
             None
         };
+        let telemetry_in_current_lock_session = health.clock_locked
+            && self.latest_telemetry.is_some()
+            && self.latest_telemetry_lock_epoch == Some(self.clock_lock_epoch);
+        let walk_liveness_deadline_us = self
+            .walk_liveness_deadline_us
+            .and_then(|(epoch, dl)| (epoch == self.boot_session_epoch).then_some(dl));
         TrunkStateObservation {
             boot_session_epoch: self.boot_session_epoch,
+            clock_lock_epoch: self.clock_lock_epoch,
             boot_loaded_confirmed_us: self.current_boot_loaded_confirmed_us,
             telemetry: self
                 .latest_telemetry
                 .zip(self.latest_telemetry_rx_companion_us),
+            telemetry_in_current_lock_session,
             joint_telemetry: self
                 .latest_joint_telemetry
                 .zip(self.latest_joint_telemetry_rx_companion_us),
+            joint_telemetry_clock: self.latest_joint_telemetry_clock,
             clock_sync_bounds,
             health,
+            ark_stop_event_seq: self.ark_stop_event_seq,
+            local_disarm_stop_seq: self.local_disarm_stop_seq,
+            local_posture_stop_seq: self.local_posture_stop_seq,
+            walk_liveness_deadline_us,
         }
     }
 
@@ -1939,6 +2115,85 @@ impl TrunkCommandHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_us = elapsed_us(self.boot);
         guard.publish_tap_policy_action(now_us, build);
+    }
+
+    /// Updates the trunk's newest local companion-clock [`JointTelemetry`] snapshot (tagged
+    /// [`JointClockDomain::Companion`]) for single-process `PolicySupervisor` fusion.
+    pub fn update_local_joint_telemetry(&self, jt: JointTelemetry, rx_companion_us: u64) {
+        let mut guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.publish_local_joint_telemetry(jt, rx_companion_us);
+    }
+
+    /// Publishes one `/joint/telemetry` event onto the opt-in tap with a monotonic companion
+    /// timestamp. Performs zero work when no tap is attached.
+    pub fn publish_joint_telemetry(
+        &self,
+        build: impl FnOnce(u64, Option<i64>) -> JointTelemetryTap,
+    ) {
+        if !self.has_tap {
+            return;
+        }
+        let mut guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_us = elapsed_us(self.boot);
+        guard.publish_tap_joint_telemetry(now_us, build);
+    }
+
+    /// Returns the most recently staged companion command snapshot, if any.
+    #[must_use]
+    pub fn latest_staged_command(&self) -> Option<StagedCommandSnapshot> {
+        self.mode_tx.borrow().map(|s| StagedCommandSnapshot {
+            revision: s.revision,
+            staged_at_companion_us: s.staged_at_companion_us,
+            source_companion_us: s.source_companion_us,
+            boot_session_epoch: s.boot_session_epoch,
+            expires_at_companion_us: s.expires_at_companion_us,
+            mode: s.mode,
+        })
+    }
+
+    /// Latches a local posture-stop event and atomically clears any live `U2D2` `Walk` deadline
+    /// under the same core lock so a concurrent [`Self::observe_state_and_staged`] snapshot never
+    /// observes both a cleared deadline and an un-incremented stop sequence.
+    pub fn record_local_posture_stop(&self) {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_local_posture_stop();
+    }
+
+    /// Updates or clears the current live `U2D2` `Walk` liveness deadline bound to `boot_epoch`,
+    /// distinguishing timely `Walk` refreshes from expiry of an individual older policy target.
+    pub fn set_walk_liveness_deadline(&self, boot_epoch: u64, deadline_us: Option<u64>) {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_walk_liveness_deadline(boot_epoch, deadline_us);
+    }
+
+    /// Atomically pairs the newest staged command snapshot with a causal-at-or-after
+    /// [`TrunkStateObservation`] and companion timestamp `(now_companion_us, obs, staged)`.
+    ///
+    /// Reading `mode_tx` BEFORE locking `self.core` guarantees that any stop event latched in
+    /// `self.core` prior to a superseding motion write in `mode_tx` is always observed in `obs`
+    /// whenever that newer motion target is observed in `staged`.
+    #[must_use]
+    pub fn observe_state_and_staged(
+        &self,
+    ) -> (u64, TrunkStateObservation, Option<StagedCommandSnapshot>) {
+        let staged = self.latest_staged_command();
+        let guard = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_us = elapsed_us(self.boot);
+        let obs = guard.observe_state(now_us);
+        (now_us, obs, staged)
     }
     /// Returns the current timestamp in this trunk's companion monotonic microsecond domain.
     #[must_use]
@@ -2092,6 +2347,22 @@ impl TrunkCommandHandle {
         if cancel_arm {
             // A superseding stop immediately cancels any queued or in-flight Arm write.
             self.cancel_pending_arm();
+        }
+        if matches!(mode, CompanionMode::Disarmed) {
+            self.core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_local_disarm_stop();
+        } else if cancel_arm
+            && matches!(
+                mode,
+                CompanionMode::BellyFlopPerch | CompanionMode::HoldPosition
+            )
+        {
+            self.core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_local_posture_stop();
         }
         let _ = self.mode_tx.send(Some(staged));
         true
@@ -2441,7 +2712,7 @@ enum TrunkPowerInput {
     CustomPoller(TestPowerPollerFactory),
 }
 
-pub(crate) fn spawn_companion_trunk_io_with_power<R, W>(
+pub fn spawn_companion_trunk_io_with_power<R, W>(
     reader: R,
     writer: W,
     cfg: TrunkConfig,
@@ -3658,6 +3929,24 @@ pub async fn drive_trunk_until_exit_or<S>(
 where
     S: std::future::Future<Output = ()>,
 {
+    drive_trunk_until_exit_with_pre_shutdown(handle, duration_ms, stop, || async {}).await
+}
+
+/// [`drive_trunk_until_exit_or`] that awaits `pre_shutdown` BEFORE calling
+/// [`CompanionTrunkHandle::shutdown`] so co-located tasks (such as the `--dxl-serial` `U2D2`
+/// runner executing its `700 ms` `P1_CROUCH_SAFE` descent -> `Torque Enable = 0`) can finish and
+/// flush final tap events into `.mcap`/Foxglove before the trunk tap closes.
+pub async fn drive_trunk_until_exit_with_pre_shutdown<S, F, Fut>(
+    handle: CompanionTrunkHandle,
+    duration_ms: Option<u64>,
+    stop: S,
+    pre_shutdown: F,
+) -> TrunkRunOutcome
+where
+    S: std::future::Future<Output = ()>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let mut stop = std::pin::pin!(stop);
     let mut health_rx = handle.health_receiver();
     let bench_hold = handle.bench_hold;
@@ -3708,6 +3997,7 @@ where
             }
         }
     }
+    pre_shutdown().await;
     let snapshot = handle.shutdown().await;
     let healthy = snapshot.state == LinkHealthState::Healthy && !snapshot.transport_closed;
     TrunkRunOutcome { healthy, snapshot }

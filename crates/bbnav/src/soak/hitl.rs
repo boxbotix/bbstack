@@ -1161,7 +1161,11 @@ where
                             }
                         }
                     }
-                    Ok(TrunkTapEvent::PolicyObservation(_) | TrunkTapEvent::PolicyAction(_)) => {}
+                    Ok(
+                        TrunkTapEvent::PolicyObservation(_)
+                        | TrunkTapEvent::PolicyAction(_)
+                        | TrunkTapEvent::JointTelemetry(_),
+                    ) => {}
                 }
             }
             _ = cmd_ticker.tick(), if drive_producer => {
