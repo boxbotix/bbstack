@@ -779,6 +779,27 @@ impl McapFlushProgress {
         self.state.lock().unwrap().flushed_chunks
     }
 
+    fn wait_flushed_messages(
+        &self,
+        min_messages: u64,
+        timeout: Duration,
+    ) -> Result<(u64, u64), String> {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self
+            .cv
+            .wait_timeout_while(s, timeout, |s| {
+                s.flushed_chunks == 0 || s.flushed_messages < min_messages
+            })
+            .unwrap();
+        if s.flushed_chunks == 0 || s.flushed_messages < min_messages {
+            return Err(format!(
+                "timed out waiting for MCAP writer to flush >= 1 chunk and >= {min_messages} messages (flushed {} messages across {} chunks)",
+                s.flushed_messages, s.flushed_chunks
+            ));
+        }
+        Ok((s.flushed_chunks, s.flushed_messages))
+    }
+
     fn wait_in_flight_below(
         &self,
         total_produced: u64,
@@ -986,6 +1007,11 @@ fn drain_sync_helpers_track_live_data_mcap_chunks_and_bound_waits() {
     assert_eq!(progress.flushed_chunks(), 0);
     assert!(
         progress
+            .wait_flushed_messages(1, Duration::from_millis(15))
+            .is_err()
+    );
+    assert!(
+        progress
             .wait_in_flight_below(192, 192, Duration::from_millis(15))
             .is_err()
     );
@@ -1002,14 +1028,20 @@ fn drain_sync_helpers_track_live_data_mcap_chunks_and_bound_waits() {
         )
         .unwrap();
     }
+    let (flushed_chunks, flushed_messages) = progress
+        .wait_flushed_messages(1, Duration::from_millis(50))
+        .expect("200 telemetry records (> 64 KiB) must flush at least one chunk before finish");
+    assert_eq!(flushed_chunks, progress.flushed_chunks());
+    assert_eq!(flushed_messages, progress.flushed_messages());
+    assert!(flushed_chunks >= 1);
     assert!(
-        progress.flushed_chunks() >= 1,
-        "200 telemetry records (> 64 KiB) must flush at least one chunk before finish"
+        flushed_messages > 0 && flushed_messages < 200,
+        "expected partial mid-stream flush count in (0, 200), got {flushed_messages}"
     );
     assert!(
-        progress.flushed_messages() > 0 && progress.flushed_messages() < 200,
-        "expected partial mid-stream flush count in (0, 200), got {}",
-        progress.flushed_messages()
+        progress
+            .wait_flushed_messages(flushed_messages + 1, Duration::from_millis(15))
+            .is_err()
     );
     assert!(
         progress
@@ -1017,10 +1049,19 @@ fn drain_sync_helpers_track_live_data_mcap_chunks_and_bound_waits() {
             .is_ok()
     );
 
-    let (_writer, summary) = rec.finish_detailed().unwrap();
+    let finish_handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        rec.finish_detailed().unwrap()
+    });
+    let (final_chunks, final_messages) = progress
+        .wait_flushed_messages(200, WAIT)
+        .expect("wait_flushed_messages must block until background finish flushes all 200 records");
+    let (_writer, summary) = finish_handle.join().unwrap();
     assert_eq!(summary.vehicles[0].data_messages, 200);
+    assert_eq!(final_messages, 200);
     assert_eq!(progress.flushed_messages(), 200);
-    assert!(progress.flushed_chunks() >= 2);
+    assert!(final_chunks >= 2);
+    assert_eq!(final_chunks, progress.flushed_chunks());
 }
 
 // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
@@ -1297,28 +1338,49 @@ fn three_interleaved_vehicles_unequal_losses_with_independent_mcap_and_foxglove_
     }
 }
 
-/// Recording writer that tracks completed write calls and fails every write once `fail` is set
-/// (simulating disk full mid-run, mirroring `telemetry_mcap::FailingFile`).
+const DISK_FULL_MSG: &str = "disk full";
+
+/// Extracts the underlying I/O error message from an [`mcap::McapError`] across both
+/// `McapError::Io(err)` (`Write::write_all` / zstd flush paths) and
+/// `McapError::Parse(binrw::Error::Io(err))` (`binrw::BinWrite::write_le` chunk-header paths).
+fn mcap_write_io_cause(err: &mcap::McapError) -> Option<String> {
+    match err {
+        mcap::McapError::Io(io_err) => Some(io_err.to_string()),
+        mcap::McapError::Parse(parse_err) => {
+            // `binrw` is not a direct dependency of `bbnav`; `binrw::Error::Io` formats directly
+            // as the wrapped `io::Error`'s Display string, whereas every non-I/O `binrw::Error`
+            // variant includes `" at 0x"` or `"no variants matched"`.
+            let root = parse_err.root_cause().to_string();
+            if root.contains(" at 0x") || root.starts_with("no variants matched") {
+                None
+            } else {
+                Some(root)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recording writer built on [`ObservingMcapWriter`] that accepts writes until `fail` is armed,
+/// then fails every subsequent write with `DISK_FULL_MSG` (simulating disk full mid-run).
 struct FailingFile {
-    inner: Cursor<Vec<u8>>,
+    inner: ObservingMcapWriter,
     fail: Arc<std::sync::atomic::AtomicBool>,
-    writes: Arc<(Mutex<usize>, Condvar)>,
+    failed_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::io::Write for FailingFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(std::io::Error::other("disk full"));
+            self.failed_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(std::io::Error::other(DISK_FULL_MSG));
         }
-        let n = std::io::Write::write(&mut self.inner, buf)?;
-        let (lock, cv) = &*self.writes;
-        *lock.lock().unwrap() += 1;
-        cv.notify_all();
-        Ok(n)
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.inner.flush()
     }
 }
 
@@ -1326,6 +1388,152 @@ impl std::io::Seek for FailingFile {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }
+}
+
+/// Writer that counts `write()` calls and injects `DISK_FULL_MSG` once `fail_at_write` is reached.
+struct IndexedFailingWriter {
+    inner: Cursor<Vec<u8>>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+    fail_at_write: Option<usize>,
+}
+
+impl std::io::Write for IndexedFailingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let idx = self
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_at_write == Some(idx) {
+            return Err(std::io::Error::other(DISK_FULL_MSG));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for IndexedFailingWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+// spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
+#[test]
+fn mcap_write_failure_at_every_write_offset_reports_injected_io_cause() {
+    // 1. Non-I/O errors (including a real binrw UTF-8 parse error) and unrelated I/O messages
+    //    must not masquerade as the injected `DISK_FULL_MSG` write failure.
+    assert_eq!(mcap_write_io_cause(&mcap::McapError::BadMagic), None);
+    assert_eq!(
+        mcap_write_io_cause(&mcap::McapError::AttemptedWriteAfterFailure),
+        None
+    );
+    let non_io_parse = mcap::parse_record(0x01, &[0x02, 0x00, 0x00, 0x00, 0xff, 0xfe])
+        .expect_err("invalid UTF-8 Header record must fail with McapError::Parse");
+    assert!(
+        matches!(non_io_parse, mcap::McapError::Parse(_)),
+        "expected McapError::Parse, got {non_io_parse:?}"
+    );
+    assert_eq!(mcap_write_io_cause(&non_io_parse), None);
+    assert_eq!(
+        mcap_write_io_cause(&mcap::McapError::Io(std::io::Error::other(
+            "other io error"
+        )))
+        .as_deref(),
+        Some("other io error")
+    );
+
+    // 2. Baseline: measure exact write() calls across header setup and 200 telemetry messages
+    //    (> 64 KiB, exercising chunk #1 placeholder header, zstd flush, chunk #1 header patch,
+    //    MessageIndex, and chunk #2 placeholder header).
+    let baseline_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut baseline = McapRecorder::new_sitl(
+        IndexedFailingWriter {
+            inner: Cursor::new(Vec::new()),
+            writes: Arc::clone(&baseline_writes),
+            fail_at_write: None,
+        },
+        &[1, 2],
+        1_700_000_000_000,
+        0,
+    )
+    .expect("baseline recorder init");
+    let header_writes = baseline_writes.load(std::sync::atomic::Ordering::SeqCst);
+    for seq in 0..200u64 {
+        baseline
+            .record_for(
+                0,
+                0,
+                &TrunkTapEvent::Telemetry {
+                    rx_companion_us: 1_000 + seq * 4_000,
+                    clock_offset_us: Some(1_000_000),
+                    telemetry: make_telem(1_001_000 + seq * 4_000, VehicleDomain::Quadcopter),
+                },
+            )
+            .unwrap();
+    }
+    let post_record_writes = baseline_writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        post_record_writes > header_writes + 5,
+        "expected multiple post-header writes across chunk open/flush/index, got {header_writes}..{post_record_writes}"
+    );
+
+    // 3. Inject DISK_FULL_MSG at every post-header write() offset exercised by the 200-message
+    //    stream and verify every error carries the exact injected I/O cause across both
+    //    `McapError::Io` and `McapError::Parse(binrw::Error::Io)` ("Record parse failed") paths.
+    let mut io_hits = 0usize;
+    let mut parse_io_hits = 0usize;
+    for fail_idx in header_writes..post_record_writes {
+        let mut rec = McapRecorder::new_sitl(
+            IndexedFailingWriter {
+                inner: Cursor::new(Vec::new()),
+                writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_at_write: Some(fail_idx),
+            },
+            &[1, 2],
+            1_700_000_000_000,
+            0,
+        )
+        .expect("post-header fail_idx must not fail recorder init");
+
+        let mut observed_err = None;
+        for seq in 0..200u64 {
+            if let Err(err) = rec.record_for(
+                0,
+                0,
+                &TrunkTapEvent::Telemetry {
+                    rx_companion_us: 1_000 + seq * 4_000,
+                    clock_offset_us: Some(1_000_000),
+                    telemetry: make_telem(1_001_000 + seq * 4_000, VehicleDomain::Quadcopter),
+                },
+            ) {
+                observed_err = Some(err);
+                break;
+            }
+        }
+        let err = observed_err.unwrap_or_else(|| {
+            panic!("expected write failure at post-header offset {fail_idx} within 200 messages")
+        });
+        match &err {
+            mcap::McapError::Io(_) => io_hits += 1,
+            mcap::McapError::Parse(_) => {
+                assert_eq!(err.to_string(), "Record parse failed");
+                parse_io_hits += 1;
+            }
+            other => panic!("unexpected McapError variant at write {fail_idx}: {other:?}"),
+        }
+        assert_eq!(
+            mcap_write_io_cause(&err).as_deref(),
+            Some(DISK_FULL_MSG),
+            "write failure at offset {fail_idx} lost injected I/O cause: {err:?}"
+        );
+    }
+    assert!(io_hits > 0, "expected >= 1 McapError::Io hit");
+    assert!(
+        parse_io_hits > 0,
+        "expected >= 1 McapError::Parse(binrw::Error::Io) hit during binrw chunk header writes"
+    );
 }
 
 // spec: telemetry-mcap / Self-describing `/sim/truth_pose` ground-truth channel and multi-vehicle SITL per-sink recording
@@ -1373,25 +1581,26 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
     live_ctx.add_sink(live_sink.clone());
     let fg_thread = spawn_sitl_live_forwarder(&live_ctx, fg_subs).unwrap();
 
+    let (inner, progress) = ObservingMcapWriter::new();
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writes = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let failed_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sink = FailingFile {
-        inner: Cursor::new(Vec::new()),
+        inner,
         fail: Arc::clone(&fail),
-        writes: Arc::clone(&writes),
+        failed_writes: Arc::clone(&failed_writes),
     };
     let recorder = McapRecorder::new_sitl(sink, &[1, 2], 1_700_000_000_000, 0).unwrap();
-    let header_writes = *writes.0.lock().unwrap();
 
     let (err_tx, err_rx) = std::sync::mpsc::channel();
     let mcap_thread = spawn_sitl_mcap_recorder(mcap_subs, recorder, move |err| {
-        let _ = err_tx.send(err.to_string());
+        let _ = err_tx.send((err.to_string(), mcap_write_io_cause(err)));
     });
 
-    // Step 1: With fail == false and vehicle 2 completely idle, send one > 64 KiB chunk on
-    // vehicle 1 and wait until FailingFile records that chunk flush. Because vehicle 2's tasks
-    // were spawned first in LocalSet with empty receivers, both of vehicle 2's tasks are now
-    // guaranteed to have polled Pending and parked on `abort.notified()`.
+    // Step 1: With fail == false and vehicle 2 completely idle, send > 64 KiB on vehicle 1 and
+    // wait until `ObservingMcapWriter` observes a complete flushed chunk and its `MessageIndex`.
+    // Because vehicle 2's tasks were spawned first in LocalSet with empty receivers, both of
+    // vehicle 2's tasks are now guaranteed to have polled Pending and parked on
+    // `abort.notified()`.
     let mut v1_sent = 0u64;
     for seq in 0..400u64 {
         let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
@@ -1401,20 +1610,13 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
         });
         v1_sent += 1;
     }
-    {
-        let (lock, cv) = &*writes;
-        let count = lock.lock().unwrap();
-        let (count, timeout) = cv
-            .wait_timeout_while(count, Duration::from_secs(2), |c| *c <= header_writes)
-            .unwrap();
-        assert!(
-            !timeout.timed_out() && *count > header_writes,
-            "first chunk flush did not complete while priming MCAP thread"
-        );
-    }
+    let (flushed_chunks, flushed_messages) = progress
+        .wait_flushed_messages(1, WAIT)
+        .expect("first chunk flush did not complete while priming MCAP thread");
+    assert!(flushed_chunks >= 1 && flushed_messages > 0);
 
-    // Step 2: Arm the disk failure and force chunk #2 on vehicle 1 while vehicle 2 remains
-    // parked on `abort.notified()` with open, idle senders.
+    // Step 2: Arm the disk failure and force another chunk flush on vehicle 1 while vehicle 2
+    // remains parked on `abort.notified()` with open, idle senders.
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     for seq in 400..800u64 {
         let _ = v1_trunk_tx.send(TrunkTapEvent::Telemetry {
@@ -1427,20 +1629,36 @@ fn multi_vehicle_mcap_write_failure_wakes_idle_vehicle_reports_mid_run_and_keeps
 
     // Callback and error result must arrive promptly BEFORE closing either vehicle's senders,
     // proving `trunk_abort.notify_waiters()` woke vehicle 2's parked trunk and truth tasks.
-    let reported = err_rx
-        .recv_timeout(Duration::from_secs(2))
+    let (reported_display, reported_io_cause) = err_rx
+        .recv_timeout(WAIT)
         .expect("mid-run MCAP write failure callback did not fire while vehicle 2 stayed parked");
-    assert!(reported.contains("I/O error"), "{reported}");
+    assert_eq!(
+        reported_io_cause.as_deref(),
+        Some(DISK_FULL_MSG),
+        "expected injected disk-full I/O cause in callback, got display={reported_display:?}"
+    );
+    assert!(
+        failed_writes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "FailingFile must have injected at least one write failure"
+    );
 
     let (join_tx, join_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = join_tx.send(mcap_thread.join().unwrap().is_err());
+        let outcome = mcap_thread
+            .join()
+            .unwrap()
+            .err()
+            .map(|err| (err.to_string(), mcap_write_io_cause(&err)));
+        let _ = join_tx.send(outcome);
     });
-    assert!(
-        join_rx.recv_timeout(Duration::from_secs(2)).expect(
-            "MCAP thread did not exit promptly after write error while senders stayed open"
-        ),
-        "MCAP thread must return Err on write failure"
+    let (join_display, join_io_cause) = join_rx
+        .recv_timeout(WAIT)
+        .expect("MCAP thread did not exit promptly after write error while senders stayed open")
+        .expect("MCAP thread must return Err on write failure");
+    assert_eq!(
+        join_io_cause.as_deref(),
+        Some(DISK_FULL_MSG),
+        "expected injected disk-full I/O cause from MCAP thread exit, got display={join_display:?}"
     );
 
     // After MCAP has failed and exited, the independent Foxglove live sink must continue

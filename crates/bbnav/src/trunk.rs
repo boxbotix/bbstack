@@ -13442,10 +13442,34 @@ mod tests {
     }
 
     // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wire_v6_joint_telemetry_and_legged_modes_round_trip_over_duplex_after_clock_lock() {
         use bbwire::{LeggedJointTargets, MAX_JOINTS, McuTrunkEndpoint, pack_i16_slab_le};
 
+        const MCU_CLOCK_OFFSET_US: u64 = 260_000;
+        const MCU_TURNAROUND_US: u64 = 50;
+        const WIRE_RTT_STEP_US: u64 = 200;
+
+        async fn flush_queued_pongs(
+            ep: &mut McuTrunkEndpoint<8>,
+            mcu_tx_us: u64,
+            out_buf: &mut [u8; MAX_WIRE_FRAME_LEN],
+            mcu_tx: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        ) {
+            let mut pongs = Vec::new();
+            while let Ok(Some(pong_wire)) = ep.encode_next_pong(mcu_tx_us, out_buf) {
+                pongs.extend_from_slice(pong_wire);
+            }
+            if !pongs.is_empty() {
+                tokio::time::advance(Duration::from_micros(WIRE_RTT_STEP_US)).await;
+                mcu_tx.write_all(&pongs).await.unwrap();
+                for _ in 0..6 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        let boot = Instant::now();
         let (comp_side, mcu_side) = tokio::io::duplex(8192);
         let (comp_rx, comp_tx) = tokio::io::split(comp_side);
         let (mut mcu_rx, mut mcu_tx) = tokio::io::split(mcu_side);
@@ -13473,26 +13497,36 @@ mod tests {
         let mut out_buf = [0u8; MAX_WIRE_FRAME_LEN];
         let mut rx_buf = [0u8; 2048];
 
-        // 1. Send MCU Hello + JointTelemetry, and reply to the companion's first Ping to lock ClockSync.
+        // 1. Send MCU Hello + JointTelemetry, and reply to every queued companion Ping on the
+        //    paused clock until ClockSync locks and JointTelemetry is decoded.
         let hello_wire = ep.encode_hello(240_000, &mut out_buf).unwrap();
         mcu_tx.write_all(hello_wire).await.unwrap();
         let jt_wire = ep
             .encode_joint_telemetry(injected_jt, &mut out_buf)
             .unwrap();
         mcu_tx.write_all(jt_wire).await.unwrap();
+        for _ in 0..6 {
+            tokio::task::yield_now().await;
+        }
 
         let mut locked = false;
         for _ in 0..40 {
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
-                && n > 0
+            if let Ok(read_res) =
+                tokio::time::timeout(Duration::from_millis(5), mcu_rx.read(&mut rx_buf)).await
             {
-                let step = ep.ingest_rx_bytes(260_000, &rx_buf[..n]);
-                if step.pongs_queued > 0
-                    && let Ok(Some(pong_wire)) = ep.encode_next_pong(260_050, &mut out_buf)
-                {
-                    mcu_tx.write_all(pong_wire).await.unwrap();
+                let n = read_res.unwrap();
+                if n == 0 {
+                    break;
                 }
+                let mcu_rx_us = MCU_CLOCK_OFFSET_US + elapsed_us(boot);
+                let _ = ep.ingest_rx_bytes(mcu_rx_us, &rx_buf[..n]);
+                flush_queued_pongs(
+                    &mut ep,
+                    mcu_rx_us + MCU_TURNAROUND_US,
+                    &mut out_buf,
+                    &mut mcu_tx,
+                )
+                .await;
             }
             if handle.latest_health().clock_locked
                 && handle.latest_joint_telemetry() == Some(injected_jt)
@@ -13500,12 +13534,12 @@ mod tests {
                 locked = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
             locked,
             "trunk must lock ClockSync and decode JointTelemetry"
         );
+        assert_eq!(handle.latest_health().offset_us, Some(259_925));
         assert_eq!(handle.latest_joint_telemetry(), Some(injected_jt));
 
         // 2. Stage LeggedJointTargets and verify the MCU endpoint receives it intact.
@@ -13518,16 +13552,31 @@ mod tests {
             kd_scale: [220; MAX_JOINTS],
         };
         assert!(handle.set_command_mode(CompanionMode::LeggedJointTargets(targets)));
+        for _ in 0..6 {
+            tokio::task::yield_now().await;
+        }
         let mut got_targets = false;
         for _ in 0..40 {
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
-                && n > 0
+            if let Ok(read_res) =
+                tokio::time::timeout(Duration::from_millis(5), mcu_rx.read(&mut rx_buf)).await
             {
-                let step = ep.ingest_rx_bytes(280_000, &rx_buf[..n]);
+                let n = read_res.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let mcu_rx_us = MCU_CLOCK_OFFSET_US + elapsed_us(boot);
+                let step = ep.ingest_rx_bytes(mcu_rx_us, &rx_buf[..n]);
+                flush_queued_pongs(
+                    &mut ep,
+                    mcu_rx_us + MCU_TURNAROUND_US,
+                    &mut out_buf,
+                    &mut mcu_tx,
+                )
+                .await;
                 if let Some((_, delivered)) = step.latest_command
                     && delivered.mode == CompanionMode::LeggedJointTargets(targets)
                 {
+                    assert_eq!(delivered.mcu_session_nonce, 77);
                     got_targets = true;
                     break;
                 }
@@ -13537,16 +13586,31 @@ mod tests {
 
         // 3. Stage BellyFlopPerch and verify the MCU endpoint receives it intact.
         assert!(handle.set_command_mode(CompanionMode::BellyFlopPerch));
+        for _ in 0..6 {
+            tokio::task::yield_now().await;
+        }
         let mut got_perch = false;
         for _ in 0..40 {
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(50), mcu_rx.read(&mut rx_buf)).await
-                && n > 0
+            if let Ok(read_res) =
+                tokio::time::timeout(Duration::from_millis(5), mcu_rx.read(&mut rx_buf)).await
             {
-                let step = ep.ingest_rx_bytes(300_000, &rx_buf[..n]);
+                let n = read_res.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let mcu_rx_us = MCU_CLOCK_OFFSET_US + elapsed_us(boot);
+                let step = ep.ingest_rx_bytes(mcu_rx_us, &rx_buf[..n]);
+                flush_queued_pongs(
+                    &mut ep,
+                    mcu_rx_us + MCU_TURNAROUND_US,
+                    &mut out_buf,
+                    &mut mcu_tx,
+                )
+                .await;
                 if let Some((_, delivered)) = step.latest_command
                     && delivered.mode == CompanionMode::BellyFlopPerch
                 {
+                    assert_eq!(delivered.mcu_session_nonce, 77);
                     got_perch = true;
                     break;
                 }
