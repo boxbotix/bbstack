@@ -1151,10 +1151,12 @@ impl CompanionTrunkCore {
 
     pub(crate) fn record_local_disarm_stop(&mut self) {
         self.local_disarm_stop_seq = self.local_disarm_stop_seq.wrapping_add(1);
+        self.walk_liveness_deadline_us = None;
     }
 
     pub(crate) fn record_local_posture_stop(&mut self) {
         self.local_posture_stop_seq = self.local_posture_stop_seq.wrapping_add(1);
+        self.walk_liveness_deadline_us = None;
     }
 
     pub(crate) fn set_walk_liveness_deadline(&mut self, boot_epoch: u64, deadline_us: Option<u64>) {
@@ -2155,9 +2157,9 @@ impl TrunkCommandHandle {
         })
     }
 
-    /// Latches a local posture-stop event (e.g. `bblink` `LinkState::Unavailable` or `Walk`
-    /// deadman expiry) independent of the replaceable motion slot so a back-to-back `Stand` or
-    /// motion frame cannot erase the stop before the `100 Hz` `U2D2` runner observes it.
+    /// Latches a local posture-stop event and atomically clears any live `U2D2` `Walk` deadline
+    /// under the same core lock so a concurrent [`Self::observe_state_and_staged`] snapshot never
+    /// observes both a cleared deadline and an un-incremented stop sequence.
     pub fn record_local_posture_stop(&self) {
         self.core
             .lock()

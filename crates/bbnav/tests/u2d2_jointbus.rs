@@ -5190,3 +5190,571 @@ async fn u2d2_walk_liveness_single_rule_atomic_snapshot_stand_orders_and_dropped
         ));
     }
 }
+
+// spec: policy-runner / Companion-clock local `U2D2` `JointTelemetry` fusion into `50 Hz` `PolicySupervisor` and `U2D2` `Biped` deadman crouch
+// spec: dxl-bus / `U2D2` `Biped` active-stop crouch outcomes and crash boundary (`crates/bbnav`)
+#[tokio::test(start_paused = true)]
+async fn u2d2_stop_handoff_is_atomic_across_concurrent_snapshots_for_all_stop_transitions() {
+    #[derive(Clone, Copy, Debug)]
+    enum StopKind {
+        WalkSilence,
+        ShortenedWalkDeadline,
+        LateStand,
+        Disconnect,
+        LinkUnavailable,
+        Disarm,
+        Hold,
+        CrouchSafe,
+    }
+
+    let all_kinds = [
+        StopKind::WalkSilence,
+        StopKind::ShortenedWalkDeadline,
+        StopKind::LateStand,
+        StopKind::Disconnect,
+        StopKind::LinkUnavailable,
+        StopKind::Disarm,
+        StopKind::Hold,
+        StopKind::CrouchSafe,
+    ];
+
+    let rt = tokio::runtime::Handle::current();
+    let (pcfg, onnx) = fixture_4dof_policy();
+
+    for kind in all_kinds {
+        let (comp, mut mcu) = tokio::io::duplex(16_384);
+        let (rx, tx) = tokio::io::split(comp);
+        let handle = spawn_companion_trunk_io(rx, tx, TrunkConfig::default()).unwrap();
+        let mut ep = lock_duplex_biped_trunk_disarmed(&handle, &mut mcu, 500_000_000).await;
+        pump_duplex_biped_mcu(
+            &handle,
+            &mut mcu,
+            &mut ep,
+            500_000_000,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            30,
+        )
+        .await;
+        let cmd = handle.command_handle();
+        let sup = PolicySupervisor::new(
+            PolicyRunner::from_onnx_path(&onnx, pcfg.clone()).unwrap(),
+            cmd.clone(),
+        );
+        let mut arbiter = BblinkTeleopArbiter::new(1, cmd.clone(), Some(sup)).unwrap();
+        arbiter.set_u2d2_deadman_crouch(true);
+
+        let iterations = if matches!(kind, StopKind::Disarm) {
+            8
+        } else {
+            32
+        };
+
+        for iter in 0..iterations {
+            assert!(arbiter.handle_link_state([0xAA; 16], 2));
+            let t_walk = cmd.now_companion_us();
+            assert_eq!(
+                arbiter.handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: t_walk,
+                        deadline_mono_us: t_walk + 1_000_000,
+                        raw_cmd: 8,
+                        param: 0.0,
+                    },
+                    t_walk,
+                    t_walk,
+                ),
+                None
+            );
+            let boot = handle.observe_state().boot_session_epoch;
+            let dl_orig = t_walk + 300_000;
+            // Stage an active 0.75 rad (2537 ticks) target expiring at dl_orig.
+            assert!(cmd.set_command_mode_for_boot_before(
+                boot,
+                t_walk,
+                dl_orig,
+                active_masked_targets(0x000F, 0.75),
+            ));
+
+            let dl_target = if matches!(kind, StopKind::ShortenedWalkDeadline) {
+                // Exact Round 4 reproduction: velocity at +11 ms carrying 9 ms remaining against
+                // an older +300 ms target, then raced at +20 ms (exact shortened deadline)!
+                tokio::time::advance(Duration::from_millis(11)).await;
+                let t_v = cmd.now_companion_us();
+                let dl_short = t_v + 9_000;
+                assert!(dl_short < dl_orig);
+                assert_eq!(
+                    arbiter.handle_teleop_velocity_at(
+                        BblinkVelocityCmd {
+                            sysid: 1,
+                            created_mono_us: t_v,
+                            deadline_mono_us: dl_short,
+                            frame: 8,
+                            vx_m_s: 0.2,
+                            vy_m_s: 0.0,
+                            vz_m_s: 0.0,
+                            yaw_rate_rad_s: 0.0,
+                        },
+                        t_v,
+                        t_v,
+                    ),
+                    None
+                );
+                tokio::time::advance(Duration::from_millis(9)).await;
+                dl_short
+            } else {
+                pump_duplex_biped_mcu(
+                    &handle,
+                    &mut mcu,
+                    &mut ep,
+                    500_000_000,
+                    true,
+                    ControlAuthority::CompanionAutonomous,
+                    250,
+                )
+                .await;
+                let rem = dl_orig.checked_sub(cmd.now_companion_us()).unwrap();
+                tokio::time::advance(Duration::from_micros(rem)).await;
+                dl_orig
+            };
+
+            let (t_due, pre_obs, pre_staged) = cmd.observe_state_and_staged();
+            assert_eq!(t_due, dl_target);
+            assert_eq!(
+                pre_obs.walk_liveness_deadline_us,
+                Some(dl_target),
+                "{kind:?} iter {iter}: precondition must have live deadline == now"
+            );
+            let post_before = pre_obs.local_posture_stop_seq;
+            let disarm_before = pre_obs.local_disarm_stop_seq;
+
+            // Prime a fresh active controller at the exact pre-handoff stop sequences (10 ms prior)
+            // tracking 0.75 rad (2537 ticks).
+            let mut base_ctrl = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+            let mut dis_obs = pre_obs;
+            dis_obs.telemetry.as_mut().unwrap().0.armed = false;
+            dis_obs.walk_liveness_deadline_us = None;
+            let t_p0 = t_due.saturating_sub(30_000);
+            let _ = base_ctrl.step(
+                t_p0,
+                &dis_obs,
+                None,
+                &make_joint_bus_telem(t_p0, 0.75, 0.0, 11_200),
+                false,
+            );
+            let mut arm_obs = pre_obs;
+            arm_obs.walk_liveness_deadline_us = None;
+            assert!(
+                base_ctrl
+                    .step(
+                        t_p0 + 10_000,
+                        &arm_obs,
+                        None,
+                        &make_joint_bus_telem(t_p0 + 10_000, 0.75, 0.0, 11_200),
+                        false,
+                    )
+                    .mux_armed_after
+            );
+            let s_pre = base_ctrl.step(
+                t_p0 + 20_000,
+                &arm_obs,
+                Some(StagedCommandSnapshot {
+                    revision: pre_staged.map_or(1, |s| s.revision),
+                    staged_at_companion_us: t_p0 + 20_000,
+                    source_companion_us: t_p0 + 20_000,
+                    boot_session_epoch: Some(boot),
+                    expires_at_companion_us: Some(dl_orig),
+                    mode: active_masked_targets(0x000F, 0.75),
+                }),
+                &make_joint_bus_telem(t_p0 + 20_000, 0.75, 0.0, 11_200),
+                false,
+            );
+            assert_eq!(
+                s_pre.supervisor_out.phase,
+                LeggedPosturePhase::CompanionActive
+            );
+
+            // Race concurrent OS-thread `observe_state_and_staged()` snapshots against the arbiter's
+            // stop transition across the exact handoff point!
+            let barrier = std::sync::Barrier::new(2);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let snapshots = std::thread::scope(|s| {
+                let observer = s.spawn(|| {
+                    let _enter = rt.enter();
+                    let mut samples = Vec::with_capacity(128);
+                    barrier.wait();
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        samples.push(cmd.observe_state_and_staged());
+                        if samples.len() >= 4096 {
+                            break;
+                        }
+                    }
+                    samples.push(cmd.observe_state_and_staged());
+                    samples
+                });
+
+                barrier.wait();
+                match kind {
+                    StopKind::WalkSilence | StopKind::ShortenedWalkDeadline => {
+                        let _ = arbiter.step_tick(t_due);
+                    }
+                    StopKind::LateStand => {
+                        let rej = arbiter.handle_supervisory_cmd_at(
+                            BblinkSupervisoryCmd {
+                                sysid: 1,
+                                created_mono_us: t_due,
+                                deadline_mono_us: t_due + 1_000_000,
+                                raw_cmd: 7,
+                                param: 0.0,
+                            },
+                            t_due,
+                            t_due,
+                        );
+                        assert_eq!(rej.map(|r| r.reason), Some(BblinkRejectReason::PendingStop));
+                    }
+                    StopKind::Disconnect => {
+                        arbiter.on_disconnect_or_reboot();
+                    }
+                    StopKind::LinkUnavailable => {
+                        assert!(arbiter.handle_link_state([0xAA; 16], 0xFF));
+                    }
+                    StopKind::Disarm => {
+                        assert_eq!(
+                            arbiter.handle_supervisory_cmd_at(
+                                BblinkSupervisoryCmd {
+                                    sysid: 1,
+                                    created_mono_us: t_due,
+                                    deadline_mono_us: t_due + 1_000_000,
+                                    raw_cmd: 2,
+                                    param: 0.0,
+                                },
+                                t_due,
+                                t_due,
+                            ),
+                            None
+                        );
+                    }
+                    StopKind::Hold => {
+                        assert_eq!(
+                            arbiter.handle_supervisory_cmd_at(
+                                BblinkSupervisoryCmd {
+                                    sysid: 1,
+                                    created_mono_us: t_due,
+                                    deadline_mono_us: t_due + 1_000_000,
+                                    raw_cmd: 3,
+                                    param: 0.0,
+                                },
+                                t_due,
+                                t_due,
+                            ),
+                            None
+                        );
+                    }
+                    StopKind::CrouchSafe => {
+                        assert_eq!(
+                            arbiter.handle_supervisory_cmd_at(
+                                BblinkSupervisoryCmd {
+                                    sysid: 1,
+                                    created_mono_us: t_due,
+                                    deadline_mono_us: t_due + 1_000_000,
+                                    raw_cmd: 9,
+                                    param: 0.0,
+                                },
+                                t_due,
+                                t_due,
+                            ),
+                            None
+                        );
+                    }
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+                observer.join().unwrap()
+            });
+
+            // Every single concurrent snapshot MUST observe either the reached Walk deadline OR
+            // the incremented stop sequence (never both cleared and un-incremented!).
+            let mut distinct_states = Vec::new();
+            for (snap_now, snap_obs, snap_staged) in &snapshots {
+                let deadline_reached = snap_obs
+                    .walk_liveness_deadline_us
+                    .is_some_and(|dl| *snap_now >= dl);
+                let stop_latched = snap_obs.local_posture_stop_seq > post_before
+                    || snap_obs.local_disarm_stop_seq > disarm_before;
+                assert!(
+                    deadline_reached || stop_latched,
+                    "{kind:?} iter {iter}: concurrent snapshot missed BOTH reached Walk deadline ({:?} vs now {snap_now}) and stop latch (posture {} -> {}, disarm {} -> {})",
+                    snap_obs.walk_liveness_deadline_us,
+                    post_before,
+                    snap_obs.local_posture_stop_seq,
+                    disarm_before,
+                    snap_obs.local_disarm_stop_seq,
+                );
+                let key = (
+                    snap_obs.walk_liveness_deadline_us,
+                    snap_obs.local_posture_stop_seq,
+                    snap_obs.local_disarm_stop_seq,
+                    snap_staged.map(|s| s.revision),
+                );
+                if !distinct_states.iter().any(|(k, _, _, _)| *k == key) {
+                    distinct_states.push((key, *snap_now, *snap_obs, *snap_staged));
+                }
+            }
+
+            // Feed EVERY distinct observed concurrent snapshot into a fresh active controller
+            // at the first due 100 Hz tick: every one MUST immediately start one locked crouch!
+            for (_, snap_now, snap_obs, snap_staged) in distinct_states {
+                let mut c = BipedU2d2Controller::with_config(non_trivial_biped_cfg());
+                let _ = c.step(
+                    t_p0,
+                    &dis_obs,
+                    None,
+                    &make_joint_bus_telem(t_p0, 0.75, 0.0, 11_200),
+                    false,
+                );
+                let _ = c.step(
+                    t_p0 + 10_000,
+                    &arm_obs,
+                    None,
+                    &make_joint_bus_telem(t_p0 + 10_000, 0.75, 0.0, 11_200),
+                    false,
+                );
+                let _ = c.step(
+                    t_p0 + 20_000,
+                    &arm_obs,
+                    Some(StagedCommandSnapshot {
+                        revision: 1,
+                        staged_at_companion_us: t_p0 + 20_000,
+                        source_companion_us: t_p0 + 20_000,
+                        boot_session_epoch: Some(boot),
+                        expires_at_companion_us: Some(dl_orig),
+                        mode: active_masked_targets(0x000F, 0.75),
+                    }),
+                    &make_joint_bus_telem(t_p0 + 20_000, 0.75, 0.0, 11_200),
+                    false,
+                );
+                let step_due = c.step(
+                    snap_now,
+                    &snap_obs,
+                    snap_staged,
+                    &make_joint_bus_telem(snap_now, 0.75, 0.0, 11_200),
+                    false,
+                );
+                assert!(
+                    matches!(
+                        step_due.supervisor_out.phase,
+                        LeggedPosturePhase::Crouching {
+                            lock_until_disarm: true,
+                            ..
+                        }
+                    ),
+                    "{kind:?} iter {iter}: first due 100 Hz bus tick must immediately start locked crouch on raced snapshot, got {:?}",
+                    step_due.supervisor_out.phase
+                );
+            }
+
+            // Post-transition invariant: walk_liveness_deadline_us is cleared and the expected
+            // stop sequence incremented.
+            let post_obs = handle.observe_state();
+            assert_eq!(
+                post_obs.walk_liveness_deadline_us, None,
+                "{kind:?} iter {iter}: completed stop must clear walk_liveness_deadline_us"
+            );
+            if matches!(kind, StopKind::Disarm) {
+                assert!(post_obs.local_disarm_stop_seq > disarm_before);
+                // Release disarm hold cleanly before the next iteration.
+                pump_duplex_biped_mcu(
+                    &handle,
+                    &mut mcu,
+                    &mut ep,
+                    500_000_000,
+                    false,
+                    ControlAuthority::CompanionAutonomous,
+                    250,
+                )
+                .await;
+                let _ = arbiter.step_tick(cmd.now_companion_us());
+                pump_duplex_biped_mcu(
+                    &handle,
+                    &mut mcu,
+                    &mut ep,
+                    500_000_000,
+                    true,
+                    ControlAuthority::CompanionAutonomous,
+                    30,
+                )
+                .await;
+            } else {
+                assert!(post_obs.local_posture_stop_seq > post_before);
+                if matches!(kind, StopKind::CrouchSafe) {
+                    // CrouchSafe keepalive refresh (`cancel_arm == false`) must NOT repeatedly
+                    // increment `local_posture_stop_seq`.
+                    let _ = arbiter.step_tick(cmd.now_companion_us());
+                    assert_eq!(
+                        handle.observe_state().local_posture_stop_seq,
+                        post_obs.local_posture_stop_seq
+                    );
+                }
+            }
+            pump_duplex_biped_mcu(
+                &handle,
+                &mut mcu,
+                &mut ep,
+                500_000_000,
+                true,
+                ControlAuthority::CompanionAutonomous,
+                10,
+            )
+            .await;
+        }
+
+        // Also verify direct `record_local_posture_stop()` atomically latches stop AND clears
+        // `walk_liveness_deadline_us`, while timely `Stand` clears the deadline without latching
+        // a stop and live velocity refresh updates the deadline without latching a stop.
+        if matches!(kind, StopKind::WalkSilence) {
+            let boot = handle.observe_state().boot_session_epoch;
+            let now = cmd.now_companion_us();
+            cmd.set_walk_liveness_deadline(boot, Some(now + 100_000));
+            let before = handle.observe_state();
+            assert_eq!(before.walk_liveness_deadline_us, Some(now + 100_000));
+            cmd.record_local_posture_stop();
+            let after = handle.observe_state();
+            assert_eq!(after.walk_liveness_deadline_us, None);
+            assert!(after.local_posture_stop_seq > before.local_posture_stop_seq);
+
+            // Timely Stand clears walk_liveness_deadline_us WITHOUT incrementing stop seqs;
+            // live velocity refresh updates walk_liveness_deadline_us WITHOUT incrementing stop seqs.
+            assert!(arbiter.handle_link_state([0xAA; 16], 2));
+            let t_w = cmd.now_companion_us();
+            assert_eq!(
+                arbiter.handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: t_w,
+                        deadline_mono_us: t_w + 1_000_000,
+                        raw_cmd: 8,
+                        param: 0.0,
+                    },
+                    t_w,
+                    t_w,
+                ),
+                None
+            );
+            let s0 = handle.observe_state();
+            tokio::time::advance(Duration::from_millis(50)).await;
+            let t_v = cmd.now_companion_us();
+            assert_eq!(
+                arbiter.handle_teleop_velocity_at(
+                    BblinkVelocityCmd {
+                        sysid: 1,
+                        created_mono_us: t_v,
+                        deadline_mono_us: t_v + 300_000,
+                        frame: 8,
+                        vx_m_s: 0.2,
+                        vy_m_s: 0.0,
+                        vz_m_s: 0.0,
+                        yaw_rate_rad_s: 0.0,
+                    },
+                    t_v,
+                    t_v,
+                ),
+                None
+            );
+            let s1 = handle.observe_state();
+            assert_eq!(s1.walk_liveness_deadline_us, Some(t_v + 300_000));
+            assert_eq!(s1.local_posture_stop_seq, s0.local_posture_stop_seq);
+            assert_eq!(s1.local_disarm_stop_seq, s0.local_disarm_stop_seq);
+
+            pump_duplex_biped_mcu(
+                &handle,
+                &mut mcu,
+                &mut ep,
+                500_000_000,
+                true,
+                ControlAuthority::CompanionAutonomous,
+                250,
+            )
+            .await;
+            let rem_st = (t_v + 299_999).checked_sub(cmd.now_companion_us()).unwrap();
+            tokio::time::advance(Duration::from_micros(rem_st)).await;
+            let t_st = cmd.now_companion_us();
+            assert_eq!(t_st, t_v + 299_999);
+            assert_eq!(
+                arbiter.handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: t_st,
+                        deadline_mono_us: t_st + 1_000_000,
+                        raw_cmd: 7,
+                        param: 0.0,
+                    },
+                    t_st,
+                    t_st,
+                ),
+                None
+            );
+            let s2 = handle.observe_state();
+            assert_eq!(s2.walk_liveness_deadline_us, None);
+            assert_eq!(s2.local_posture_stop_seq, s1.local_posture_stop_seq);
+            assert_eq!(s2.local_disarm_stop_seq, s1.local_disarm_stop_seq);
+
+            // Disconnect while already in CrouchSafe (not Stand/Walk) clears staging without
+            // latching a new posture stop, and disconnect with u2d2_deadman_crouch == false in
+            // Stand/Walk also clears staging without latching a U2D2 posture stop.
+            let t_cs2 = cmd.now_companion_us();
+            assert_eq!(
+                arbiter.handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: t_cs2,
+                        deadline_mono_us: t_cs2 + 1_000_000,
+                        raw_cmd: 9,
+                        param: 0.0,
+                    },
+                    t_cs2,
+                    t_cs2,
+                ),
+                None
+            );
+            let s_cs2 = handle.observe_state();
+            arbiter.on_disconnect_or_reboot();
+            assert!(cmd.latest_staged_command().is_none());
+            assert_eq!(
+                handle.observe_state().local_posture_stop_seq,
+                s_cs2.local_posture_stop_seq
+            );
+
+            let sup_non_u2d2 = PolicySupervisor::new(
+                PolicyRunner::from_onnx_path(&onnx, pcfg.clone()).unwrap(),
+                cmd.clone(),
+            );
+            let mut arb_non_u2d2 =
+                BblinkTeleopArbiter::new(1, cmd.clone(), Some(sup_non_u2d2)).unwrap();
+            assert!(arb_non_u2d2.handle_link_state([0xAA; 16], 2));
+            let t_nw = cmd.now_companion_us();
+            assert_eq!(
+                arb_non_u2d2.handle_supervisory_cmd_at(
+                    BblinkSupervisoryCmd {
+                        sysid: 1,
+                        created_mono_us: t_nw,
+                        deadline_mono_us: t_nw + 1_000_000,
+                        raw_cmd: 8,
+                        param: 0.0,
+                    },
+                    t_nw,
+                    t_nw,
+                ),
+                None
+            );
+            let s_nw = handle.observe_state();
+            arb_non_u2d2.on_disconnect_or_reboot();
+            assert!(cmd.latest_staged_command().is_none());
+            assert_eq!(
+                handle.observe_state().local_posture_stop_seq,
+                s_nw.local_posture_stop_seq
+            );
+        }
+
+        let _ = handle.shutdown().await;
+    }
+}
