@@ -25,5 +25,5 @@
 
 ## 6. Verification, Review, and Archive
 
-- [ ] 6.1 Run scoped non-destructive `cargo mutants`, disposable `/tmp` `openspec archive` dry-run, and full `task verify`, run `cargo clean` in the worktree to keep host free disk above the 10 GiB floor before ready handoff, pass CI and independent cross-provider review, then archive `openspec/changes/u2d2-biped-jointbus-216/` in one docs-only commit after `Verdict: APPROVE` and arm auto-merge only when instructed by the coordinator.
+- [x] 6.1 Run scoped non-destructive `cargo mutants`, disposable `/tmp` `openspec archive` dry-run, and full `task verify`, run `cargo clean` in the worktree to keep host free disk above the 10 GiB floor before ready handoff, pass CI and independent cross-provider review, then archive `openspec/changes/u2d2-biped-jointbus-216/` in one docs-only commit after `Verdict: APPROVE` and arm auto-merge only when instructed by the coordinator.
   - Premise: `.agents/protocol.md:23-24,35-43`, `.agents/contracts/developer.md:13-19`, `Taskfile.yml`. Acceptance: `task verify` exits `0`, required CI checks pass, approving `reviewed-by:` record is posted, and post-review archive commit passes `ateam state spec-check`.

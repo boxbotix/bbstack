@@ -178,3 +178,12 @@ Under Wire v7 (`WIRE_PROTOCOL_VERSION = 7`), `bbwire` SHALL add `ArmRequestFrame
 - **WHEN** `bbdrv::ina238` decodes `MANFID`/`DIEID`, `0.1 mΩ` `SHUNT_CAL`/`CONFIG`/`ADCCONFIG`, `VBUS` (`3.125 mV/LSB` from `0` to `75_000 mV` and negative clamp), and signed `CURRENT` (`6.25 mA/LSB` across positive, zero, and negative currents), and `bbnav` polls mock `Ina238Bus` fixtures (healthy, `success -> one NACK -> success`, sustained NACKs, configuration-loss recalibration + fresh conversion, absent `/dev/i2c-1`) alongside `bbsim` domain defaults in SITL
 - **THEN** every decoded `voltage_mv` and `current_ma` matches independent hand-derived literal oracles, failed or absent polls publish `PowerTelemetry::Unavailable` on the first failure without failing startup or altering `CommandMux` or Wire v7, and retries follow the normal poll schedule
 - **AND** configuration loss publishes again only after restoring calibration and obtaining a fresh conversion, `TrunkHealthSnapshot` carries `power: PowerTelemetry` directly with derived CLI values, and SITL emits deterministic per-domain power defaults while test fixtures cover `Unavailable`, voltage-only, and full samples
+
+### Requirement: Opt-in `bbnav trunk --dxl-serial` CLI validation, exclusivity, and companion-clock `JointTelemetry` observation
+`bbnav::trunk` SHALL accept opt-in `--dxl-serial <path>` (default `None`), reject empty paths or combinations with `--bench-hold` or `--mavlink-udp`, allow combinations with `--policy-onnx`/`--policy-config`, `--bblink-ipc`, `--mcap-out`, and `--foxglove-listen` (or standalone torque-off soak), fail before `.mcap` creation on invalid config or unconfirmed `latency_timer = 1 ms`, and expose `JointClockDomain::{Mcu, Companion}` in `TrunkStateObservation` without changing Wire v7.
+
+#### Scenario: Invalid or conflicting `--dxl-serial` flags fail before serial open or `.mcap` creation and local `Companion` `JointTelemetry` publishes cleanly
+- **WHEN** `parse_trunk_args`, `TrunkConfig::validate`, and `run_trunk_session` run with default flags, empty `--dxl-serial`, `--dxl-serial` with `--bench-hold` or `--mavlink-udp`, or a failing `--dxl-serial` alongside `--mcap-out`
+- **AND** local `Companion` `JointTelemetry` is injected alongside `McuFrame::JointTelemetry`
+- **THEN** default startup stays passive (`tx_cmds == 0`), invalid or conflicting `--dxl-serial` flags and failed FTDI checks exit non-zero without creating or truncating `.mcap` files
+- **AND** `observe_state()` preserves exact `JointClockDomain` attribution without changing Wire v7 framing
