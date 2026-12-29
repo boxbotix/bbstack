@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal approved by judge
   - Premise: `.agents/protocol.md:19,35-43`, `openspec/changes/mavlink-mission-contract-223/{proposal.md,design.md,specs/mavlink-edge/spec.md}` (planned gate files in `tasks.md`: `none`; `OPEN-Q-1` and Decisions 1–3 resolved per design judge ruling `issuecomment-8192395066`). Acceptance: owner or eligible proposal judge records `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Single Normative `0xB1` Waypoint Mission Wire Contract & Provenance Docs
