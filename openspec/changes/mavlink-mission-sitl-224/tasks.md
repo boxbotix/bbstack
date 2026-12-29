@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (`proposal.md`, `design.md`, and `specs/{mavlink-edge,sitl-runner}/spec.md` approved with `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest; planned gate files: `none`).
+- [x] 1.1 Proposal approved (`proposal.md`, `design.md`, and `specs/{mavlink-edge,sitl-runner}/spec.md` approved with `Approved-by:` / `Judged-by:` matching `ateam state spec-queue` digest; planned gate files: `none`).
   - *Premise:* `openspec/changes/mavlink-mission-sitl-224/{proposal.md,design.md,specs/mavlink-edge/spec.md,specs/sitl-runner/spec.md}` against `docs/architecture/mavlink-0xb1-mission-contract.md:1-253` and `openspec/changes/archive/2026-12-29-mavlink-mission-contract-223/design.md:36-53`.
   - *Acceptance:* `ateam state spec-check` and `openspec validate --all --strict` pass with zero holds remaining.
 

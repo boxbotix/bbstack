@@ -4,6 +4,7 @@ Track: `design` (modifies `mavlink-edge` Requirements, adds `sitl-runner` Requir
 Addresses: #224
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:f272553e5e4a
 
 ## Decisions you are making by approving
 
