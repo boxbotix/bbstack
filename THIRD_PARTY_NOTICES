@@ -74,7 +74,7 @@ Portions of `bbcore`, `bbdrv`, `bbcrsf`, and `bbnav` incorporate mathematical de
 
 4. MAVLink Message Definitions (`mavlink/mavlink`) — MIT License
    Copyright (c) 2009-2026 Lorenz Meier and MAVLink Contributors.
-   - Clean-room MAVLink v2 (`0xFD`) 9-message edge codec (`crates/bbnav/src/mavlink.rs`):
+   - Clean-room MAVLink v2 (`0xFD`) 17-message `0xB1` edge codec (9 core telemetry/command + 8 integer mission messages, `crates/bbnav/src/mavlink.rs`) and `docs/architecture/mavlink-0xb1-mission-contract.md`:
      `mavlink/mavlink` `message_definitions/v1.0/minimal.xml`,
      `message_definitions/v1.0/standard.xml`,
      `message_definitions/v1.0/common.xml`
