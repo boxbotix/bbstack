@@ -26,6 +26,6 @@
 
 ## 5. Review, Archive & Close
 
-- [ ] 5.1 Pass required CI and cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/mavlink-mission-sitl-224/` to `openspec/changes/archive/<date>-mavlink-mission-sitl-224/` in one docs-only commit ticking all tasks, merge on coordinator instruction, and clean up worktree.
+- [x] 5.1 Pass required CI and cross-provider review (`Verdict: APPROVE`), archive `openspec/changes/mavlink-mission-sitl-224/` to `openspec/changes/archive/<date>-mavlink-mission-sitl-224/` in one docs-only commit ticking all tasks, merge on coordinator instruction, and clean up worktree.
   - *Premise:* `.agents/protocol.md` § 2 step 5 & `.agents/contracts/developer.md`.
   - *Acceptance:* `Verdict: APPROVE` recorded, change archived cleanly, `ateam state spec-check` green, and PR merged on coordinator release.
