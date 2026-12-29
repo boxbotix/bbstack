@@ -1,13 +1,13 @@
 ## MODIFIED Requirements
 
 ### Requirement: Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
-`bbnav::mavlink` SHALL provide a pure, deterministic, sans-I/O MAVLink v2 (`0xFD`, zero-trimmed LE payload, X.25 `CRC-16/MCRF4XX` + `CRC_EXTRA` from MIT `mavlink/mavlink` `minimal`/`standard`/`common.xml` @ `b864fb4`, attributed in `THIRD_PARTY_NOTICES`; zero GPLv3 or `bbcore`/`bbwire`/`bbcrsf`/`firmware/bbpilot` imports) codec for 17 `0xB1` messages (`#0`, `#1`, `#31`–`#33`, `#76`, `#77`, `#84`, `#253`, plus `#42`–`#47`, `#51`, `#73`) and the 32-bit `0xB1` `HEARTBEAT.custom_mode` codec.
+`bbnav::mavlink` SHALL provide a pure, deterministic, sans-I/O MAVLink v2 (`0xFD`, zero-trimmed LE payload, X.25 `CRC-16/MCRF4XX` + `CRC_EXTRA` from MIT `mavlink/mavlink` `minimal`/`standard`/`common.xml` @ `b864fb4`, attributed in `THIRD_PARTY_NOTICES`) codec for 17 `0xB1` messages (`#0`, `#1`, `#31`–`#33`, `#76`, `#77`, `#84`, `#253`, plus `#42`–`#47`, `#51`, `#73`) and a lossless, panic-free 32-bit `0xB1` `HEARTBEAT.custom_mode` codec.
 
 #### Scenario: Lossless 0xB1 custom_mode bitfield round-trip, golden v2 wire parity, and out-of-contract frame rejection
 - **WHEN** all valid `(LinkTier, HealthFlags, VehicleDomain, CompanionMode, ControlAuthority, armed)` tuples and invalid magic/nibble words are coded, and all 17 contract messages are tested with trailing-zero trimming, zero-extension, `SYS_STATUS.load` `[0..=1_000] d%` bounds, and `STATUSTEXT` `<= 50` non-NUL ASCII/UTF-8 bounds against `common.xml` fixtures and an independent X.25 CRC oracle
 - **AND** chunked streams with bad CRCs, damaged headers, out-of-range `SYS_STATUS.load`, MAVLink v1 (`0xFE`), `#70`, `PARAM_*`, `SETUP_SIGNING`, `#39`, `#40`, or `#41` hit `MavlinkStreamParser`
-- **THEN** valid `0xB1` tuples round-trip, invalid words return typed `CustomModeError`, and all 17 messages match exact `common.xml` field layouts, trimming, `[0..=1_000] d%` load bounds, `50`-byte non-NUL `STATUSTEXT` cap, and `CRC_EXTRA`
-- **AND** excluded IDs fail with `UnsupportedMessageId`, and unverified headers or bad checksums resynchronize byte-by-byte to the next `0xFD` without trusting unverified payload lengths
+- **THEN** the `custom_mode` codec is lossless and panic-free, including invalid magic and out-of-range enum bytes, returning typed `CustomModeError` values; all 17 messages match exact `common.xml` field layouts, trimming, `[0..=1_000] d%` load bounds, `50`-byte non-NUL `STATUSTEXT` cap, and `CRC_EXTRA`
+- **AND** no `ardupilotmega` or GPLv3 dependencies are allowed, no MAVLink imports enter `bbcore`, `bbwire`, `bbcrsf`, or `firmware/bbpilot`, excluded IDs fail with `UnsupportedMessageId`, and unverified headers or bad checksums resynchronize byte-by-byte to the next `0xFD` without trusting unverified payload lengths
 
 #### Scenario: Exact 0xB1 HEARTBEAT custom_mode bitfield, flags, and MAV_TYPE mappings
 - **WHEN** vehicle `#0 HEARTBEAT` frames are encoded and decoded across all domains, modes, link tiers, health flags, authorities, and armed states
