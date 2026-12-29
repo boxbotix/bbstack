@@ -2684,10 +2684,53 @@ impl MavlinkEdgeAdapter {
         self.mission.active_upload_peer()
     }
 
+    #[must_use]
+    pub(crate) const fn staged_mode(&self) -> Option<CompanionMode> {
+        self.staged_mode
+    }
+
+    #[must_use]
+    pub(crate) const fn last_teleop_rx_us(&self) -> Option<u64> {
+        self.last_teleop_rx_us
+    }
+
+    /// Invalidates cached trunk and 2D pose run eligibility until a fresh post-stop observation
+    /// arrives, so inbound `MISSION_START` or `Continue` cannot read stale pre-stop authority.
+    pub(crate) fn invalidate_run_eligibility(&mut self) {
+        self.latest_trunk_state = None;
+        self.latest_pose_2d = None;
+    }
+
+    /// Refreshes cached trunk and 2D pose run eligibility from a fresh observation at `now_us`.
+    pub(crate) fn refresh_run_eligibility(&mut self, now_us: u64, input: &EdgeStateInput) {
+        self.update_trunk_and_pose_cache(now_us, input);
+    }
+
+    fn update_trunk_and_pose_cache(&mut self, now_us: u64, input: &EdgeStateInput) {
+        self.latest_trunk_state = Some(TrunkStateCache {
+            rx_us: input.telemetry_rx_us,
+            armed: input.telemetry.armed,
+            authority: input.telemetry.active_authority,
+            trunk_healthy: input.companion_trunk_healthy,
+        });
+        self.latest_pose_2d = if input.companion_trunk_healthy && input.telemetry_rx_us <= now_us {
+            input
+                .local_position
+                .filter(local_sample_is_finite)
+                .map(|local| Pose2dCache {
+                    observed_us: input.telemetry_rx_us,
+                    pos_ne_m: [f64::from(local.pos_ned_m[0]), f64::from(local.pos_ned_m[1])],
+                })
+        } else {
+            None
+        };
+    }
+
     /// Applies intervening disarm or P1/P4 stop events observed on coalesced telemetry samples
-    /// between edge polls so a brief override, failsafe, or disarm pulse before recovery is never
-    /// overwritten. Disarm takes precedence (`Idle`), P1/P4 pauses to `HoldPosition` and clears
-    /// active teleop velocity latches, and no implicit restart occurs.
+    /// or 1 kHz SITL stop latches between edge polls so a brief override, failsafe, or disarm
+    /// pulse before recovery is never overwritten. Disarm takes precedence (`Idle`), P1/P4 pauses
+    /// to `HoldPosition` and clears active teleop velocity latches, run eligibility is invalidated
+    /// on any stop until a fresh post-stop observation arrives, and no implicit restart occurs.
     pub(crate) fn apply_intervening_stop_events(
         &mut self,
         now_us: u64,
@@ -2700,6 +2743,9 @@ impl MavlinkEdgeAdapter {
             events.saw_disarm,
             &mut mission_msgs,
         );
+        if events.saw_override_or_failsafe || events.saw_disarm {
+            self.invalidate_run_eligibility();
+        }
         mission_msgs
             .into_iter()
             .map(|msg| self.next_frame(msg))
@@ -2915,23 +2961,7 @@ impl MavlinkEdgeAdapter {
         } else {
             GroundContact::Unknown
         };
-        self.latest_trunk_state = Some(TrunkStateCache {
-            rx_us: input.telemetry_rx_us,
-            armed: input.telemetry.armed,
-            authority: input.telemetry.active_authority,
-            trunk_healthy: input.companion_trunk_healthy,
-        });
-        self.latest_pose_2d = if input.companion_trunk_healthy && input.telemetry_rx_us <= now_us {
-            input
-                .local_position
-                .filter(local_sample_is_finite)
-                .map(|local| Pose2dCache {
-                    observed_us: input.telemetry_rx_us,
-                    pos_ne_m: [f64::from(local.pos_ned_m[0]), f64::from(local.pos_ned_m[1])],
-                })
-        } else {
-            None
-        };
+        self.update_trunk_and_pose_cache(now_us, input);
         self.expire_teleop_deadman(now_us);
 
         let mut mission_msgs = self.mission.poll_upload_timers(now_us);

@@ -184,6 +184,23 @@ impl MissionGcs {
         assert_eq!(res, MAV_RESULT_ACCEPTED);
     }
 
+    async fn send_user_1_raw(&mut self, sysid: u8, params: [f32; 5]) {
+        self.send(MavlinkMessage::CommandLong(CommandLongMsg {
+            target_system: sysid,
+            target_component: 1,
+            command: MAV_CMD_USER_1,
+            confirmation: 0,
+            param1: params[0],
+            param2: params[1],
+            param3: params[2],
+            param4: params[3],
+            param5: params[4],
+            param6: 0.0,
+            param7: 0.0,
+        }))
+        .await;
+    }
+
     async fn velocity(&mut self, sysid: u8, vx: f32, vy: f32) {
         self.send(MavlinkMessage::SetPositionTargetLocalNed(
             SetPositionTargetLocalNedMsg {
@@ -420,6 +437,11 @@ async fn arm_on_hold(gcs: &mut MissionGcs, runner: &SitlRunner, index: usize) {
     .await;
     gcs.user_1(sysid, [0.0, -1.0, 0.0, 0.0, 1.0]).await;
     wait_obs(&mut obs, WAIT, "armed", |o| o.armed).await;
+    wait_until(WAIT, "armed CompanionAutonomous heartbeat", || {
+        gcs.latest_hb(sysid)
+            .filter(|(_, _, auth, armed)| *armed && *auth == ControlAuthority::CompanionAutonomous)
+    })
+    .await;
 }
 
 // spec: sitl-runner / Multi-domain 2D waypoint mission execution over `bbnav sitl` UDP
@@ -975,30 +997,37 @@ async fn sitl_brief_rc_override_pulse_never_resumes_mission() {
     })
     .await;
 
-    // Exact Finding 1 reproducer: send override ON, wait ONLY for MCU reported_authority ==
-    // DirectCrsfOverride (not for #42 PAUSED), then immediately send override OFF!
-    gcs.user_1(rover, [0.0, 1.0, 0.0, 0.0, -1.0]).await;
-    wait_obs(&mut obs, WAIT, "reported DirectCrsfOverride", |o| {
-        o.reported_authority == ControlAuthority::DirectCrsfOverride
+    // 1. Exact Round 2 Finding 1a reproducer: raw USER_1 override ON, wait ONLY for actual 1 kHz
+    //    `SimObservation.authority == DirectCrsfOverride` (not reported_authority or #42 PAUSED),
+    //    then immediately send raw USER_1 override OFF without waiting for ACK!
+    let p1_ticks_before = obs.borrow_and_update().stop_counters.p1_override_ticks;
+    gcs.send_user_1_raw(rover, [0.0, 1.0, 0.0, 0.0, -1.0]).await;
+    wait_obs(&mut obs, WAIT, "1 kHz DirectCrsfOverride", |o| {
+        o.authority == ControlAuthority::DirectCrsfOverride
     })
     .await;
-    gcs.user_1(rover, [0.0, 0.0, 0.0, 0.0, -1.0]).await;
+    gcs.send_user_1_raw(rover, [0.0, 0.0, 0.0, 0.0, -1.0]).await;
 
-    // Rover MUST pause to HoldPosition and stay stopped without auto-resuming.
-    wait_until(WAIT, "PAUSED after brief RC pulse", || {
+    // Rover MUST pause to HoldPosition and stay stopped without auto-resuming even if the P1
+    // pulse lived wholly between 4 ms telemetry reports.
+    wait_until(WAIT, "PAUSED after 1 kHz RC pulse", || {
         gcs.latest_current(rover)
             .filter(|c| c.mission_state == MISSION_STATE_PAUSED && c.seq == 0)
     })
     .await;
-    wait_obs(&mut obs, WAIT, "zero_motion after brief RC pulse", |o| {
+    wait_obs(&mut obs, WAIT, "zero_motion after 1 kHz RC pulse", |o| {
         o.authority == ControlAuthority::CompanionAutonomous && o.zero_motion
     })
     .await;
     tokio::time::sleep(Duration::from_millis(1_150)).await;
     let settled = *obs.borrow_and_update();
     assert!(
+        settled.stop_counters.p1_override_ticks > p1_ticks_before,
+        "1 kHz P1 latch must have recorded the pulse"
+    );
+    assert!(
         settled.zero_motion,
-        "rover resumed motion after brief RC pulse: {settled:?}"
+        "rover resumed motion after 1 kHz RC pulse: {settled:?}"
     );
     assert_eq!(
         gcs.latest_current(rover).unwrap().mission_state,
@@ -1008,6 +1037,112 @@ async fn sitl_brief_rc_override_pulse_never_resumes_mission() {
         gcs.latest_hb(rover).unwrap().1,
         CompanionModeKind::HoldPosition
     );
+
+    // 2. Exact Round 2 Finding 1b reproducer: resume running leg, apply P1, wait for reported P1,
+    //    send Continue and Start while override is STILL ON -> BOTH MUST return DENIED with zero
+    //    #42 ACTIVE burst, and releasing override MUST remain PAUSED and stopped until an explicit
+    //    new Continue after recovery.
+    assert_eq!(
+        gcs.command(rover, MAV_CMD_DO_PAUSE_CONTINUE, [1.0, 0.0, 0.0, 0.0, 0.0])
+            .await,
+        MAV_RESULT_ACCEPTED
+    );
+    wait_obs(&mut obs, WAIT, "rover resumed on 100m leg", |o| {
+        !o.zero_motion && o.state.vel_ned_m_s[0] > 0.5
+    })
+    .await;
+
+    gcs.user_1(rover, [0.0, 1.0, 0.0, 0.0, -1.0]).await;
+    wait_obs(&mut obs, WAIT, "reported DirectCrsfOverride", |o| {
+        o.reported_authority == ControlAuthority::DirectCrsfOverride
+    })
+    .await;
+    let cur_idx_before_deny = gcs.seen.lock().unwrap().mission_currents.len();
+    assert_eq!(
+        gcs.command(rover, MAV_CMD_DO_PAUSE_CONTINUE, [1.0, 0.0, 0.0, 0.0, 0.0])
+            .await,
+        MAV_RESULT_DENIED,
+        "Continue during active P1 must return DENIED"
+    );
+    assert_eq!(
+        gcs.command(rover, MAV_CMD_MISSION_START, [0.0; 5]).await,
+        MAV_RESULT_DENIED,
+        "Start during active P1 must return DENIED"
+    );
+    gcs.heartbeat().await;
+    assert_eq!(
+        gcs.command(rover, MAV_CMD_DO_PAUSE_CONTINUE, [1.0, 0.0, 0.0, 0.0, 0.0])
+            .await,
+        MAV_RESULT_DENIED,
+        "Continue after Heartbeat drain during active P1 must return DENIED"
+    );
+    gcs.user_1(rover, [0.0, 0.0, 0.0, 0.0, -1.0]).await;
+    wait_obs(
+        &mut obs,
+        WAIT,
+        "zero_motion after denied Continue/Start",
+        |o| o.authority == ControlAuthority::CompanionAutonomous && o.zero_motion,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    let denied_currents = gcs.seen.lock().unwrap().mission_currents[cur_idx_before_deny..].to_vec();
+    assert!(
+        !denied_currents
+            .iter()
+            .any(|(s, c)| *s == rover && c.mission_state == MISSION_STATE_ACTIVE),
+        "denied Continue/Start during P1 must emit zero ACTIVE bursts: {denied_currents:?}"
+    );
+    assert!(obs.borrow_and_update().zero_motion);
+    assert_eq!(
+        gcs.latest_current(rover).unwrap().mission_state,
+        MISSION_STATE_PAUSED
+    );
+    // Explicit new Continue AFTER recovery succeeds and resumes motion.
+    assert_eq!(
+        gcs.command(rover, MAV_CMD_DO_PAUSE_CONTINUE, [1.0, 0.0, 0.0, 0.0, 0.0])
+            .await,
+        MAV_RESULT_ACCEPTED
+    );
+    wait_obs(
+        &mut obs,
+        WAIT,
+        "rover resumed after recovery Continue",
+        |o| !o.zero_motion && o.state.vel_ned_m_s[0] > 0.5,
+    )
+    .await;
+
+    // 3. Exact Round 2 Finding 2 reproducer: send #84 at 1.5 m/s -> wait for live P2 -> apply P1
+    //    -> send Heartbeat after P1 report -> wait 5 ms -> release P1 -> must NOT revert to the
+    //    stale pre-P1 nonzero P2 command!
+    gcs.velocity(rover, 1.5, 0.0).await;
+    wait_obs(&mut obs, WAIT, "live P2 teleop motion", |o| {
+        o.authority == ControlAuthority::CompanionTeleop && !o.zero_motion
+    })
+    .await;
+    let pre_p1_source_us = obs.borrow_and_update().last_command_source_mcu_us;
+    gcs.user_1(rover, [0.0, 1.0, 0.0, 0.0, -1.0]).await;
+    wait_obs(&mut obs, WAIT, "reported P1 during teleop", |o| {
+        o.reported_authority == ControlAuthority::DirectCrsfOverride
+    })
+    .await;
+    gcs.heartbeat().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gcs.user_1(rover, [0.0, 0.0, 0.0, 0.0, -1.0]).await;
+    wait_obs(&mut obs, WAIT, "released from P1 to HoldPosition", |o| {
+        o.authority != ControlAuthority::DirectCrsfOverride
+    })
+    .await;
+    for _ in 0..20 {
+        let cur = *obs.borrow_and_update();
+        assert!(
+            !(cur.authority == ControlAuthority::CompanionTeleop
+                && !cur.zero_motion
+                && cur.last_command_source_mcu_us == pre_p1_source_us),
+            "released P1 reverted to stale pre-P1 nonzero P2 command: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(obs.borrow_and_update().zero_motion);
 
     runner.shutdown().await;
 }
@@ -1080,6 +1215,7 @@ async fn sitl_two_socket_upload_routing_over_live_udp() {
     let plan = vec![waypoint(rover, 0, 20.0, 0.0, 2.0)];
     gcs_b.upload_mission(rover, &plan).await;
 
+    let a_req_start = gcs_a.seen.lock().unwrap().mission_requests.len();
     let a_ack_start = gcs_a.seen.lock().unwrap().mission_acks.len();
     let b_ack_start = gcs_b.seen.lock().unwrap().mission_acks.len();
     gcs_a
@@ -1093,7 +1229,12 @@ async fn sitl_two_socket_upload_routing_over_live_udp() {
         .await;
     wait_until(WAIT, "A staging REQUEST_INT(0)", || {
         let seen = gcs_a.seen.lock().unwrap();
-        (seen.mission_requests.len() >= 3).then_some(())
+        seen.mission_requests[a_req_start..]
+            .iter()
+            .any(|(s, r)| {
+                *s == rover && r.seq == 0 && r.target_system == 255 && r.target_component == 190
+            })
+            .then_some(())
     })
     .await;
     assert_eq!(

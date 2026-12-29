@@ -247,6 +247,23 @@ fn synthetic_rc_burst(arm_high: bool, override_high: bool) -> Vec<u8> {
     bytes
 }
 
+/// Monotonic 1 kHz SITL stop latches recorded at every simulation tick so sub-telemetry-period
+/// P1 override, P4 failsafe, and disarm intervals (e.g., 2 ms pulses wholly between 4 ms telemetry
+/// reports) are preserved separately for the edge loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SitlStopCounters {
+    /// Number of 1 kHz simulation ticks spent in P1 (`DirectCrsfOverride`).
+    pub p1_override_ticks: u64,
+    /// Number of 1 kHz simulation ticks spent in P4 (`McuFailsafe`).
+    pub p4_failsafe_ticks: u64,
+    /// Number of 1 kHz simulation ticks spent disarmed (`!armed`).
+    pub disarm_ticks: u64,
+    /// Latest MCU timestamp (`uptime_us`) at which P1 or P4 was active.
+    pub last_override_or_failsafe_mcu_us: Option<u64>,
+    /// Latest MCU timestamp (`uptime_us`) at which the vehicle was disarmed.
+    pub last_disarm_mcu_us: Option<u64>,
+}
+
 /// What the simulated MCU and its physics look like after one tick, stamped on the MCU clock.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimObservation {
@@ -274,6 +291,8 @@ pub struct SimObservation {
     pub last_command_source_mcu_us: Option<u64>,
     /// Producer stamp of the newest delivered command, which the 200 ms liveness timeout uses.
     pub last_command_producer_mcu_us: Option<u64>,
+    /// Monotonic 1 kHz latches of actual P1, P4, and disarm ticks.
+    pub stop_counters: SitlStopCounters,
     pub faults: FaultState,
 }
 
@@ -315,6 +334,7 @@ fn observe(
         last_command_rx_mcu_us: node.last_command().map(|(rx, _)| rx),
         last_command_source_mcu_us: command_source_mcu_us(node),
         last_command_producer_mcu_us: node.last_command().map(|(_, c)| c.producer_mcu_us),
+        stop_counters: transitions.stop_counters,
         faults,
     }
 }
@@ -328,6 +348,7 @@ struct Transitions {
     motion_command_source_mcu_us: Option<u64>,
     prev_report_mcu_us: u64,
     reported: (ControlAuthority, Transition),
+    stop_counters: SitlStopCounters,
 }
 
 impl Transitions {
@@ -343,6 +364,13 @@ impl Transitions {
             motion_command_source_mcu_us: None,
             prev_report_mcu_us: start_mcu_us,
             reported: (authority, initial),
+            stop_counters: SitlStopCounters {
+                p1_override_ticks: 0,
+                p4_failsafe_ticks: 0,
+                disarm_ticks: 0,
+                last_override_or_failsafe_mcu_us: None,
+                last_disarm_mcu_us: None,
+            },
         }
     }
 
@@ -364,6 +392,7 @@ impl Transitions {
         &mut self,
         now_mcu_us: u64,
         authority: ControlAuthority,
+        armed: bool,
         zero_motion: bool,
         command_source_mcu_us: Option<u64>,
     ) {
@@ -377,6 +406,23 @@ impl Transitions {
         if zero_motion != self.motion.0 {
             self.motion = (zero_motion, changed);
             self.motion_command_source_mcu_us = command_source_mcu_us;
+        }
+        match authority {
+            ControlAuthority::DirectCrsfOverride => {
+                self.stop_counters.p1_override_ticks =
+                    self.stop_counters.p1_override_ticks.saturating_add(1);
+                self.stop_counters.last_override_or_failsafe_mcu_us = Some(now_mcu_us);
+            }
+            ControlAuthority::McuFailsafe => {
+                self.stop_counters.p4_failsafe_ticks =
+                    self.stop_counters.p4_failsafe_ticks.saturating_add(1);
+                self.stop_counters.last_override_or_failsafe_mcu_us = Some(now_mcu_us);
+            }
+            _ => {}
+        }
+        if !armed {
+            self.stop_counters.disarm_ticks = self.stop_counters.disarm_ticks.saturating_add(1);
+            self.stop_counters.last_disarm_mcu_us = Some(now_mcu_us);
         }
         self.prev_tick_mcu_us = now_mcu_us;
     }
@@ -507,6 +553,7 @@ impl SimMcu {
         self.transitions.record(
             t,
             self.node.mux().active_authority(),
+            self.node.mux().is_armed(),
             env.is_zero_motion(),
             command_source_mcu_us(&self.node),
         );
@@ -1077,10 +1124,28 @@ mod tests {
     #[test]
     fn transitions_record_the_change_tick_and_the_tick_before_it() {
         let mut t = Transitions::new(1_000, ControlAuthority::McuFailsafe);
-        t.record(2_000, ControlAuthority::McuFailsafe, true, None);
-        t.record(3_500, ControlAuthority::McuFailsafe, false, Some(3_400));
-        t.record(4_000, ControlAuthority::CompanionTeleop, false, Some(3_900));
-        t.record(9_000, ControlAuthority::CompanionTeleop, false, Some(8_900));
+        t.record(2_000, ControlAuthority::McuFailsafe, false, true, None);
+        t.record(
+            3_500,
+            ControlAuthority::McuFailsafe,
+            true,
+            false,
+            Some(3_400),
+        );
+        t.record(
+            4_000,
+            ControlAuthority::CompanionTeleop,
+            true,
+            false,
+            Some(3_900),
+        );
+        t.record(
+            9_000,
+            ControlAuthority::CompanionTeleop,
+            true,
+            false,
+            Some(8_900),
+        );
         assert_eq!(
             t.authority,
             (
