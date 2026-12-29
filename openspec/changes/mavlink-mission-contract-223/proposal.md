@@ -11,7 +11,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 
 - **When a ground station downloads a stored waypoint mission from the vehicle:** the vehicle accepts the standard mission list request message alongside the seven already-approved mission messages so a newly connected ground station can request the stored waypoint count directly instead of waiting for optional periodic progress telemetry.
 - **Before the mission store and path follower land in the follow-up slice:** the companion encodes and decodes all eight integer mission wire messages cleanly, adds them to the existing ignored-message path, and leaves command handling and ingress trust checks unchanged so inbound mission traffic produces no vehicle motion change while preserving normal teleoperation timeout clamping.
-- **When a ground station uploads, downloads, starts, pauses, or interrupts a two-dimensional waypoint mission:** one normative contract document pins the wire layouts, field validation, rejection codes, empty-store download versus zero-count upload distinction, profile-specific rules, single-shot execution preconditions, continuation to final hold during GCS silence while pose and the local trunk remain healthy, and the following takeover rules. RC override, teleoperation, hold or MCU failsafe immediately pauses a running mission, preserves the current waypoint and stages HoldPosition without automatic resume. Disarm sends the mission runner to Idle.
+- **When a ground station and the follow-up mission slice build against the waypoint mission contract:** the first slice binds only the wire message tables, standard mission list request, and the owner's seven-point decision quoted verbatim, while keeping detailed state-machine profile rules provisional until the follow-up slice's approved design and history tests adopt or revise them (with the recommended teleoperation takeover behavior letting fresh pilot commands move the vehicle and holding position once pilot commands stop).
 
 ## Why
 
@@ -19,8 +19,8 @@ The owner approved the two-slice split and seven-point `0xB1` waypoint mission c
 
 ## What Changes
 
-- `docs/architecture/mavlink-0xb1-mission-contract.md`: single normative `0xB1` waypoint mission wire contract (`common.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`), separating XML definitions, the owner's seven points, and profile-specific field rules, and distinguishing zero-count upload (`INVALID`) from empty-store download (`count = 0`).
-- `openspec/specs/mavlink-edge/spec.md` & `THIRD_PARTY_NOTICES`: expand the clean-room allowlist to 17 messages (adding the 8 integer `MISSION_*` messages) and require conformance to `docs/architecture/mavlink-0xb1-mission-contract.md` by reference without duplicating validation tables.
+- `docs/architecture/mavlink-0xb1-mission-contract.md`: binding Slice-1 wire tables (`common.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`) and `#43` plus the verbatim owner seven-point contract (`#223` `issuecomment-8192107244`), with `(Profile)` behaviour rules in §§ 2–5 marked provisional for `#224`.
+- `openspec/specs/mavlink-edge/spec.md` & `THIRD_PARTY_NOTICES`: preserve the base framing requirement verbatim with only the five allowlist/exclusion token edits (expanding from 9 to 17 messages), and reference the binding contract sections without restating provisional state-machine rules.
 - `crates/bbnav/src/{mavlink.rs,lib.rs}`: add pure, panic-free, sans-I/O `common.xml` codecs, constants, and `CRC_EXTRA` for the 8 integer mission messages; add the 8 variants to the existing ignored-message arm in `evaluate_trusted` (tagged `// shortcut:` for `#224`) while leaving command dispatch and ingress checks unchanged; add golden X.25, zero-trimming, fuzz-resync, and ingress/deadman tests.
 
 ## Capabilities

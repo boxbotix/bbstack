@@ -1,6 +1,6 @@
 # `0xB1` Waypoint Mission Wire Contract (`bbnav` <-> `bbops`)
 
-**Status:** Normative (`boxbotix/bbstack#223` Slice 1 — Deliverable 1; owner-approved 2026-12-29 in [`#223` `issuecomment-8192107244`](https://github.com/boxbotix/bbstack/issues/223#issuecomment-8192107244), refined in [`PR #225` `issuecomment-8192395066`](https://github.com/boxbotix/bbstack/pull/225#issuecomment-8192395066), Round 1 review [`issuecomment-8193290956`](https://github.com/boxbotix/bbstack/pull/225#issuecomment-8193290956), and [`issuecomment-8193504841`](https://github.com/boxbotix/bbstack/pull/225#issuecomment-8193504841)).
+**Status:** Slice 1 binding wire contract (`§ 1` wire tables + `#43` + verbatim owner seven-point contract in `§ 1.4`) with provisional Slice-2 `(Profile)` rules in `§§ 2–5` (`boxbotix/bbstack#223` Slice 1 — Deliverable 1; owner-approved 2026-12-29 in [`#223` `issuecomment-8192107244`](https://github.com/boxbotix/bbstack/issues/223#issuecomment-8192107244), `#43` download initiation in [`PR #225` `issuecomment-8192395066`](https://github.com/boxbotix/bbstack/pull/225#issuecomment-8192395066), Round-limit read Option B in `design.md`).
 **Paired Issues:** `boxbotix/bbstack#223` (contract + sans-I/O wire codecs), `boxbotix/bbstack#224` (mission store, 2D Pure Pursuit follower, and `Rover` / `SurfaceBoat` SITL execution), `boxbotix/bbops#165` (GCS mission planner and `internal/mocksitl`, pinned to the merged `main` SHA of `#223`).
 **Upstream Provenance:** Clean-room wire definitions derived strictly from MIT-licensed `mavlink/mavlink` `message_definitions/v1.0/common.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c` (blob `f7bd39611b2531d69ead7e65084b9c54153f3f32`; see `THIRD_PARTY_NOTICES`). Zero `ardupilotmega` or GPLv3 sources.
 **Crate Boundary:** Mission state, transfer, and 2D guidance live strictly in `crates/bbnav`. Zero MAVLink imports or protocol types enter `bbcore`, `bbwire`, `bbcrsf`, or `firmware/bbpilot`.
@@ -8,7 +8,7 @@
 **Rule provenance tags used in this document:**
 - **`(XML)`** — Wire schema, field types, offsets, `CRC_EXTRA`, or enum values defined by pinned `common.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`.
 - **`(Owner)`** — Binding decision from the owner's seven-point contract (`#223` `issuecomment-8192107244`) or `#43` download initiation (`PR #225` `issuecomment-8192395066`).
-- **`(Profile)`** — `0xB1`-profile-specific field validation, default, or state rule pinned here so `bbstack#224` and `bbops#165` stay bit-for-bit aligned without cross-repo drift (`boxbotix/bbops#150`).
+- **`(Profile)`** — **Provisional for `#224`:** `0xB1`-profile-specific behaviour rules proposed in `§§ 2–5`; non-binding in Slice 1 (`#223`) until `#224`'s approved `design`-track change and reference-model history tests adopt or revise them.
 
 **Slice-1 vs. Slice-2 implementation boundary:**
 - **Slice 1 (`#223`):** Commits this contract and implements pure, panic-free, sans-I/O encoders/decoders, `CRC_EXTRA`, and constants for all 8 integer mission messages in `crates/bbnav/src/mavlink.rs`. `MavlinkEdgeAdapter` adds the 8 decoded variants to `evaluate_trusted`'s existing ignored-message arm (marked with `// shortcut:` for `#224`) and leaves command dispatch (`300`/`193`/`224` -> `MAV_RESULT_UNSUPPORTED` on admitted trusted ingress, `MAV_RESULT_DENIED` on `UntrustedNetworkTelemetryOnly`) and ingress/deadman checks unchanged.
@@ -103,7 +103,32 @@ MAVLink v2 sorts base fields descending by scalar type width (preserving XML ord
 - **`MISSION_STATE` (`#42.mission_state`):** `0 = UNKNOWN`, `1 = NO_MISSION` (empty store; paired with `total = 65535`), `2 = NOT_STARTED` (`Idle` with `1..=128` items loaded), `3 = ACTIVE` (`Running`), `4 = PAUSED` (`Paused`), `5 = COMPLETE` (`Completed`).
 - **`MAV_MISSION_RESULT` (`#47.type`):** `0 = ACCEPTED`, `1 = ERROR`, `2 = UNSUPPORTED_FRAME`, `3 = UNSUPPORTED`, `4 = NO_SPACE`, `5 = INVALID`, `6 = INVALID_PARAM1`, `7 = INVALID_PARAM2`, `8 = INVALID_PARAM3`, `9 = INVALID_PARAM4`, `10 = INVALID_PARAM5_X`, `11 = INVALID_PARAM6_Y`, `12 = INVALID_PARAM7`, `13 = INVALID_SEQUENCE`, `14 = DENIED`, `15 = OPERATION_CANCELLED`.
 
+### 1.4 Binding Owner-Approved Seven-Point Contract (`#223` `issuecomment-8192107244`, verbatim) & `#43`
+
+Quoted word-for-word from [`#223` `issuecomment-8192107244`](https://github.com/boxbotix/bbstack/issues/223#issuecomment-8192107244) (binding in Slice 1 together with `§ 1.1–1.3` and `#43 MISSION_REQUEST_LIST` per [`PR #225` `issuecomment-8192395066`](https://github.com/boxbotix/bbstack/pull/225#issuecomment-8192395066)):
+
+> 1. **Message set (`common.xml` only, integer mission protocol only):**
+>    - `#44 MISSION_COUNT`, `#51 MISSION_REQUEST_INT`, `#73 MISSION_ITEM_INT`, `#47 MISSION_ACK`, `#45 MISSION_CLEAR_ALL`, `#42 MISSION_CURRENT` (`1 Hz` periodic + immediate transition burst), and `#46 MISSION_ITEM_REACHED` (outbound edge burst).
+>    - `mission_type == MAV_MISSION_TYPE_MISSION (0)` only (`FENCE` / `RALLY` rejected with `MAV_MISSION_UNSUPPORTED`). Float `#39 MISSION_ITEM` / `#40 MISSION_REQUEST` are excluded.
+> 2. **Item types & coordinate frames:**
+>    - `MAV_CMD_NAV_WAYPOINT (16)` only in global integer frames (`MAV_FRAME_GLOBAL_RELATIVE_ALT_INT (6)` or `MAV_FRAME_GLOBAL_INT (5)`); other commands/frames answer `MAV_MISSION_UNSUPPORTED` / `MAV_MISSION_UNSUPPORTED_FRAME`.
+> 3. **Execution commands & `0xB1` `HEARTBEAT.custom_mode` reporting:**
+>    - Single-shot `#76 COMMAND_LONG -> #77 COMMAND_ACK` (aligned with `bbops` ADR-111): `MAV_CMD_MISSION_START (300)`, `MAV_CMD_DO_PAUSE_CONTINUE (193)` (`param1 = 0` Pause, `param1 = 1` Continue), and `MAV_CMD_DO_SET_MISSION_CURRENT (224)` (instead of standalone `#41 MISSION_SET_CURRENT`).
+>    - Supported 2D domains in `LinkTier::SitlLocal`: **both `Rover` and `SurfaceBoat`** (`Quadcopter` and legged domains denied; `UntrustedNetworkTelemetryOnly` and pre-EKF `DirectBench` denied; `NetworkSigned` 5-second start-command clock bound and startup watermark enforced on start/continue while pause is stop-exempt).
+>    - Active `Running` mission reports `CompanionMode::AutonomousVelocity` (nibble `2`) under `ControlAuthority::CompanionAutonomous` (`2`); `Paused` or `Completed` (final waypoint reached) stages `CompanionMode::HoldPosition` (nibble `3`).
+> 4. **Lost GCS link:**
+>    - GCS `HEARTBEAT` silence **continues the mission** to completion (`HoldPosition`) as long as the local companion-to-MCU trunk and pose remain healthy (`P1` safety-pilot RC override and `P4` `200 ms` MCU trunk failsafe remain active at `1 kHz`).
+> 5. **Authority ladder & takeover (no surprise auto-resume):**
+>    - Any transition into `DirectCrsfOverride`, `CompanionTeleop` (`#84` velocity or `DO_SET_MODE(TeleopVelocity)`), `HoldPosition` (`NAV_LOITER_UNLIM` / `DO_SET_MODE`), or `McuFailsafe` immediately pauses the active mission (`Running -> Paused`, preserving `current_seq`) and stages `HoldPosition` so releasing RC override holds position until an explicit operator resume or start command; disarm transitions the mission runner to `Idle`.
+> 6. **Upload retries vs ADR-111 actuation:**
+>    - Confirmed: mission upload/download is staged candidate data transfer (retransmissions allowed, atomic swap only when all `0..count` items validate, and uploads or `MISSION_CLEAR_ALL` are rejected with `MAV_MISSION_DENIED` while a mission is `Running` until paused); only `MISSION_START`, `DO_PAUSE_CONTINUE`, and `DO_SET_MISSION_CURRENT` are non-retrying `COMMAND_LONG` actuation commands.
+> 7. **Limits:**
+>    - `1..=128` items (`count == 0` -> `MAV_MISSION_INVALID` — use `MISSION_CLEAR_ALL`; `count > 128` -> `MAV_MISSION_NO_SPACE`), `1_500 ms` per-item upload timeout (`MAV_MISSION_OPERATION_CANCELLED`), default cruise speed / acceptance radius `2.0 m/s` & `2.0 m` (`Rover`) and `1.5 m/s` & `3.0 m` (`SurfaceBoat`), with per-waypoint `param2 > 0` acceptance radius override in `[0.5, 50.0] m`.
+
 ---
+
+> **Provisional Status for `§§ 2–5` (`(Profile)` rules — pending `#224`):**
+> `§ 1` wire tables, `#43` download initiation, and the verbatim owner seven-point contract in `§ 1.4` are **binding in Slice 1 (`#223`)**. Every `(Profile)` behaviour rule in `§§ 2–5` below (field-level defaults, duplicate/lost-ACK retry handling, staging cancellation, command edge preconditions, and teleop takeover release transitions) is a **provisional proposal for `#224`** and is **not binding in Slice 1** until `#224`'s approved `design`-track change adopts or revises it with executable reference-model history tests. `boxbotix/bbops#165` may implement codecs, UI, and the normal upload/download/command path against `§ 1` immediately and should expect provisional `(Profile)` edge rules in `§§ 2–5` to be finalized in `#224`.
 
 ## 2. Waypoint Item Validation & Rejection Codes
 
