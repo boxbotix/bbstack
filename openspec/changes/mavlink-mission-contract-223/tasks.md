@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal approved by owner
   - Premise: `.agents/protocol.md:19,35-43`, `openspec/changes/mavlink-mission-contract-223/{proposal.md,design.md,specs/mavlink-edge/spec.md}` (planned gate files in `tasks.md`: `none`; `OPEN-Q-2` and `OPEN-Q-3` raised in `design.md` § Open Questions and § Round-limit read await owner ruling and proposal approval on the refreshed digest). Acceptance: owner records `Approved-by:` matching `ateam state spec-queue` digest (and rules `OPEN-Q-2` / `OPEN-Q-3`), clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Single Normative `0xB1` Waypoint Mission Wire Contract & Provenance Docs

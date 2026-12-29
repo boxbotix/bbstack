@@ -3,7 +3,7 @@
 Track: `design` (modifies and adds `mavlink-edge` Requirements and publishes the single normative cross-repo autonomous mission contract and authority-takeover rules for `#223` / `#224` / `boxbotix/bbops#165`)
 Addresses: #223
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: cglusky (2026-12-29) sha256:f0195f296579
 
 ## Decisions you are making by approving
 
