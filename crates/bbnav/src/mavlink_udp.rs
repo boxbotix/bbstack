@@ -226,7 +226,6 @@ impl EdgeVehicle {
             }
             EdgeVehicleSource::Sitl(_) => {
                 let now = self.cmd.now_companion_us();
-                self.stage_mode(now, None);
                 let input = match &mut self.source {
                     EdgeVehicleSource::Sitl(sitl) => {
                         drain_telemetry_tap(&mut sitl.tap, &mut sitl.latest_telemetry);
@@ -242,7 +241,12 @@ impl EdgeVehicle {
                     }
                     EdgeVehicleSource::DirectBench { .. } => None,
                 };
-                input.map_or_else(Vec::new, |input| self.adapter.poll_outbound(now, &input))
+                let frames =
+                    input.map_or_else(Vec::new, |input| self.adapter.poll_outbound(now, &input));
+                // Stage after polling so Pure Pursuit velocity updates, completion HoldPosition,
+                // and authority/deadman pause-to-hold transitions reach the trunk on the same tick.
+                self.stage_mode(now, None);
+                frames
             }
         }
     }

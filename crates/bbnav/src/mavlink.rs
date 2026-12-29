@@ -166,6 +166,8 @@ pub const MAV_RESULT_ACCEPTED: u8 = 0;
 pub const MAV_RESULT_DENIED: u8 = 2;
 /// `common.xml` `MAV_RESULT_UNSUPPORTED = 3`.
 pub const MAV_RESULT_UNSUPPORTED: u8 = 3;
+/// `common.xml` `MAV_RESULT_FAILED = 4`.
+pub const MAV_RESULT_FAILED: u8 = 4;
 
 /// Maximum `STATUSTEXT.text` character capacity (`common.xml` `char[50]`).
 pub const MAX_STATUSTEXT_LEN: usize = 50;
@@ -2425,6 +2427,20 @@ struct EmittedHeartbeatState {
     custom: CustomMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrunkStateCache {
+    rx_us: u64,
+    armed: bool,
+    authority: ControlAuthority,
+    trunk_healthy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pose2dCache {
+    observed_us: u64,
+    pos_ne_m: [f64; 2],
+}
+
 /// Deterministic, sans-I/O MAVLink v2 (`0xFD`) `0xB1` edge adapter state machine.
 #[derive(Debug)]
 pub struct MavlinkEdgeAdapter {
@@ -2438,9 +2454,13 @@ pub struct MavlinkEdgeAdapter {
     staged_mode: Option<CompanionMode>,
     last_teleop_rx_us: Option<u64>,
     teleop_deadman_clamped: bool,
+    mission_teleop_takeover: bool,
     last_gcs_heartbeat_us: Option<u64>,
     latest_attitude: Option<(u64, [f32; 4])>,
     latest_ground_contact: GroundContact,
+    latest_trunk_state: Option<TrunkStateCache>,
+    latest_pose_2d: Option<Pose2dCache>,
+    mission: crate::mission::MissionController,
     last_emitted_hb: Option<EmittedHeartbeatState>,
     last_heartbeat_tx_us: Option<u64>,
     last_sys_status_tx_us: Option<u64>,
@@ -2483,9 +2503,13 @@ impl MavlinkEdgeAdapter {
             staged_mode: None,
             last_teleop_rx_us: None,
             teleop_deadman_clamped: false,
+            mission_teleop_takeover: false,
             last_gcs_heartbeat_us: None,
             latest_attitude: None,
             latest_ground_contact: GroundContact::Unknown,
+            latest_trunk_state: None,
+            latest_pose_2d: None,
+            mission: crate::mission::MissionController::new(),
             last_emitted_hb: None,
             last_heartbeat_tx_us: None,
             last_sys_status_tx_us: None,
@@ -2598,6 +2622,9 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = None;
         self.last_teleop_rx_us = None;
         self.teleop_deadman_clamped = false;
+        self.mission_teleop_takeover = false;
+        self.latest_trunk_state = None;
+        self.latest_pose_2d = None;
     }
 
     #[must_use]
@@ -2626,6 +2653,56 @@ impl MavlinkEdgeAdapter {
         self.staged_mode = staged_mode;
         self.teleop_deadman_clamped = teleop_deadman_clamped;
         self.last_teleop_rx_us = None;
+        self.mission_teleop_takeover = false;
+    }
+
+    #[must_use]
+    pub const fn mission_runner_state(&self) -> crate::mission::MissionRunnerState {
+        self.mission.runner_state()
+    }
+
+    #[must_use]
+    pub const fn mission_current_seq(&self) -> u16 {
+        self.mission.current_seq()
+    }
+
+    #[must_use]
+    pub fn mission_len(&self) -> usize {
+        self.mission.len()
+    }
+
+    const fn mission_execution_supported(&self) -> bool {
+        matches!(self.link_tier, LinkTier::SitlLocal)
+            && matches!(
+                self.domain,
+                VehicleDomain::Rover | VehicleDomain::SurfaceBoat
+            )
+    }
+
+    const fn fresh_pose_2d(&self, now_us: u64) -> Option<[f64; 2]> {
+        match self.latest_pose_2d {
+            Some(pose) if is_fresh_sample(now_us, pose.observed_us, COMPANION_TIMEOUT_US) => {
+                Some(pose.pos_ne_m)
+            }
+            _ => None,
+        }
+    }
+
+    const fn fresh_run_pose(&self, now_us: u64) -> Option<[f64; 2]> {
+        let Some(trunk) = self.latest_trunk_state else {
+            return None;
+        };
+        if !trunk.trunk_healthy
+            || !trunk.armed
+            || matches!(
+                trunk.authority,
+                ControlAuthority::DirectCrsfOverride | ControlAuthority::McuFailsafe
+            )
+            || !is_fresh_sample(now_us, trunk.rx_us, COMPANION_TIMEOUT_US)
+        {
+            return None;
+        }
+        self.fresh_pose_2d(now_us)
     }
 
     /// Returns the most recent trunk-validated [`AttitudeObservation`], if fresh within
@@ -2680,8 +2757,17 @@ impl MavlinkEdgeAdapter {
                 .last_teleop_rx_us
                 .is_some_and(|last_rx_us| now_us.saturating_sub(last_rx_us) > TELEOP_DEADMAN_US)
         {
-            self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
-            self.teleop_deadman_clamped = true;
+            if self.mission_teleop_takeover {
+                // OPEN-Q-3 Option 1: teleop takeover steers live P2 while fresh, then stages
+                // P3 HoldPosition on expiry while remaining Paused without auto-resume.
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            } else {
+                self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
+                self.teleop_deadman_clamped = true;
+            }
         }
     }
 
@@ -2748,16 +2834,81 @@ impl MavlinkEdgeAdapter {
         } else {
             GroundContact::Unknown
         };
+        self.latest_trunk_state = Some(TrunkStateCache {
+            rx_us: input.telemetry_rx_us,
+            armed: input.telemetry.armed,
+            authority: input.telemetry.active_authority,
+            trunk_healthy: input.companion_trunk_healthy,
+        });
+        self.latest_pose_2d = if input.companion_trunk_healthy && input.telemetry_rx_us <= now_us {
+            input
+                .local_position
+                .filter(local_sample_is_finite)
+                .map(|local| Pose2dCache {
+                    observed_us: input.telemetry_rx_us,
+                    pos_ne_m: [f64::from(local.pos_ned_m[0]), f64::from(local.pos_ned_m[1])],
+                })
+        } else {
+            None
+        };
         self.expire_teleop_deadman(now_us);
 
-        // Hardware pilot preemption or MCU failsafe clears active teleop velocity latches.
-        if matches!(
+        let mut mission_msgs = self.mission.poll_upload_timers(now_us);
+
+        if !input.telemetry.armed {
+            let (was_running, burst) = self.mission.disarm_to_idle(now_us);
+            if let Some(msg) = burst {
+                mission_msgs.push(msg);
+            }
+            if was_running || self.mission_teleop_takeover {
+                self.mission_teleop_takeover = false;
+                if was_running {
+                    self.staged_mode = Some(CompanionMode::HoldPosition);
+                    self.last_teleop_rx_us = None;
+                    self.teleop_deadman_clamped = false;
+                }
+            }
+        } else if matches!(
             input.telemetry.active_authority,
             ControlAuthority::DirectCrsfOverride | ControlAuthority::McuFailsafe
-        ) && matches!(self.staged_mode, Some(CompanionMode::TeleopVelocity { .. }))
-        {
-            self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
-            self.last_teleop_rx_us = None;
+        ) {
+            if self.mission.runner_state() == crate::mission::MissionRunnerState::Running {
+                if let Some(msg) = self.mission.pause_from_takeover(now_us) {
+                    mission_msgs.push(msg);
+                }
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            } else if self.mission_teleop_takeover {
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            } else if matches!(self.staged_mode, Some(CompanionMode::TeleopVelocity { .. })) {
+                // Hardware pilot preemption or MCU failsafe clears standalone teleop latches.
+                self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
+                self.last_teleop_rx_us = None;
+            }
+        } else if self.mission.runner_state() == crate::mission::MissionRunnerState::Running {
+            if self.mission_execution_supported()
+                && let Some(pose_ne_m) = self.fresh_run_pose(now_us)
+            {
+                let (next_mode, step_msgs) =
+                    self.mission.step_guidance(now_us, pose_ne_m, self.domain);
+                if let Some(mode) = next_mode {
+                    self.staged_mode = Some(mode);
+                }
+                mission_msgs.extend(step_msgs);
+            } else {
+                if let Some(msg) = self.mission.pause_from_takeover(now_us) {
+                    mission_msgs.push(msg);
+                }
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            }
         }
 
         let hb_companion_mode = match self.staged_mode {
@@ -2928,6 +3079,13 @@ impl MavlinkEdgeAdapter {
             self.last_global_pos_tx_us = Some(now_us);
         }
 
+        for msg in mission_msgs {
+            out.push(self.next_frame(msg));
+        }
+        if let Some(curr) = self.mission.poll_periodic_current(now_us) {
+            out.push(self.next_frame(curr));
+        }
+
         out
     }
 
@@ -3040,6 +3198,7 @@ impl MavlinkEdgeAdapter {
             MavlinkMessage::CommandLong(cmd) => match cmd.command {
                 MAV_CMD_NAV_LOITER_UNLIM => true,
                 MAV_CMD_COMPONENT_ARM_DISARM => cmd.param1 == 0.0,
+                MAV_CMD_DO_PAUSE_CONTINUE => all_params_finite(cmd) && cmd.param1 == 0.0,
                 MAV_CMD_DO_SET_MODE => matches!(
                     decode_set_mode_param2(cmd.param2, self.domain),
                     Some(CompanionModeKind::HoldPosition | CompanionModeKind::BellyFlopPerch)
@@ -3065,9 +3224,16 @@ impl MavlinkEdgeAdapter {
             }
             MavlinkMessage::SetPositionTargetLocalNed(sp) => {
                 let command = self.translate_position_target(now_us, sp);
+                let mut outbound_frames = Vec::new();
+                if command.is_some()
+                    && let Some(burst) = self.mission.pause_from_takeover(now_us)
+                {
+                    self.mission_teleop_takeover = true;
+                    outbound_frames.push(self.next_frame(burst));
+                }
                 InboundOutcome {
                     command,
-                    outbound_frames: Vec::new(),
+                    outbound_frames,
                     sitl_fault: None,
                 }
             }
@@ -3079,40 +3245,106 @@ impl MavlinkEdgeAdapter {
                         sitl_fault: None,
                     };
                 }
-                let (result, command, sitl_fault) = self.translate_command_long(now_us, cmd);
-                let ack = self.next_frame(MavlinkMessage::CommandAck(CommandAckMsg {
+                let (result, command, sitl_fault, extra_msgs) =
+                    self.translate_command_long(now_us, cmd);
+                let mut outbound_frames = Vec::with_capacity(1 + extra_msgs.len());
+                outbound_frames.push(self.next_frame(MavlinkMessage::CommandAck(CommandAckMsg {
                     command: cmd.command,
                     result,
                     progress: 0,
                     result_param2: 0,
                     target_system: frame.system_id,
                     target_component: frame.component_id,
-                }));
+                })));
+                for msg in extra_msgs {
+                    outbound_frames.push(self.next_frame(msg));
+                }
                 InboundOutcome {
                     command,
-                    outbound_frames: vec![ack],
+                    outbound_frames,
                     sitl_fault,
                 }
             }
-            // shortcut: decoded MISSION_* messages are ignored in Slice 1 (#223) with zero mode/store mutation, upgrade in #224 when MissionStore and 2D Pure Pursuit execution land
+            MavlinkMessage::MissionRequestList(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let msgs = self
+                    .mission
+                    .handle_mission_request_list((frame.system_id, frame.component_id), msg);
+                InboundOutcome {
+                    command: None,
+                    outbound_frames: msgs.into_iter().map(|m| self.next_frame(m)).collect(),
+                    sitl_fault: None,
+                }
+            }
+            MavlinkMessage::MissionCount(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let msgs = self.mission.handle_mission_count(
+                    now_us,
+                    (frame.system_id, frame.component_id),
+                    msg,
+                );
+                InboundOutcome {
+                    command: None,
+                    outbound_frames: msgs.into_iter().map(|m| self.next_frame(m)).collect(),
+                    sitl_fault: None,
+                }
+            }
+            MavlinkMessage::MissionClearAll(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let msgs = self.mission.handle_mission_clear_all(
+                    now_us,
+                    (frame.system_id, frame.component_id),
+                    msg,
+                );
+                InboundOutcome {
+                    command: None,
+                    outbound_frames: msgs.into_iter().map(|m| self.next_frame(m)).collect(),
+                    sitl_fault: None,
+                }
+            }
+            MavlinkMessage::MissionRequestInt(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let msgs = self
+                    .mission
+                    .handle_mission_request_int((frame.system_id, frame.component_id), msg);
+                InboundOutcome {
+                    command: None,
+                    outbound_frames: msgs.into_iter().map(|m| self.next_frame(m)).collect(),
+                    sitl_fault: None,
+                }
+            }
+            MavlinkMessage::MissionItemInt(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let msgs = self.mission.handle_mission_item_int(
+                    now_us,
+                    (frame.system_id, frame.component_id),
+                    msg,
+                );
+                InboundOutcome {
+                    command: None,
+                    outbound_frames: msgs.into_iter().map(|m| self.next_frame(m)).collect(),
+                    sitl_fault: None,
+                }
+            }
             MavlinkMessage::SysStatus(_)
             | MavlinkMessage::AttitudeQuaternion(_)
             | MavlinkMessage::LocalPositionNed(_)
             | MavlinkMessage::GlobalPositionInt(_)
             | MavlinkMessage::MissionCurrent(_)
-            | MavlinkMessage::MissionRequestList(_)
-            | MavlinkMessage::MissionCount(_)
-            | MavlinkMessage::MissionClearAll(_)
             | MavlinkMessage::MissionItemReached(_)
             | MavlinkMessage::MissionAck(_)
-            | MavlinkMessage::MissionRequestInt(_)
-            | MavlinkMessage::MissionItemInt(_)
             | MavlinkMessage::CommandAck(_)
-            | MavlinkMessage::StatusText(_) => InboundOutcome {
-                command: None,
-                outbound_frames: Vec::new(),
-                sitl_fault: None,
-            },
+            | MavlinkMessage::StatusText(_) => InboundOutcome::none(),
         }
     }
 
@@ -3179,39 +3411,136 @@ impl MavlinkEdgeAdapter {
         &mut self,
         now_us: u64,
         cmd: &CommandLongMsg,
-    ) -> (u8, Option<CompanionCommand>, Option<SitlFaultDirective>) {
+    ) -> (
+        u8,
+        Option<CompanionCommand>,
+        Option<SitlFaultDirective>,
+        Vec<MavlinkMessage>,
+    ) {
         if !all_params_finite(cmd) {
-            return (MAV_RESULT_DENIED, None, None);
+            return (MAV_RESULT_DENIED, None, None, Vec::new());
         }
         match cmd.command {
             MAV_CMD_COMPONENT_ARM_DISARM => {
                 // shortcut: deny both ARM_DISARM(1.0) and ARM_DISARM(0.0) over MAVLink UDP, upgrade when a dedicated MAVLink GCS arm/disarm design settles async MCU ack feedback and RAS-A param2=21196 forced-disarm policy (#168 uses bblink-ipc instead)
-                (MAV_RESULT_DENIED, None, None)
+                (MAV_RESULT_DENIED, None, None, Vec::new())
             }
             MAV_CMD_NAV_LOITER_UNLIM => {
                 self.last_teleop_rx_us = None;
                 self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+                let extra = self
+                    .mission
+                    .pause_from_takeover(now_us)
+                    .into_iter()
+                    .collect();
                 let staged = self.stage_command(now_us, CompanionMode::HoldPosition);
-                (MAV_RESULT_ACCEPTED, Some(staged), None)
+                (MAV_RESULT_ACCEPTED, Some(staged), None, extra)
             }
             MAV_CMD_DO_SET_MODE => {
                 let Some(base_flags) = exact_u8(cmd.param1) else {
-                    return (MAV_RESULT_DENIED, None, None);
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
                 };
                 if (base_flags & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 {
-                    return (MAV_RESULT_DENIED, None, None);
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
                 }
                 let Some(kind) = decode_set_mode_param2(cmd.param2, self.domain) else {
-                    return (MAV_RESULT_DENIED, None, None);
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
                 };
                 self.teleop_deadman_clamped = false;
-                self.last_teleop_rx_us = if kind == CompanionModeKind::TeleopVelocity {
-                    Some(now_us)
+                let mut extra = Vec::new();
+                if kind == CompanionModeKind::TeleopVelocity {
+                    self.last_teleop_rx_us = Some(now_us);
+                    if let Some(burst) = self.mission.pause_from_takeover(now_us) {
+                        self.mission_teleop_takeover = true;
+                        extra.push(burst);
+                    }
                 } else {
-                    None
-                };
+                    self.last_teleop_rx_us = None;
+                    self.mission_teleop_takeover = false;
+                    if let Some(burst) = self.mission.pause_from_takeover(now_us) {
+                        extra.push(burst);
+                    }
+                }
                 let staged = self.stage_command(now_us, kind.into_zeroed_mode());
-                (MAV_RESULT_ACCEPTED, Some(staged), None)
+                (MAV_RESULT_ACCEPTED, Some(staged), None, extra)
+            }
+            MAV_CMD_MISSION_START => {
+                if !self.mission_execution_supported() {
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
+                }
+                let Some(pose_ne_m) = self.fresh_run_pose(now_us) else {
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
+                };
+                match self.mission.start(
+                    now_us,
+                    cmd.param1,
+                    cmd.param2,
+                    [cmd.param3, cmd.param4, cmd.param5, cmd.param6, cmd.param7],
+                    pose_ne_m,
+                    self.domain,
+                ) {
+                    Ok((mode, extra)) => {
+                        self.last_teleop_rx_us = None;
+                        self.teleop_deadman_clamped = false;
+                        self.mission_teleop_takeover = false;
+                        let staged = self.stage_command(now_us, mode);
+                        (MAV_RESULT_ACCEPTED, Some(staged), None, extra)
+                    }
+                    Err(code) => (code, None, None, Vec::new()),
+                }
+            }
+            MAV_CMD_DO_PAUSE_CONTINUE => {
+                if !self.mission_execution_supported() {
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
+                }
+                if cmd.param1 == 0.0 {
+                    match self.mission.pause(now_us) {
+                        Ok((mode, extra)) => {
+                            self.last_teleop_rx_us = None;
+                            self.teleop_deadman_clamped = false;
+                            self.mission_teleop_takeover = false;
+                            let staged = self.stage_command(now_us, mode);
+                            (MAV_RESULT_ACCEPTED, Some(staged), None, extra)
+                        }
+                        Err(code) => (code, None, None, Vec::new()),
+                    }
+                } else if cmd.param1 == 1.0 {
+                    let Some(pose_ne_m) = self.fresh_run_pose(now_us) else {
+                        return (MAV_RESULT_DENIED, None, None, Vec::new());
+                    };
+                    match self.mission.resume(now_us, pose_ne_m, self.domain) {
+                        Ok((mode, extra)) => {
+                            self.last_teleop_rx_us = None;
+                            self.teleop_deadman_clamped = false;
+                            self.mission_teleop_takeover = false;
+                            let staged = self.stage_command(now_us, mode);
+                            (MAV_RESULT_ACCEPTED, Some(staged), None, extra)
+                        }
+                        Err(code) => (code, None, None, Vec::new()),
+                    }
+                } else {
+                    (MAV_RESULT_DENIED, None, None, Vec::new())
+                }
+            }
+            MAV_CMD_DO_SET_MISSION_CURRENT => {
+                if !self.mission_execution_supported() {
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
+                }
+                let pose_ne_m = self.fresh_pose_2d(now_us);
+                match self.mission.set_current(
+                    now_us,
+                    cmd.param1,
+                    cmd.param2,
+                    pose_ne_m,
+                    self.domain,
+                ) {
+                    Ok((updated_mode, extra)) => {
+                        let staged = updated_mode.map(|m| self.stage_command(now_us, m));
+                        (MAV_RESULT_ACCEPTED, staged, None, extra)
+                    }
+                    Err(code) => (code, None, None, Vec::new()),
+                }
             }
             MAV_CMD_USER_1 => {
                 // Fault injection is a loopback SITL tool: a verified signed network frame is
@@ -3219,15 +3548,15 @@ impl MavlinkEdgeAdapter {
                 if self.link_tier != LinkTier::SitlLocal
                     || self.ingress != EdgeIngress::LoopbackTrusted
                 {
-                    return (MAV_RESULT_DENIED, None, None);
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
                 }
                 let Some(trunk_blackout_ms) = exact_u32_ms(cmd.param1) else {
-                    return (MAV_RESULT_DENIED, None, None);
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
                 };
                 let (Some(crsf_override_active), Some(arm_switch_high)) =
                     (sitl_switch_param(cmd.param2), sitl_switch_param(cmd.param5))
                 else {
-                    return (MAV_RESULT_DENIED, None, None);
+                    return (MAV_RESULT_DENIED, None, None, Vec::new());
                 };
                 let directive = SitlFaultDirective {
                     trunk_blackout_ms,
@@ -3235,9 +3564,9 @@ impl MavlinkEdgeAdapter {
                     drift_ned_m_s: [clean_zero(cmd.param3), clean_zero(cmd.param4)],
                     arm_switch_high,
                 };
-                (MAV_RESULT_ACCEPTED, None, Some(directive))
+                (MAV_RESULT_ACCEPTED, None, Some(directive), Vec::new())
             }
-            _ => (MAV_RESULT_UNSUPPORTED, None, None),
+            _ => (MAV_RESULT_UNSUPPORTED, None, None, Vec::new()),
         }
     }
 }
@@ -9750,97 +10079,56 @@ mod tests {
     }
 
     // spec: mavlink-edge / Sans-I/O integer MISSION_* wire codecs and Slice-1 ignored-message deferral
+    // spec: mavlink-edge / Single-shot mission execution commands, 0xB1 reporting, and fail-closed authority takeover
     #[test]
-    fn mission_slice1_adapter_ignores_mission_frames_preserves_ingress_dispatch_and_deadman() {
-        let mission_frames = [
+    fn mission_slice2_adapter_ingress_gates_signed_pause_takeovers_and_disarm() {
+        let mut rover = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+
+        let make_state = |now_us: u64,
+                          domain: VehicleDomain,
+                          tier: LinkTier,
+                          armed: bool,
+                          authority: ControlAuthority,
+                          pos_n: f32| {
+            let mut input = sample_edge_input(tier);
+            set_fresh_uptime_us(&mut input.telemetry, now_us);
+            input.telemetry.domain = Some(domain);
+            input.telemetry.armed = armed;
+            input.telemetry.active_authority = authority;
+            input.telemetry_rx_us = now_us;
+            input.attitude = AttitudeObservation::Valid {
+                observed_us: now_us,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            };
+            input.local_position = Some(LocalPositionSample {
+                pos_ned_m: [pos_n, 0.0, 0.0],
+                vel_ned_m_s: [0.0, 0.0, 0.0],
+            });
+            input
+        };
+
+        let wp_frame = |seq: u16, north_m: f64| {
+            let p = bbsim::Wgs84Origin::default().project_ned_f64([north_m, 0.0, 0.0], 0.0);
             MavlinkFrame {
-                sequence: 1,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionCurrent(MissionCurrentMsg {
-                    seq: 0,
-                    total: 2,
-                    mission_state: MISSION_STATE_NOT_STARTED,
-                    mission_mode: 0,
-                    mission_id: 0,
-                    fence_id: 0,
-                    rally_points_id: 0,
-                }),
-            },
-            MavlinkFrame {
-                sequence: 2,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionRequestList(MissionRequestListMsg {
-                    target_system: 1,
-                    target_component: 1,
-                    mission_type: MAV_MISSION_TYPE_MISSION,
-                }),
-            },
-            MavlinkFrame {
-                sequence: 3,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionCount(MissionCountMsg {
-                    count: 2,
-                    target_system: 1,
-                    target_component: 1,
-                    mission_type: MAV_MISSION_TYPE_MISSION,
-                    opaque_id: 0,
-                }),
-            },
-            MavlinkFrame {
-                sequence: 4,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionClearAll(MissionClearAllMsg {
-                    target_system: 1,
-                    target_component: 1,
-                    mission_type: MAV_MISSION_TYPE_MISSION,
-                }),
-            },
-            MavlinkFrame {
-                sequence: 5,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionItemReached(MissionItemReachedMsg { seq: 0 }),
-            },
-            MavlinkFrame {
-                sequence: 6,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionAck(MissionAckMsg {
-                    target_system: 1,
-                    target_component: 1,
-                    ack_type: MAV_MISSION_ACCEPTED,
-                    mission_type: MAV_MISSION_TYPE_MISSION,
-                    opaque_id: 0,
-                }),
-            },
-            MavlinkFrame {
-                sequence: 7,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
-                    seq: 0,
-                    target_system: 1,
-                    target_component: 1,
-                    mission_type: MAV_MISSION_TYPE_MISSION,
-                }),
-            },
-            MavlinkFrame {
-                sequence: 8,
+                sequence: seq as u8,
                 system_id: 255,
                 component_id: 190,
                 message: MavlinkMessage::MissionItemInt(MissionItemIntMsg {
                     param1: 0.0,
                     param2: 2.0,
                     param3: 0.0,
-                    param4: 0.0,
-                    x: 377_750_000,
-                    y: -1_224_190_000,
+                    param4: f32::NAN,
+                    x: p.lat_deg_e7,
+                    y: p.lon_deg_e7,
                     z: 0.0,
-                    seq: 0,
+                    seq,
                     command: MAV_CMD_NAV_WAYPOINT,
                     target_system: 1,
                     target_component: 1,
@@ -9849,27 +10137,22 @@ mod tests {
                     autocontinue: 1,
                     mission_type: MAV_MISSION_TYPE_MISSION,
                 }),
-            },
-        ];
+            }
+        };
 
-        let mission_cmds = [
-            gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0),
-            gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 0.0, 0.0),
-            gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 1.0, 0.0),
-            gcs_cmd(MAV_CMD_DO_SET_MISSION_CURRENT, 0.0, 0.0),
-        ];
+        let count_frame = |count: u16| MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::MissionCount(MissionCountMsg {
+                count,
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+                opaque_id: 0,
+            }),
+        };
 
-        // 1. LoopbackTrusted: stage active TeleopVelocity, feed all 8 MISSION_* frames and
-        //    300/193/224 commands, verifying no mission-induced mode change, UNSUPPORTED acks,
-        //    silent off-target commands, and preserved 300_000 us teleop deadman expiry.
-        let mut loopback = MavlinkEdgeAdapter::new(
-            1,
-            MAV_COMP_ID_AUTOPILOT1,
-            VehicleDomain::Rover,
-            LinkTier::SitlLocal,
-            EdgeIngress::LoopbackTrusted,
-        )
-        .unwrap();
         let teleop_frame = MavlinkFrame {
             sequence: 0,
             system_id: 255,
@@ -9890,191 +10173,427 @@ mod tests {
                 afy: 0.0,
                 afz: 0.0,
                 yaw: 0.0,
-                yaw_rate: 0.2,
+                yaw_rate: 0.0,
             }),
         };
-        let staged = loopback.handle_inbound_frame(1_000_000, &teleop_frame);
-        let active_teleop = CompanionMode::TeleopVelocity {
-            vx_m_s: 1.5,
-            vy_m_s: 0.0,
-            vz_m_s: 0.0,
-            yaw_rate_rad_s: 0.2,
-        };
-        assert_eq!(staged.command.unwrap().mode, active_teleop);
 
-        // Inside deadman window (t = 1_200_000): MISSION_* ignored, active velocity preserved.
-        for frame in &mission_frames {
-            assert_eq!(
-                loopback.handle_inbound_frame(1_200_000, frame),
-                InboundOutcome::none()
-            );
-            assert_eq!(
-                loopback.current_companion_mode(1_200_000),
-                Some(active_teleop)
-            );
-            assert!(!loopback.teleop_deadman_clamped());
-        }
-        // Addressed 300/193/224 -> MAV_RESULT_UNSUPPORTED without mutating staged mode.
-        for cmd in &mission_cmds {
-            let out = loopback.handle_inbound_frame(1_250_000, cmd);
-            assert_eq!(only_ack(&out), MAV_RESULT_UNSUPPORTED);
-            assert!(out.command.is_none());
-            assert!(out.sitl_fault.is_none());
-            assert_eq!(
-                loopback.current_companion_mode(1_250_000),
-                Some(active_teleop)
-            );
-        }
-        // Off-target 300/193/224 stay completely silent.
-        for cmd_id in [
-            MAV_CMD_MISSION_START,
-            MAV_CMD_DO_PAUSE_CONTINUE,
-            MAV_CMD_DO_SET_MISSION_CURRENT,
-        ] {
-            let off_target = MavlinkFrame {
-                sequence: 9,
-                system_id: 255,
-                component_id: 190,
-                message: MavlinkMessage::CommandLong(CommandLongMsg {
-                    target_system: 99,
-                    target_component: 1,
-                    command: cmd_id,
-                    confirmation: 0,
-                    param1: 0.0,
-                    param2: 0.0,
-                    param3: 0.0,
-                    param4: 0.0,
-                    param5: 0.0,
-                    param6: 0.0,
-                    param7: 0.0,
-                }),
-            };
-            assert_eq!(
-                loopback.handle_inbound_frame(1_250_000, &off_target),
-                InboundOutcome::none()
-            );
-        }
-        // Past 300_000 us deadman: MISSION_* arrival never resets deadman; velocity clamps to zero.
-        assert_eq!(
-            loopback.handle_inbound_frame(1_300_001, &mission_frames[2]),
-            InboundOutcome::none()
+        // 1. Standalone teleop keeps existing 300_000 us zero-velocity clamp.
+        let mut s = make_state(
+            1_000_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            0.0,
         );
-        assert!(loopback.teleop_deadman_clamped());
+        let _ = rover.poll_outbound(1_000_000, &s);
+        assert!(
+            rover
+                .handle_inbound_frame(1_000_000, &teleop_frame)
+                .command
+                .is_some()
+        );
         assert_eq!(
-            loopback.current_companion_mode(1_300_001),
+            rover.current_companion_mode(1_300_001),
             Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode())
         );
+        assert!(rover.teleop_deadman_clamped());
 
-        // 2. UntrustedNetworkTelemetryOnly: MISSION_* silent/ignored, addressed 300/193/224 DENIED,
-        //    off-target 300/193/224 silent.
-        let mut untrusted = MavlinkEdgeAdapter::new(
+        // 2. Empty store: 224 returns MAV_RESULT_FAILED (4), 300 returns MAV_RESULT_DENIED (2).
+        assert_eq!(
+            only_ack(&rover.handle_inbound_frame(
+                1_310_000,
+                &gcs_cmd(MAV_CMD_DO_SET_MISSION_CURRENT, 0.0, 0.0),
+            )),
+            MAV_RESULT_FAILED
+        );
+        assert_eq!(
+            only_ack(
+                &rover.handle_inbound_frame(1_310_000, &gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0),)
+            ),
+            MAV_RESULT_DENIED
+        );
+
+        // Upload 2 waypoints at 10 m and 20 m North.
+        let _ = rover.handle_inbound_frame(1_320_000, &count_frame(2));
+        let _ = rover.handle_inbound_frame(1_330_000, &wp_frame(0, 10.0));
+        let commit = rover.handle_inbound_frame(1_340_000, &wp_frame(1, 20.0));
+        assert!(commit.outbound_frames.iter().any(|f| matches!(
+            f.message,
+            MavlinkMessage::MissionAck(MissionAckMsg {
+                ack_type: MAV_MISSION_ACCEPTED,
+                ..
+            })
+        )));
+        assert_eq!(rover.mission_len(), 2);
+
+        // Refresh healthy armed state, then START -> Running, AutonomousVelocity.
+        s = make_state(
+            1_400_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            0.0,
+        );
+        let _ = rover.poll_outbound(1_400_000, &s);
+        let start_out =
+            rover.handle_inbound_frame(1_410_000, &gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0));
+        assert!(matches!(
+            start_out.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                command: MAV_CMD_MISSION_START,
+                result: MAV_RESULT_ACCEPTED,
+                ..
+            })
+        ));
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Running
+        );
+        assert!(matches!(
+            rover.current_companion_mode(1_410_000),
+            Some(CompanionMode::AutonomousVelocity { vx_m_s, .. }) if vx_m_s > 1.5
+        ));
+
+        // 3. OPEN-Q-3 Option 1 (#84 teleop takeover): Running -> Paused, live P2 steers, then
+        //    > 300_000 us expiry stages P3 HoldPosition (preserving seq, no auto-resume).
+        let take_out = rover.handle_inbound_frame(1_420_000, &teleop_frame);
+        assert!(matches!(
+            take_out.command.as_ref().map(|c| c.mode),
+            Some(CompanionMode::TeleopVelocity { vx_m_s, .. }) if (vx_m_s - 1.5).abs() < 1e-5
+        ));
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+        assert!(take_out.outbound_frames.iter().any(|f| matches!(
+            f.message,
+            MavlinkMessage::MissionCurrent(MissionCurrentMsg {
+                mission_state: MISSION_STATE_PAUSED,
+                ..
+            })
+        )));
+        assert_eq!(
+            rover.current_companion_mode(1_720_001),
+            Some(CompanionMode::HoldPosition)
+        );
+        assert!(!rover.teleop_deadman_clamped());
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+
+        // 4. OPEN-Q-3 Option 1 (DO_SET_MODE TeleopVelocity takeover): resume then DO_SET_MODE
+        //    Teleop -> Paused, zeroed P2 TeleopVelocity -> expiry stages P3 HoldPosition.
+        s = make_state(
+            1_800_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            2.0,
+        );
+        let _ = rover.poll_outbound(1_800_000, &s);
+        let cont =
+            rover.handle_inbound_frame(1_810_000, &gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 1.0, 0.0));
+        assert!(matches!(
+            cont.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                result: MAV_RESULT_ACCEPTED,
+                ..
+            })
+        ));
+        let set_teleop = rover.handle_inbound_frame(
+            1_820_000,
+            &gcs_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_1100u32 as f32),
+        );
+        assert!(matches!(
+            set_teleop.command.as_ref().map(|c| c.mode),
+            Some(CompanionMode::TeleopVelocity { vx_m_s, .. }) if vx_m_s == 0.0
+        ));
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+        assert_eq!(
+            rover.current_companion_mode(2_120_001),
+            Some(CompanionMode::HoldPosition)
+        );
+
+        // 5. DirectCrsfOverride and trunk loss pause Running -> Paused + HoldPosition without auto-resume.
+        s = make_state(
+            2_200_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            3.0,
+        );
+        let _ = rover.poll_outbound(2_200_000, &s);
+        let _ =
+            rover.handle_inbound_frame(2_210_000, &gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 1.0, 0.0));
+        s = make_state(
+            2_230_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::DirectCrsfOverride,
+            3.0,
+        );
+        let rc_frames = rover.poll_outbound(2_230_000, &s);
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+        assert_eq!(
+            rover.current_companion_mode(2_230_000),
+            Some(CompanionMode::HoldPosition)
+        );
+        assert!(rc_frames.iter().any(|f| matches!(
+            f.message,
+            MavlinkMessage::MissionCurrent(MissionCurrentMsg {
+                mission_state: MISSION_STATE_PAUSED,
+                ..
+            })
+        )));
+
+        // Releasing RC override holds position with zero auto-resume.
+        s = make_state(
+            2_260_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            3.0,
+        );
+        let _ = rover.poll_outbound(2_260_000, &s);
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+        assert_eq!(
+            rover.current_companion_mode(2_260_000),
+            Some(CompanionMode::HoldPosition)
+        );
+
+        // Resume then lose trunk health -> Paused + HoldPosition.
+        let _ =
+            rover.handle_inbound_frame(2_270_000, &gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 1.0, 0.0));
+        s = make_state(
+            2_290_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            3.0,
+        );
+        s.companion_trunk_healthy = false;
+        let _ = rover.poll_outbound(2_290_000, &s);
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+        assert_eq!(
+            rover.current_companion_mode(2_290_000),
+            Some(CompanionMode::HoldPosition)
+        );
+
+        // 6. Disarm resets runner to Idle (preserving waypoints) and clears AutonomousVelocity to HoldPosition.
+        s = make_state(
+            2_320_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            3.0,
+        );
+        let _ = rover.poll_outbound(2_320_000, &s);
+        let _ =
+            rover.handle_inbound_frame(2_330_000, &gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 1.0, 0.0));
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Running
+        );
+        s.telemetry.armed = false;
+        s.telemetry_rx_us = 2_350_000;
+        let _ = rover.poll_outbound(2_350_000, &s);
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Idle
+        );
+        assert_eq!(rover.mission_len(), 2);
+        assert_eq!(
+            rover.current_companion_mode(2_350_000),
+            Some(CompanionMode::HoldPosition)
+        );
+
+        // 7. GCS silence continues Running mission to Completed -> HoldPosition.
+        s.telemetry.armed = true;
+        s.telemetry_rx_us = 2_400_000;
+        let _ = rover.poll_outbound(2_400_000, &s);
+        let _ = rover.handle_inbound_frame(2_410_000, &gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0));
+        // Advance past WP 0 (10 m) and WP 1 (20 m) with NO GCS heartbeat ever received.
+        assert!(rover.last_gcs_heartbeat_us().is_none());
+        let s_wp0 = make_state(
+            20_000_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            10.0,
+        );
+        let wp0_out = rover.poll_outbound(20_000_000, &s_wp0);
+        assert!(wp0_out.iter().any(|f| matches!(
+            f.message,
+            MavlinkMessage::MissionItemReached(MissionItemReachedMsg { seq: 0 })
+        )));
+        let s_wp1 = make_state(
+            40_000_000,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            20.0,
+        );
+        let wp1_out = rover.poll_outbound(40_000_000, &s_wp1);
+        assert!(wp1_out.iter().any(|f| matches!(
+            f.message,
+            MavlinkMessage::MissionItemReached(MissionItemReachedMsg { seq: 1 })
+        )));
+        assert_eq!(
+            rover.mission_runner_state(),
+            crate::mission::MissionRunnerState::Completed
+        );
+        assert_eq!(
+            rover.current_companion_mode(40_000_000),
+            Some(CompanionMode::HoldPosition)
+        );
+
+        // 8. Denied domains/tiers (Quadcopter, Biped, Quadruped, DirectBench, UntrustedNetworkTelemetryOnly).
+        for (domain, tier, ingress) in [
+            (
+                VehicleDomain::Quadcopter,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted,
+            ),
+            (
+                VehicleDomain::Biped,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted,
+            ),
+            (
+                VehicleDomain::Quadruped,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted,
+            ),
+            (
+                VehicleDomain::Rover,
+                LinkTier::DirectBench,
+                EdgeIngress::LoopbackTrusted,
+            ),
+            (
+                VehicleDomain::SurfaceBoat,
+                LinkTier::SitlLocal,
+                EdgeIngress::UntrustedNetworkTelemetryOnly,
+            ),
+        ] {
+            let mut denied =
+                MavlinkEdgeAdapter::new(1, MAV_COMP_ID_AUTOPILOT1, domain, tier, ingress).unwrap();
+            for cmd in [
+                gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0),
+                gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 0.0, 0.0),
+                gcs_cmd(MAV_CMD_DO_SET_MISSION_CURRENT, 0.0, 0.0),
+            ] {
+                assert_eq!(
+                    only_ack(&denied.handle_inbound_frame(1_000_000, &cmd)),
+                    MAV_RESULT_DENIED
+                );
+            }
+            if ingress == EdgeIngress::UntrustedNetworkTelemetryOnly {
+                assert_eq!(
+                    denied.handle_inbound_frame(1_000_000, &count_frame(1)),
+                    InboundOutcome::none()
+                );
+            }
+        }
+
+        // 9. NetworkSigned: 6 s clock-offset Pause (193, 0) is stop-exempt and succeeds while
+        //    Start (300), Continue (193, 1), and SetCurrent (224) drop silently.
+        let key = test_key();
+        let mut signed = MavlinkEdgeAdapter::new_signed(
             1,
             MAV_COMP_ID_AUTOPILOT1,
             VehicleDomain::SurfaceBoat,
-            LinkTier::MeshHighRate,
-            EdgeIngress::UntrustedNetworkTelemetryOnly,
-        )
-        .unwrap();
-        for frame in &mission_frames {
-            assert_eq!(
-                untrusted.handle_inbound_frame(1_000_000, frame),
-                InboundOutcome::none()
-            );
-        }
-        for cmd in &mission_cmds {
-            let out = untrusted.handle_inbound_frame(1_000_000, cmd);
-            assert_eq!(only_ack(&out), MAV_RESULT_DENIED);
-            assert!(out.command.is_none());
-            assert_eq!(untrusted.current_companion_mode(1_000_000), None);
-        }
-        let off_target_start = MavlinkFrame {
-            sequence: 10,
-            system_id: 255,
-            component_id: 190,
-            message: MavlinkMessage::CommandLong(CommandLongMsg {
-                target_system: 1,
-                target_component: 99,
-                command: MAV_CMD_MISSION_START,
-                confirmation: 0,
-                param1: 0.0,
-                param2: 0.0,
-                param3: 0.0,
-                param4: 0.0,
-                param5: 0.0,
-                param6: 0.0,
-                param7: 0.0,
-            }),
-        };
-        assert_eq!(
-            untrusted.handle_inbound_frame(1_000_000, &off_target_start),
-            InboundOutcome::none()
-        );
-
-        // 3. NetworkSigned: unsigned, wrong-key, and clock-offset frames stay silent (including
-        //    DO_PAUSE_CONTINUE(0) because Slice 1 leaves exempt_from_start_clock_bound unchanged);
-        //    admitted signed MISSION_* are ignored and admitted signed 300/193/224 return UNSUPPORTED.
-        let key = test_key();
-        let bad_key = MavlinkSigningKey::from_bytes([0xEE; 32]);
-        let mut signed_adapter = MavlinkEdgeAdapter::new_signed(
-            1,
-            MAV_COMP_ID_AUTOPILOT1,
-            VehicleDomain::Rover,
             LinkTier::SitlLocal,
             test_key(),
             3,
         )
         .unwrap();
-        // Establish startup watermark at NOW_TS.
-        assert_eq!(
-            signed_adapter.handle_inbound_received(
-                1_000_000,
-                NOW_TS,
-                &decode_received(&encode_frame(&mission_frames[0]).unwrap()).unwrap(),
-            ),
-            InboundOutcome::none()
+        let boat_state = make_state(
+            3_000_000,
+            VehicleDomain::SurfaceBoat,
+            LinkTier::SitlLocal,
+            true,
+            ControlAuthority::CompanionAutonomous,
+            0.0,
         );
-        // Wrong key stays silent.
-        let forged_start = signed_rx(
-            &mission_cmds[0],
-            &bad_key,
-            1,
-            NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET + 10,
+        let _ = signed.poll_outbound(3_000_000, &boat_state);
+        // Set watermark at NOW_TS, then upload and start past startup gate.
+        let _ = signed.handle_inbound_received(
+            1_000_000,
+            NOW_TS,
+            &decode_received(&encode_frame(&count_frame(1)).unwrap()).unwrap(),
         );
-        assert_eq!(
-            signed_adapter.handle_inbound_received(
-                2_000_000,
-                NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET + 10,
-                &forged_start,
-            ),
-            InboundOutcome::none()
-        );
-        // Clock-offset (> 5 s) DO_PAUSE_CONTINUE(0) stays silent in Slice 1 (no new exemption).
-        let six_s = 600_000u64;
-        let offset_pause = signed_rx(&mission_cmds[1], &key, 1, NOW_TS + six_s);
-        assert_eq!(
-            signed_adapter.handle_inbound_received(2_000_000, NOW_TS, &offset_pause),
-            InboundOutcome::none()
-        );
-
-        // Past startup watermark: admitted signed MISSION_* stay silent/ignored and admitted signed
-        // 300/193/224 answer MAV_RESULT_UNSUPPORTED with zero staged-mode change.
         let mut ts = NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET + 100;
-        for frame in &mission_frames {
+        for f in [
+            count_frame(1),
+            wp_frame(0, 10.0),
+            gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0),
+        ] {
             ts += 1;
-            let rx = signed_rx(frame, &key, 1, ts);
+            let rx = signed_rx(&f, &key, 1, ts);
+            let _ = signed.handle_inbound_received(3_000_000, ts, &rx);
+        }
+        assert_eq!(
+            signed.mission_runner_state(),
+            crate::mission::MissionRunnerState::Running
+        );
+        // 6 s clock offset: Start/Continue/SetCurrent drop silently; Pause (193, 0) succeeds!
+        let six_s = 600_000u64;
+        for blocked_cmd in [
+            gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0),
+            gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 1.0, 0.0),
+            gcs_cmd(MAV_CMD_DO_SET_MISSION_CURRENT, 0.0, 0.0),
+        ] {
+            let rx = signed_rx(&blocked_cmd, &key, 2, ts + six_s);
             assert_eq!(
-                signed_adapter.handle_inbound_received(3_000_000, ts, &rx),
+                signed.handle_inbound_received(3_010_000, ts, &rx),
                 InboundOutcome::none()
             );
-            assert_eq!(signed_adapter.current_companion_mode(3_000_000), None);
         }
-        for cmd in &mission_cmds {
-            ts += 1;
-            let rx = signed_rx(cmd, &key, 1, ts);
-            let out = signed_adapter.handle_inbound_received(3_000_000, ts, &rx);
-            assert_eq!(only_ack(&out), MAV_RESULT_UNSUPPORTED);
-            assert!(out.command.is_none());
-            assert_eq!(signed_adapter.current_companion_mode(3_000_000), None);
-        }
+        let pause_rx = signed_rx(
+            &gcs_cmd(MAV_CMD_DO_PAUSE_CONTINUE, 0.0, 0.0),
+            &key,
+            2,
+            ts + six_s,
+        );
+        let pause_out = signed.handle_inbound_received(3_020_000, ts, &pause_rx);
+        assert!(matches!(
+            pause_out.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                command: MAV_CMD_DO_PAUSE_CONTINUE,
+                result: MAV_RESULT_ACCEPTED,
+                ..
+            })
+        ));
+        assert_eq!(
+            signed.mission_runner_state(),
+            crate::mission::MissionRunnerState::Paused
+        );
+        assert_eq!(
+            signed.current_companion_mode(3_020_000),
+            Some(CompanionMode::HoldPosition)
+        );
     }
 }

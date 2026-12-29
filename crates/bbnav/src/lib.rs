@@ -5,6 +5,7 @@ pub mod dxl_u2d2;
 pub mod mavlink;
 pub mod mavlink_udp;
 pub mod mcap_log;
+pub mod mission;
 pub mod policy;
 pub mod power;
 pub mod sitl;
@@ -45,23 +46,33 @@ pub use mavlink::{
     MAV_MISSION_INVALID_SEQUENCE, MAV_MISSION_NO_SPACE, MAV_MISSION_OPERATION_CANCELLED,
     MAV_MISSION_TYPE_ALL, MAV_MISSION_TYPE_FENCE, MAV_MISSION_TYPE_MISSION, MAV_MISSION_TYPE_RALLY,
     MAV_MISSION_UNSUPPORTED, MAV_MISSION_UNSUPPORTED_FRAME, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-    MAV_MODE_FLAG_SAFETY_ARMED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_UNSUPPORTED,
-    MAV_TYPE_GCS, MAV_TYPE_GROUND_ROVER, MAV_TYPE_QUADROTOR, MAV_TYPE_SURFACE_BOAT,
-    MAVLINK_IFLAG_SIGNED, MAVLINK_NETWORK_BIND_FLAG, MAVLINK_STREAM_MAX_BATCH_BYTES,
-    MAVLINK_V2_MAGIC, MAX_IMU_SAMPLE_AGE_US, MAX_SYS_STATUS_LOAD_DPERCENT, MISSION_STATE_ACTIVE,
-    MISSION_STATE_COMPLETE, MISSION_STATE_NO_MISSION, MISSION_STATE_NOT_STARTED,
-    MISSION_STATE_PAUSED, MISSION_STATE_UNKNOWN, MSG_ID_MISSION_ACK, MSG_ID_MISSION_CLEAR_ALL,
-    MSG_ID_MISSION_COUNT, MSG_ID_MISSION_CURRENT, MSG_ID_MISSION_ITEM_INT,
-    MSG_ID_MISSION_ITEM_REACHED, MSG_ID_MISSION_REQUEST_INT, MSG_ID_MISSION_REQUEST_LIST,
-    MainloopLoad, MavlinkEdgeAdapter, MavlinkError, MavlinkFrame, MavlinkMessage,
-    MavlinkSigningKey, MavlinkStreamParser, MavlinkUdpBind, MissionAckMsg, MissionClearAllMsg,
-    MissionCountMsg, MissionCurrentMsg, MissionItemIntMsg, MissionItemReachedMsg,
-    MissionRequestIntMsg, MissionRequestListMsg, POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
-    ReceivedFrame, SignatureTrailer, SignedPart, SigningKeyError, SitlFaultDirective,
-    bind_mavlink_udp, decode_custom_mode, decode_frame, decode_received, decode_vehicle_heartbeat,
-    encode_custom_mode, encode_frame, encode_vehicle_heartbeat, signing_timestamp_from_unix_us,
+    MAV_MODE_FLAG_SAFETY_ARMED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_RESULT_FAILED,
+    MAV_RESULT_UNSUPPORTED, MAV_TYPE_GCS, MAV_TYPE_GROUND_ROVER, MAV_TYPE_QUADROTOR,
+    MAV_TYPE_SURFACE_BOAT, MAVLINK_IFLAG_SIGNED, MAVLINK_NETWORK_BIND_FLAG,
+    MAVLINK_STREAM_MAX_BATCH_BYTES, MAVLINK_V2_MAGIC, MAX_IMU_SAMPLE_AGE_US,
+    MAX_SYS_STATUS_LOAD_DPERCENT, MISSION_STATE_ACTIVE, MISSION_STATE_COMPLETE,
+    MISSION_STATE_NO_MISSION, MISSION_STATE_NOT_STARTED, MISSION_STATE_PAUSED,
+    MISSION_STATE_UNKNOWN, MSG_ID_MISSION_ACK, MSG_ID_MISSION_CLEAR_ALL, MSG_ID_MISSION_COUNT,
+    MSG_ID_MISSION_CURRENT, MSG_ID_MISSION_ITEM_INT, MSG_ID_MISSION_ITEM_REACHED,
+    MSG_ID_MISSION_REQUEST_INT, MSG_ID_MISSION_REQUEST_LIST, MainloopLoad, MavlinkEdgeAdapter,
+    MavlinkError, MavlinkFrame, MavlinkMessage, MavlinkSigningKey, MavlinkStreamParser,
+    MavlinkUdpBind, MissionAckMsg, MissionClearAllMsg, MissionCountMsg, MissionCurrentMsg,
+    MissionItemIntMsg, MissionItemReachedMsg, MissionRequestIntMsg, MissionRequestListMsg,
+    POSITION_TARGET_VELOCITY_YAW_RATE_MASK, ReceivedFrame, SignatureTrailer, SignedPart,
+    SigningKeyError, SitlFaultDirective, bind_mavlink_udp, decode_custom_mode, decode_frame,
+    decode_received, decode_vehicle_heartbeat, encode_custom_mode, encode_frame,
+    encode_vehicle_heartbeat, signing_timestamp_from_unix_us,
 };
 pub use mavlink_udp::{MAVLINK_EDGE_PERIOD_US, TrunkMavlinkEdge, start_trunk_mavlink_udp};
+pub use mission::{
+    BOAT_DEFAULT_ACCEPT_RADIUS_M, BOAT_DEFAULT_CRUISE_SPEED_M_S, MAX_ACCEPT_RADIUS_OVERRIDE_M,
+    MAX_MISSION_ITEMS, MIN_ACCEPT_RADIUS_OVERRIDE_M, MISSION_CURRENT_EMPTY_TOTAL,
+    MISSION_CURRENT_INTERVAL_US, MISSION_UPLOAD_RETRY_INTERVAL_US, MISSION_UPLOAD_TIMEOUT_US,
+    MissionController, MissionRunnerState, ROVER_DEFAULT_ACCEPT_RADIUS_M,
+    ROVER_DEFAULT_CRUISE_SPEED_M_S, StoredWaypoint, domain_guidance_defaults,
+    effective_accept_radius_m, project_waypoint_ne_m, pure_pursuit_velocity_ne,
+    validate_mission_item,
+};
 pub use policy::{
     POLICY_FEEDBACK_BUDGET_US, POLICY_MAX_JOINTS, POLICY_PERIOD_US, PolicySupervisor,
     PolicyTickOutcome, PolicyTickReject, StampedTwist, TrunkPolicyTask, resolve_twist,
