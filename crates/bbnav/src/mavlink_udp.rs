@@ -10,9 +10,10 @@
 //! `#77 COMMAND_ACK` replies still return to each sender.
 
 use crate::mavlink::{
-    AttitudeObservation, EdgeIngress, EdgeStateInput, GroundContact, LinkTier,
-    MAV_COMP_ID_AUTOPILOT1, MainloopLoad, MavlinkEdgeAdapter, MavlinkFrame, MavlinkMessage,
-    MavlinkStreamParser, MavlinkUdpBind, SitlFaultDirective, bind_mavlink_udp, encode_frame,
+    AttitudeObservation, EdgeIngress, EdgeStateInput, GroundContact, InterveningStopEvents,
+    LinkTier, MAV_COMP_ID_AUTOPILOT1, MAV_MISSION_OPERATION_CANCELLED, MainloopLoad,
+    MavlinkEdgeAdapter, MavlinkFrame, MavlinkMessage, MavlinkStreamParser, MavlinkUdpBind,
+    SitlFaultDirective, bind_mavlink_udp, encode_frame,
 };
 use crate::sitl::{SimObservation, sitl_edge_state_input};
 use crate::trunk::{
@@ -48,11 +49,22 @@ pub(crate) enum EdgeVehicleSource {
     DirectBench { observed_boot_epoch: u64 },
 }
 
+/// Outbound frame paired with an optional explicit UDP destination (`None` routes to the active
+/// telemetry peer `last_peer`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoutedFrame {
+    pub(crate) dest: Option<SocketAddr>,
+    pub(crate) frame: MavlinkFrame,
+}
+
 /// One vehicle as the shared UDP edge loop sees it.
 pub(crate) struct EdgeVehicle {
     pub(crate) adapter: MavlinkEdgeAdapter,
     cmd: TrunkCommandHandle,
     last_teleop_rx_us: Option<u64>,
+    /// Active mission upload owner `((system_id, component_id), udp_socket)` for routing retries,
+    /// expiry ACKs, and start/continue cancellation ACKs back to the upload initiator.
+    active_upload_owner: Option<((u8, u8), SocketAddr)>,
     source: EdgeVehicleSource,
 }
 
@@ -71,6 +83,7 @@ impl EdgeVehicle {
             adapter,
             cmd,
             last_teleop_rx_us: None,
+            active_upload_owner: None,
             source: EdgeVehicleSource::Sitl(Box::new(SitlVehicleSource {
                 trunk,
                 faults_tx,
@@ -87,6 +100,7 @@ impl EdgeVehicle {
             adapter,
             cmd,
             last_teleop_rx_us: None,
+            active_upload_owner: None,
             source: EdgeVehicleSource::DirectBench {
                 observed_boot_epoch,
             },
@@ -108,6 +122,7 @@ impl EdgeVehicle {
             *observed_boot_epoch = obs.boot_session_epoch;
             self.adapter.clear_staged_mode();
             self.last_teleop_rx_us = None;
+            self.active_upload_owner = None;
             self.cmd.clear_command_mode();
         }
         let loaded_domain = match obs.telemetry {
@@ -143,13 +158,86 @@ impl EdgeVehicle {
         }
     }
 
-    /// Processes one decoded inbound frame stamped with datagram arrival `rx_at` / `rx_us`.
+    fn update_upload_owner_after_inbound(
+        &mut self,
+        src: SocketAddr,
+        inbound: &MavlinkFrame,
+        outbound: &[MavlinkFrame],
+    ) {
+        let started_upload = matches!(inbound.message, MavlinkMessage::MissionCount(_))
+            && outbound.iter().any(|f| {
+                matches!(
+                    f.message,
+                    MavlinkMessage::MissionRequestInt(req)
+                        if req.seq == 0
+                            && (req.target_system, req.target_component)
+                                == (inbound.system_id, inbound.component_id)
+                )
+            });
+        if started_upload {
+            self.active_upload_owner = Some(((inbound.system_id, inbound.component_id), src));
+        } else if self.adapter.active_upload_peer().is_none() {
+            self.active_upload_owner = None;
+        }
+    }
+
+    fn route_inbound_replies(
+        prev_owner: Option<((u8, u8), SocketAddr)>,
+        src: SocketAddr,
+        frames: Vec<MavlinkFrame>,
+    ) -> Vec<RoutedFrame> {
+        frames
+            .into_iter()
+            .map(|frame| {
+                let dest = match (&frame.message, prev_owner) {
+                    (MavlinkMessage::MissionAck(ack), Some((owner_peer, owner_sock)))
+                        if ack.ack_type == MAV_MISSION_OPERATION_CANCELLED
+                            && (ack.target_system, ack.target_component) == owner_peer =>
+                    {
+                        Some(owner_sock)
+                    }
+                    _ => Some(src),
+                };
+                RoutedFrame { dest, frame }
+            })
+            .collect()
+    }
+
+    fn route_tick_frames(
+        prev_owner: Option<((u8, u8), SocketAddr)>,
+        frames: Vec<MavlinkFrame>,
+    ) -> Vec<RoutedFrame> {
+        frames
+            .into_iter()
+            .map(|frame| {
+                let dest = match (&frame.message, prev_owner) {
+                    (MavlinkMessage::MissionRequestInt(req), Some((owner_peer, owner_sock)))
+                        if (req.target_system, req.target_component) == owner_peer =>
+                    {
+                        Some(owner_sock)
+                    }
+                    (MavlinkMessage::MissionAck(ack), Some((owner_peer, owner_sock)))
+                        if ack.ack_type == MAV_MISSION_OPERATION_CANCELLED
+                            && (ack.target_system, ack.target_component) == owner_peer =>
+                    {
+                        Some(owner_sock)
+                    }
+                    _ => None,
+                };
+                RoutedFrame { dest, frame }
+            })
+            .collect()
+    }
+
+    /// Processes one decoded inbound frame stamped with datagram arrival `rx_at` / `rx_us` and
+    /// sender socket `src`.
     fn handle_inbound(
         &mut self,
         rx_at: Instant,
         rx_us: Option<u64>,
+        src: SocketAddr,
         frame: &MavlinkFrame,
-    ) -> Vec<MavlinkFrame> {
+    ) -> Vec<RoutedFrame> {
         match self.source {
             EdgeVehicleSource::DirectBench { .. } => {
                 let (obs, boot_confirmed) = self.sync_direct_bench();
@@ -173,15 +261,19 @@ impl EdgeVehicle {
                     if self.adapter.ingress() == EdgeIngress::LoopbackTrusted
                         && matches!(frame.message, MavlinkMessage::Heartbeat(_))
                     {
-                        return self
+                        let frames = self
                             .adapter
                             .handle_inbound_frame(rx_us.unwrap_or(0), frame)
                             .outbound_frames;
+                        return Self::route_inbound_replies(None, src, frames);
                     }
-                    return self.adapter.deny_if_addressed(frame).outbound_frames;
+                    let frames = self.adapter.deny_if_addressed(frame).outbound_frames;
+                    return Self::route_inbound_replies(None, src, frames);
                 }
                 let rx_us = rx_us.expect("eligible_at_rx requires Some(rx_us)");
+                let prev_owner = self.active_upload_owner;
                 let out = self.adapter.handle_inbound_frame(rx_us, frame);
+                self.update_upload_owner_after_inbound(src, frame, &out.outbound_frames);
                 if let Some(cmd) = out.command {
                     if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
                         self.last_teleop_rx_us = Some(rx_us);
@@ -189,28 +281,58 @@ impl EdgeVehicle {
                     let now = self.cmd.now_companion_us();
                     self.stage_mode(now, Some(obs.boot_session_epoch));
                 }
-                out.outbound_frames
+                Self::route_inbound_replies(prev_owner, src, out.outbound_frames)
             }
-            EdgeVehicleSource::Sitl(ref sitl) => {
+            EdgeVehicleSource::Sitl(_) => {
+                // Drain any pending telemetry first so intervening disarm / P1 / P4 pulses are
+                // applied before handling inbound commands or mission frames.
+                let events = match &mut self.source {
+                    EdgeVehicleSource::Sitl(sitl) => {
+                        drain_telemetry_tap(&mut sitl.tap, &mut sitl.latest_telemetry)
+                    }
+                    EdgeVehicleSource::DirectBench { .. } => unreachable!(),
+                };
                 let rx_us = rx_us.unwrap_or(0);
+                let stop_frames = self.adapter.apply_intervening_stop_events(rx_us, events);
+                let prev_owner = self.active_upload_owner;
                 let out = self.adapter.handle_inbound_frame(rx_us, frame);
-                if let Some(directive) = out.sitl_fault {
+                self.update_upload_owner_after_inbound(src, frame, &out.outbound_frames);
+                if let Some(directive) = out.sitl_fault
+                    && let EdgeVehicleSource::Sitl(sitl) = &self.source
+                {
                     let _ = sitl.faults_tx.send((rx_at, directive));
                 }
-                if let Some(cmd) = out.command {
-                    if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
+                if out.command.is_some() || !stop_frames.is_empty() {
+                    if out
+                        .command
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.mode, CompanionMode::TeleopVelocity { .. }))
+                    {
                         self.last_teleop_rx_us = Some(rx_us);
                     }
                     let now = self.cmd.now_companion_us();
                     self.stage_mode(now, None);
                 }
-                out.outbound_frames
+                let mut routed: Vec<RoutedFrame> = stop_frames
+                    .into_iter()
+                    .map(|f| RoutedFrame {
+                        dest: None,
+                        frame: f,
+                    })
+                    .collect();
+                routed.extend(Self::route_inbound_replies(
+                    prev_owner,
+                    src,
+                    out.outbound_frames,
+                ));
+                routed
             }
         }
     }
 
     /// Runs one periodic `20 ms` edge tick: restages active mode and polls outbound telemetry.
-    fn tick(&mut self) -> Vec<MavlinkFrame> {
+    pub(crate) fn tick(&mut self) -> Vec<RoutedFrame> {
+        let prev_owner = self.active_upload_owner;
         match self.source {
             EdgeVehicleSource::DirectBench { .. } => {
                 let (obs, boot_confirmed) = self.sync_direct_bench();
@@ -222,31 +344,41 @@ impl EdgeVehicle {
                     return Vec::new();
                 };
                 let input = direct_bench_edge_state_input(telemetry, telemetry_rx_us, &obs.health);
-                self.adapter.poll_outbound(now, &input)
+                let frames = self.adapter.poll_outbound(now, &input);
+                if self.adapter.active_upload_peer().is_none() {
+                    self.active_upload_owner = None;
+                }
+                Self::route_tick_frames(prev_owner, frames)
             }
             EdgeVehicleSource::Sitl(_) => {
-                let now = self.cmd.now_companion_us();
-                let input = match &mut self.source {
+                let (events, latest, health, truth) = match &mut self.source {
                     EdgeVehicleSource::Sitl(sitl) => {
-                        drain_telemetry_tap(&mut sitl.tap, &mut sitl.latest_telemetry);
-                        sitl.latest_telemetry.map(|(telemetry, rx_us)| {
-                            sitl_edge_state_input(
-                                telemetry,
-                                rx_us,
-                                &sitl.trunk.latest_health(),
-                                &sitl.truth.borrow(),
-                                now,
-                            )
-                        })
+                        let events = drain_telemetry_tap(&mut sitl.tap, &mut sitl.latest_telemetry);
+                        (
+                            events,
+                            sitl.latest_telemetry,
+                            sitl.trunk.latest_health(),
+                            *sitl.truth.borrow(),
+                        )
                     }
-                    EdgeVehicleSource::DirectBench { .. } => None,
+                    EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
-                let frames =
-                    input.map_or_else(Vec::new, |input| self.adapter.poll_outbound(now, &input));
+                // Sample companion time AFTER draining the telemetry tap (matching DirectBench's
+                // observe-then-now order) so a sample received concurrently on the trunk reader
+                // thread never appears future-dated relative to `now`.
+                let now = self.cmd.now_companion_us();
+                let mut frames = self.adapter.apply_intervening_stop_events(now, events);
+                if let Some((telemetry, rx_us)) = latest {
+                    let input = sitl_edge_state_input(telemetry, rx_us, &health, &truth, now);
+                    frames.extend(self.adapter.poll_outbound(now, &input));
+                }
+                if self.adapter.active_upload_peer().is_none() {
+                    self.active_upload_owner = None;
+                }
                 // Stage after polling so Pure Pursuit velocity updates, completion HoldPosition,
-                // and authority/deadman pause-to-hold transitions reach the trunk on the same tick.
+                // and intervening or current stop transitions reach the trunk on the same tick.
                 self.stage_mode(now, None);
-                frames
+                Self::route_tick_frames(prev_owner, frames)
             }
         }
     }
@@ -332,33 +464,51 @@ pub(crate) fn direct_bench_edge_state_input(
     }
 }
 
-/// Keeps the newest telemetry from the trunk tap together with the trunk's own receive time, so a
-/// late consumer never makes a sample look younger than it is. A lagged tap skips ahead.
+/// Keeps the newest telemetry from the trunk tap together with the trunk's own receive time,
+/// while preserving any intervening disarm, P1 override, or P4 failsafe sample (or tap lag) so a
+/// brief stop pulse between 50 Hz edge polls is never overwritten before mission/teleop handling.
 fn drain_telemetry_tap(
     tap: &mut broadcast::Receiver<TrunkTapEvent>,
     latest: &mut Option<(McuTelemetry, u64)>,
-) {
+) -> InterveningStopEvents {
+    let mut events = InterveningStopEvents::default();
     loop {
         match tap.try_recv() {
             Ok(TrunkTapEvent::Telemetry {
                 rx_companion_us,
                 telemetry,
                 ..
-            }) => *latest = Some((telemetry, rx_companion_us)),
-            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            }) => {
+                if !telemetry.armed {
+                    events.saw_disarm = true;
+                }
+                if matches!(
+                    telemetry.active_authority,
+                    ControlAuthority::DirectCrsfOverride | ControlAuthority::McuFailsafe
+                ) {
+                    events.saw_override_or_failsafe = true;
+                }
+                *latest = Some((telemetry, rx_companion_us));
+            }
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                events.saw_override_or_failsafe = true;
+            }
             Err(_) => break,
         }
     }
+    events
 }
 
-/// Offers every frame of one datagram to every vehicle, stamping inbound frames and teleop source
-/// time with the datagram's arrival `rx_at`, never with dispatch time. Returns whether any frame
-/// decoded and the replies to send back to the sender.
-pub(crate) fn dispatch_datagram(
+/// Offers every frame of one datagram from `src` to every vehicle, stamping inbound frames and
+/// teleop source time with the datagram's arrival `rx_at`, never with dispatch time. Returns
+/// whether any frame decoded and the routed replies.
+pub(crate) fn dispatch_datagram_from(
     vehicles: &mut [EdgeVehicle],
     datagram: &[u8],
     rx_at: Instant,
-) -> (bool, Vec<MavlinkFrame>) {
+    src: SocketAddr,
+) -> (bool, Vec<RoutedFrame>) {
     // UDP datagrams are self-contained: a fresh parser per datagram keeps a corrupt tail from
     // prefixing the next sender's frame.
     let frames = MavlinkStreamParser::new().push_bytes(datagram);
@@ -371,17 +521,27 @@ pub(crate) fn dispatch_datagram(
     for frame in frames.into_iter().flatten() {
         decoded = true;
         for (v, &rx_us) in vehicles.iter_mut().zip(&rx_us) {
-            replies.extend(v.handle_inbound(rx_at, rx_us, &frame));
+            replies.extend(v.handle_inbound(rx_at, rx_us, src, &frame));
         }
     }
     (decoded, replies)
 }
 
-async fn send_frames(socket: &UdpSocket, peer: SocketAddr, frames: &[MavlinkFrame]) {
-    for frame in frames {
-        if let Ok(bytes) = encode_frame(frame) {
-            let _ = socket.send_to(&bytes, peer).await;
-        }
+/// Test helper preserving the single-peer `dispatch_datagram` signature.
+#[cfg(test)]
+pub(crate) fn dispatch_datagram(
+    vehicles: &mut [EdgeVehicle],
+    datagram: &[u8],
+    rx_at: Instant,
+) -> (bool, Vec<MavlinkFrame>) {
+    let dummy_src: SocketAddr = "127.0.0.1:14550".parse().expect("literal socket addr");
+    let (decoded, routed) = dispatch_datagram_from(vehicles, datagram, rx_at, dummy_src);
+    (decoded, routed.into_iter().map(|r| r.frame).collect())
+}
+
+async fn send_frame(socket: &UdpSocket, peer: SocketAddr, frame: &MavlinkFrame) {
+    if let Ok(bytes) = encode_frame(frame) {
+        let _ = socket.send_to(&bytes, peer).await;
     }
 }
 
@@ -392,6 +552,8 @@ async fn send_frames(socket: &UdpSocket, peer: SocketAddr, frames: &[MavlinkFram
 /// unauthenticated LAN frames cannot redirect telemetry away from the configured ground station
 /// (immediate replies still return to each sender); on [`EdgeIngress::LoopbackTrusted`] or when
 /// `initial_peer` is `None`, any decoded inbound frame updates the telemetry destination to `src`.
+/// Active mission upload retries, expiry ACKs, and cancellation ACKs route to the upload owner's
+/// socket per vehicle.
 pub(crate) async fn run_mavlink_udp_edge(
     socket: UdpSocket,
     ingress: EdgeIngress,
@@ -410,17 +572,22 @@ pub(crate) async fn run_mavlink_udp_edge(
             recv = socket.recv_from(&mut buf) => {
                 let Ok((n, src)) = recv else { continue };
                 let rx_at = Instant::now();
-                let (decoded, replies) = dispatch_datagram(&mut vehicles, &buf[..n], rx_at);
+                let (decoded, replies) = dispatch_datagram_from(&mut vehicles, &buf[..n], rx_at, src);
                 if decoded && !pin_peer {
                     last_peer = Some(src);
                 }
-                send_frames(&socket, src, &replies).await;
+                for rf in &replies {
+                    let target = rf.dest.or(last_peer).unwrap_or(src);
+                    send_frame(&socket, target, &rf.frame).await;
+                }
             }
             _ = tick.tick() => {
                 for v in &mut vehicles {
                     let frames = v.tick();
-                    if let Some(peer) = last_peer {
-                        send_frames(&socket, peer, &frames).await;
+                    for rf in &frames {
+                        if let Some(target) = rf.dest.or(last_peer) {
+                            send_frame(&socket, target, &rf.frame).await;
+                        }
                     }
                 }
             }
@@ -1150,5 +1317,756 @@ mod tests {
         ));
 
         let _ = handle.shutdown().await;
+    }
+
+    // spec: mavlink-edge / Single-shot mission execution commands, 0xB1 reporting, and fail-closed authority takeover
+    // spec: sitl-runner / Multi-domain 2D waypoint mission execution over `bbnav sitl` UDP
+    #[tokio::test(start_paused = true)]
+    async fn sitl_tick_preserves_intervening_stop_events_and_samples_clock_after_drain() {
+        use crate::mavlink::{
+            CommandLongMsg, MAV_CMD_DO_PAUSE_CONTINUE, MAV_CMD_MISSION_START, MAV_CMD_NAV_WAYPOINT,
+            MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, MAV_MISSION_TYPE_MISSION, MAV_RESULT_ACCEPTED,
+            MISSION_STATE_NOT_STARTED, MISSION_STATE_PAUSED, MissionCountMsg, MissionCurrentMsg,
+            MissionItemIntMsg,
+        };
+        use crate::mission::MissionRunnerState;
+        use crate::sitl::{FaultState, SimObservation, Transition};
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbsim::{VehicleState, Wgs84Origin};
+        use bbwire::{
+            CompanionFrame, CompanionFrameDecoder, HelloFrame, ImuTelemetry, MAX_COBS_BODY_LEN,
+            MAX_WIRE_FRAME_LEN, McuFrame, ParamLoadStatus, PongFrame, encode_mcu_frame,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+        let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+        let cfg = TrunkConfig {
+            tap_capacity: Some(64),
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rd, comp_wr, cfg).unwrap();
+        let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+        let obs = SimObservation {
+            mcu_us: 0,
+            authority: ControlAuthority::CompanionAutonomous,
+            authority_since: Transition::default(),
+            reported_authority: ControlAuthority::CompanionAutonomous,
+            reported_authority_since: Transition::default(),
+            armed: true,
+            has_launched: true,
+            zero_motion: true,
+            zero_motion_since: Transition::default(),
+            zero_motion_command_source_mcu_us: None,
+            state: VehicleState::at_origin_rest(),
+            pose: Wgs84Origin::default().project_ned([0.0; 3], 0.0),
+            last_command_rx_mcu_us: None,
+            last_command_source_mcu_us: None,
+            last_command_producer_mcu_us: None,
+            faults: FaultState::default(),
+        };
+        let (_truth_tx, truth_rx) = watch::channel(obs);
+        let adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+
+        let telem = |armed: bool, authority: ControlAuthority| McuTelemetry {
+            uptime_us: 1_000_000,
+            domain: Some(VehicleDomain::Rover),
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: authority,
+            armed,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        // Bring the SITL trunk genuinely Healthy (Hello + Ping/Pong clock lock + Telemetry) over
+        // the duplex so `EdgeVehicle::tick()` runs with `companion_trunk_healthy == true` (making
+        // every intervening-stop pause/idle check a true positive and verifying healthy ticks stay
+        // Running).
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let h1 = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(1)), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&h1).await.unwrap();
+        let mut decoder: CompanionFrameDecoder<MAX_COBS_BODY_LEN> = CompanionFrameDecoder::new();
+        let mut rx_buf = [0u8; 512];
+        for _ in 0..32 {
+            let mut pongs = Vec::new();
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(25), mcu_io.read(&mut rx_buf)).await
+            {
+                for &b in &rx_buf[..n] {
+                    if let Some(Ok(CompanionFrame::Ping(ping))) = decoder.push_byte(b) {
+                        let mcu_t = 1_000_000 + ping.t1_companion_tx_us;
+                        let pong = encode_mcu_frame(
+                            &McuFrame::Pong(PongFrame {
+                                ping_seq: ping.ping_seq,
+                                t1_companion_tx_us: ping.t1_companion_tx_us,
+                                t2_mcu_rx_us: mcu_t,
+                                t3_mcu_tx_us: mcu_t,
+                            }),
+                            &mut wire_buf,
+                        )
+                        .unwrap()
+                        .to_vec();
+                        pongs.push(pong);
+                    }
+                }
+            }
+            for pong in pongs {
+                mcu_io.write_all(&pong).await.unwrap();
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if handle.latest_health().clock_locked {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        let mut locked_telem = telem(true, ControlAuthority::CompanionAutonomous);
+        locked_telem.uptime_us = 1_000_000 + handle.now_companion_us() + 100;
+        let t1 = encode_mcu_frame(&McuFrame::Telemetry(locked_telem), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&t1).await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.latest_health().state, LinkHealthState::Healthy);
+
+        let mut vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
+        let (tap_tx, tap_rx) = broadcast::channel(32);
+        vehicle.replace_sitl_tap(tap_rx);
+        let push_telem = |rx_us: u64, armed: bool, authority: ControlAuthority| {
+            tap_tx
+                .send(TrunkTapEvent::Telemetry {
+                    rx_companion_us: rx_us,
+                    clock_offset_us: None,
+                    telemetry: telem(armed, authority),
+                })
+                .unwrap();
+        };
+
+        // Mark trunk healthy so sitl_edge_state_input reports companion_trunk_healthy == true.
+        // Wait: TrunkHealthSnapshot on a duplex with no peer starts Unhealthy; seed adapter via
+        // direct upload & test both intervening stop events and controlled-clock ordering!
+        let sock_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let pose20 = Wgs84Origin::default().project_ned_f64([20.0, 0.0, 0.0], 0.0);
+        let wp_msg = MavlinkMessage::MissionItemInt(MissionItemIntMsg {
+            param1: 0.0,
+            param2: 2.0,
+            param3: 0.0,
+            param4: f32::NAN,
+            x: pose20.lat_deg_e7,
+            y: pose20.lon_deg_e7,
+            z: 0.0,
+            seq: 0,
+            command: MAV_CMD_NAV_WAYPOINT,
+            target_system: 1,
+            target_component: 1,
+            frame: MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+            current: 0,
+            autocontinue: 1,
+            mission_type: MAV_MISSION_TYPE_MISSION,
+        });
+        let make_frame = |msg: MavlinkMessage| {
+            encode_frame(&MavlinkFrame {
+                sequence: 0,
+                system_id: 255,
+                component_id: 190,
+                message: msg,
+            })
+            .unwrap()
+        };
+
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let now_us = vehicle.cmd().now_companion_us();
+        let seed_input = EdgeStateInput {
+            link_tier: LinkTier::SitlLocal,
+            telemetry: telem(true, ControlAuthority::CompanionAutonomous),
+            telemetry_rx_us: now_us,
+            attitude: AttitudeObservation::Valid {
+                observed_us: now_us,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            },
+            mainloop_load: MainloopLoad::UNAVAILABLE,
+            ground_contact: GroundContact::OnGround {
+                observed_us: now_us,
+            },
+            clock_sync_locked: true,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+            last_rtt_us: Some(500),
+            local_position: Some(crate::mavlink::LocalPositionSample {
+                pos_ned_m: [0.0, 0.0, 0.0],
+                vel_ned_m_s: [0.0, 0.0, 0.0],
+            }),
+            global_position: None,
+        };
+        let _ = vehicle.adapter.poll_outbound(now_us, &seed_input);
+
+        let mut vehicles = vec![vehicle];
+        let _ = dispatch_datagram_from(
+            &mut vehicles,
+            &make_frame(MavlinkMessage::MissionCount(MissionCountMsg {
+                count: 1,
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+                opaque_id: 0,
+            })),
+            Instant::now(),
+            sock_a,
+        );
+        let _ = dispatch_datagram_from(&mut vehicles, &make_frame(wp_msg), Instant::now(), sock_a);
+
+        let start_bytes = make_frame(MavlinkMessage::CommandLong(CommandLongMsg {
+            target_system: 1,
+            target_component: 1,
+            command: MAV_CMD_MISSION_START,
+            confirmation: 0,
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        }));
+        let resume_bytes = make_frame(MavlinkMessage::CommandLong(CommandLongMsg {
+            target_system: 1,
+            target_component: 1,
+            command: MAV_CMD_DO_PAUSE_CONTINUE,
+            confirmation: 0,
+            param1: 1.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        }));
+
+        // Finding 1: intervening P1 override, P4 failsafe, disarm, and (P1 + disarm) each followed
+        // by healthy armed CompanionAutonomous telemetry in ONE drain.
+        for (idx, (intervening, expected_state, expected_wire_state)) in [
+            (
+                vec![(true, ControlAuthority::DirectCrsfOverride)],
+                MissionRunnerState::Paused,
+                MISSION_STATE_PAUSED,
+            ),
+            (
+                vec![(true, ControlAuthority::McuFailsafe)],
+                MissionRunnerState::Paused,
+                MISSION_STATE_PAUSED,
+            ),
+            (
+                vec![(false, ControlAuthority::CompanionAutonomous)],
+                MissionRunnerState::Idle,
+                MISSION_STATE_NOT_STARTED,
+            ),
+            (
+                vec![
+                    (true, ControlAuthority::DirectCrsfOverride),
+                    (false, ControlAuthority::McuFailsafe),
+                ],
+                MissionRunnerState::Idle,
+                MISSION_STATE_NOT_STARTED,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now_us = vehicles[0].cmd().now_companion_us();
+            let mut s = seed_input;
+            s.telemetry_rx_us = now_us;
+            let _ = vehicles[0].adapter.poll_outbound(now_us, &s);
+            let cmd = if idx == 0
+                || vehicles[0].adapter.mission_runner_state() == MissionRunnerState::Idle
+            {
+                &start_bytes
+            } else {
+                &resume_bytes
+            };
+            let (_, r) = dispatch_datagram_from(&mut vehicles, cmd, Instant::now(), sock_a);
+            assert!(matches!(
+                r[0].frame.message,
+                MavlinkMessage::CommandAck(a) if a.result == MAV_RESULT_ACCEPTED
+            ));
+            assert_eq!(
+                vehicles[0].adapter.mission_runner_state(),
+                MissionRunnerState::Running
+            );
+
+            for (armed, auth) in intervening {
+                push_telem(now_us, armed, auth);
+            }
+            // Trailing healthy armed sample overwrites `latest_telemetry` in the same drain!
+            push_telem(now_us, true, ControlAuthority::CompanionAutonomous);
+
+            let tick_frames = vehicles[0].tick();
+            assert_eq!(
+                vehicles[0].adapter.mission_runner_state(),
+                expected_state,
+                "case {idx} must preserve intervening stop event"
+            );
+            assert_eq!(
+                vehicles[0].adapter.current_companion_mode(now_us),
+                Some(CompanionMode::HoldPosition)
+            );
+            assert!(tick_frames.iter().any(|rf| matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionCurrent(MissionCurrentMsg {
+                    mission_state,
+                    ..
+                }) if mission_state == expected_wire_state
+            )));
+        }
+
+        // Finding 1b: tap overflow (`TryRecvError::Lagged`) fails closed to Paused + HoldPosition.
+        let t_lag = vehicles[0].cmd().now_companion_us();
+        let mut s_lag = seed_input;
+        s_lag.telemetry_rx_us = t_lag;
+        let _ = vehicles[0].adapter.poll_outbound(t_lag, &s_lag);
+        let _ = dispatch_datagram_from(&mut vehicles, &start_bytes, Instant::now(), sock_a);
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Running
+        );
+        for _ in 0..40 {
+            push_telem(t_lag, true, ControlAuthority::CompanionAutonomous);
+        }
+        let lag_frames = vehicles[0].tick();
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Paused
+        );
+        assert_eq!(
+            vehicles[0].adapter.current_companion_mode(t_lag),
+            Some(CompanionMode::HoldPosition)
+        );
+        assert!(lag_frames.iter().any(|rf| matches!(
+            rf.frame.message,
+            MavlinkMessage::MissionCurrent(MissionCurrentMsg {
+                mission_state: MISSION_STATE_PAUSED,
+                ..
+            })
+        )));
+
+        // Finding 3: controlled-clock check — sample stamped at exact `now` (after drain) keeps
+        // a healthy run active through `EdgeVehicle::tick()`, while genuinely future-dated
+        // (`now + 10_000`) or stale (`> 200_000`) pose still pauses to HoldPosition.
+        let t_ok = vehicles[0].cmd().now_companion_us();
+        let mut s = seed_input;
+        s.telemetry_rx_us = t_ok;
+        let _ = vehicles[0].adapter.poll_outbound(t_ok, &s);
+        let _ = dispatch_datagram_from(&mut vehicles, &resume_bytes, Instant::now(), sock_a);
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Running
+        );
+        // Same-microsecond sample (`telemetry_rx_us == now_us`) drained inside `EdgeVehicle::tick()`
+        // stays Running (observe-then-now clock ordering)!
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let t_tick = vehicles[0].cmd().now_companion_us();
+        push_telem(t_tick, true, ControlAuthority::CompanionAutonomous);
+        let _ = vehicles[0].tick();
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Running
+        );
+        // Genuinely future-dated sample (`telemetry_rx_us == now_us + 10_000`) pauses!
+        let mut s_future = s;
+        s_future.telemetry_rx_us = t_tick + 10_000;
+        let _ = vehicles[0].adapter.poll_outbound(t_tick, &s_future);
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Paused
+        );
+        assert_eq!(
+            vehicles[0].adapter.current_companion_mode(t_tick),
+            Some(CompanionMode::HoldPosition)
+        );
+        // Resume, then stale sample (`> 200_000 us` old) pauses!
+        let mut s_now = s;
+        s_now.telemetry_rx_us = t_tick;
+        let _ = vehicles[0].adapter.poll_outbound(t_tick, &s_now);
+        let _ = dispatch_datagram_from(&mut vehicles, &resume_bytes, Instant::now(), sock_a);
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Running
+        );
+        let _ = vehicles[0].adapter.poll_outbound(t_tick + 200_001, &s_now);
+        assert_eq!(
+            vehicles[0].adapter.mission_runner_state(),
+            MissionRunnerState::Paused
+        );
+
+        vehicles.remove(0).shutdown().await;
+    }
+
+    // spec: mavlink-edge / Bounded sans-I/O 0xB1 mission transfer, candidate staging, and progress telemetry
+    // spec: sitl-runner / Multi-domain 2D waypoint mission execution over `bbnav sitl` UDP
+    #[tokio::test(start_paused = true)]
+    async fn two_socket_upload_routing_preserves_owner_across_heartbeats_start_cancel_replace_and_clear()
+     {
+        use crate::mavlink::{
+            CommandLongMsg, HeartbeatMsg, MAV_CMD_MISSION_START, MAV_CMD_NAV_WAYPOINT,
+            MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, MAV_MISSION_ACCEPTED, MAV_MISSION_TYPE_MISSION,
+            MAV_RESULT_ACCEPTED, MAV_TYPE_GCS, MissionAckMsg, MissionClearAllMsg, MissionCountMsg,
+            MissionItemIntMsg, MissionRequestIntMsg,
+        };
+        use crate::sitl::{FaultState, SimObservation, Transition};
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbsim::{VehicleState, Wgs84Origin};
+        use bbwire::{ImuTelemetry, ParamLoadStatus};
+
+        let (comp_io, _mcu_io) = tokio::io::duplex(4096);
+        let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+        let cfg = TrunkConfig {
+            tap_capacity: Some(32),
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rd, comp_wr, cfg).unwrap();
+        let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+        let obs = SimObservation {
+            mcu_us: 0,
+            authority: ControlAuthority::CompanionAutonomous,
+            authority_since: Transition::default(),
+            reported_authority: ControlAuthority::CompanionAutonomous,
+            reported_authority_since: Transition::default(),
+            armed: true,
+            has_launched: true,
+            zero_motion: true,
+            zero_motion_since: Transition::default(),
+            zero_motion_command_source_mcu_us: None,
+            state: VehicleState::at_origin_rest(),
+            pose: Wgs84Origin::default().project_ned([0.0; 3], 0.0),
+            last_command_rx_mcu_us: None,
+            last_command_source_mcu_us: None,
+            last_command_producer_mcu_us: None,
+            faults: FaultState::default(),
+        };
+        let (_truth_tx, truth_rx) = watch::channel(obs);
+        let adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+        let mut vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
+        let (tap_tx, tap_rx) = broadcast::channel(32);
+        vehicle.replace_sitl_tap(tap_rx);
+
+        let sock_a: SocketAddr = "127.0.0.1:41010".parse().unwrap();
+        let sock_b: SocketAddr = "127.0.0.1:41020".parse().unwrap();
+        let mk = |sysid: u8, compid: u8, msg: MavlinkMessage| {
+            encode_frame(&MavlinkFrame {
+                sequence: 0,
+                system_id: sysid,
+                component_id: compid,
+                message: msg,
+            })
+            .unwrap()
+        };
+        let push_telem = |rx_us: u64| {
+            tap_tx
+                .send(TrunkTapEvent::Telemetry {
+                    rx_companion_us: rx_us,
+                    clock_offset_us: None,
+                    telemetry: McuTelemetry {
+                        uptime_us: rx_us,
+                        domain: Some(VehicleDomain::Rover),
+                        param_status: ParamLoadStatus::Loaded,
+                        active_authority: ControlAuthority::CompanionAutonomous,
+                        armed: true,
+                        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                        imu: ImuTelemetry::Unavailable,
+                        imu_fault_count: 0,
+                        loop_dt_us: 1_000,
+                        max_loop_dt_us: 1_000,
+                        failsafe_count: 0,
+                        crc_error_count: 0,
+                        schema_mismatch_count: 0,
+                    },
+                })
+                .unwrap();
+        };
+
+        let mut vehicles = vec![vehicle];
+
+        // 1. Socket A (255, 190) starts COUNT(1); Socket B (254, 190) sends HEARTBEAT;
+        //    tick retries at +500 ms/+1000 ms and timeout at +1500 ms ALL route to Some(sock_a)
+        //    while ordinary telemetry stays dest: None!
+        let count_a = mk(
+            255,
+            190,
+            MavlinkMessage::MissionCount(MissionCountMsg {
+                count: 1,
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+                opaque_id: 0,
+            }),
+        );
+        let (_, r0) = dispatch_datagram_from(&mut vehicles, &count_a, Instant::now(), sock_a);
+        assert_eq!(r0.len(), 1);
+        assert_eq!(r0[0].dest, Some(sock_a));
+        assert!(matches!(
+            r0[0].frame.message,
+            MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
+                seq: 0,
+                target_system: 255,
+                target_component: 190,
+                ..
+            })
+        ));
+        let hb_b = mk(
+            254,
+            190,
+            MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0,
+                mav_type: MAV_TYPE_GCS,
+                autopilot: 8,
+                base_mode: 0,
+                system_status: 4,
+                mavlink_version: 3,
+            }),
+        );
+        let _ = dispatch_datagram_from(&mut vehicles, &hb_b, Instant::now(), sock_b);
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        push_telem(vehicles[0].cmd().now_companion_us());
+        let t1 = vehicles[0].tick();
+        assert!(t1.iter().any(|rf| rf.dest == Some(sock_a)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
+                    seq: 0,
+                    target_system: 255,
+                    target_component: 190,
+                    ..
+                })
+            )));
+        assert!(t1.iter().any(
+            |rf| rf.dest.is_none() && matches!(rf.frame.message, MavlinkMessage::Heartbeat(_))
+        ));
+
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        push_telem(vehicles[0].cmd().now_companion_us());
+        let t2 = vehicles[0].tick();
+        assert!(t2.iter().any(|rf| rf.dest == Some(sock_a)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionAck(MissionAckMsg {
+                    target_system: 255,
+                    target_component: 190,
+                    ack_type: MAV_MISSION_OPERATION_CANCELLED,
+                    ..
+                })
+            )));
+
+        // 2. Inbound expiry routing: A starts COUNT(1), 1500 ms elapse, B sends COUNT(2) ->
+        //    A's OPERATION_CANCELLED routes to Some(sock_a), B's REQUEST_INT(0) routes to Some(sock_b)!
+        let _ = dispatch_datagram_from(&mut vehicles, &count_a, Instant::now(), sock_a);
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let count_b = mk(
+            254,
+            190,
+            MavlinkMessage::MissionCount(MissionCountMsg {
+                count: 2,
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+                opaque_id: 0,
+            }),
+        );
+        let (_, r_rep) = dispatch_datagram_from(&mut vehicles, &count_b, Instant::now(), sock_b);
+        assert!(r_rep.iter().any(|rf| rf.dest == Some(sock_a)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionAck(MissionAckMsg {
+                    target_system: 255,
+                    target_component: 190,
+                    ack_type: MAV_MISSION_OPERATION_CANCELLED,
+                    ..
+                })
+            )));
+        assert!(r_rep.iter().any(|rf| rf.dest == Some(sock_b)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
+                    seq: 0,
+                    target_system: 254,
+                    target_component: 190,
+                    ..
+                })
+            )));
+
+        // 3. Replacement retry routes to sock_b, then CLEAR_ALL from B clears active owner.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        push_telem(vehicles[0].cmd().now_companion_us());
+        let t_b = vehicles[0].tick();
+        assert!(t_b.iter().any(|rf| rf.dest == Some(sock_b)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
+                    seq: 0,
+                    target_system: 254,
+                    target_component: 190,
+                    ..
+                })
+            )));
+        let clear_b = mk(
+            254,
+            190,
+            MavlinkMessage::MissionClearAll(MissionClearAllMsg {
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+            }),
+        );
+        let (_, r_clr) = dispatch_datagram_from(&mut vehicles, &clear_b, Instant::now(), sock_b);
+        assert!(r_clr.iter().any(|rf| rf.dest == Some(sock_b)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionAck(MissionAckMsg {
+                    ack_type: MAV_MISSION_ACCEPTED,
+                    ..
+                })
+            )));
+        assert!(vehicles[0].active_upload_owner.is_none());
+
+        // 4. Commit a 1-item mission via B, then A starts staging COUNT(1), then B sends
+        //    MISSION_START -> B gets COMMAND_ACK(ACCEPTED), A gets OPERATION_CANCELLED!
+        let pose10 = Wgs84Origin::default().project_ned_f64([10.0, 0.0, 0.0], 0.0);
+        let count_b1 = mk(
+            254,
+            190,
+            MavlinkMessage::MissionCount(MissionCountMsg {
+                count: 1,
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+                opaque_id: 0,
+            }),
+        );
+        let item_b0 = mk(
+            254,
+            190,
+            MavlinkMessage::MissionItemInt(MissionItemIntMsg {
+                param1: 0.0,
+                param2: 2.0,
+                param3: 0.0,
+                param4: f32::NAN,
+                x: pose10.lat_deg_e7,
+                y: pose10.lon_deg_e7,
+                z: 0.0,
+                seq: 0,
+                command: MAV_CMD_NAV_WAYPOINT,
+                target_system: 1,
+                target_component: 1,
+                frame: MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                current: 0,
+                autocontinue: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+            }),
+        );
+        let _ = dispatch_datagram_from(&mut vehicles, &count_b1, Instant::now(), sock_b);
+        let _ = dispatch_datagram_from(&mut vehicles, &item_b0, Instant::now(), sock_b);
+        let now_us = vehicles[0].cmd().now_companion_us();
+        let _ = vehicles[0].adapter.poll_outbound(
+            now_us,
+            &EdgeStateInput {
+                link_tier: LinkTier::SitlLocal,
+                telemetry: McuTelemetry {
+                    uptime_us: now_us,
+                    domain: Some(VehicleDomain::Rover),
+                    param_status: ParamLoadStatus::Loaded,
+                    active_authority: ControlAuthority::CompanionAutonomous,
+                    armed: true,
+                    quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                    imu: ImuTelemetry::Unavailable,
+                    imu_fault_count: 0,
+                    loop_dt_us: 1_000,
+                    max_loop_dt_us: 1_000,
+                    failsafe_count: 0,
+                    crc_error_count: 0,
+                    schema_mismatch_count: 0,
+                },
+                telemetry_rx_us: now_us,
+                attitude: AttitudeObservation::Valid {
+                    observed_us: now_us,
+                    quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                },
+                mainloop_load: MainloopLoad::UNAVAILABLE,
+                ground_contact: GroundContact::OnGround {
+                    observed_us: now_us,
+                },
+                clock_sync_locked: true,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+                last_rtt_us: Some(500),
+                local_position: Some(crate::mavlink::LocalPositionSample {
+                    pos_ned_m: [0.0, 0.0, 0.0],
+                    vel_ned_m_s: [0.0, 0.0, 0.0],
+                }),
+                global_position: None,
+            },
+        );
+        let _ = dispatch_datagram_from(&mut vehicles, &count_a, Instant::now(), sock_a);
+        let start_b = mk(
+            254,
+            190,
+            MavlinkMessage::CommandLong(CommandLongMsg {
+                target_system: 1,
+                target_component: 1,
+                command: MAV_CMD_MISSION_START,
+                confirmation: 0,
+                param1: 0.0,
+                param2: 0.0,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+            }),
+        );
+        let (_, r_start) = dispatch_datagram_from(&mut vehicles, &start_b, Instant::now(), sock_b);
+        assert!(r_start.iter().any(|rf| rf.dest == Some(sock_b)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::CommandAck(a)
+                    if a.command == MAV_CMD_MISSION_START
+                        && a.result == MAV_RESULT_ACCEPTED
+                        && a.target_system == 254
+                        && a.target_component == 190
+            )));
+        assert!(r_start.iter().any(|rf| rf.dest == Some(sock_a)
+            && matches!(
+                rf.frame.message,
+                MavlinkMessage::MissionAck(MissionAckMsg {
+                    target_system: 255,
+                    target_component: 190,
+                    ack_type: MAV_MISSION_OPERATION_CANCELLED,
+                    ..
+                })
+            )));
+
+        vehicles.remove(0).shutdown().await;
     }
 }

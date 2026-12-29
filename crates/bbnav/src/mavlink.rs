@@ -2427,6 +2427,13 @@ struct EmittedHeartbeatState {
     custom: CustomMode,
 }
 
+/// Stop/preemption events observed across coalesced telemetry samples between edge polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct InterveningStopEvents {
+    pub(crate) saw_disarm: bool,
+    pub(crate) saw_override_or_failsafe: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrunkStateCache {
     rx_us: u64,
@@ -2625,6 +2632,7 @@ impl MavlinkEdgeAdapter {
         self.mission_teleop_takeover = false;
         self.latest_trunk_state = None;
         self.latest_pose_2d = None;
+        self.mission.clear_upload_staging();
     }
 
     #[must_use]
@@ -2669,6 +2677,79 @@ impl MavlinkEdgeAdapter {
     #[must_use]
     pub fn mission_len(&self) -> usize {
         self.mission.len()
+    }
+
+    #[must_use]
+    pub(crate) fn active_upload_peer(&self) -> Option<(u8, u8)> {
+        self.mission.active_upload_peer()
+    }
+
+    /// Applies intervening disarm or P1/P4 stop events observed on coalesced telemetry samples
+    /// between edge polls so a brief override, failsafe, or disarm pulse before recovery is never
+    /// overwritten. Disarm takes precedence (`Idle`), P1/P4 pauses to `HoldPosition` and clears
+    /// active teleop velocity latches, and no implicit restart occurs.
+    pub(crate) fn apply_intervening_stop_events(
+        &mut self,
+        now_us: u64,
+        events: InterveningStopEvents,
+    ) -> Vec<MavlinkFrame> {
+        let mut mission_msgs = Vec::new();
+        self.apply_stop_conditions(
+            now_us,
+            events.saw_override_or_failsafe,
+            events.saw_disarm,
+            &mut mission_msgs,
+        );
+        mission_msgs
+            .into_iter()
+            .map(|msg| self.next_frame(msg))
+            .collect()
+    }
+
+    fn apply_stop_conditions(
+        &mut self,
+        now_us: u64,
+        is_p1_or_p4: bool,
+        is_disarmed: bool,
+        mission_msgs: &mut Vec<MavlinkMessage>,
+    ) {
+        // 1. Hardware pilot preemption (P1) or MCU failsafe (P4) ALWAYS clears active velocity
+        //    latches regardless of arm state, pausing any active mission to HoldPosition.
+        if is_p1_or_p4 {
+            if self.mission.runner_state() == crate::mission::MissionRunnerState::Running {
+                if let Some(msg) = self.mission.pause_from_takeover(now_us) {
+                    mission_msgs.push(msg);
+                }
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            } else if self.mission_teleop_takeover {
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            } else if matches!(self.staged_mode, Some(CompanionMode::TeleopVelocity { .. })) {
+                self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
+                self.last_teleop_rx_us = None;
+            }
+        }
+        // 2. Disarm ALWAYS transitions the mission runner to Idle (taking precedence over Paused)
+        //    and stages HoldPosition whenever a mission was running or in teleop takeover so no
+        //    stale velocity demand survives across re-arm.
+        if is_disarmed {
+            let (was_running, burst) = self.mission.disarm_to_idle(now_us);
+            if let Some(msg) = burst {
+                mission_msgs.retain(|m| !matches!(m, MavlinkMessage::MissionCurrent(_)));
+                mission_msgs.push(msg);
+            }
+            if was_running || self.mission_teleop_takeover {
+                self.staged_mode = Some(CompanionMode::HoldPosition);
+                self.last_teleop_rx_us = None;
+                self.teleop_deadman_clamped = false;
+                self.mission_teleop_takeover = false;
+            }
+        }
     }
 
     const fn mission_execution_supported(&self) -> bool {
@@ -2855,42 +2936,21 @@ impl MavlinkEdgeAdapter {
 
         let mut mission_msgs = self.mission.poll_upload_timers(now_us);
 
-        if !input.telemetry.armed {
-            let (was_running, burst) = self.mission.disarm_to_idle(now_us);
-            if let Some(msg) = burst {
-                mission_msgs.push(msg);
-            }
-            if was_running || self.mission_teleop_takeover {
-                self.mission_teleop_takeover = false;
-                if was_running {
-                    self.staged_mode = Some(CompanionMode::HoldPosition);
-                    self.last_teleop_rx_us = None;
-                    self.teleop_deadman_clamped = false;
-                }
-            }
-        } else if matches!(
+        let is_p1_or_p4 = matches!(
             input.telemetry.active_authority,
             ControlAuthority::DirectCrsfOverride | ControlAuthority::McuFailsafe
-        ) {
-            if self.mission.runner_state() == crate::mission::MissionRunnerState::Running {
-                if let Some(msg) = self.mission.pause_from_takeover(now_us) {
-                    mission_msgs.push(msg);
-                }
-                self.staged_mode = Some(CompanionMode::HoldPosition);
-                self.last_teleop_rx_us = None;
-                self.teleop_deadman_clamped = false;
-                self.mission_teleop_takeover = false;
-            } else if self.mission_teleop_takeover {
-                self.staged_mode = Some(CompanionMode::HoldPosition);
-                self.last_teleop_rx_us = None;
-                self.teleop_deadman_clamped = false;
-                self.mission_teleop_takeover = false;
-            } else if matches!(self.staged_mode, Some(CompanionMode::TeleopVelocity { .. })) {
-                // Hardware pilot preemption or MCU failsafe clears standalone teleop latches.
-                self.staged_mode = Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode());
-                self.last_teleop_rx_us = None;
-            }
-        } else if self.mission.runner_state() == crate::mission::MissionRunnerState::Running {
+        );
+        self.apply_stop_conditions(
+            now_us,
+            is_p1_or_p4,
+            !input.telemetry.armed,
+            &mut mission_msgs,
+        );
+
+        if input.telemetry.armed
+            && !is_p1_or_p4
+            && self.mission.runner_state() == crate::mission::MissionRunnerState::Running
+        {
             if self.mission_execution_supported()
                 && let Some(pose_ne_m) = self.fresh_run_pose(now_us)
             {
@@ -3082,7 +3142,13 @@ impl MavlinkEdgeAdapter {
         for msg in mission_msgs {
             out.push(self.next_frame(msg));
         }
-        if let Some(curr) = self.mission.poll_periodic_current(now_us) {
+        // Only emit periodic #42 MISSION_CURRENT on direct UDP link tiers; mesh tiers carry only
+        // the bblink RF telemetry allowlist (#0, #1, #31, #32, #33, #77, #253).
+        if !matches!(
+            self.link_tier,
+            LinkTier::MeshHighRate | LinkTier::MeshSupervisory
+        ) && let Some(curr) = self.mission.poll_periodic_current(now_us)
+        {
             out.push(self.next_frame(curr));
         }
 
@@ -10595,5 +10661,359 @@ mod tests {
             signed.current_companion_mode(3_020_000),
             Some(CompanionMode::HoldPosition)
         );
+    }
+
+    // spec: mavlink-edge / Single-shot mission execution commands, 0xB1 reporting, and fail-closed authority takeover
+    // spec: mavlink-edge / Bounded sans-I/O 0xB1 mission transfer, candidate staging, and progress telemetry
+    #[test]
+    fn mission_stop_conditions_clear_disarmed_preemption_takeover_disarm_and_guard_mesh_42() {
+        let make_state = |now_us: u64,
+                          domain: VehicleDomain,
+                          tier: LinkTier,
+                          armed: bool,
+                          authority: ControlAuthority| {
+            let mut input = sample_edge_input(tier);
+            set_fresh_uptime_us(&mut input.telemetry, now_us);
+            input.telemetry.domain = Some(domain);
+            input.telemetry.armed = armed;
+            input.telemetry.active_authority = authority;
+            input.telemetry_rx_us = now_us;
+            input.attitude = AttitudeObservation::Valid {
+                observed_us: now_us,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            };
+            input.local_position = Some(LocalPositionSample {
+                pos_ned_m: [0.0, 0.0, 0.0],
+                vel_ned_m_s: [0.0, 0.0, 0.0],
+            });
+            input
+        };
+        let teleop_1ms = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                time_boot_ms: 0,
+                target_system: 1,
+                target_component: 1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.0,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            }),
+        };
+        let wp0 = {
+            let p = bbsim::Wgs84Origin::default().project_ned_f64([20.0, 0.0, 0.0], 0.0);
+            MavlinkFrame {
+                sequence: 2,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::MissionItemInt(MissionItemIntMsg {
+                    param1: 0.0,
+                    param2: 2.0,
+                    param3: 0.0,
+                    param4: f32::NAN,
+                    x: p.lat_deg_e7,
+                    y: p.lon_deg_e7,
+                    z: 0.0,
+                    seq: 0,
+                    command: MAV_CMD_NAV_WAYPOINT,
+                    target_system: 1,
+                    target_component: 1,
+                    frame: MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                    current: 0,
+                    autocontinue: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                }),
+            }
+        };
+        let count1 = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::MissionCount(MissionCountMsg {
+                count: 1,
+                target_system: 1,
+                target_component: 1,
+                mission_type: MAV_MISSION_TYPE_MISSION,
+                opaque_id: 0,
+            }),
+        };
+
+        // 1. Finding 2a: standalone #84 (1 m/s) followed 10 ms later by DISARMED P1 or P4 MUST
+        //    zero TeleopVelocity regardless of arm state (restoring base invariant).
+        for auth in [
+            ControlAuthority::DirectCrsfOverride,
+            ControlAuthority::McuFailsafe,
+        ] {
+            let mut a = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted,
+            )
+            .unwrap();
+            assert!(
+                a.handle_inbound_frame(1_000_000, &teleop_1ms)
+                    .command
+                    .is_some()
+            );
+            let s = make_state(
+                1_010_000,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                false,
+                auth,
+            );
+            let _ = a.poll_outbound(1_010_000, &s);
+            assert_eq!(
+                a.current_companion_mode(1_010_000),
+                Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode()),
+                "disarmed {auth:?} must zero standalone teleop"
+            );
+        }
+
+        // 2. Finding 2b: Running -> #84 (1 m/s) -> disarm (and Running -> DO_SET_MODE(Teleop) ->
+        //    #84 -> disarm, plus disarmed P1 + prompt release) MUST stage HoldPosition and Idle
+        //    so zero live velocity survives into re-arm or quick override release.
+        for via_do_set_mode in [false, true] {
+            let mut a = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted,
+            )
+            .unwrap();
+            let s0 = make_state(
+                1_000_000,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                true,
+                ControlAuthority::CompanionAutonomous,
+            );
+            let _ = a.poll_outbound(1_000_000, &s0);
+            let _ = a.handle_inbound_frame(1_010_000, &count1);
+            let _ = a.handle_inbound_frame(1_020_000, &wp0);
+            let _ = a.handle_inbound_frame(1_030_000, &gcs_cmd(MAV_CMD_MISSION_START, 0.0, 0.0));
+            assert_eq!(
+                a.mission_runner_state(),
+                crate::mission::MissionRunnerState::Running
+            );
+            if via_do_set_mode {
+                let _ = a.handle_inbound_frame(
+                    1_035_000,
+                    &gcs_cmd(MAV_CMD_DO_SET_MODE, 1.0, 0xB100_1100u32 as f32),
+                );
+            }
+            assert!(
+                a.handle_inbound_frame(1_040_000, &teleop_1ms)
+                    .command
+                    .is_some()
+            );
+            assert_eq!(
+                a.mission_runner_state(),
+                crate::mission::MissionRunnerState::Paused
+            );
+            // Disarm while authority is CompanionTeleop -> Idle + HoldPosition (NOT 1 m/s!).
+            let s_disarm = make_state(
+                1_050_000,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                false,
+                ControlAuthority::CompanionTeleop,
+            );
+            let disarm_frames = a.poll_outbound(1_050_000, &s_disarm);
+            assert_eq!(
+                a.mission_runner_state(),
+                crate::mission::MissionRunnerState::Idle
+            );
+            assert_eq!(
+                a.current_companion_mode(1_050_000),
+                Some(CompanionMode::HoldPosition)
+            );
+            assert!(disarm_frames.iter().any(|f| matches!(
+                f.message,
+                MavlinkMessage::MissionCurrent(MissionCurrentMsg {
+                    seq: 0,
+                    total: 1,
+                    mission_state: MISSION_STATE_NOT_STARTED,
+                    ..
+                })
+            )));
+            // Prompt re-arm / release within 300 ms stays HoldPosition + Idle!
+            let s_rearm = make_state(
+                1_080_000,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                true,
+                ControlAuthority::CompanionAutonomous,
+            );
+            let _ = a.poll_outbound(1_080_000, &s_rearm);
+            assert_eq!(
+                a.mission_runner_state(),
+                crate::mission::MissionRunnerState::Idle
+            );
+            assert_eq!(
+                a.current_companion_mode(1_080_000),
+                Some(CompanionMode::HoldPosition)
+            );
+        }
+
+        // 3. Finding 8: off-target, untrusted, and failed-signed MISSION_* frames stay silent
+        //    with zero store or replay mutation.
+        let mut a = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+        let off_target_frames = [
+            MavlinkFrame {
+                sequence: 1,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::MissionRequestList(MissionRequestListMsg {
+                    target_system: 9,
+                    target_component: 1,
+                    mission_type: 0,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 2,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::MissionCount(MissionCountMsg {
+                    count: 1,
+                    target_system: 1,
+                    target_component: 9,
+                    mission_type: 0,
+                    opaque_id: 0,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 3,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::MissionClearAll(MissionClearAllMsg {
+                    target_system: 9,
+                    target_component: 1,
+                    mission_type: 0,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 4,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
+                    seq: 0,
+                    target_system: 9,
+                    target_component: 1,
+                    mission_type: 0,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 5,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::MissionItemInt(MissionItemIntMsg {
+                    target_system: 9,
+                    ..match wp0.message {
+                        MavlinkMessage::MissionItemInt(m) => m,
+                        _ => unreachable!(),
+                    }
+                }),
+            },
+        ];
+        for f in &off_target_frames {
+            assert_eq!(a.handle_inbound_frame(1_000_000, f), InboundOutcome::none());
+        }
+        assert_eq!(a.mission_len(), 0);
+
+        let key = test_key();
+        let bad_key = MavlinkSigningKey::from_bytes([0xDD; 32]);
+        let mut signed = MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            test_key(),
+            1,
+        )
+        .unwrap();
+        // Unsigned sets watermark NOW_TS and produces no reply.
+        assert_eq!(
+            signed.handle_inbound_received(
+                1_000_000,
+                NOW_TS,
+                &decode_received(&encode_frame(&count1).unwrap()).unwrap(),
+            ),
+            InboundOutcome::none()
+        );
+        // Wrong key, pre-watermark (<= W+5s), and 6s clock-offset signed COUNT all drop silently.
+        let forged = signed_rx(&count1, &bad_key, 1, NOW_TS + 600_000);
+        assert_eq!(
+            signed.handle_inbound_received(1_010_000, NOW_TS + 600_000, &forged),
+            InboundOutcome::none()
+        );
+        let pre_wm = signed_rx(&count1, &key, 1, NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET);
+        assert_eq!(
+            signed.handle_inbound_received(
+                1_020_000,
+                NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET,
+                &pre_wm
+            ),
+            InboundOutcome::none()
+        );
+        let skew_ts = NOW_TS + 1_000_000;
+        let skewed = signed_rx(&count1, &key, 1, skew_ts + 600_000);
+        assert_eq!(
+            signed.handle_inbound_received(1_030_000, skew_ts, &skewed),
+            InboundOutcome::none()
+        );
+        assert!(!signed.active_upload_peer().is_some());
+
+        // 4. Non-blocking mesh guard: MeshHighRate and MeshSupervisory ticks NEVER emit #42
+        //    MISSION_CURRENT and stay strictly within the bblink RF telemetry allowlist
+        //    (#0, #1, #31, #32, #33, #77, #253).
+        const RF_ALLOWED_IDS: [u32; 7] = [0, 1, 31, 32, 33, 77, 253];
+        for tier in [LinkTier::MeshHighRate, LinkTier::MeshSupervisory] {
+            let mut m = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                tier,
+                EdgeIngress::LoopbackTrusted,
+            )
+            .unwrap();
+            let s = make_state(
+                1_000_000,
+                VehicleDomain::Rover,
+                tier,
+                true,
+                ControlAuthority::CompanionAutonomous,
+            );
+            let frames = m.poll_outbound(1_000_000, &s);
+            assert!(!frames.is_empty());
+            for f in &frames {
+                let id = f.message.message_id();
+                assert!(
+                    RF_ALLOWED_IDS.contains(&id),
+                    "mesh tier {tier:?} emitted unsupported msg id {id}"
+                );
+            }
+        }
     }
 }

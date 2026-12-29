@@ -14,13 +14,13 @@ use bbnav::{
     MAV_CMD_MISSION_START, MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_NAV_WAYPOINT, MAV_CMD_USER_1,
     MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, MAV_FRAME_LOCAL_NED, MAV_MISSION_ACCEPTED,
     MAV_MISSION_INVALID, MAV_MISSION_INVALID_PARAM2, MAV_MISSION_INVALID_PARAM5_X,
-    MAV_MISSION_INVALID_SEQUENCE, MAV_MISSION_NO_SPACE, MAV_MISSION_TYPE_FENCE,
-    MAV_MISSION_TYPE_MISSION, MAV_MISSION_UNSUPPORTED, MAV_MISSION_UNSUPPORTED_FRAME,
-    MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_TYPE_GCS, MISSION_CURRENT_EMPTY_TOTAL,
-    MISSION_STATE_ACTIVE, MISSION_STATE_COMPLETE, MISSION_STATE_NO_MISSION,
-    MISSION_STATE_NOT_STARTED, MISSION_STATE_PAUSED, MavlinkFrame, MavlinkMessage,
-    MavlinkStreamParser, POSITION_TARGET_VELOCITY_YAW_RATE_MASK, decode_vehicle_heartbeat,
-    encode_frame,
+    MAV_MISSION_INVALID_SEQUENCE, MAV_MISSION_NO_SPACE, MAV_MISSION_OPERATION_CANCELLED,
+    MAV_MISSION_TYPE_FENCE, MAV_MISSION_TYPE_MISSION, MAV_MISSION_UNSUPPORTED,
+    MAV_MISSION_UNSUPPORTED_FRAME, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_TYPE_GCS,
+    MISSION_CURRENT_EMPTY_TOTAL, MISSION_STATE_ACTIVE, MISSION_STATE_COMPLETE,
+    MISSION_STATE_NO_MISSION, MISSION_STATE_NOT_STARTED, MISSION_STATE_PAUSED, MavlinkFrame,
+    MavlinkMessage, MavlinkStreamParser, POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+    decode_vehicle_heartbeat, encode_frame,
 };
 use bbsim::Wgs84Origin;
 use bbwire::{ControlAuthority, VehicleDomain};
@@ -37,10 +37,10 @@ const SWEEP_WAIT: Duration = Duration::from_secs(25);
 #[derive(Default)]
 struct Seen {
     heartbeats: BTreeMap<u8, (VehicleDomain, CompanionModeKind, ControlAuthority, bool)>,
-    acks: Vec<(u8, u16, u8)>,
-    mission_acks: Vec<(u8, u8)>,
-    mission_counts: Vec<(u8, u16)>,
-    mission_requests: Vec<(u8, u16)>,
+    acks: Vec<(u8, CommandAckMsg)>,
+    mission_acks: Vec<(u8, MissionAckMsg)>,
+    mission_counts: Vec<(u8, MissionCountMsg)>,
+    mission_requests: Vec<(u8, MissionRequestIntMsg)>,
     mission_items: Vec<(u8, MissionItemIntMsg)>,
     mission_currents: Vec<(u8, MissionCurrentMsg)>,
     mission_reached: Vec<(u8, u16)>,
@@ -49,12 +49,18 @@ struct Seen {
 struct MissionGcs {
     socket: Arc<UdpSocket>,
     target: SocketAddr,
+    sysid: u8,
+    compid: u8,
     seen: Arc<Mutex<Seen>>,
     seq: u8,
 }
 
 impl MissionGcs {
     async fn new(target: SocketAddr) -> Self {
+        Self::new_with_ids(target, 255, 190).await
+    }
+
+    async fn new_with_ids(target: SocketAddr, sysid: u8, compid: u8) -> Self {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let seen = Arc::new(Mutex::new(Seen::default()));
         let (rx, rx_seen) = (socket.clone(), seen.clone());
@@ -81,17 +87,17 @@ impl MissionGcs {
                                 );
                             }
                         }
-                        MavlinkMessage::CommandAck(CommandAckMsg {
-                            command, result, ..
-                        }) => seen.acks.push((frame.system_id, command, result)),
-                        MavlinkMessage::MissionAck(MissionAckMsg { ack_type, .. }) => {
-                            seen.mission_acks.push((frame.system_id, ack_type));
+                        MavlinkMessage::CommandAck(ack) => {
+                            seen.acks.push((frame.system_id, ack));
                         }
-                        MavlinkMessage::MissionCount(MissionCountMsg { count, .. }) => {
-                            seen.mission_counts.push((frame.system_id, count));
+                        MavlinkMessage::MissionAck(ack) => {
+                            seen.mission_acks.push((frame.system_id, ack));
                         }
-                        MavlinkMessage::MissionRequestInt(MissionRequestIntMsg { seq, .. }) => {
-                            seen.mission_requests.push((frame.system_id, seq));
+                        MavlinkMessage::MissionCount(cnt) => {
+                            seen.mission_counts.push((frame.system_id, cnt));
+                        }
+                        MavlinkMessage::MissionRequestInt(req) => {
+                            seen.mission_requests.push((frame.system_id, req));
                         }
                         MavlinkMessage::MissionItemInt(item) => {
                             seen.mission_items.push((frame.system_id, item));
@@ -110,6 +116,8 @@ impl MissionGcs {
         Self {
             socket,
             target,
+            sysid,
+            compid,
             seen,
             seq: 0,
         }
@@ -118,8 +126,8 @@ impl MissionGcs {
     async fn send(&mut self, message: MavlinkMessage) {
         let frame = MavlinkFrame {
             sequence: self.seq,
-            system_id: 255,
-            component_id: 190,
+            system_id: self.sysid,
+            component_id: self.compid,
             message,
         };
         self.seq = self.seq.wrapping_add(1);
@@ -143,6 +151,8 @@ impl MissionGcs {
 
     async fn command(&mut self, sysid: u8, command: u16, params: [f32; 5]) -> u8 {
         let start_idx = self.seen.lock().unwrap().acks.len();
+        let my_sys = self.sysid;
+        let my_comp = self.compid;
         self.send(MavlinkMessage::CommandLong(CommandLongMsg {
             target_system: sysid,
             target_component: 1,
@@ -157,14 +167,16 @@ impl MissionGcs {
             param7: 0.0,
         }))
         .await;
-        wait_until(WAIT, "command ack", || {
+        let ack = wait_until(WAIT, "command ack", || {
             let seen = self.seen.lock().unwrap();
             seen.acks[start_idx..]
                 .iter()
-                .find(|&&(s, c, _)| s == sysid && c == command)
-                .map(|&(_, _, r)| r)
+                .find(|(s, a)| *s == sysid && a.command == command)
+                .map(|(_, a)| *a)
         })
-        .await
+        .await;
+        assert_eq!((ack.target_system, ack.target_component), (my_sys, my_comp));
+        ack.result
     }
 
     async fn user_1(&mut self, sysid: u8, params: [f32; 5]) {
@@ -199,6 +211,8 @@ impl MissionGcs {
     async fn upload_mission(&mut self, sysid: u8, items: &[MissionItemIntMsg]) {
         let ack_start = self.seen.lock().unwrap().mission_acks.len();
         let mut req_idx = self.seen.lock().unwrap().mission_requests.len();
+        let my_sys = self.sysid;
+        let my_comp = self.compid;
         self.send(MavlinkMessage::MissionCount(MissionCountMsg {
             count: items.len() as u16,
             target_system: sysid,
@@ -208,14 +222,18 @@ impl MissionGcs {
         }))
         .await;
         for expected_seq in 0..items.len() as u16 {
-            wait_until(WAIT, "MISSION_REQUEST_INT", || {
+            let req = wait_until(WAIT, "MISSION_REQUEST_INT", || {
                 let seen = self.seen.lock().unwrap();
-                let found = seen.mission_requests[req_idx..]
+                seen.mission_requests[req_idx..]
                     .iter()
-                    .position(|&(s, q)| s == sysid && q == expected_seq);
-                found.map(|pos| req_idx + pos + 1)
+                    .find(|(s, r)| *s == sysid && r.seq == expected_seq)
+                    .map(|(_, r)| *r)
             })
             .await;
+            assert_eq!(
+                (req.target_system, req.target_component, req.mission_type),
+                (my_sys, my_comp, MAV_MISSION_TYPE_MISSION)
+            );
             req_idx = self.seen.lock().unwrap().mission_requests.len();
             self.send(MavlinkMessage::MissionItemInt(
                 items[usize::from(expected_seq)],
@@ -226,31 +244,57 @@ impl MissionGcs {
             let seen = self.seen.lock().unwrap();
             seen.mission_acks[ack_start..]
                 .iter()
-                .find(|&&(s, _)| s == sysid)
-                .map(|&(_, code)| code)
+                .find(|(s, _)| *s == sysid)
+                .map(|(_, a)| *a)
         })
         .await;
-        assert_eq!(ack, MAV_MISSION_ACCEPTED);
+        assert_eq!(
+            (
+                ack.target_system,
+                ack.target_component,
+                ack.ack_type,
+                ack.mission_type,
+                ack.opaque_id
+            ),
+            (
+                my_sys,
+                my_comp,
+                MAV_MISSION_ACCEPTED,
+                MAV_MISSION_TYPE_MISSION,
+                0
+            )
+        );
     }
 
     async fn download_mission(&mut self, sysid: u8) -> Vec<MissionItemIntMsg> {
         let cnt_start = self.seen.lock().unwrap().mission_counts.len();
+        let my_sys = self.sysid;
+        let my_comp = self.compid;
         self.send(MavlinkMessage::MissionRequestList(MissionRequestListMsg {
             target_system: sysid,
             target_component: 1,
             mission_type: MAV_MISSION_TYPE_MISSION,
         }))
         .await;
-        let count = wait_until(WAIT, "MISSION_COUNT", || {
+        let cnt = wait_until(WAIT, "MISSION_COUNT", || {
             let seen = self.seen.lock().unwrap();
             seen.mission_counts[cnt_start..]
                 .iter()
-                .find(|&&(s, _)| s == sysid)
-                .map(|&(_, c)| c)
+                .find(|(s, _)| *s == sysid)
+                .map(|(_, c)| *c)
         })
         .await;
-        let mut out = Vec::with_capacity(usize::from(count));
-        for seq in 0..count {
+        assert_eq!(
+            (
+                cnt.target_system,
+                cnt.target_component,
+                cnt.mission_type,
+                cnt.opaque_id
+            ),
+            (my_sys, my_comp, MAV_MISSION_TYPE_MISSION, 0)
+        );
+        let mut out = Vec::with_capacity(usize::from(cnt.count));
+        for seq in 0..cnt.count {
             let item_start = self.seen.lock().unwrap().mission_items.len();
             self.send(MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
                 seq,
@@ -267,6 +311,10 @@ impl MissionGcs {
                     .map(|(_, it)| *it)
             })
             .await;
+            assert_eq!(
+                (item.target_system, item.target_component, item.current),
+                (my_sys, my_comp, 0)
+            );
             out.push(item);
         }
         self.send(MavlinkMessage::MissionAck(MissionAckMsg {
@@ -421,15 +469,24 @@ async fn sitl_mission_upload_download_clear_rejections_and_quad_denial_over_udp(
             opaque_id: 0,
         }))
         .await;
-        let code = wait_until(WAIT, "rejection MISSION_ACK", || {
+        let ack = wait_until(WAIT, "rejection MISSION_ACK", || {
             let seen = gcs.seen.lock().unwrap();
             seen.mission_acks[start..]
                 .iter()
-                .find(|&&(s, _)| s == rover)
-                .map(|&(_, c)| c)
+                .find(|(s, _)| *s == rover)
+                .map(|(_, a)| *a)
         })
         .await;
-        assert_eq!(code, expected);
+        assert_eq!(
+            (
+                ack.target_system,
+                ack.target_component,
+                ack.ack_type,
+                ack.mission_type,
+                ack.opaque_id
+            ),
+            (255, 190, expected, MAV_MISSION_TYPE_MISSION, 0)
+        );
     }
 
     // Per-item rejections: bad frame, out-of-range lat, bad param2, out-of-order seq.
@@ -474,20 +531,25 @@ async fn sitl_mission_upload_download_clear_rejections_and_quad_denial_over_udp(
             let seen = gcs.seen.lock().unwrap();
             seen.mission_requests[req_start..]
                 .iter()
-                .any(|&(s, q)| s == rover && q == 0)
+                .any(|(s, r)| {
+                    *s == rover && r.seq == 0 && r.target_system == 255 && r.target_component == 190
+                })
                 .then_some(())
         })
         .await;
         gcs.send(MavlinkMessage::MissionItemInt(bad_item)).await;
-        let code = wait_until(WAIT, "item reject ACK", || {
+        let ack = wait_until(WAIT, "item reject ACK", || {
             let seen = gcs.seen.lock().unwrap();
             seen.mission_acks[ack_start..]
                 .iter()
-                .find(|&&(s, _)| s == rover)
-                .map(|&(_, c)| c)
+                .find(|(s, _)| *s == rover)
+                .map(|(_, a)| *a)
         })
         .await;
-        assert_eq!(code, expected);
+        assert_eq!(
+            (ack.target_system, ack.target_component, ack.ack_type),
+            (255, 190, expected)
+        );
     }
 
     // Valid upload + full download round-trip + clear.
@@ -515,15 +577,22 @@ async fn sitl_mission_upload_download_clear_rejections_and_quad_denial_over_udp(
         mission_type: MAV_MISSION_TYPE_MISSION,
     }))
     .await;
-    let clear_code = wait_until(WAIT, "clear ACK", || {
+    let clear_ack = wait_until(WAIT, "clear ACK", || {
         let seen = gcs.seen.lock().unwrap();
         seen.mission_acks[ack_start..]
             .iter()
-            .find(|&&(s, _)| s == rover)
-            .map(|&(_, c)| c)
+            .find(|(s, _)| *s == rover)
+            .map(|(_, a)| *a)
     })
     .await;
-    assert_eq!(clear_code, MAV_MISSION_ACCEPTED);
+    assert_eq!(
+        (
+            clear_ack.target_system,
+            clear_ack.target_component,
+            clear_ack.ack_type
+        ),
+        (255, 190, MAV_MISSION_ACCEPTED)
+    );
     assert!(gcs.download_mission(rover).await.is_empty());
 
     // Quadcopter denies execution commands (300/193/224) even when armed.
@@ -873,6 +942,185 @@ async fn sitl_mission_pause_resume_set_current_takeovers_disarm_and_gcs_silence_
     })
     .await;
     assert!(!gcs.reached_seqs(rover).is_empty());
+
+    runner.shutdown().await;
+}
+
+// spec: sitl-runner / Multi-domain 2D waypoint mission execution over `bbnav sitl` UDP
+// spec: mavlink-edge / Single-shot mission execution commands, 0xB1 reporting, and fail-closed authority takeover
+#[tokio::test]
+async fn sitl_brief_rc_override_pulse_never_resumes_mission() {
+    let runner = start_sitl(&SitlRunConfig {
+        vehicles: vec![VehicleDomain::Rover],
+        mavlink_udp: "127.0.0.1:0".to_string(),
+        ..SitlRunConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut gcs = MissionGcs::new(runner.local_addr()).await;
+    gcs.heartbeat().await;
+
+    let rover = runner.sysids()[0];
+    let mut obs = runner.observation(0);
+    arm_on_hold(&mut gcs, &runner, 0).await;
+
+    let plan = vec![waypoint(rover, 0, 100.0, 0.0, 2.0)];
+    gcs.upload_mission(rover, &plan).await;
+    assert_eq!(
+        gcs.command(rover, MAV_CMD_MISSION_START, [0.0; 5]).await,
+        MAV_RESULT_ACCEPTED
+    );
+    wait_obs(&mut obs, WAIT, "rover launched on 100m leg", |o| {
+        o.has_launched && o.state.vel_ned_m_s[0] > 0.5
+    })
+    .await;
+
+    // Exact Finding 1 reproducer: send override ON, wait ONLY for MCU reported_authority ==
+    // DirectCrsfOverride (not for #42 PAUSED), then immediately send override OFF!
+    gcs.user_1(rover, [0.0, 1.0, 0.0, 0.0, -1.0]).await;
+    wait_obs(&mut obs, WAIT, "reported DirectCrsfOverride", |o| {
+        o.reported_authority == ControlAuthority::DirectCrsfOverride
+    })
+    .await;
+    gcs.user_1(rover, [0.0, 0.0, 0.0, 0.0, -1.0]).await;
+
+    // Rover MUST pause to HoldPosition and stay stopped without auto-resuming.
+    wait_until(WAIT, "PAUSED after brief RC pulse", || {
+        gcs.latest_current(rover)
+            .filter(|c| c.mission_state == MISSION_STATE_PAUSED && c.seq == 0)
+    })
+    .await;
+    wait_obs(&mut obs, WAIT, "zero_motion after brief RC pulse", |o| {
+        o.authority == ControlAuthority::CompanionAutonomous && o.zero_motion
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    let settled = *obs.borrow_and_update();
+    assert!(
+        settled.zero_motion,
+        "rover resumed motion after brief RC pulse: {settled:?}"
+    );
+    assert_eq!(
+        gcs.latest_current(rover).unwrap().mission_state,
+        MISSION_STATE_PAUSED
+    );
+    assert_eq!(
+        gcs.latest_hb(rover).unwrap().1,
+        CompanionModeKind::HoldPosition
+    );
+
+    runner.shutdown().await;
+}
+
+// spec: sitl-runner / Multi-domain 2D waypoint mission execution over `bbnav sitl` UDP
+// spec: mavlink-edge / Bounded sans-I/O 0xB1 mission transfer, candidate staging, and progress telemetry
+#[tokio::test]
+async fn sitl_two_socket_upload_routing_over_live_udp() {
+    let runner = start_sitl(&SitlRunConfig {
+        vehicles: vec![VehicleDomain::Rover],
+        mavlink_udp: "127.0.0.1:0".to_string(),
+        ..SitlRunConfig::default()
+    })
+    .await
+    .unwrap();
+    let rover = runner.sysids()[0];
+    let mut gcs_a = MissionGcs::new_with_ids(runner.local_addr(), 255, 190).await;
+    let mut gcs_b = MissionGcs::new_with_ids(runner.local_addr(), 254, 190).await;
+
+    // 1. Socket A initiates COUNT(1), Socket B sends HEARTBEAT -> A gets retries & timeout
+    //    OPERATION_CANCELLED, while B receives zero REQUEST_INT and zero OPERATION_CANCELLED.
+    gcs_a
+        .send(MavlinkMessage::MissionCount(MissionCountMsg {
+            count: 1,
+            target_system: rover,
+            target_component: 1,
+            mission_type: MAV_MISSION_TYPE_MISSION,
+            opaque_id: 0,
+        }))
+        .await;
+    wait_until(WAIT, "A initial REQUEST_INT(0)", || {
+        let seen = gcs_a.seen.lock().unwrap();
+        seen.mission_requests
+            .iter()
+            .any(|(s, r)| *s == rover && r.seq == 0 && r.target_system == 255)
+            .then_some(())
+    })
+    .await;
+    gcs_b.heartbeat().await;
+
+    wait_until(WAIT, "A receives OPERATION_CANCELLED timeout", || {
+        let seen = gcs_a.seen.lock().unwrap();
+        seen.mission_acks
+            .iter()
+            .any(|(s, a)| {
+                *s == rover
+                    && a.ack_type == MAV_MISSION_OPERATION_CANCELLED
+                    && a.target_system == 255
+                    && a.target_component == 190
+            })
+            .then_some(())
+    })
+    .await;
+    assert!(
+        gcs_a.seen.lock().unwrap().mission_requests.len() >= 2,
+        "A must receive retries despite B heartbeat"
+    );
+    assert!(
+        gcs_b.seen.lock().unwrap().mission_requests.is_empty(),
+        "B must not receive A's upload retries"
+    );
+    assert!(
+        gcs_b.seen.lock().unwrap().mission_acks.is_empty(),
+        "B must not receive A's timeout ACK"
+    );
+
+    // 2. Arm and upload via B, then A starts COUNT(1), then B sends MISSION_START ->
+    //    B receives COMMAND_ACK(ACCEPTED), A receives OPERATION_CANCELLED!
+    arm_on_hold(&mut gcs_b, &runner, 0).await;
+    let plan = vec![waypoint(rover, 0, 20.0, 0.0, 2.0)];
+    gcs_b.upload_mission(rover, &plan).await;
+
+    let a_ack_start = gcs_a.seen.lock().unwrap().mission_acks.len();
+    let b_ack_start = gcs_b.seen.lock().unwrap().mission_acks.len();
+    gcs_a
+        .send(MavlinkMessage::MissionCount(MissionCountMsg {
+            count: 1,
+            target_system: rover,
+            target_component: 1,
+            mission_type: MAV_MISSION_TYPE_MISSION,
+            opaque_id: 0,
+        }))
+        .await;
+    wait_until(WAIT, "A staging REQUEST_INT(0)", || {
+        let seen = gcs_a.seen.lock().unwrap();
+        (seen.mission_requests.len() >= 3).then_some(())
+    })
+    .await;
+    assert_eq!(
+        gcs_b.command(rover, MAV_CMD_MISSION_START, [0.0; 5]).await,
+        MAV_RESULT_ACCEPTED
+    );
+    wait_until(
+        WAIT,
+        "A receives Start-triggered OPERATION_CANCELLED",
+        || {
+            let seen = gcs_a.seen.lock().unwrap();
+            seen.mission_acks[a_ack_start..]
+                .iter()
+                .any(|(s, a)| {
+                    *s == rover
+                        && a.ack_type == MAV_MISSION_OPERATION_CANCELLED
+                        && a.target_system == 255
+                        && a.target_component == 190
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        gcs_b.seen.lock().unwrap().mission_acks[b_ack_start..].is_empty(),
+        "B must not receive A's cancellation ACK"
+    );
 
     runner.shutdown().await;
 }

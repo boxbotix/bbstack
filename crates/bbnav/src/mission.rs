@@ -150,6 +150,16 @@ impl MissionController {
         self.staging.is_some()
     }
 
+    #[must_use]
+    pub(crate) fn active_upload_peer(&self) -> Option<(u8, u8)> {
+        self.staging.as_ref().map(|s| s.peer)
+    }
+
+    pub(crate) fn clear_upload_staging(&mut self) {
+        self.staging = None;
+        self.repeat_ack_peer = None;
+    }
+
     /// Builds the current `#42 MISSION_CURRENT` snapshot without updating periodic timers.
     #[must_use]
     pub fn mission_current_msg(&self) -> MissionCurrentMsg {
@@ -308,8 +318,8 @@ impl MissionController {
             }
             let mut normalized = *item;
             normalized.current = 0;
-            normalized.target_system = 0;
-            normalized.target_component = 0;
+            // Preserve original target_system and target_component verbatim so lost final
+            // MISSION_ACK recovery (§3.1.3) requires an exact match on everything except `current`.
             let pos_ne_m = project_waypoint_ne_m(item.x, item.y);
             staging.items.push(StoredWaypoint {
                 wire: normalized,
@@ -520,12 +530,14 @@ impl MissionController {
         if !(reset_param == 0.0 || reset_param == 1.0) {
             return Err(MAV_RESULT_DENIED);
         }
-        let Some(seq_i32) = exact_i32_seq(seq_param) else {
+        if !seq_param.is_finite() || seq_param.fract() != 0.0 {
             return Err(MAV_RESULT_DENIED);
-        };
-        if self.store.is_empty() || seq_i32 < -1 || seq_i32 >= self.store.len() as i32 {
+        }
+        let max_valid = self.store.len() as f32;
+        if self.store.is_empty() || seq_param < -1.0 || seq_param >= max_valid {
             return Err(MAV_RESULT_FAILED);
         }
+        let seq_i32 = seq_param as i32;
         if seq_i32 >= 0 {
             let selected = seq_i32 as u16;
             self.current_seq = selected;
@@ -789,20 +801,29 @@ pub fn pure_pursuit_velocity_ne(
     } else {
         let u_n = ab_n / seg_len;
         let u_e = ab_e / seg_len;
-        let s = ((pos_ne_m[0] - leg_start_ne_m[0]) * u_n + (pos_ne_m[1] - leg_start_ne_m[1]) * u_e)
-            .clamp(0.0, seg_len);
-        let q_n = leg_start_ne_m[0] + s * u_n;
-        let q_e = leg_start_ne_m[1] + s * u_e;
-        let e_ct = (pos_ne_m[0] - q_n).hypot(pos_ne_m[1] - q_e);
-        if e_ct < lookahead_m {
-            let along = (lookahead_m * lookahead_m - e_ct * e_ct).max(0.0).sqrt();
-            let s_look = (s + along).min(seg_len);
+        // Solve circle-line intersection using the UNCLAMPED signed projection along line AB,
+        // then bound the forward intersection onto segment [0, seg_len] (falling back to the
+        // closest segment point when perpendicular distance exceeds lookahead_m).
+        let s_line =
+            (pos_ne_m[0] - leg_start_ne_m[0]) * u_n + (pos_ne_m[1] - leg_start_ne_m[1]) * u_e;
+        let foot_n = leg_start_ne_m[0] + s_line * u_n;
+        let foot_e = leg_start_ne_m[1] + s_line * u_e;
+        let e_perp = (pos_ne_m[0] - foot_n).hypot(pos_ne_m[1] - foot_e);
+        if e_perp <= lookahead_m {
+            let along = (lookahead_m * lookahead_m - e_perp * e_perp)
+                .max(0.0)
+                .sqrt();
+            let s_look = (s_line + along).clamp(0.0, seg_len);
             [
                 leg_start_ne_m[0] + s_look * u_n,
                 leg_start_ne_m[1] + s_look * u_e,
             ]
         } else {
-            [q_n, q_e]
+            let s_clamped = s_line.clamp(0.0, seg_len);
+            [
+                leg_start_ne_m[0] + s_clamped * u_n,
+                leg_start_ne_m[1] + s_clamped * u_e,
+            ]
         }
     };
 
@@ -810,19 +831,9 @@ pub fn pure_pursuit_velocity_ne(
     let d_e = lookahead_pt[1] - pos_ne_m[1];
     let d_norm = d_n.hypot(d_e);
     if d_norm > DEGENERATE_DIST_M {
-        return [
+        [
             clean_zero_f32((cruise_speed_m_s * d_n / d_norm) as f32),
             clean_zero_f32((cruise_speed_m_s * d_e / d_norm) as f32),
-        ];
-    }
-
-    let t_n = target_ne_m[0] - pos_ne_m[0];
-    let t_e = target_ne_m[1] - pos_ne_m[1];
-    let t_norm = t_n.hypot(t_e);
-    if t_norm > DEGENERATE_DIST_M {
-        [
-            clean_zero_f32((cruise_speed_m_s * t_n / t_norm) as f32),
-            clean_zero_f32((cruise_speed_m_s * t_e / t_norm) as f32),
         ]
     } else {
         [0.0, 0.0]
@@ -856,6 +867,8 @@ fn mission_item_matches_committed(
         && incoming.mission_type == committed.mission_type
         && incoming.command == committed.command
         && incoming.frame == committed.frame
+        && incoming.target_system == committed.target_system
+        && incoming.target_component == committed.target_component
         && incoming.autocontinue == committed.autocontinue
         && incoming.x == committed.x
         && incoming.y == committed.y
@@ -868,10 +881,6 @@ fn mission_item_matches_committed(
 
 fn exact_u16(val: f32) -> Option<u16> {
     ((0.0..=f32::from(u16::MAX)).contains(&val) && val.fract() == 0.0).then_some(val as u16)
-}
-
-fn exact_i32_seq(val: f32) -> Option<i32> {
-    ((-16_777_216.0..=16_777_216.0).contains(&val) && val.fract() == 0.0).then_some(val as i32)
 }
 
 #[inline]
@@ -887,13 +896,84 @@ mod tests {
     const GCS: (u8, u8) = (255, 190);
     const OTHER_GCS: (u8, u8) = (254, 190);
 
+    // Test-owned independent literal constructors (never reuse production helpers).
+    fn lit_ack(peer: (u8, u8), ack_type: u8) -> MavlinkMessage {
+        MavlinkMessage::MissionAck(MissionAckMsg {
+            target_system: peer.0,
+            target_component: peer.1,
+            ack_type,
+            mission_type: 0,
+            opaque_id: 0,
+        })
+    }
+
+    fn lit_req(peer: (u8, u8), seq: u16) -> MavlinkMessage {
+        MavlinkMessage::MissionRequestInt(MissionRequestIntMsg {
+            seq,
+            target_system: peer.0,
+            target_component: peer.1,
+            mission_type: 0,
+        })
+    }
+
+    fn lit_count(peer: (u8, u8), count: u16) -> MavlinkMessage {
+        MavlinkMessage::MissionCount(MissionCountMsg {
+            count,
+            target_system: peer.0,
+            target_component: peer.1,
+            mission_type: 0,
+            opaque_id: 0,
+        })
+    }
+
+    fn lit_current(seq: u16, total: u16, mission_state: u8) -> MavlinkMessage {
+        MavlinkMessage::MissionCurrent(MissionCurrentMsg {
+            seq,
+            total,
+            mission_state,
+            mission_mode: 0,
+            mission_id: 0,
+            fence_id: 0,
+            rally_points_id: 0,
+        })
+    }
+
+    fn lit_reached(seq: u16) -> MavlinkMessage {
+        MavlinkMessage::MissionItemReached(MissionItemReachedMsg { seq })
+    }
+
+    /// Independent field-by-field literal comparison for downloaded `#73 MISSION_ITEM_INT`.
+    fn assert_item_literal_eq(
+        got: &MissionItemIntMsg,
+        expected: &MissionItemIntMsg,
+        exp_target_sys: u8,
+        exp_target_comp: u8,
+        exp_current: u8,
+    ) {
+        assert_eq!(got.target_system, exp_target_sys);
+        assert_eq!(got.target_component, exp_target_comp);
+        assert_eq!(got.current, exp_current);
+        assert_eq!(got.seq, expected.seq);
+        assert_eq!(got.command, expected.command);
+        assert_eq!(got.frame, expected.frame);
+        assert_eq!(got.autocontinue, expected.autocontinue);
+        assert_eq!(got.mission_type, expected.mission_type);
+        assert_eq!(got.x, expected.x);
+        assert_eq!(got.y, expected.y);
+        assert_eq!(got.z.to_bits(), expected.z.to_bits());
+        assert_eq!(got.param1.to_bits(), expected.param1.to_bits());
+        assert_eq!(got.param2.to_bits(), expected.param2.to_bits());
+        assert_eq!(got.param3.to_bits(), expected.param3.to_bits());
+        assert_eq!(got.param4.to_bits(), expected.param4.to_bits());
+    }
+
     fn wp_item(seq: u16, north_m: f64, east_m: f64, param2: f32) -> MissionItemIntMsg {
         let pose = Wgs84Origin::default().project_ned_f64([north_m, east_m, 0.0], 0.0);
         MissionItemIntMsg {
             param1: 0.0,
             param2,
             param3: 0.0,
-            param4: f32::NAN,
+            param4: f32::from_bits(0x7fc0_0000),
             x: pose.lat_deg_e7,
             y: pose.lon_deg_e7,
             z: 0.0,
@@ -920,24 +1000,20 @@ mod tests {
                 opaque_id: 0,
             },
         );
-        assert_eq!(r, vec![mission_request_int(GCS, 0)]);
+        assert_eq!(r, vec![lit_req(GCS, 0)]);
         for (idx, item) in items.iter().enumerate() {
             now_us += 10_000;
             let res = ctrl.handle_mission_item_int(now_us, GCS, item);
             if idx + 1 < items.len() {
-                assert_eq!(res, vec![mission_request_int(GCS, (idx + 1) as u16)]);
+                assert_eq!(res, vec![lit_req(GCS, (idx + 1) as u16)]);
             } else {
-                assert_eq!(res.len(), 2);
-                assert_eq!(res[0], mission_ack(GCS, MAV_MISSION_ACCEPTED));
-                assert!(matches!(
-                    res[1],
-                    MavlinkMessage::MissionCurrent(MissionCurrentMsg {
-                        seq: 0,
-                        total,
-                        mission_state: MISSION_STATE_NOT_STARTED,
-                        ..
-                    }) if usize::from(total) == items.len()
-                ));
+                assert_eq!(
+                    res,
+                    vec![
+                        lit_ack(GCS, MAV_MISSION_ACCEPTED),
+                        lit_current(0, items.len() as u16, MISSION_STATE_NOT_STARTED),
+                    ]
+                );
             }
         }
     }
@@ -987,15 +1063,78 @@ mod tests {
             "got {v_clamp:?}"
         );
 
-        // 6. Degenerate zero-length segment A == B = [3, 4], pos = [0, 0]:
-        //    d = [3, 4], ||d|| = 5, v = 2.0 * [0.6, 0.8] = [1.2, 1.6].
+        // 6. Behind-start signed line-circle intersection for BOTH domains (Finding 6):
+        //    Rover: A=[0,0], B=[20,0], P=[-1,1], L_d=4.0 m -> s_line=-1, e_perp=1 <= 4.
+        //    Hand derivation: along=sqrt(15), L=[sqrt(15)-1, 0], d=[sqrt(15), -1], ||d||=4.0,
+        //    v = 2.0 * [sqrt(15)/4, -1/4] = [sqrt(15)/2, -0.5].
+        let v_behind_rover =
+            pure_pursuit_velocity_ne([0.0, 0.0], [20.0, 0.0], [-1.0, 1.0], 2.0, 2.0);
+        let exp_r_n = (15.0_f64.sqrt() / 2.0) as f32;
+        assert!(
+            (v_behind_rover[0] - exp_r_n).abs() < 1e-5 && (v_behind_rover[1] - (-0.5)).abs() < 1e-5,
+            "rover behind-start got {v_behind_rover:?}, expected [{exp_r_n}, -0.5]"
+        );
+        //    Rover far behind start (no segment intersection): P=[-6,1], L_d=4 -> aims at A=[0,0].
+        //    d = [6, -1], ||d|| = sqrt(37), v = 2.0 * [6/sqrt(37), -1/sqrt(37)].
+        let v_far_behind_rover =
+            pure_pursuit_velocity_ne([0.0, 0.0], [20.0, 0.0], [-6.0, 1.0], 2.0, 2.0);
+        let norm37 = 37.0_f64.sqrt();
+        assert!(
+            (v_far_behind_rover[0] - (12.0 / norm37) as f32).abs() < 1e-5
+                && (v_far_behind_rover[1] - (-2.0 / norm37) as f32).abs() < 1e-5,
+            "rover far-behind got {v_far_behind_rover:?}"
+        );
+        //    SurfaceBoat: A=[0,0], B=[20,0], P=[-1,1], L_d=3.0 m, cruise=1.5 m/s -> s_line=-1, e_perp=1 <= 3.
+        //    Hand derivation: along=sqrt(8), L=[sqrt(8)-1, 0], d=[sqrt(8), -1], ||d||=3.0,
+        //    v = 1.5 * [sqrt(8)/3, -1/3] = [sqrt(2), -0.5].
+        let v_behind_boat =
+            pure_pursuit_velocity_ne([0.0, 0.0], [20.0, 0.0], [-1.0, 1.0], 1.5, 3.0);
+        let exp_b_n = 2.0_f64.sqrt() as f32;
+        assert!(
+            (v_behind_boat[0] - exp_b_n).abs() < 1e-5 && (v_behind_boat[1] - (-0.5)).abs() < 1e-5,
+            "boat behind-start got {v_behind_boat:?}, expected [{exp_b_n}, -0.5]"
+        );
+        //    SurfaceBoat far behind start: P=[-5,1], L_d=3 -> aims at A=[0,0], d=[5,-1], ||d||=sqrt(26).
+        let v_far_behind_boat =
+            pure_pursuit_velocity_ne([0.0, 0.0], [20.0, 0.0], [-5.0, 1.0], 1.5, 3.0);
+        let norm26 = 26.0_f64.sqrt();
+        assert!(
+            (v_far_behind_boat[0] - (7.5 / norm26) as f32).abs() < 1e-5
+                && (v_far_behind_boat[1] - (-1.5 / norm26) as f32).abs() < 1e-5,
+            "boat far-behind got {v_far_behind_boat:?}"
+        );
+
+        // 7. Diagonal non-origin segment A=[3,4] -> B=[15,13] (len=15, u=[0.8, 0.6], L_d=4.0):
+        //    7a. e_perp = 2.4 < L_d from pos=[8.44, 5.08] (foot=[7,7], s_line=5, along=3.2):
+        //        L = [9.56, 8.92], d = [1.12, 3.84], ||d|| = 4.0, v = [0.56, 1.92].
+        let v_diag_in = pure_pursuit_velocity_ne([3.0, 4.0], [15.0, 13.0], [8.44, 5.08], 2.0, 2.0);
+        assert!(
+            (v_diag_in[0] - 0.56).abs() < 1e-5 && (v_diag_in[1] - 1.92).abs() < 1e-5,
+            "diagonal in-lookahead got {v_diag_in:?}"
+        );
+        //    7b. e_perp = 5.0 > L_d from pos=[4, 11] (foot=[7,7], s_line=5):
+        //        L = [7, 7], d = [3, -4], ||d|| = 5.0, v = [1.2, -1.6].
+        let v_diag_out = pure_pursuit_velocity_ne([3.0, 4.0], [15.0, 13.0], [4.0, 11.0], 2.0, 2.0);
+        assert!(
+            (v_diag_out[0] - 1.2).abs() < 1e-5 && (v_diag_out[1] - (-1.6)).abs() < 1e-5,
+            "diagonal out-of-lookahead got {v_diag_out:?}"
+        );
+
+        // 8. Degenerate zero-length segment A == B = [3, 4] and exact DEGENERATE_DIST_M boundary:
+        //    pos=[0,0]: d=[3,4], ||d||=5, v=[1.2, 1.6]; pos=[3-1e-6, 4]: d_norm == 1e-6 -> [0, 0].
         let v_deg = pure_pursuit_velocity_ne([3.0, 4.0], [3.0, 4.0], [0.0, 0.0], 2.0, 2.0);
         assert!(
             (v_deg[0] - 1.2).abs() < 1e-5 && (v_deg[1] - 1.6).abs() < 1e-5,
             "got {v_deg:?}"
         );
+        assert_eq!(
+            pure_pursuit_velocity_ne([1e-6, 0.0], [1e-6, 0.0], [0.0, 0.0], 2.0, 2.0),
+            [0.0, 0.0]
+        );
+        let v_just_over = pure_pursuit_velocity_ne([2e-6, 0.0], [2e-6, 0.0], [0.0, 0.0], 2.0, 2.0);
+        assert!((v_just_over[0] - 2.0).abs() < 1e-5 && v_just_over[1].abs() < 1e-5);
 
-        // 7. Non-finite or zero speed -> [0.0, 0.0]; param2 acceptance override selection.
+        // 8. Non-finite or zero speed -> [0.0, 0.0]; param2 acceptance override selection.
         assert_eq!(
             pure_pursuit_velocity_ne([0.0, 0.0], [f64::NAN, 0.0], [0.0, 0.0], 2.0, 2.0),
             [0.0, 0.0]
@@ -1116,19 +1255,18 @@ mod tests {
     fn upload_download_clear_retries_timeout_lost_ack_and_interleavings_match_reference_model() {
         let mut ctrl = MissionController::new();
 
-        // Empty store: #42 reports total = 65535, NO_MISSION; #43 download replies count = 0.
+        // 1 Hz periodic #42 MISSION_CURRENT boundary on empty store:
         assert_eq!(
-            ctrl.mission_current_msg(),
-            MissionCurrentMsg {
-                seq: 0,
-                total: MISSION_CURRENT_EMPTY_TOTAL,
-                mission_state: MISSION_STATE_NO_MISSION,
-                mission_mode: 0,
-                mission_id: 0,
-                fence_id: 0,
-                rally_points_id: 0,
-            }
+            ctrl.poll_periodic_current(0),
+            Some(lit_current(0, 65535, MISSION_STATE_NO_MISSION))
         );
+        assert_eq!(ctrl.poll_periodic_current(999_999), None);
+        assert_eq!(
+            ctrl.poll_periodic_current(1_000_000),
+            Some(lit_current(0, 65535, MISSION_STATE_NO_MISSION))
+        );
+
+        // Empty store download: #43 replies count = 0 targeting GCS; non-zero mission_type -> UNSUPPORTED.
         assert_eq!(
             ctrl.handle_mission_request_list(
                 GCS,
@@ -1138,13 +1276,7 @@ mod tests {
                     mission_type: MAV_MISSION_TYPE_MISSION,
                 }
             ),
-            vec![MavlinkMessage::MissionCount(MissionCountMsg {
-                count: 0,
-                target_system: GCS.0,
-                target_component: GCS.1,
-                mission_type: MAV_MISSION_TYPE_MISSION,
-                opaque_id: 0,
-            })]
+            vec![lit_count(GCS, 0)]
         );
         assert_eq!(
             ctrl.handle_mission_request_list(
@@ -1155,7 +1287,7 @@ mod tests {
                     mission_type: MAV_MISSION_TYPE_RALLY,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_UNSUPPORTED)]
+            vec![lit_ack(GCS, MAV_MISSION_UNSUPPORTED)]
         );
 
         // Zero-count upload -> INVALID; > 128 -> NO_SPACE; non-zero mission_type -> UNSUPPORTED.
@@ -1171,7 +1303,7 @@ mod tests {
                     opaque_id: 0,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_INVALID)]
+            vec![lit_ack(GCS, MAV_MISSION_INVALID)]
         );
         assert_eq!(
             ctrl.handle_mission_count(
@@ -1185,7 +1317,7 @@ mod tests {
                     opaque_id: 0,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_NO_SPACE)]
+            vec![lit_ack(GCS, MAV_MISSION_NO_SPACE)]
         );
         assert_eq!(
             ctrl.handle_mission_count(
@@ -1199,10 +1331,10 @@ mod tests {
                     opaque_id: 0,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_UNSUPPORTED)]
+            vec![lit_ack(GCS, MAV_MISSION_UNSUPPORTED)]
         );
 
-        // Upload 2 items with duplicate item 0, other-peer ignore, and 500 ms retry before item 1.
+        // Upload 2 items with duplicate item 0, other-peer ignore, and exact 500 ms retry boundary.
         let wp0 = wp_item(0, 10.0, 0.0, 2.0);
         let wp1 = wp_item(1, 20.0, 5.0, 3.0);
         assert_eq!(
@@ -1217,74 +1349,116 @@ mod tests {
                     opaque_id: 0,
                 }
             ),
-            vec![mission_request_int(GCS, 0)]
+            vec![lit_req(GCS, 0)]
         );
-        // Other peer ignored silently.
-        assert!(
-            ctrl.handle_mission_item_int(1_100_000, OTHER_GCS, &wp0)
-                .is_empty()
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_100_000, OTHER_GCS, &wp0),
+            vec![]
         );
-        // First copy of item 0 accepted at t = 1_100_000 -> requests item 1.
         assert_eq!(
             ctrl.handle_mission_item_int(1_100_000, GCS, &wp0),
-            vec![mission_request_int(GCS, 1)]
+            vec![lit_req(GCS, 1)]
         );
         // Duplicate item 0 (with mutated coords) ignored silently without resetting deadline!
         let mut mutated_dup0 = wp0;
         mutated_dup0.x += 1000;
-        assert!(
-            ctrl.handle_mission_item_int(1_500_000, GCS, &mutated_dup0)
-                .is_empty()
-        );
-        // Retry fires at +500 ms from item 1 start (1_100_000 + 500_000 = 1_600_000).
         assert_eq!(
-            ctrl.poll_upload_timers(1_600_000),
-            vec![mission_request_int(GCS, 1)]
+            ctrl.handle_mission_item_int(1_500_000, GCS, &mutated_dup0),
+            vec![]
         );
-        // Deliver item 1 with current = 1 -> normalized to 0, atomic swap commits!
+        // Exact 500 ms retry boundary from item 1 start (1_100_000).
+        assert_eq!(ctrl.poll_upload_timers(1_599_999), vec![]);
+        assert_eq!(ctrl.poll_upload_timers(1_600_000), vec![lit_req(GCS, 1)]);
+
+        // Deliver item 1 addressed to (1, 1) with current = 1 -> normalized to 0, atomic swap commits!
         let mut wp1_with_current = wp1;
         wp1_with_current.current = 1;
-        let commit_out = ctrl.handle_mission_item_int(1_700_000, GCS, &wp1_with_current);
-        assert_eq!(commit_out[0], mission_ack(GCS, MAV_MISSION_ACCEPTED));
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_700_000, GCS, &wp1_with_current),
+            vec![
+                lit_ack(GCS, MAV_MISSION_ACCEPTED),
+                lit_current(0, 2, MISSION_STATE_NOT_STARTED),
+            ]
+        );
         assert_eq!(ctrl.len(), 2);
-        assert_eq!(ctrl.items()[0].wire.x, wp0.x); // slot 0 preserved!
+        assert_eq!(ctrl.items()[0].wire.x, wp0.x);
         assert_eq!(ctrl.items()[1].wire.current, 0);
+        // Commit burst resets 1 Hz timer:
+        assert_eq!(ctrl.poll_periodic_current(2_699_999), None);
+        assert_eq!(
+            ctrl.poll_periodic_current(2_700_000),
+            Some(lit_current(0, 2, MISSION_STATE_NOT_STARTED))
+        );
 
-        // Lost final ACK recovery: exact retransmitted final item (with current=1) gets ACCEPTED;
-        // other peer or non-matching item stays silent.
+        // Lost final ACK recovery (Finding 5): exact match on all fields except `current` replies
+        // ACCEPTED; any target_system/target_component broadcast change, float-bit change, other
+        // peer, or wrong item stays silent!
         assert_eq!(
             ctrl.handle_mission_item_int(1_800_000, GCS, &wp1_with_current),
-            vec![mission_ack(GCS, MAV_MISSION_ACCEPTED)]
+            vec![lit_ack(GCS, MAV_MISSION_ACCEPTED)]
         );
-        assert!(
-            ctrl.handle_mission_item_int(1_810_000, OTHER_GCS, &wp1_with_current)
-                .is_empty()
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_805_000, GCS, &wp1),
+            vec![lit_ack(GCS, MAV_MISSION_ACCEPTED)]
         );
-        assert!(
-            ctrl.handle_mission_item_int(1_820_000, GCS, &wp0)
-                .is_empty()
+        for (tsys, tcomp) in [(0u8, 1u8), (1u8, 0u8), (0u8, 0u8)] {
+            let mut broadcast_item = wp1;
+            broadcast_item.target_system = tsys;
+            broadcast_item.target_component = tcomp;
+            assert_eq!(
+                ctrl.handle_mission_item_int(1_806_000, GCS, &broadcast_item),
+                vec![],
+                "target ({tsys}, {tcomp}) change must stay silent"
+            );
+        }
+        let mut neg_zero_z = wp1;
+        neg_zero_z.z = -0.0;
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_807_000, GCS, &neg_zero_z),
+            vec![]
         );
+        let mut diff_nan_p4 = wp1;
+        diff_nan_p4.param4 = f32::from_bits(0x7fc0_0001);
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_808_000, GCS, &diff_nan_p4),
+            vec![]
+        );
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_810_000, OTHER_GCS, &wp1_with_current),
+            vec![]
+        );
+        assert_eq!(ctrl.handle_mission_item_int(1_820_000, GCS, &wp0), vec![]);
 
-        // Download round-trip (including NaN param4 verbatim and out-of-range seq -> INVALID_SEQUENCE).
-        let dl0 = ctrl.handle_mission_request_int(
-            GCS,
-            &MissionRequestIntMsg {
-                seq: 0,
-                target_system: 1,
-                target_component: 1,
-                mission_type: MAV_MISSION_TYPE_MISSION,
-            },
+        // Download round-trip: rewrites ONLY returned copy's target to peer (255, 190) and
+        // preserves stored original (1, 1) target for lost-ACK matching; out-of-range -> INVALID_SEQUENCE.
+        assert_eq!(
+            ctrl.handle_mission_request_list(
+                GCS,
+                &MissionRequestListMsg {
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                }
+            ),
+            vec![lit_count(GCS, 2)]
         );
-        assert_eq!(dl0.len(), 1);
-        match &dl0[0] {
-            MavlinkMessage::MissionItemInt(got) => {
-                assert_eq!(
-                    (got.target_system, got.target_component, got.current),
-                    (GCS.0, GCS.1, 0)
-                );
-                assert!(mission_item_matches_committed(got, &wp0));
+        for (seq, exp) in [(0u16, &wp0), (1u16, &wp1)] {
+            let dl = ctrl.handle_mission_request_int(
+                GCS,
+                &MissionRequestIntMsg {
+                    seq,
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                },
+            );
+            assert_eq!(dl.len(), 1);
+            match &dl[0] {
+                MavlinkMessage::MissionItemInt(got) => {
+                    assert_item_literal_eq(got, exp, GCS.0, GCS.1, 0);
+                }
+                other => panic!("expected MissionItemInt, got {other:?}"),
             }
-            other => panic!("expected MissionItemInt, got {other:?}"),
         }
         assert_eq!(
             ctrl.handle_mission_request_int(
@@ -1296,10 +1470,15 @@ mod tests {
                     mission_type: MAV_MISSION_TYPE_MISSION,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_INVALID_SEQUENCE)]
+            vec![lit_ack(GCS, MAV_MISSION_INVALID_SEQUENCE)]
+        );
+        // Download did not mutate stored original targets (1, 1):
+        assert_eq!(
+            ctrl.handle_mission_item_int(1_850_000, GCS, &wp1),
+            vec![lit_ack(GCS, MAV_MISSION_ACCEPTED)]
         );
 
-        // Upload timeout at exact 1_500 ms leaves active store (wp0, wp1) untouched!
+        // Timer upload timeout at exact 1_500 ms leaves active store untouched:
         assert_eq!(
             ctrl.handle_mission_count(
                 2_000_000,
@@ -1312,40 +1491,62 @@ mod tests {
                     opaque_id: 0,
                 }
             ),
-            vec![mission_request_int(GCS, 0)]
+            vec![lit_req(GCS, 0)]
         );
-        // Retries at +500 ms and +1000 ms, cancels at +1500 ms.
-        assert_eq!(
-            ctrl.poll_upload_timers(2_500_000),
-            vec![mission_request_int(GCS, 0)]
-        );
-        assert_eq!(
-            ctrl.poll_upload_timers(3_000_000),
-            vec![mission_request_int(GCS, 0)]
-        );
+        assert_eq!(ctrl.poll_upload_timers(2_499_999), vec![]);
+        assert_eq!(ctrl.poll_upload_timers(2_500_000), vec![lit_req(GCS, 0)]);
+        assert_eq!(ctrl.poll_upload_timers(2_999_999), vec![]);
+        assert_eq!(ctrl.poll_upload_timers(3_000_000), vec![lit_req(GCS, 0)]);
+        assert_eq!(ctrl.poll_upload_timers(3_499_999), vec![]);
         assert_eq!(
             ctrl.poll_upload_timers(3_500_000),
-            vec![mission_ack(GCS, MAV_MISSION_OPERATION_CANCELLED)]
+            vec![lit_ack(GCS, MAV_MISSION_OPERATION_CANCELLED)]
+        );
+        assert!(!ctrl.has_active_upload());
+        assert_eq!(ctrl.len(), 2);
+
+        // Inbound deadline expiry: item arriving at exact item_started_us + 1_500_000 cancels
+        // staging without committing!
+        let wp_b = wp_item(0, 99.0, 99.0, 0.0);
+        assert_eq!(
+            ctrl.handle_mission_count(
+                3_600_000,
+                OTHER_GCS,
+                &MissionCountMsg {
+                    count: 1,
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                    opaque_id: 0,
+                }
+            ),
+            vec![lit_req(OTHER_GCS, 0)]
+        );
+        assert_eq!(
+            ctrl.handle_mission_item_int(5_100_000, OTHER_GCS, &wp_b),
+            vec![lit_ack(OTHER_GCS, MAV_MISSION_OPERATION_CANCELLED)]
         );
         assert!(!ctrl.has_active_upload());
         assert_eq!(ctrl.len(), 2);
 
         // Interleaving 1: Idle A -> COUNT B -> MISSION_START A -> late item B ignored, store stays A.
-        let wp_b = wp_item(0, 99.0, 99.0, 0.0);
-        let _ = ctrl.handle_mission_count(
-            4_000_000,
-            OTHER_GCS,
-            &MissionCountMsg {
-                count: 1,
-                target_system: 1,
-                target_component: 1,
-                mission_type: MAV_MISSION_TYPE_MISSION,
-                opaque_id: 0,
-            },
+        assert_eq!(
+            ctrl.handle_mission_count(
+                6_000_000,
+                OTHER_GCS,
+                &MissionCountMsg {
+                    count: 1,
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                    opaque_id: 0,
+                }
+            ),
+            vec![lit_req(OTHER_GCS, 0)]
         );
-        let (_, start_out) = ctrl
+        let (start_mode, start_out) = ctrl
             .start(
-                4_100_000,
+                6_100_000,
                 0.0,
                 0.0,
                 [0.0; 5],
@@ -1353,13 +1554,20 @@ mod tests {
                 VehicleDomain::Rover,
             )
             .expect("start succeeds");
+        assert!(matches!(
+            start_mode,
+            CompanionMode::AutonomousVelocity { .. }
+        ));
         assert_eq!(
-            start_out[0],
-            mission_ack(OTHER_GCS, MAV_MISSION_OPERATION_CANCELLED)
+            start_out,
+            vec![
+                lit_ack(OTHER_GCS, MAV_MISSION_OPERATION_CANCELLED),
+                lit_current(0, 2, MISSION_STATE_ACTIVE),
+            ]
         );
-        assert!(
-            ctrl.handle_mission_item_int(4_200_000, OTHER_GCS, &wp_b)
-                .is_empty()
+        assert_eq!(
+            ctrl.handle_mission_item_int(6_200_000, OTHER_GCS, &wp_b),
+            vec![]
         );
         assert_eq!(ctrl.len(), 2);
         assert_eq!(ctrl.runner_state(), MissionRunnerState::Running);
@@ -1367,7 +1575,7 @@ mod tests {
         // While Running: upload COUNT and CLEAR_ALL are rejected with MAV_MISSION_DENIED.
         assert_eq!(
             ctrl.handle_mission_count(
-                4_300_000,
+                6_300_000,
                 GCS,
                 &MissionCountMsg {
                     count: 1,
@@ -1377,11 +1585,11 @@ mod tests {
                     opaque_id: 0,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_DENIED)]
+            vec![lit_ack(GCS, MAV_MISSION_DENIED)]
         );
         assert_eq!(
             ctrl.handle_mission_clear_all(
-                4_300_000,
+                6_300_000,
                 GCS,
                 &MissionClearAllMsg {
                     target_system: 1,
@@ -1389,62 +1597,84 @@ mod tests {
                     mission_type: MAV_MISSION_TYPE_MISSION,
                 }
             ),
-            vec![mission_ack(GCS, MAV_MISSION_DENIED)]
+            vec![lit_ack(GCS, MAV_MISSION_DENIED)]
         );
 
         // Interleaving 2: Paused A -> COUNT B -> Continue A -> cancels B, late item B ignored.
-        let _ = ctrl.pause(4_400_000).unwrap();
-        let _ = ctrl.handle_mission_count(
-            4_500_000,
-            OTHER_GCS,
-            &MissionCountMsg {
-                count: 1,
-                target_system: 1,
-                target_component: 1,
-                mission_type: MAV_MISSION_TYPE_MISSION,
-                opaque_id: 0,
-            },
-        );
-        let (_, cont_out) = ctrl
-            .resume(4_600_000, [0.0, 0.0], VehicleDomain::Rover)
-            .expect("continue succeeds");
+        let (pause_mode, pause_out) = ctrl.pause(6_400_000).unwrap();
+        assert_eq!(pause_mode, CompanionMode::HoldPosition);
+        assert_eq!(pause_out, vec![lit_current(0, 2, MISSION_STATE_PAUSED)]);
         assert_eq!(
-            cont_out[0],
-            mission_ack(OTHER_GCS, MAV_MISSION_OPERATION_CANCELLED)
+            ctrl.handle_mission_count(
+                6_500_000,
+                OTHER_GCS,
+                &MissionCountMsg {
+                    count: 1,
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                    opaque_id: 0,
+                }
+            ),
+            vec![lit_req(OTHER_GCS, 0)]
         );
-        assert!(
-            ctrl.handle_mission_item_int(4_700_000, OTHER_GCS, &wp_b)
-                .is_empty()
+        let (cont_mode, cont_out) = ctrl
+            .resume(6_600_000, [0.0, 0.0], VehicleDomain::Rover)
+            .expect("continue succeeds");
+        assert!(matches!(
+            cont_mode,
+            CompanionMode::AutonomousVelocity { .. }
+        ));
+        assert_eq!(
+            cont_out,
+            vec![
+                lit_ack(OTHER_GCS, MAV_MISSION_OPERATION_CANCELLED),
+                lit_current(0, 2, MISSION_STATE_ACTIVE),
+            ]
+        );
+        assert_eq!(
+            ctrl.handle_mission_item_int(6_700_000, OTHER_GCS, &wp_b),
+            vec![]
         );
         assert_eq!(ctrl.len(), 2);
         assert_eq!(ctrl.runner_state(), MissionRunnerState::Running);
 
         // Interleaving 3: Paused A -> COUNT B -> MISSION_CLEAR_ALL -> clears A & cancels B; late item B ignored.
-        let _ = ctrl.pause(4_800_000).unwrap();
-        let _ = ctrl.handle_mission_count(
-            4_900_000,
-            OTHER_GCS,
-            &MissionCountMsg {
-                count: 1,
-                target_system: 1,
-                target_component: 1,
-                mission_type: MAV_MISSION_TYPE_MISSION,
-                opaque_id: 0,
-            },
+        let (p2_mode, p2_out) = ctrl.pause(6_800_000).unwrap();
+        assert_eq!(p2_mode, CompanionMode::HoldPosition);
+        assert_eq!(p2_out, vec![lit_current(0, 2, MISSION_STATE_PAUSED)]);
+        assert_eq!(
+            ctrl.handle_mission_count(
+                6_900_000,
+                OTHER_GCS,
+                &MissionCountMsg {
+                    count: 1,
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                    opaque_id: 0,
+                }
+            ),
+            vec![lit_req(OTHER_GCS, 0)]
         );
-        let clear_out = ctrl.handle_mission_clear_all(
-            5_000_000,
-            GCS,
-            &MissionClearAllMsg {
-                target_system: 1,
-                target_component: 1,
-                mission_type: MAV_MISSION_TYPE_MISSION,
-            },
+        assert_eq!(
+            ctrl.handle_mission_clear_all(
+                7_000_000,
+                GCS,
+                &MissionClearAllMsg {
+                    target_system: 1,
+                    target_component: 1,
+                    mission_type: MAV_MISSION_TYPE_MISSION,
+                }
+            ),
+            vec![
+                lit_ack(GCS, MAV_MISSION_ACCEPTED),
+                lit_current(0, 65535, MISSION_STATE_NO_MISSION),
+            ]
         );
-        assert_eq!(clear_out[0], mission_ack(GCS, MAV_MISSION_ACCEPTED));
-        assert!(
-            ctrl.handle_mission_item_int(5_100_000, OTHER_GCS, &wp_b)
-                .is_empty()
+        assert_eq!(
+            ctrl.handle_mission_item_int(7_100_000, OTHER_GCS, &wp_b),
+            vec![]
         );
         assert!(ctrl.is_empty());
         assert_eq!(ctrl.runner_state(), MissionRunnerState::Idle);
@@ -1649,24 +1879,52 @@ mod tests {
         let (fin3, fin3_msgs) = ctrl.step_guidance(450_000, [40.0, 0.0], VehicleDomain::Rover);
         assert_eq!(fin3, Some(CompanionMode::HoldPosition));
         assert_eq!(ctrl.runner_state(), MissionRunnerState::Completed);
-        assert!(matches!(
-            fin3_msgs[0],
-            MavlinkMessage::MissionItemReached(MissionItemReachedMsg { seq: 3 })
-        ));
+        assert_eq!(
+            fin3_msgs,
+            vec![lit_reached(3), lit_current(3, 4, MISSION_STATE_COMPLETE)]
+        );
 
-        // 224 error codes: out-of-range -> MAV_RESULT_FAILED (4), non-integer / bad reset -> MAV_RESULT_DENIED (2).
-        assert_eq!(
-            ctrl.set_current(500_000, 4.0, 0.0, None, VehicleDomain::Rover),
-            Err(MAV_RESULT_FAILED)
-        );
-        assert_eq!(
-            ctrl.set_current(500_000, -2.0, 0.0, None, VehicleDomain::Rover),
-            Err(MAV_RESULT_FAILED)
-        );
-        assert_eq!(
-            ctrl.set_current(500_000, 1.5, 0.0, None, VehicleDomain::Rover),
-            Err(MAV_RESULT_DENIED)
-        );
+        // 224 error codes (Finding 7): ALL finite integral out-of-range indices (both signs,
+        // including > 2^24 and f32::MAX/MIN) return MAV_RESULT_FAILED (4) on both empty and loaded
+        // stores; non-finite / fractional / invalid reset return MAV_RESULT_DENIED (2).
+        for out_of_range in [
+            4.0,
+            -2.0,
+            16_777_218.0,
+            -16_777_218.0,
+            1.0e20,
+            -1.0e20,
+            f32::MAX,
+            f32::MIN,
+        ] {
+            assert_eq!(
+                ctrl.set_current(500_000, out_of_range, 0.0, None, VehicleDomain::Rover),
+                Err(MAV_RESULT_FAILED),
+                "loaded store 224({out_of_range}) must return MAV_RESULT_FAILED"
+            );
+        }
+        let mut empty = MissionController::new();
+        for empty_seq in [
+            -1.0,
+            0.0,
+            -2.0,
+            16_777_218.0,
+            -16_777_218.0,
+            f32::MAX,
+            f32::MIN,
+        ] {
+            assert_eq!(
+                empty.set_current(500_000, empty_seq, 0.0, None, VehicleDomain::Rover),
+                Err(MAV_RESULT_FAILED),
+                "empty store 224({empty_seq}) must return MAV_RESULT_FAILED"
+            );
+        }
+        for bad_param in [1.5, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                ctrl.set_current(500_000, bad_param, 0.0, None, VehicleDomain::Rover),
+                Err(MAV_RESULT_DENIED)
+            );
+        }
         assert_eq!(
             ctrl.set_current(500_000, 1.0, 2.0, None, VehicleDomain::Rover),
             Err(MAV_RESULT_DENIED)
