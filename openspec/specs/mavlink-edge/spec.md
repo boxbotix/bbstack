@@ -1,7 +1,7 @@
 # mavlink-edge Specification
 
 ## Purpose
-Defines the clean-room, sans-I/O MAVLink v2 (`0xFD`, MIT `mavlink/mavlink` `minimal.xml` + `standard.xml` + `common.xml` 9-message allowlist) edge codec in `bbnav::mavlink`, the cross-repo `0xB1` `HEARTBEAT.custom_mode` bitfield contract shared with `boxbotix/bbops`, the `LinkTier`-aware outbound telemetry scheduler and instant transition edge-burst generator, and the fail-closed inbound velocity, mode-switch, non-disarming `ARM_DISARM`, `EdgeIngress`, and `SitlLocal`-only fault command translator.
+Defines the clean-room, sans-I/O MAVLink v2 (`0xFD`, MIT `mavlink/mavlink` `minimal.xml` + `standard.xml` + `common.xml` 17-message allowlist) edge codec in `bbnav::mavlink`, the cross-repo `0xB1` `HEARTBEAT.custom_mode` bitfield contract shared with `boxbotix/bbops`, the `LinkTier`-aware outbound telemetry scheduler and instant transition edge-burst generator, and the fail-closed inbound velocity, mode-switch, non-disarming `ARM_DISARM`, `EdgeIngress`, and `SitlLocal`-only fault command translator.
 
 ## Requirements
 
