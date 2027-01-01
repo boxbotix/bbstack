@@ -26,5 +26,5 @@
 
 ## 5. Verification, Review & Archive
 
-- [ ] 5.1 Run scoped non-destructive `cargo mutants`, disposable `/tmp` `openspec archive` dry-run, and full `task verify`; run `cargo clean` (and remove only temporary directories created by this run) in the worktree to keep host free disk above the `10.0 GiB` floor before ready handoff; pass CI and independent cross-provider review; archive `openspec/changes/mavlink-setup-contract-227/` in one docs-only commit after `Verdict: APPROVE`; and arm auto-merge only when instructed by the coordinator.
+- [x] 5.1 Run scoped non-destructive `cargo mutants`, disposable `/tmp` `openspec archive` dry-run, and full `task verify`; run `cargo clean` (and remove only temporary directories created by this run) in the worktree to keep host free disk above the `10.0 GiB` floor before ready handoff; pass CI and independent cross-provider review; archive `openspec/changes/mavlink-setup-contract-227/` in one docs-only commit after `Verdict: APPROVE`; and arm auto-merge only when instructed by the coordinator.
   - Premise: `.agents/protocol.md:23-24,35-43`, `.agents/contracts/developer.md:13-19`, `Taskfile.yml`. Acceptance: `task verify` exits `0`, required CI checks pass, approving `reviewed-by:` record is posted, and post-review archive commit passes `ateam state spec-check`.
