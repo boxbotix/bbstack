@@ -707,6 +707,7 @@ pub(crate) fn sitl_edge_state_input(
         crsf_link_healthy: true,
         companion_trunk_healthy: health.state == LinkHealthState::Healthy,
         last_rtt_us: health.last_rtt_us,
+        mcu_build_id: health.peer_build_id,
         local_position: Some(LocalPositionSample {
             pos_ned_m: s.pos_ned_m,
             vel_ned_m_s: s.vel_ned_m_s,

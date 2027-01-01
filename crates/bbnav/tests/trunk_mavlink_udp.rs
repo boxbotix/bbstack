@@ -5,10 +5,12 @@
 
 use bbcore::{CommandMux, MuxCommand, RcPolicy};
 use bbnav::mavlink::{
-    CommandLongMsg, HeartbeatMsg, MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MODE,
-    MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1, MAV_FRAME_BODY_NED, MAV_FRAME_LOCAL_NED,
-    MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_TYPE_GCS,
-    MavlinkFrame, MavlinkMessage, MavlinkStreamParser, MavlinkUdpBind,
+    AutopilotVersionMsg, CommandLongMsg, HeartbeatMsg, MAV_CMD_COMPONENT_ARM_DISARM,
+    MAV_CMD_DO_SET_MODE, MAV_CMD_REQUEST_MESSAGE, MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1,
+    MAV_FRAME_BODY_NED, MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+    MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_INT,
+    MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
+    MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage, MavlinkStreamParser, MavlinkUdpBind,
     POSITION_TARGET_VELOCITY_YAW_RATE_MASK, SetPositionTargetLocalNedMsg, decode_vehicle_heartbeat,
     encode_frame,
 };
@@ -2070,4 +2072,195 @@ fn mcu_sim_rx_fresh_boot2_operator_commands_increment_raw_and_accepted_counts() 
         mux.step(1_040_000).authority(),
         ControlAuthority::CompanionTeleop
     );
+}
+
+// spec: mavlink-edge / Runtime #148 AUTOPILOT_VERSION discovery via MAV_CMD_REQUEST_MESSAGE (512)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_bench_autopilot_version_gates_pre_loaded_and_tracks_hello_and_reboot() {
+    let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+    let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+    let trunk_cfg = TrunkConfig {
+        sysid: 1,
+        mavlink_udp: Some("127.0.0.1:0".to_string()),
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rd, comp_wr, trunk_cfg.clone()).unwrap();
+    let edge = start_trunk_mavlink_udp(&trunk_cfg, &handle).await.unwrap();
+    let gcs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let req_512 = gcs_frame(MavlinkMessage::CommandLong(CommandLongMsg {
+        target_system: 1,
+        target_component: MAV_COMP_ID_AUTOPILOT1,
+        command: MAV_CMD_REQUEST_MESSAGE,
+        confirmation: 0,
+        param1: 148.0,
+        param2: 0.0,
+        param3: 0.0,
+        param4: 0.0,
+        param5: 0.0,
+        param6: 0.0,
+        param7: 0.0,
+    }));
+
+    // 1. Pre-Loaded (no telemetry yet): DirectBench denies 512(148) with zero #148 emitted so
+    //    the placeholder Quadcopter domain never leaks into capabilities.
+    send_and_expect_ack(
+        &gcs,
+        edge.local_addr(),
+        &req_512,
+        MAV_CMD_REQUEST_MESSAGE,
+        MAV_RESULT_DENIED,
+    )
+    .await;
+    assert!(
+        recv_matching(&gcs, Duration::from_millis(80), |f| match f.message {
+            MavlinkMessage::AutopilotVersion(v) => Some(v),
+            _ => None,
+        })
+        .await
+        .is_none(),
+        "pre-Loaded DirectBench must never emit #148"
+    );
+
+    async fn recv_accepted_version(sock: &UdpSocket) -> AutopilotVersionMsg {
+        let mut ack_ok = false;
+        let mut ver: Option<AutopilotVersionMsg> = None;
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!ack_ok || ver.is_none()) && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (n, _) = timeout(rem, sock.recv_from(&mut buf))
+                .await
+                .expect("expected #77 ACCEPTED + #148")
+                .unwrap();
+            for f in MavlinkStreamParser::new()
+                .push_bytes(&buf[..n])
+                .into_iter()
+                .flatten()
+            {
+                match f.message {
+                    MavlinkMessage::CommandAck(ack) if ack.command == MAV_CMD_REQUEST_MESSAGE => {
+                        assert_eq!(ack.result, MAV_RESULT_ACCEPTED);
+                        ack_ok = true;
+                    }
+                    MavlinkMessage::AutopilotVersion(v) => ver = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        ver.expect("missing #148 AUTOPILOT_VERSION")
+    }
+
+    let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut health = handle.health_receiver();
+
+    // 2. Post-Loaded Biped telemetry BEFORE HelloFrame: #148 returns [0; 8] build ID and
+    //    clears SET_POSITION_TARGET_LOCAL_NED for legged domain.
+    let biped_telem = make_telemetry(
+        100_000,
+        Some(VehicleDomain::Biped),
+        ParamLoadStatus::Loaded,
+        ControlAuthority::McuFailsafe,
+    );
+    let biped_bytes = encode_mcu_frame(&McuFrame::Telemetry(biped_telem), &mut wire_buf)
+        .unwrap()
+        .to_vec();
+    mcu_io.write_all(&biped_bytes).await.unwrap();
+    timeout(
+        Duration::from_secs(1),
+        health.wait_for(|h| h.mcu_domain == Some(VehicleDomain::Biped)),
+    )
+    .await
+    .expect("trunk must confirm Loaded Biped")
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gcs.send_to(&req_512, edge.local_addr()).await.unwrap();
+    let v_pre_hello = recv_accepted_version(&gcs).await;
+    assert_eq!(v_pre_hello.flight_custom_version, [0u8; 8]);
+    assert_eq!(
+        v_pre_hello.middleware_custom_version,
+        bbwire::WIRE_BUILD_ID.to_le_bytes()
+    );
+    assert_eq!(
+        v_pre_hello.capabilities,
+        MAV_PROTOCOL_CAPABILITY_MAVLINK2 | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+    );
+
+    // 3. Boot 1 HelloFrame + Loaded Biped telemetry: #148 reports Boot 1 build_id.
+    let build1: u64 = 0xCAFE_BABE_1234_5678;
+    let mut h1 = HelloFrame::current(0x1111);
+    h1.build_id = build1;
+    let h1_bytes = encode_mcu_frame(&McuFrame::Hello(h1), &mut wire_buf)
+        .unwrap()
+        .to_vec();
+    mcu_io.write_all(&h1_bytes).await.unwrap();
+    let biped_telem2 = make_telemetry(
+        120_000,
+        Some(VehicleDomain::Biped),
+        ParamLoadStatus::Loaded,
+        ControlAuthority::McuFailsafe,
+    );
+    let biped_bytes2 = encode_mcu_frame(&McuFrame::Telemetry(biped_telem2), &mut wire_buf)
+        .unwrap()
+        .to_vec();
+    mcu_io.write_all(&biped_bytes2).await.unwrap();
+    timeout(
+        Duration::from_secs(1),
+        health.wait_for(|h| {
+            h.peer_build_id == Some(build1) && h.mcu_domain == Some(VehicleDomain::Biped)
+        }),
+    )
+    .await
+    .expect("trunk must confirm Boot 1 Hello + Biped telemetry")
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gcs.send_to(&req_512, edge.local_addr()).await.unwrap();
+    let v_boot1 = recv_accepted_version(&gcs).await;
+    assert_eq!(v_boot1.flight_custom_version, build1.to_le_bytes());
+    assert_eq!(
+        v_boot1.capabilities,
+        MAV_PROTOCOL_CAPABILITY_MAVLINK2 | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+    );
+
+    // 4. MCU reboot (Boot 2 HelloFrame with new nonce & build_id) + Loaded Rover telemetry:
+    //    #148 updates immediately to Boot 2 build_id and rigid Rover capabilities.
+    let build2: u64 = 0x8765_4321_FEED_FACE;
+    let mut h2 = HelloFrame::current(0x2222);
+    h2.build_id = build2;
+    let h2_bytes = encode_mcu_frame(&McuFrame::Hello(h2), &mut wire_buf)
+        .unwrap()
+        .to_vec();
+    mcu_io.write_all(&h2_bytes).await.unwrap();
+    let rover_telem = make_telemetry(
+        50_000,
+        Some(VehicleDomain::Rover),
+        ParamLoadStatus::Loaded,
+        ControlAuthority::McuFailsafe,
+    );
+    let rover_bytes = encode_mcu_frame(&McuFrame::Telemetry(rover_telem), &mut wire_buf)
+        .unwrap()
+        .to_vec();
+    mcu_io.write_all(&rover_bytes).await.unwrap();
+    timeout(
+        Duration::from_secs(1),
+        health.wait_for(|h| {
+            h.peer_build_id == Some(build2) && h.mcu_domain == Some(VehicleDomain::Rover)
+        }),
+    )
+    .await
+    .expect("trunk must confirm Boot 2 Hello + Rover telemetry")
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gcs.send_to(&req_512, edge.local_addr()).await.unwrap();
+    let v_boot2 = recv_accepted_version(&gcs).await;
+    assert_eq!(v_boot2.flight_custom_version, build2.to_le_bytes());
+    assert_eq!(
+        v_boot2.capabilities,
+        MAV_PROTOCOL_CAPABILITY_MAVLINK2
+            | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+            | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+    );
+
+    edge.stop().await;
+    let _ = handle.shutdown().await;
 }

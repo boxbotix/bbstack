@@ -1236,6 +1236,7 @@ impl BblinkTeleopArbiter {
             crsf_link_healthy: telemetry.active_authority == ControlAuthority::DirectCrsfOverride,
             companion_trunk_healthy: obs.health.state == LinkHealthState::Healthy,
             last_rtt_us: obs.health.last_rtt_us,
+            mcu_build_id: obs.health.peer_build_id,
             local_position: None,
             global_position: None,
         };
@@ -1803,5 +1804,124 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // spec: mavlink-edge / Runtime #148 AUTOPILOT_VERSION discovery via MAV_CMD_REQUEST_MESSAGE (512)
+    #[tokio::test]
+    async fn bblink_ipc_plumbs_peer_build_id_into_edge_state_input() {
+        use crate::mavlink::{
+            CommandLongMsg, MAV_CMD_REQUEST_MESSAGE, MAV_RESULT_ACCEPTED, MavlinkFrame,
+            MavlinkMessage,
+        };
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbwire::{
+            HelloFrame, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry, encode_mcu_frame,
+        };
+
+        let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+        let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+        let handle = spawn_companion_trunk_io(comp_rd, comp_wr, TrunkConfig::default()).unwrap();
+        let mut health = handle.health_receiver();
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+        assert!(arbiter.handle_link_state([0x11; 16], 2));
+
+        let req_512 = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                command: MAV_CMD_REQUEST_MESSAGE,
+                confirmation: 0,
+                param1: 148.0,
+                param2: 0.0,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+            }),
+        };
+
+        // 1. Loaded telemetry before HelloFrame -> EdgeStateInput.mcu_build_id is None -> [0; 8].
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let telem = McuTelemetry {
+            uptime_us: 100_000,
+            domain: Some(VehicleDomain::Rover),
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        let t_bytes = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&t_bytes).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            health.wait_for(|h| h.mcu_domain == Some(VehicleDomain::Rover)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = arbiter.step_tick(0);
+        let pre = arbiter.mavlink.handle_inbound_frame(1_000, &req_512);
+        assert_eq!(pre.outbound_frames.len(), 2);
+        assert!(matches!(
+            pre.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(ack) if ack.result == MAV_RESULT_ACCEPTED
+        ));
+        match pre.outbound_frames[1].message {
+            MavlinkMessage::AutopilotVersion(v) => {
+                assert_eq!(v.flight_custom_version, [0u8; 8]);
+            }
+            ref other => panic!("expected #148, got {other:?}"),
+        }
+
+        // 2. HelloFrame + Loaded telemetry -> EdgeStateInput.mcu_build_id is Some(build_id).
+        let build_id: u64 = 0x0102_0304_0506_0708;
+        let mut hello = HelloFrame::current(42);
+        hello.build_id = build_id;
+        let h_bytes = encode_mcu_frame(&McuFrame::Hello(hello), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&h_bytes).await.unwrap();
+        let mut telem2 = telem;
+        telem2.uptime_us = 120_000;
+        let t2_bytes = encode_mcu_frame(&McuFrame::Telemetry(telem2), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&t2_bytes).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            health.wait_for(|h| {
+                h.peer_build_id == Some(build_id) && h.mcu_domain == Some(VehicleDomain::Rover)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = arbiter.step_tick(20_000);
+        let post = arbiter.mavlink.handle_inbound_frame(21_000, &req_512);
+        assert_eq!(post.outbound_frames.len(), 2);
+        match post.outbound_frames[1].message {
+            MavlinkMessage::AutopilotVersion(v) => {
+                assert_eq!(
+                    v.flight_custom_version,
+                    [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+                );
+            }
+            ref other => panic!("expected #148, got {other:?}"),
+        }
+
+        let _ = handle.shutdown().await;
     }
 }
