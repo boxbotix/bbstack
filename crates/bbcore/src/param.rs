@@ -1785,6 +1785,56 @@ pub struct BootParamState {
 }
 
 impl BootParamState {
+    /// Projects this boot parameter state onto a Wire v8 [`bbwire::ParamSnapshot`], omitting
+    /// parameter values whenever [`Self::status`] is not [`BootParamStatus::Loaded`] and leaving
+    /// `session_nonce` as `0` to be stamped once at transmission by [`bbwire::McuTrunkEndpoint`].
+    ///
+    /// Gain positions `0..20` are pinned 1-to-1 to `docs/architecture/mavlink-0xb1-setup-contract.md`
+    /// § 3 indices `15..=34`.
+    #[must_use]
+    pub const fn to_wire_snapshot(&self) -> bbwire::ParamSnapshot {
+        match self.status {
+            BootParamStatus::Loaded { generation, .. } => bbwire::ParamSnapshot {
+                session_nonce: 0,
+                param_status: bbwire::ParamLoadStatus::Loaded,
+                generation,
+                values: Some(bbwire::ParamSnapshotValues {
+                    gyro_bias_rad_s: self.active_params.gyro_bias_rad_s,
+                    accel_bias_m_s2: self.active_params.accel_bias_m_s2,
+                    accel_scale: self.active_params.accel_scale,
+                    imu_rotation: match self.active_params.imu_rotation {
+                        BoardRotation::Identity => 0,
+                        BoardRotation::Roll180Yaw270 => 1,
+                    },
+                    vehicle_domain: self.active_params.vehicle_domain,
+                    actuator_pwm_hz: self.active_params.actuator_pwm_hz,
+                    rc_receiver_mode: self.active_params.rc_receiver_mode.to_raw(),
+                    rc_policy: self.active_params.rc_policy.to_raw(),
+                    trunk_baud: self.active_params.trunk_baud.to_raw(),
+                    gains: self.active_params.gains.as_array(),
+                }),
+            },
+            BootParamStatus::UnsupportedNewerVersion { generation, .. } => bbwire::ParamSnapshot {
+                session_nonce: 0,
+                param_status: bbwire::ParamLoadStatus::UnsupportedNewerVersion,
+                generation,
+                values: None,
+            },
+            BootParamStatus::CorruptUnrecovered => bbwire::ParamSnapshot {
+                session_nonce: 0,
+                param_status: bbwire::ParamLoadStatus::CorruptUnrecovered,
+                generation: 0,
+                values: None,
+            },
+            BootParamStatus::FlashReadFailed => bbwire::ParamSnapshot {
+                session_nonce: 0,
+                param_status: bbwire::ParamLoadStatus::FlashReadFailed,
+                generation: 0,
+                values: None,
+            },
+        }
+    }
+
     /// Loads non-volatile parameters over `store` and derives the boot [`crate::actuator::ActuatorConfig`].
     pub fn load_ecc<F: SlotReadFlash>(
         store: &mut ParamStore<F>,
@@ -6182,6 +6232,151 @@ mod tests {
     impl BootParamState {
         fn erase_guard_check(&self, flash: &StrictH7SimFlash) -> usize {
             flash.erase_calls
+        }
+    }
+
+    // spec: crsf-mux / Drift-free CommandMux arm_blockers bitmask equivalent to pre-arm gates
+    #[test]
+    fn boot_param_state_to_wire_snapshot_pins_35_fields_and_20_distinguishable_gains_and_failure_statuses()
+     {
+        // Independent expected vector for all 35 fields (indices 15..=34 in
+        // docs/architecture/mavlink-0xb1-setup-contract.md § 3 are 20 strictly distinguishable
+        // valid gains, so swapping any two gain positions fails this test).
+        let expected_gains: [f32; 20] = [
+            0.55, // idx 15: QUAD_HOVER_THR
+            0.31, // idx 16: QUAD_DESC_THR
+            0.43, // idx 17: QUAD_DESC_MAX
+            0.61, // idx 18: QUAD_MAX_TILT
+            2.15, // idx 19: QUAD_MAX_YAWR
+            0.22, // idx 20: QUAD_VEL_XY_KP
+            0.17, // idx 21: QUAD_VEL_Z_KP
+            4.85, // idx 22: QUAD_ATT_KP
+            0.19, // idx 23: QUAD_RATE_RP_KP
+            0.28, // idx 24: QUAD_RATE_YAW_KP
+            6.50, // idx 25: ROVER_MAX_SPD
+            1.85, // idx 26: ROVER_MAX_YAWR
+            0.33, // idx 27: ROVER_SPD_KP
+            0.29, // idx 28: ROVER_YAWR_KP
+            1.42, // idx 29: ROVER_COURSE_KP
+            4.35, // idx 30: BOAT_MAX_SURGE
+            1.65, // idx 31: BOAT_MAX_YAWR
+            0.37, // idx 32: BOAT_SURGE_KP
+            0.34, // idx 33: BOAT_YAWR_KP
+            0.23, // idx 34: BOAT_LAT_TRIM_KP
+        ];
+        // Verify all 20 expected gain values are pairwise distinct.
+        for i in 0..20 {
+            for j in (i + 1)..20 {
+                assert_ne!(
+                    expected_gains[i].to_bits(),
+                    expected_gains[j].to_bits(),
+                    "gain oracle indices {i} and {j} must be distinguishable"
+                );
+            }
+        }
+
+        let params = ParamBlock {
+            gyro_bias_rad_s: [-0.011, 0.022, -0.033],
+            accel_bias_m_s2: [0.14, -0.25, 0.36],
+            accel_scale: [1.015, 0.985, 1.025],
+            imu_rotation: BoardRotation::Identity,
+            actuator_pwm_hz: 250,
+            vehicle_domain: 2, // SurfaceBoat
+            rc_receiver_mode: RcReceiverMode::GhstHalfDuplexSwapped,
+            rc_policy: RcPolicy::Optional,
+            gains: DomainGains {
+                quad_hover_throttle_norm: expected_gains[0],
+                quad_descent_throttle_norm: expected_gains[1],
+                quad_descent_max_throttle_norm: expected_gains[2],
+                quad_max_tilt_rad: expected_gains[3],
+                quad_max_yaw_rate_rad_s: expected_gains[4],
+                quad_vel_xy_kp: expected_gains[5],
+                quad_vel_z_kp: expected_gains[6],
+                quad_att_kp: expected_gains[7],
+                quad_rate_rp_kp: expected_gains[8],
+                quad_rate_yaw_kp: expected_gains[9],
+                rover_max_speed_m_s: expected_gains[10],
+                rover_max_yaw_rate_rad_s: expected_gains[11],
+                rover_speed_kp: expected_gains[12],
+                rover_yaw_rate_kp: expected_gains[13],
+                rover_course_kp: expected_gains[14],
+                boat_max_surge_m_s: expected_gains[15],
+                boat_max_yaw_rate_rad_s: expected_gains[16],
+                boat_surge_kp: expected_gains[17],
+                boat_yaw_rate_kp: expected_gains[18],
+                boat_lat_trim_kp: expected_gains[19],
+            },
+            trunk_baud: TrunkBaudProfile::HighSpeed3M,
+        };
+        assert!(params.is_valid());
+
+        let loaded = BootParamState {
+            active_params: params,
+            actuator_config: crate::mixer::domain_actuator_config(
+                bbwire::VehicleDomain::SurfaceBoat,
+            ),
+            status: BootParamStatus::Loaded {
+                generation: 17,
+                formatted_fresh: false,
+                corrupt_slots_skipped: 0,
+            },
+        };
+        let snap = loaded.to_wire_snapshot();
+        assert_eq!(snap.session_nonce, 0);
+        assert_eq!(snap.param_status, bbwire::ParamLoadStatus::Loaded);
+        assert_eq!(snap.generation, 17);
+        assert!(snap.has_valid_payload());
+        let v = snap.values.expect("Loaded boot state must project values");
+        assert_eq!(v.gyro_bias_rad_s, [-0.011, 0.022, -0.033]);
+        assert_eq!(v.accel_bias_m_s2, [0.14, -0.25, 0.36]);
+        assert_eq!(v.accel_scale, [1.015, 0.985, 1.025]);
+        assert_eq!(v.imu_rotation, 0);
+        assert_eq!(v.vehicle_domain, 2);
+        assert_eq!(v.actuator_pwm_hz, 250);
+        assert_eq!(v.rc_receiver_mode, 3);
+        assert_eq!(v.rc_policy, 1);
+        assert_eq!(v.trunk_baud, 1);
+        assert_eq!(v.gains, expected_gains);
+
+        // Also check Roll180Yaw270 -> 1 and all non-Loaded failure statuses directly -> values: None.
+        let mut rot_loaded = loaded;
+        rot_loaded.active_params.imu_rotation = BoardRotation::Roll180Yaw270;
+        assert_eq!(
+            rot_loaded.to_wire_snapshot().values.unwrap().imu_rotation,
+            1
+        );
+
+        for (boot_status, expected_wire_status, expected_gen) in [
+            (
+                BootParamStatus::UnsupportedNewerVersion {
+                    version: 3,
+                    generation: 77,
+                },
+                bbwire::ParamLoadStatus::UnsupportedNewerVersion,
+                77,
+            ),
+            (
+                BootParamStatus::CorruptUnrecovered,
+                bbwire::ParamLoadStatus::CorruptUnrecovered,
+                0,
+            ),
+            (
+                BootParamStatus::FlashReadFailed,
+                bbwire::ParamLoadStatus::FlashReadFailed,
+                0,
+            ),
+        ] {
+            let err_boot = BootParamState {
+                active_params: params,
+                actuator_config: crate::actuator::ActuatorConfig::all_zero_safe(),
+                status: boot_status,
+            };
+            let err_snap = err_boot.to_wire_snapshot();
+            assert_eq!(err_snap.session_nonce, 0);
+            assert_eq!(err_snap.param_status, expected_wire_status);
+            assert_eq!(err_snap.generation, expected_gen);
+            assert_eq!(err_snap.values, None);
+            assert!(err_snap.has_valid_payload());
         }
     }
 }

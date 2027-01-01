@@ -100,6 +100,7 @@ fn make_biped_telem(uptime_us: u64, armed: bool, authority: ControlAuthority) ->
         param_status: ParamLoadStatus::Loaded,
         active_authority: authority,
         armed,
+        arm_blockers: 0,
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         imu: ImuTelemetry::Sample {
             sample_mcu_us: uptime_us.saturating_sub(500),
@@ -130,6 +131,7 @@ fn make_obs(
         boot_loaded_confirmed_us: Some(1_000),
         telemetry: Some((telem, 100_000)),
         telemetry_in_current_lock_session: state == LinkHealthState::Healthy,
+        param_snapshot: None,
         joint_telemetry: None,
         joint_telemetry_clock: None,
         clock_sync_bounds: (state == LinkHealthState::Healthy).then_some(ClockSyncBounds {
@@ -1932,10 +1934,12 @@ async fn u2d2_100hz_mock_bus_soak_and_mcap_foxglove_joint_telemetry_validation()
         "expected per-servo 11_100 mV, 37 C, and latency_timer_ms=1"
     );
 
-    // Verify channel_specs preserves all 6 prior topics in exact order + `/joint/telemetry` 7th.
+    // Verify channel_specs preserves all prior topics in exact order (`/joint/telemetry` 7th,
+    // `/mcu/param_snapshot` 8th).
     let spec_topics: Vec<&str> = channel_specs().iter().map(|s| s.topic).collect();
-    assert_eq!(spec_topics.len(), 7);
+    assert_eq!(spec_topics.len(), 8);
     assert_eq!(spec_topics[6], TOPIC_JOINT_TELEMETRY);
+    assert_eq!(spec_topics[7], bbnav::mcap_log::TOPIC_PARAM_SNAPSHOT);
     let _ = ws.close(None).await;
     let _ = live.stop().await;
     let _ = decode_companion_frame(&[]);

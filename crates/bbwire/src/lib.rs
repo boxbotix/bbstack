@@ -61,7 +61,31 @@ const fn parse_u64_dec(s: &str) -> u64 {
 }
 
 /// Wire framing protocol version carried at byte `0` of the pre-deserialize header.
-pub const WIRE_PROTOCOL_VERSION: u8 = 7;
+pub const WIRE_PROTOCOL_VERSION: u8 = 8;
+
+/// Boot parameters failed to load (`ParamLoadStatus != Loaded` / `CommandMux` unloaded).
+pub const ARM_BLOCKER_PARAMS_NOT_LOADED: u16 = 1 << 0;
+/// Complete MCU stationarity (`StationaryDetector` and, on legged domains, `JointBus`) is not met.
+pub const ARM_BLOCKER_VEHICLE_NOT_STATIONARY: u16 = 1 << 1;
+/// `RcPolicy::Required` only: no fresh, finite, `LQ > 0` RC link snapshot.
+pub const ARM_BLOCKER_RC_LINK_LOST: u16 = 1 << 2;
+/// `RcPolicy::Required` only: fresh RC propulsion axis is outside the neutral idle band.
+pub const ARM_BLOCKER_RC_PROPULSION_NOT_IDLE: u16 = 1 << 3;
+/// `RcPolicy::Required` only: fresh RC arm switch is high without a prior clean disarm.
+pub const ARM_BLOCKER_RC_ARM_SWITCH_HOT: u16 = 1 << 4;
+/// `RcPolicy::Optional` only: companion has not sent `CompanionMode::Disarmed` since boot/disarm.
+pub const ARM_BLOCKER_MISSING_PRIOR_COMPANION_DISARM: u16 = 1 << 5;
+/// Fresh RC link holds `arm_switch_active == false` (normal disarmed position under
+/// `RcPolicy::Required`; active `NetworkArmReject::RcSwitchVeto` under `RcPolicy::Optional`).
+pub const ARM_BLOCKER_RC_ARM_SWITCH_LOW: u16 = 1 << 6;
+/// Command source is not neutral (`Required`: fresh RC without override and no fresh neutral
+/// companion command; `Optional`: fresh RC override active or no fresh neutral companion command).
+pub const ARM_BLOCKER_COMPANION_SETPOINT_NOT_NEUTRAL: u16 = 1 << 7;
+/// `RcPolicy::Required` only: fresh RC is low and idle, awaiting a fresh clean low RC frame after
+/// a latch reset (e.g., `AutonomousAction::Disarm`, `set_domain`, or `set_rc_policy`).
+pub const ARM_BLOCKER_RC_CLEAN_DISARM_PENDING: u16 = 1 << 8;
+/// Bitmask of all defined Wire v8 `arm_blockers` bits (`0..=8`; reserved bits `9..=15` must be 0).
+pub const ARM_BLOCKER_KNOWN_MASK: u16 = 0x01FF;
 
 /// Maximum joint count supported by fixed-LE `JointBus` wire frames (`16` axes).
 pub const MAX_JOINTS: usize = 16;
@@ -207,6 +231,7 @@ pub struct McuTelemetry {
     pub param_status: ParamLoadStatus,
     pub active_authority: ControlAuthority,
     pub armed: bool,
+    pub arm_blockers: u16,
     pub quat_wxyz: [f32; 4],
     pub imu: ImuTelemetry,
     pub imu_fault_count: u32,
@@ -215,6 +240,28 @@ pub struct McuTelemetry {
     pub failsafe_count: u32,
     pub crc_error_count: u32,
     pub schema_mismatch_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParamSnapshotValues {
+    pub gyro_bias_rad_s: [f32; 3],
+    pub accel_bias_m_s2: [f32; 3],
+    pub accel_scale: [f32; 3],
+    pub imu_rotation: u8,
+    pub vehicle_domain: u8,
+    pub actuator_pwm_hz: u16,
+    pub rc_receiver_mode: u8,
+    pub rc_policy: u8,
+    pub trunk_baud: u8,
+    pub gains: [f32; 20],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParamSnapshot {
+    pub session_nonce: u32,
+    pub param_status: ParamLoadStatus,
+    pub generation: u32,
+    pub values: Option<ParamSnapshotValues>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +324,7 @@ pub enum McuFrame {
     Pong(PongFrame),
     Hello(HelloFrame),
     JointTelemetry(JointTelemetry),
+    ParamSnapshot(ParamSnapshot),
 }
 // END_WIRE_SCHEMA
 
@@ -574,6 +622,13 @@ impl McuTelemetry {
         matches!(self.param_status, ParamLoadStatus::Loaded) == self.domain.is_some()
     }
 
+    /// Returns `true` iff no reserved bits (`9..=15`) are set in [`Self::arm_blockers`].
+    #[inline]
+    #[must_use]
+    pub const fn has_valid_arm_blockers(&self) -> bool {
+        (self.arm_blockers & !ARM_BLOCKER_KNOWN_MASK) == 0
+    }
+
     /// Returns `(sample_age_us, body_rates_rad_s)` when `self.imu` is [`ImuTelemetry::Sample`],
     /// `sample_mcu_us <= self.uptime_us`, `self.uptime_us - sample_mcu_us <= max_age_us`, and all
     /// sample floats are finite.
@@ -594,6 +649,86 @@ impl McuTelemetry {
                 (age_us <= max_age_us).then_some((age_us, body_rates_rad_s))
             }
         }
+    }
+}
+
+impl ParamSnapshotValues {
+    /// Returns `true` iff every scalar enum discriminant, PWM rate, calibration float, and
+    /// `DomainGains` entry (including sub-hover quad descent bounds `0 < descent <= max_descent < hover < 1`)
+    /// is finite and within valid `BBPM` v2 bounds.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.gyro_bias_rad_s.iter().all(|v| v.is_finite())
+            && self.accel_bias_m_s2.iter().all(|v| v.is_finite())
+            && self.accel_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+            && self.imu_rotation <= 1
+            && self.vehicle_domain <= 4
+            && self.actuator_pwm_hz >= 50
+            && self.rc_receiver_mode <= 3
+            && self.rc_policy <= 1
+            && self.trunk_baud <= 1
+            && self.gains.iter().all(|v| v.is_finite() && *v > 0.0)
+            && self.gains[0] < 1.0
+            && self.gains[1] <= self.gains[2]
+            && self.gains[2] < self.gains[0]
+    }
+
+    /// Bitwise equality across all 35 active parameter fields (including IEEE-754 float bit
+    /// patterns) so `-0.0` vs `+0.0` or `NaN` never misbehaves in change-coalescing checks.
+    #[must_use]
+    pub fn bits_eq(&self, other: &Self) -> bool {
+        self.gyro_bias_rad_s.map(f32::to_bits) == other.gyro_bias_rad_s.map(f32::to_bits)
+            && self.accel_bias_m_s2.map(f32::to_bits) == other.accel_bias_m_s2.map(f32::to_bits)
+            && self.accel_scale.map(f32::to_bits) == other.accel_scale.map(f32::to_bits)
+            && self.imu_rotation == other.imu_rotation
+            && self.vehicle_domain == other.vehicle_domain
+            && self.actuator_pwm_hz == other.actuator_pwm_hz
+            && self.rc_receiver_mode == other.rc_receiver_mode
+            && self.rc_policy == other.rc_policy
+            && self.trunk_baud == other.trunk_baud
+            && self.gains.map(f32::to_bits) == other.gains.map(f32::to_bits)
+    }
+}
+
+impl ParamSnapshot {
+    /// Returns `true` iff `values` is `Some(_)` when and only when `param_status` is
+    /// [`ParamLoadStatus::Loaded`].
+    #[inline]
+    #[must_use]
+    pub const fn has_consistent_status(&self) -> bool {
+        matches!(self.param_status, ParamLoadStatus::Loaded) == self.values.is_some()
+    }
+
+    /// Returns `true` iff status/values match and, when `Loaded`, generation lies in `1..u32::MAX`
+    /// and every active field passes [`ParamSnapshotValues::is_valid`].
+    #[must_use]
+    pub fn has_valid_payload(&self) -> bool {
+        if !self.has_consistent_status() {
+            return false;
+        }
+        match &self.values {
+            Some(v) => self.generation != 0 && self.generation != u32::MAX && v.is_valid(),
+            None => true,
+        }
+    }
+
+    /// Returns `true` iff `session_nonce != 0` and [`Self::has_valid_payload`] holds.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.session_nonce != 0 && self.has_valid_payload()
+    }
+
+    /// Bitwise content equality ignoring `session_nonce` (used by [`McuTrunkEndpoint`] to detect
+    /// parameter changes and coalesce pending snapshot transmissions).
+    #[must_use]
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.param_status == other.param_status
+            && self.generation == other.generation
+            && match (&self.values, &other.values) {
+                (Some(a), Some(b)) => a.bits_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -734,6 +869,7 @@ mod tests {
                 param_status: ParamLoadStatus::Loaded,
                 active_authority: ControlAuthority::CompanionTeleop,
                 armed: true,
+                arm_blockers: 0,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 imu: ImuTelemetry::Sample {
                     sample_mcu_us: 104_000,
@@ -779,16 +915,18 @@ mod tests {
             "pubenumParamLoadStatus{Loaded,UnsupportedNewerVersion,CorruptUnrecovered,FlashReadFailed,}",
             "pubstructMcuTelemetry{pubuptime_us:u64,pubdomain:Option<VehicleDomain>,",
             "pubparam_status:ParamLoadStatus,",
-            "pubactive_authority:ControlAuthority,pubarmed:bool,pubquat_wxyz:[f32;4],",
+            "pubactive_authority:ControlAuthority,pubarmed:bool,pubarm_blockers:u16,pubquat_wxyz:[f32;4],",
             "pubimu:ImuTelemetry,pubimu_fault_count:u32,publoop_dt_us:u16,",
             "pubmax_loop_dt_us:u16,pubfailsafe_count:u32,pubcrc_error_count:u32,pubschema_mismatch_count:u32,}",
+            "pubstructParamSnapshotValues{pubgyro_bias_rad_s:[f32;3],pubaccel_bias_m_s2:[f32;3],pubaccel_scale:[f32;3],pubimu_rotation:u8,pubvehicle_domain:u8,pubactuator_pwm_hz:u16,pubrc_receiver_mode:u8,pubrc_policy:u8,pubtrunk_baud:u8,pubgains:[f32;20],}",
+            "pubstructParamSnapshot{pubsession_nonce:u32,pubparam_status:ParamLoadStatus,pubgeneration:u32,pubvalues:Option<ParamSnapshotValues>,}",
             "pubstructJointTelemetry{pubuptime_us:u64,pubactive_mask:u16,pubpos_le:[u8;32],pubvel_le:[u8;32],pubtrq_le:[u8;32],pubkp_scale:[u8;16],pubkd_scale:[u8;16],pubvbus_mv:[u16;2],pubtemp_c:[i8;16],pubfault:[u8;16],}",
             "pubstructPingFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,}",
             "pubstructPongFrame{pubping_seq:u32,pubt1_companion_tx_us:u64,pubt2_mcu_rx_us:u64,pubt3_mcu_tx_us:u64,}",
             "pubstructArmRequestFrame{pubseq:u32,pubmcu_session_nonce:u32,pubtimestamp_us:u64,pubsync_ping_seq:u32,pubsync_t3_mcu_us:u64,}",
             "pubstructHelloFrame{pubwire_version:u8,pubschema_hash:u32,pubbuild_id:u64,pubsession_nonce:u32,publast_arm_seq:Option<u32>,}",
             "pubenumCompanionFrame{Command(CompanionCommand),Ping(PingFrame),Hello(HelloFrame),ArmRequest(ArmRequestFrame),}",
-            "pubenumMcuFrame{Telemetry(McuTelemetry),Pong(PongFrame),Hello(HelloFrame),JointTelemetry(JointTelemetry),}"
+            "pubenumMcuFrame{Telemetry(McuTelemetry),Pong(PongFrame),Hello(HelloFrame),JointTelemetry(JointTelemetry),ParamSnapshot(ParamSnapshot),}"
         )
         .as_bytes();
         let expected_schema_hash = oracle_crc32c_bitwise(CANONICAL_NORMALIZED_SCHEMA);
@@ -959,6 +1097,7 @@ mod tests {
                     param_status: ParamLoadStatus::Loaded,
                     active_authority: authority,
                     armed: true,
+                    arm_blockers: 0,
                     quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                     imu: ImuTelemetry::Unavailable,
                     imu_fault_count: 13,
@@ -968,7 +1107,7 @@ mod tests {
                     crc_error_count: 11,
                     schema_mismatch_count: 12,
                 });
-                let mut expected_unavail_payload = [0u8; 30];
+                let mut expected_unavail_payload = [0u8; 31];
                 expected_unavail_payload[0] = 0x00; // McuFrame::Telemetry discriminant = 0
                 expected_unavail_payload[1] = 0x07; // uptime_us = 7
                 expected_unavail_payload[2] = 0x01; // Option::Some
@@ -976,14 +1115,15 @@ mod tests {
                 expected_unavail_payload[4] = 0x00; // ParamLoadStatus::Loaded
                 expected_unavail_payload[5] = auth_disc;
                 expected_unavail_payload[6] = 0x01; // armed = true
-                expected_unavail_payload[7..11].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
-                expected_unavail_payload[23] = 0x00; // ImuTelemetry::Unavailable discriminant = 0
-                expected_unavail_payload[24] = 0x0D; // imu_fault_count = 13
-                expected_unavail_payload[25] = 0x08; // loop_dt_us = 8
-                expected_unavail_payload[26] = 0x09; // max_loop_dt_us = 9
-                expected_unavail_payload[27] = 0x0A; // failsafe_count = 10
-                expected_unavail_payload[28] = 0x0B; // crc_error_count = 11
-                expected_unavail_payload[29] = 0x0C; // schema_mismatch_count = 12
+                expected_unavail_payload[7] = 0x00; // arm_blockers = 0
+                expected_unavail_payload[8..12].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
+                expected_unavail_payload[24] = 0x00; // ImuTelemetry::Unavailable discriminant = 0
+                expected_unavail_payload[25] = 0x0D; // imu_fault_count = 13
+                expected_unavail_payload[26] = 0x08; // loop_dt_us = 8
+                expected_unavail_payload[27] = 0x09; // max_loop_dt_us = 9
+                expected_unavail_payload[28] = 0x0A; // failsafe_count = 10
+                expected_unavail_payload[29] = 0x0B; // crc_error_count = 11
+                expected_unavail_payload[30] = 0x0C; // schema_mismatch_count = 12
 
                 let wu = encode_mcu_frame(&telem_unavailable, &mut buf).unwrap();
                 assert_matches_oracle_wire(
@@ -999,6 +1139,7 @@ mod tests {
                     param_status: ParamLoadStatus::Loaded,
                     active_authority: authority,
                     armed: true,
+                    arm_blockers: 0,
                     quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                     imu: ImuTelemetry::Sample {
                         sample_mcu_us: 6,
@@ -1014,7 +1155,7 @@ mod tests {
                     crc_error_count: 11,
                     schema_mismatch_count: 12,
                 });
-                let mut expected_sample_payload = [0u8; 60];
+                let mut expected_sample_payload = [0u8; 61];
                 expected_sample_payload[0] = 0x00; // McuFrame::Telemetry discriminant = 0
                 expected_sample_payload[1] = 0x07; // uptime_us = 7
                 expected_sample_payload[2] = 0x01; // Option::Some
@@ -1022,17 +1163,18 @@ mod tests {
                 expected_sample_payload[4] = 0x00; // ParamLoadStatus::Loaded
                 expected_sample_payload[5] = auth_disc;
                 expected_sample_payload[6] = 0x01; // armed = true
-                expected_sample_payload[7..11].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
-                expected_sample_payload[23] = 0x01; // ImuTelemetry::Sample discriminant = 1
-                expected_sample_payload[24] = 0x06; // sample_mcu_us = 6
-                expected_sample_payload[25] = 0x01; // latest_read_ok = true
-                expected_sample_payload[50..54].copy_from_slice(&25.0f32.to_le_bytes()); // temp_c = 25.0
-                expected_sample_payload[54] = 0x0D; // imu_fault_count = 13
-                expected_sample_payload[55] = 0x08; // loop_dt_us = 8
-                expected_sample_payload[56] = 0x09; // max_loop_dt_us = 9
-                expected_sample_payload[57] = 0x0A; // failsafe_count = 10
-                expected_sample_payload[58] = 0x0B; // crc_error_count = 11
-                expected_sample_payload[59] = 0x0C; // schema_mismatch_count = 12
+                expected_sample_payload[7] = 0x00; // arm_blockers = 0
+                expected_sample_payload[8..12].copy_from_slice(&1.0f32.to_le_bytes()); // quat[0] = 1.0, rest 0.0
+                expected_sample_payload[24] = 0x01; // ImuTelemetry::Sample discriminant = 1
+                expected_sample_payload[25] = 0x06; // sample_mcu_us = 6
+                expected_sample_payload[26] = 0x01; // latest_read_ok = true
+                expected_sample_payload[51..55].copy_from_slice(&25.0f32.to_le_bytes()); // temp_c = 25.0
+                expected_sample_payload[55] = 0x0D; // imu_fault_count = 13
+                expected_sample_payload[56] = 0x08; // loop_dt_us = 8
+                expected_sample_payload[57] = 0x09; // max_loop_dt_us = 9
+                expected_sample_payload[58] = 0x0A; // failsafe_count = 10
+                expected_sample_payload[59] = 0x0B; // crc_error_count = 11
+                expected_sample_payload[60] = 0x0C; // schema_mismatch_count = 12
 
                 let ws = encode_mcu_frame(&telem_sample, &mut buf).unwrap();
                 assert_matches_oracle_wire(
@@ -1268,7 +1410,7 @@ mod tests {
         // 4. Legacy Wire v2..=v6 frames fail closed at byte 0 with `UnsupportedVersion(2..=6)`
         //    (`is_protocol_mismatch() == true`) in both directions, while upgraded Wire v7
         //    (`WIRE_PROTOCOL_VERSION == 7`) peers interoperate cleanly.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 8);
         assert_ne!(WIRE_SCHEMA_HASH, 0xa64a_ee57);
         assert_ne!(WIRE_SCHEMA_HASH, 0x0181_faa8);
         assert_ne!(WIRE_SCHEMA_HASH, 0x1895_2364);
@@ -1615,6 +1757,7 @@ mod tests {
             param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
+            arm_blockers: ARM_BLOCKER_KNOWN_MASK,
             quat_wxyz: [0.5, -0.5, 0.5, -0.5],
             imu: ImuTelemetry::Sample {
                 sample_mcu_us: u64::MAX - 4_000,
@@ -1671,6 +1814,7 @@ mod tests {
             param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Unavailable,
             imu_fault_count: 0,
@@ -1773,7 +1917,7 @@ mod tests {
     // spec: wire-link / Boot parameter load status and explicit unknown vehicle domain in McuTelemetry (Wire v4)
     #[test]
     fn param_load_status_and_unknown_domain_round_trip_and_v3_rejected() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 8);
         assert_ne!(WIRE_SCHEMA_HASH, 0x1895_2364);
         assert_ne!(WIRE_SCHEMA_HASH, 0xc61c_8db9);
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
@@ -1790,6 +1934,7 @@ mod tests {
                 param_status: ParamLoadStatus::Loaded,
                 active_authority: ControlAuthority::McuFailsafe,
                 armed: false,
+                arm_blockers: 0,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 imu: ImuTelemetry::Unavailable,
                 imu_fault_count: 0,
@@ -1799,7 +1944,7 @@ mod tests {
                 crc_error_count: 0,
                 schema_mismatch_count: 0,
             });
-            let mut expected = [0u8; 30];
+            let mut expected = [0u8; 31];
             expected[0] = 0x00;
             expected[1] = 42;
             expected[2] = 0x01; // Some
@@ -1807,10 +1952,11 @@ mod tests {
             expected[4] = 0x00; // ParamLoadStatus::Loaded
             expected[5] = 0x03; // McuFailsafe
             expected[6] = 0x00; // disarmed
-            expected[7..11].copy_from_slice(&1.0f32.to_le_bytes());
-            expected[23] = 0x00; // ImuTelemetry::Unavailable
-            expected[25] = 0x01; // loop_dt_us
-            expected[26] = 0x02; // max_loop_dt_us
+            expected[7] = 0x00; // arm_blockers = 0
+            expected[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+            expected[24] = 0x00; // ImuTelemetry::Unavailable
+            expected[26] = 0x01; // loop_dt_us
+            expected[27] = 0x02; // max_loop_dt_us
 
             let wire = encode_mcu_frame(&frame, &mut buf).unwrap();
             assert!(wire.len() <= MAX_WIRE_FRAME_LEN);
@@ -1832,6 +1978,7 @@ mod tests {
                 param_status: status,
                 active_authority: ControlAuthority::McuFailsafe,
                 armed: false,
+                arm_blockers: 0,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 imu: ImuTelemetry::Unavailable,
                 imu_fault_count: 0,
@@ -1841,17 +1988,18 @@ mod tests {
                 crc_error_count: 0,
                 schema_mismatch_count: 0,
             });
-            let mut expected = [0u8; 29];
+            let mut expected = [0u8; 30];
             expected[0] = 0x00;
             expected[1] = 42;
             expected[2] = 0x00; // Option::None
             expected[3] = status_disc;
             expected[4] = 0x03; // McuFailsafe
             expected[5] = 0x00; // disarmed
-            expected[6..10].copy_from_slice(&1.0f32.to_le_bytes());
-            expected[22] = 0x00; // ImuTelemetry::Unavailable
-            expected[24] = 0x01; // loop_dt_us
-            expected[25] = 0x02; // max_loop_dt_us
+            expected[6] = 0x00; // arm_blockers = 0
+            expected[7..11].copy_from_slice(&1.0f32.to_le_bytes());
+            expected[23] = 0x00; // ImuTelemetry::Unavailable
+            expected[25] = 0x01; // loop_dt_us
+            expected[26] = 0x02; // max_loop_dt_us
 
             let wire = encode_mcu_frame(&frame, &mut buf).unwrap();
             assert!(wire.len() <= MAX_WIRE_FRAME_LEN);
@@ -1881,13 +2029,14 @@ mod tests {
         }
 
         // Inconsistent (domain, param_status) pairs are rejected by typed encode, typed decode,
-        // and streaming McuFrameDecoder (CRC-valid Wire v4 raw payloads).
+        // and streaming McuFrameDecoder (CRC-valid Wire v8 raw payloads).
         let base_telem = McuTelemetry {
             uptime_us: 42,
             domain: None,
             param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Unavailable,
             imu_fault_count: 0,
@@ -1903,15 +2052,15 @@ mod tests {
             Err(EncodeError::SerializeFailure)
         );
         // Raw postcard payload for Loaded (0x00) + domain: None (0x00):
-        let mut loaded_none_payload = [0u8; 29];
+        let mut loaded_none_payload = [0u8; 30];
         loaded_none_payload[0] = 0x00; // McuFrame::Telemetry
         loaded_none_payload[1] = 42;
         loaded_none_payload[2] = 0x00; // Option::None
         loaded_none_payload[3] = 0x00; // ParamLoadStatus::Loaded
         loaded_none_payload[4] = 0x03; // McuFailsafe
-        loaded_none_payload[6..10].copy_from_slice(&1.0f32.to_le_bytes());
-        loaded_none_payload[24] = 0x01;
-        loaded_none_payload[25] = 0x02;
+        loaded_none_payload[7..11].copy_from_slice(&1.0f32.to_le_bytes());
+        loaded_none_payload[25] = 0x01;
+        loaded_none_payload[26] = 0x02;
         let raw_loaded_none = encode_raw_payload_with_header(
             WIRE_PROTOCOL_VERSION,
             WireDirection::McuToCompanion.as_byte(),
@@ -1953,16 +2102,16 @@ mod tests {
                     Err(EncodeError::SerializeFailure)
                 );
 
-                let mut bad_payload = [0u8; 30];
+                let mut bad_payload = [0u8; 31];
                 bad_payload[0] = 0x00; // McuFrame::Telemetry
                 bad_payload[1] = 42;
                 bad_payload[2] = 0x01; // Option::Some
                 bad_payload[3] = dom_disc;
                 bad_payload[4] = status_disc;
                 bad_payload[5] = 0x03; // McuFailsafe
-                bad_payload[7..11].copy_from_slice(&1.0f32.to_le_bytes());
-                bad_payload[25] = 0x01;
-                bad_payload[26] = 0x02;
+                bad_payload[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+                bad_payload[26] = 0x01;
+                bad_payload[27] = 0x02;
                 let raw_bad = encode_raw_payload_with_header(
                     WIRE_PROTOCOL_VERSION,
                     WireDirection::McuToCompanion.as_byte(),
@@ -1990,7 +2139,7 @@ mod tests {
     // spec: wire-link / Wire v6 16-axis fixed-LE JointBus framing and high-speed trunk support
     #[test]
     fn wire_v6_jointbus_worst_case_163b_180b_oracle_and_distinct_gains() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 8);
         assert_eq!(MAX_JOINTS, 16);
         assert_eq!(JOINT_SLAB_BYTES, 32);
 
@@ -2343,7 +2492,7 @@ mod tests {
     // spec: wire-link / Wire v7 one-shot ArmRequest frame, MCU Pong echo check, and wrapping Hello arm-seq floor
     #[test]
     fn wire_v7_arm_request_and_hello_last_arm_seq_worst_case_oracle_and_v6_rejected() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 8);
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
         let u32_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
         let u64_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
@@ -2434,6 +2583,416 @@ mod tests {
         assert_eq!(
             decode_mcu_frame(v6_mcu),
             Err(DecodeError::UnsupportedVersion(6))
+        );
+    }
+
+    // spec: wire-link / Wire v8 read-only ParamSnapshot frame and McuTelemetry arm_blockers
+    #[test]
+    fn wire_v8_param_snapshot_and_arm_blockers_golden_oracle_validation_and_v7_rejected() {
+        assert_eq!(WIRE_PROTOCOL_VERSION, 8);
+        assert_eq!(ARM_BLOCKER_KNOWN_MASK, 0x01FF);
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let u32_max_v = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        let u32_max_minus_1_v = [0xFE, 0xFF, 0xFF, 0xFF, 0x0F];
+        let u16_max_v = [0xFF, 0xFF, 0x03];
+
+        // 1. McuTelemetry with each valid arm_blockers bit (0..=8) and full known mask matches oracle.
+        for mask in [
+            0u16,
+            ARM_BLOCKER_PARAMS_NOT_LOADED,
+            ARM_BLOCKER_VEHICLE_NOT_STATIONARY,
+            ARM_BLOCKER_RC_LINK_LOST,
+            ARM_BLOCKER_RC_PROPULSION_NOT_IDLE,
+            ARM_BLOCKER_RC_ARM_SWITCH_HOT,
+            ARM_BLOCKER_MISSING_PRIOR_COMPANION_DISARM,
+            ARM_BLOCKER_RC_ARM_SWITCH_LOW,
+            ARM_BLOCKER_COMPANION_SETPOINT_NOT_NEUTRAL,
+            ARM_BLOCKER_RC_CLEAN_DISARM_PENDING,
+            ARM_BLOCKER_KNOWN_MASK,
+        ] {
+            let telem = McuTelemetry {
+                uptime_us: 7,
+                domain: Some(VehicleDomain::Rover),
+                param_status: ParamLoadStatus::Loaded,
+                active_authority: ControlAuthority::McuFailsafe,
+                armed: false,
+                arm_blockers: mask,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu: ImuTelemetry::Unavailable,
+                imu_fault_count: 13,
+                loop_dt_us: 8,
+                max_loop_dt_us: 9,
+                failsafe_count: 10,
+                crc_error_count: 11,
+                schema_mismatch_count: 12,
+            };
+            assert!(telem.has_valid_arm_blockers());
+            let mut expected = [0u8; 32];
+            let mut p = 0;
+            expected[p] = 0x00; // McuFrame::Telemetry
+            p += 1;
+            expected[p] = 0x07; // uptime_us
+            p += 1;
+            expected[p] = 0x01; // Some
+            p += 1;
+            expected[p] = 0x01; // Rover
+            p += 1;
+            expected[p] = 0x00; // Loaded
+            p += 1;
+            expected[p] = 0x03; // McuFailsafe
+            p += 1;
+            expected[p] = 0x00; // armed = false
+            p += 1;
+            // Independent LEB128 encoding for u16 mask <= 0x01FF (1 or 2 bytes).
+            if mask < 0x80 {
+                expected[p] = mask as u8;
+                p += 1;
+            } else {
+                expected[p] = ((mask & 0x7F) as u8) | 0x80;
+                expected[p + 1] = (mask >> 7) as u8;
+                p += 2;
+            }
+            expected[p..p + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            p += 16;
+            expected[p] = 0x00; // ImuTelemetry::Unavailable
+            p += 1;
+            expected[p] = 0x0D;
+            expected[p + 1] = 0x08;
+            expected[p + 2] = 0x09;
+            expected[p + 3] = 0x0A;
+            expected[p + 4] = 0x0B;
+            expected[p + 5] = 0x0C;
+            p += 6;
+            let frame = McuFrame::Telemetry(telem);
+            let wire = encode_mcu_frame(&frame, &mut buf).unwrap();
+            assert!(wire.len() <= MAX_WIRE_FRAME_LEN);
+            assert_matches_oracle_wire(wire, WireDirection::McuToCompanion, &expected[..p]);
+            assert_eq!(decode_mcu_frame(wire), Ok(frame));
+        }
+
+        // Reserved arm_blockers bits (9..=15) fail both encode and raw-framed decode.
+        for bit in 9u16..16 {
+            let bad_mask = 1u16 << bit;
+            let bad_telem = McuTelemetry {
+                uptime_us: 7,
+                domain: Some(VehicleDomain::Rover),
+                param_status: ParamLoadStatus::Loaded,
+                active_authority: ControlAuthority::McuFailsafe,
+                armed: false,
+                arm_blockers: bad_mask,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu: ImuTelemetry::Unavailable,
+                imu_fault_count: 0,
+                loop_dt_us: 1,
+                max_loop_dt_us: 2,
+                failsafe_count: 0,
+                crc_error_count: 0,
+                schema_mismatch_count: 0,
+            };
+            assert!(!bad_telem.has_valid_arm_blockers());
+            assert_eq!(
+                encode_mcu_frame(&McuFrame::Telemetry(bad_telem), &mut buf),
+                Err(EncodeError::SerializeFailure)
+            );
+            let mut raw = [0u8; MAX_RAW_PAYLOAD_LEN];
+            let used = postcard::to_slice(&McuFrame::Telemetry(bad_telem), &mut raw).unwrap();
+            let forged = encode_raw_payload_with_header(
+                WIRE_PROTOCOL_VERSION,
+                WireDirection::McuToCompanion.as_byte(),
+                WIRE_SCHEMA_HASH,
+                used,
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(
+                decode_mcu_frame(forged),
+                Err(DecodeError::IntegrityOrDeserializeFailure)
+            );
+        }
+
+        // 2. Worst-case Loaded ParamSnapshot: exact 137 B raw (<= 150 B COBS) matching bitwise oracle.
+        let distinct_gains: [f32; 20] = [
+            0.52, 0.34, 0.44, 0.55, 2.25, 0.21, 0.14, 4.75, 0.16, 0.26, 6.25, 1.95, 0.31, 0.27,
+            1.45, 4.25, 1.55, 0.36, 0.29, 0.18,
+        ];
+        let vals = ParamSnapshotValues {
+            gyro_bias_rad_s: [-0.015, 0.025, -0.005],
+            accel_bias_m_s2: [0.12, -0.24, 0.36],
+            accel_scale: [1.01, 0.99, 1.02],
+            imu_rotation: 1,
+            vehicle_domain: 4,
+            actuator_pwm_hz: u16::MAX,
+            rc_receiver_mode: 3,
+            rc_policy: 1,
+            trunk_baud: 1,
+            gains: distinct_gains,
+        };
+        let loaded_snap = ParamSnapshot {
+            session_nonce: u32::MAX,
+            param_status: ParamLoadStatus::Loaded,
+            generation: u32::MAX - 1,
+            values: Some(vals),
+        };
+        assert!(loaded_snap.is_valid());
+        let mut expected_loaded = [0u8; 137];
+        let mut k = 0;
+        expected_loaded[k] = 0x04; // McuFrame::ParamSnapshot
+        k += 1;
+        expected_loaded[k..k + 5].copy_from_slice(&u32_max_v);
+        k += 5;
+        expected_loaded[k] = 0x00; // ParamLoadStatus::Loaded
+        k += 1;
+        expected_loaded[k..k + 5].copy_from_slice(&u32_max_minus_1_v);
+        k += 5;
+        expected_loaded[k] = 0x01; // Option::Some
+        k += 1;
+        for f in vals.gyro_bias_rad_s {
+            expected_loaded[k..k + 4].copy_from_slice(&f.to_le_bytes());
+            k += 4;
+        }
+        for f in vals.accel_bias_m_s2 {
+            expected_loaded[k..k + 4].copy_from_slice(&f.to_le_bytes());
+            k += 4;
+        }
+        for f in vals.accel_scale {
+            expected_loaded[k..k + 4].copy_from_slice(&f.to_le_bytes());
+            k += 4;
+        }
+        expected_loaded[k] = vals.imu_rotation;
+        k += 1;
+        expected_loaded[k] = vals.vehicle_domain;
+        k += 1;
+        expected_loaded[k..k + 3].copy_from_slice(&u16_max_v);
+        k += 3;
+        expected_loaded[k] = vals.rc_receiver_mode;
+        k += 1;
+        expected_loaded[k] = vals.rc_policy;
+        k += 1;
+        expected_loaded[k] = vals.trunk_baud;
+        k += 1;
+        for f in vals.gains {
+            expected_loaded[k..k + 4].copy_from_slice(&f.to_le_bytes());
+            k += 4;
+        }
+        assert_eq!(k, 137);
+        let wire_loaded =
+            encode_mcu_frame(&McuFrame::ParamSnapshot(loaded_snap), &mut buf).unwrap();
+        assert!(wire_loaded.len() <= 150);
+        assert_eq!(wire_loaded.last(), Some(&0x00));
+        assert!(!wire_loaded[..wire_loaded.len() - 1].contains(&0x00));
+        assert_matches_oracle_wire(wire_loaded, WireDirection::McuToCompanion, &expected_loaded);
+        assert_eq!(
+            decode_mcu_frame(wire_loaded),
+            Ok(McuFrame::ParamSnapshot(loaded_snap))
+        );
+
+        // 3. Every non-Loaded ParamSnapshot carries values: None (<= 13 B raw) matching oracle.
+        for (status, disc, generation) in [
+            (ParamLoadStatus::UnsupportedNewerVersion, 0x01u8, 42u32),
+            (ParamLoadStatus::CorruptUnrecovered, 0x02u8, 0u32),
+            (ParamLoadStatus::FlashReadFailed, 0x03u8, 0u32),
+        ] {
+            let err_snap = ParamSnapshot {
+                session_nonce: 9,
+                param_status: status,
+                generation,
+                values: None,
+            };
+            assert!(err_snap.is_valid());
+            let expected_err = [0x04, 9, disc, generation as u8, 0x00];
+            let wire_err = encode_mcu_frame(&McuFrame::ParamSnapshot(err_snap), &mut buf).unwrap();
+            assert!(wire_err.len() <= 24);
+            assert_matches_oracle_wire(wire_err, WireDirection::McuToCompanion, &expected_err);
+            assert_eq!(
+                decode_mcu_frame(wire_err),
+                Ok(McuFrame::ParamSnapshot(err_snap))
+            );
+        }
+
+        // 4. Invalid/inconsistent ParamSnapshots fail both encode and raw-framed decode.
+        let mut invalid_cases = [
+            ParamSnapshot {
+                session_nonce: 0,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: None,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                param_status: ParamLoadStatus::CorruptUnrecovered,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                param_status: ParamLoadStatus::UnsupportedNewerVersion,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                param_status: ParamLoadStatus::FlashReadFailed,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                generation: 0,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                generation: u32::MAX,
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    imu_rotation: 2,
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    vehicle_domain: 5,
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    actuator_pwm_hz: 49,
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    rc_receiver_mode: 4,
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    rc_policy: 2,
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    trunk_baud: 2,
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    gyro_bias_rad_s: [f32::NAN, 0.0, 0.0],
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    accel_bias_m_s2: [0.0, f32::INFINITY, 0.0],
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    accel_scale: [1.0, 0.0, 1.0],
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    gains: {
+                        let mut g = distinct_gains;
+                        g[0] = 1.0; // hover >= 1.0
+                        g
+                    },
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    gains: {
+                        let mut g = distinct_gains;
+                        g[1] = g[2] + 0.01; // descent > max_descent
+                        g
+                    },
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    gains: {
+                        let mut g = distinct_gains;
+                        g[2] = g[0]; // max_descent >= hover
+                        g
+                    },
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+            ParamSnapshot {
+                values: Some(ParamSnapshotValues {
+                    gains: {
+                        let mut g = distinct_gains;
+                        g[19] = 0.0; // non-positive gain
+                        g
+                    },
+                    ..vals
+                }),
+                ..loaded_snap
+            },
+        ];
+        for bad in &mut invalid_cases {
+            assert!(!bad.is_valid());
+            assert_eq!(
+                encode_mcu_frame(&McuFrame::ParamSnapshot(*bad), &mut buf),
+                Err(EncodeError::SerializeFailure)
+            );
+            let mut raw = [0u8; MAX_RAW_PAYLOAD_LEN];
+            let used = postcard::to_slice(&McuFrame::ParamSnapshot(*bad), &mut raw).unwrap();
+            let forged = encode_raw_payload_with_header(
+                WIRE_PROTOCOL_VERSION,
+                WireDirection::McuToCompanion.as_byte(),
+                WIRE_SCHEMA_HASH,
+                used,
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(
+                decode_mcu_frame(forged),
+                Err(DecodeError::IntegrityOrDeserializeFailure)
+            );
+        }
+
+        // 5. Wire v7 rejected pre-deserialize with UnsupportedVersion(7) in both directions.
+        let v7_comp = encode_raw_payload_with_header(
+            7,
+            WireDirection::CompanionToMcu.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &[0x01, 0x01, 0x02],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_companion_frame(v7_comp),
+            Err(DecodeError::UnsupportedVersion(7))
+        );
+        let v7_mcu = encode_raw_payload_with_header(
+            7,
+            WireDirection::McuToCompanion.as_byte(),
+            WIRE_SCHEMA_HASH,
+            &[0x02, 0x07],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_mcu_frame(v7_mcu),
+            Err(DecodeError::UnsupportedVersion(7))
         );
     }
 }

@@ -160,13 +160,13 @@ async fn multi_vehicle_sitl_records_mcap_truth_pose_across_blackout_and_streams_
     let health_rxs: Vec<_> = (0..3).map(|i| runner.trunk_health(i)).collect();
     let mut rover_obs = runner.observation(1);
 
-    // Connect a real Foxglove WebSocket client and verify read-only serverInfo + all 24 advertised
-    // `/sysid/<n>/...` channels with `jsonschema` schemas (7 trunk channels + `/sim/truth_pose`).
+    // Connect a real Foxglove WebSocket client and verify read-only serverInfo + all 27 advertised
+    // `/sysid/<n>/...` channels with `jsonschema` schemas (8 trunk channels + `/sim/truth_pose`).
     let mut ws = foxglove_client(fg_port).await;
     let mut saw_server_info = false;
     let mut advertised_channels: BTreeMap<String, (u64, serde_json::Value)> = BTreeMap::new();
     let deadline = tokio::time::Instant::now() + WAIT;
-    while (!saw_server_info || advertised_channels.len() < 24)
+    while (!saw_server_info || advertised_channels.len() < 27)
         && tokio::time::Instant::now() < deadline
     {
         let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
@@ -205,8 +205,8 @@ async fn multi_vehicle_sitl_records_mcap_truth_pose_across_blackout_and_streams_
     assert!(saw_server_info, "missing Foxglove serverInfo");
     assert_eq!(
         advertised_channels.len(),
-        24,
-        "expected 3 * 8 advertised channels"
+        27,
+        "expected 3 * 9 advertised channels"
     );
 
     // Subscribe over Foxglove to both telemetry and truth_pose across all three vehicles.
@@ -414,8 +414,8 @@ async fn multi_vehicle_sitl_records_mcap_truth_pose_across_blackout_and_streams_
     // Independent MCAP read-back verification.
     let buf = std::fs::read(&mcap_path).unwrap();
     let rb = read_back_sitl(&buf);
-    assert_eq!(rb.schema_count, 8, "8 shared schemas across all 3 vehicles");
-    assert_eq!(rb.channel_count, 24, "3 * 8 channels");
+    assert_eq!(rb.schema_count, 9, "9 shared schemas across all 3 vehicles");
+    assert_eq!(rb.channel_count, 27, "3 * 9 channels");
     assert!(rb.metadata.contains_key("clock"));
 
     let expected_domains = ["Quadcopter", "Rover", "SurfaceBoat"];
@@ -949,6 +949,7 @@ fn make_telem(uptime_us: u64, domain: VehicleDomain) -> McuTelemetry {
         param_status: ParamLoadStatus::Loaded,
         active_authority: ControlAuthority::CompanionTeleop,
         armed: true,
+        arm_blockers: 0,
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         imu: ImuTelemetry::Sample {
             sample_mcu_us: uptime_us.saturating_sub(1_000),

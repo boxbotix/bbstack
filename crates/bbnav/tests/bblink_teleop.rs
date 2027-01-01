@@ -2771,6 +2771,7 @@ async fn biped_local_ned_and_rover_body_ned_gate_yaw_rotation_on_fresh_valid_att
             uptime_us: mcu_us,
             active_authority: ControlAuthority::CompanionTeleop,
             armed,
+            arm_blockers: 0,
             domain: Some(domain),
             param_status: bbwire::ParamLoadStatus::Loaded,
             quat_wxyz: [s, 0.0, 0.0, s], // +90 deg yaw (NED -> FRD)
@@ -3063,6 +3064,7 @@ async fn rover_body_ned_gates_yaw_rotation_on_fresh_valid_attitude_with_healthy_
             uptime_us: mcu_us,
             active_authority: ControlAuthority::CompanionTeleop,
             armed,
+            arm_blockers: 0,
             domain: Some(domain),
             param_status: bbwire::ParamLoadStatus::Loaded,
             quat_wxyz: [s, 0.0, 0.0, s], // +90 deg yaw (NED -> FRD)

@@ -14,7 +14,7 @@ use crate::frame::{
 };
 use crate::{
     ArmRequestFrame, CompanionCommand, CompanionFrame, HelloFrame, JointTelemetry, McuFrame,
-    McuTelemetry, PingFrame, PongFrame, seq_is_newer,
+    McuTelemetry, ParamSnapshot, PingFrame, PongFrame, seq_is_newer,
 };
 
 /// Bounded sent-`Pong` history capacity inside [`McuTrunkEndpoint`], sized to cover the
@@ -265,6 +265,8 @@ pub struct McuTrunkEndpoint<const MAX_PONGS: usize = DEFAULT_PENDING_PONGS> {
     session_nonce: u32,
     hello_pending: bool,
     last_hello_tx_mcu_us: Option<u64>,
+    param_snapshot: Option<ParamSnapshot>,
+    param_snapshot_pending: bool,
     peer_hello: Option<HelloFrame>,
     last_companion_rx_mcu_us: Option<u64>,
     last_cmd_seq: Option<u32>,
@@ -306,6 +308,8 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
             session_nonce: if session_nonce == 0 { 1 } else { session_nonce },
             hello_pending: true,
             last_hello_tx_mcu_us: None,
+            param_snapshot: None,
+            param_snapshot_pending: false,
             peer_hello: None,
             last_companion_rx_mcu_us: None,
             last_cmd_seq: None,
@@ -343,6 +347,7 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         self.session_nonce = if next_nonce == 0 { 1 } else { next_nonce };
         self.hello_pending = true;
         self.last_hello_tx_mcu_us = None;
+        self.param_snapshot_pending = false;
         self.peer_hello = None;
         self.last_companion_rx_mcu_us = None;
         self.last_cmd_seq = None;
@@ -364,6 +369,28 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         self.last_arm_seq = None;
         self.clear_sent_pongs();
         self.hello_pending = true;
+        self.param_snapshot_pending = false;
+    }
+
+    /// Configures or updates the read-only [`ParamSnapshot`] queued after the next `Hello` or on
+    /// change (coalescing into the single pending send slot and stamping `self.session_nonce` once
+    /// at transmission).
+    pub fn set_param_snapshot(&mut self, snapshot: ParamSnapshot) {
+        let changed = self
+            .param_snapshot
+            .as_ref()
+            .is_none_or(|prev| !prev.content_eq(&snapshot));
+        self.param_snapshot = Some(snapshot);
+        if changed {
+            self.param_snapshot_pending = true;
+        }
+    }
+
+    /// Returns `true` when a [`ParamSnapshot`] awaits TX serialization behind `Pong` and `Hello`.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_param_snapshot(&self) -> bool {
+        self.param_snapshot_pending && self.param_snapshot.is_some()
     }
 
     /// Latest accepted one-shot arm-request sequence number in this MCU boot, advertised in
@@ -686,7 +713,36 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         let wire = encode_mcu_frame(&frame, out)?;
         self.hello_pending = false;
         self.last_hello_tx_mcu_us = Some(tx_mcu_us);
+        if self.param_snapshot.is_some() {
+            self.param_snapshot_pending = true;
+        }
         Ok(wire)
+    }
+
+    /// Encodes the configured [`ParamSnapshot`] stamped once with [`Self::session_nonce`] into
+    /// `out`, clearing the pending send flag on completion (or on invalid-payload serialization
+    /// failure so an unencodable snapshot cannot wedge telemetry).
+    pub fn encode_param_snapshot<'a>(
+        &mut self,
+        out: &'a mut [u8],
+    ) -> Result<Option<&'a [u8]>, EncodeError> {
+        let Some(mut snap) = self.param_snapshot else {
+            self.param_snapshot_pending = false;
+            return Ok(None);
+        };
+        snap.session_nonce = self.session_nonce;
+        match encode_mcu_frame(&McuFrame::ParamSnapshot(snap), out) {
+            Ok(wire) => {
+                self.param_snapshot_pending = false;
+                Ok(Some(wire))
+            }
+            Err(err) => {
+                if matches!(err, EncodeError::SerializeFailure) {
+                    self.param_snapshot_pending = false;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Encodes an [`McuTelemetry`] frame into `out`, merging the latest cumulative
@@ -712,8 +768,8 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         encode_mcu_frame(&McuFrame::JointTelemetry(telemetry), out)
     }
 
-    /// Encodes the next highest-priority outbound frame (`Pong` > due `Hello` > `Telemetry`)
-    /// into `out`, returning `(encoded_slice, consumed_telemetry)`.
+    /// Encodes the next highest-priority outbound frame (`Pong` > due `Hello` > pending
+    /// `ParamSnapshot` > `Telemetry`) into `out`, returning `(encoded_slice, consumed_telemetry)`.
     pub fn encode_next_outbound<'a>(
         &mut self,
         tx_mcu_us: u64,
@@ -727,6 +783,10 @@ impl<const MAX_PONGS: usize> McuTrunkEndpoint<MAX_PONGS> {
         if self.is_hello_due(tx_mcu_us) {
             let wire = self.encode_hello(tx_mcu_us, out)?;
             return Ok((Some(wire), false));
+        }
+        if self.has_pending_param_snapshot() {
+            let wire = self.encode_param_snapshot(out)?;
+            return Ok((wire, false));
         }
         if let Some(telem) = pending_telemetry {
             let wire = self.encode_telemetry(telem, out)?;
@@ -759,6 +819,7 @@ mod tests {
             param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Sample {
                 sample_mcu_us: uptime_us,
@@ -1841,9 +1902,9 @@ mod tests {
         assert_eq!(ep.schema_mismatch_count(), 6);
         assert_eq!(ep.crc_error_count(), 0);
 
-        // Upgraded Wire v7 (`WIRE_PROTOCOL_VERSION == 7`) Command with matching `mcu_session_nonce`
+        // Upgraded Wire v8 (`WIRE_PROTOCOL_VERSION == 8`) Command with matching `mcu_session_nonce`
         // and relative `source_age_us` succeeds.
-        assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 8);
         let v6_cmd = CompanionCommand {
             seq: 1,
             mcu_session_nonce: ep.session_nonce(),
@@ -2225,5 +2286,325 @@ mod tests {
         ep.reset();
         assert_eq!(ep.last_arm_seq(), None);
         assert!(!ep.matches_recent_sent_pong(2_000_000, 99, 2_000_000));
+    }
+
+    // spec: wire-link / Wire v8 read-only ParamSnapshot frame and McuTelemetry arm_blockers
+    #[test]
+    fn mcu_trunk_endpoint_queues_param_snapshot_via_hello_coalesces_changes_and_preserves_pong_priority()
+     {
+        use crate::{ParamSnapshot, ParamSnapshotValues};
+
+        let make_snap = |generation: u32, yaw_kp: f32| ParamSnapshot {
+            session_nonce: 0, // Must be stamped once by endpoint at TX
+            param_status: ParamLoadStatus::Loaded,
+            generation,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 1,
+                vehicle_domain: 1,
+                actuator_pwm_hz: 50,
+                rc_receiver_mode: 2,
+                rc_policy: 0,
+                trunk_baud: 0,
+                gains: [
+                    0.50, 0.35, 0.45, 0.52, 2.0, 0.2, 0.15, 4.5, 0.15, yaw_kp, 6.0, 2.0, 0.3, 0.25,
+                    1.5, 4.0, 1.5, 0.35, 0.3, 0.2,
+                ],
+            }),
+        };
+
+        let mut out = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Unconfigured endpoint emits zero ParamSnapshots across boot and 1 Hz Hello.
+        let mut bare = McuTrunkEndpoint::<4>::with_session_nonce(0x1111_0001);
+        assert!(!bare.has_pending_param_snapshot());
+        let (w, used) = bare.encode_next_outbound(10_000, None, &mut out).unwrap();
+        assert!(!used);
+        assert!(matches!(
+            decode_mcu_frame(w.unwrap()),
+            Ok(McuFrame::Hello(_))
+        ));
+        assert!(!bare.has_pending_param_snapshot());
+        assert_eq!(
+            bare.encode_next_outbound(10_000, None, &mut out),
+            Ok((None, false))
+        );
+        let (w2, _) = bare
+            .encode_next_outbound(10_000 + DEFAULT_HELLO_INTERVAL_US, None, &mut out)
+            .unwrap();
+        assert!(matches!(
+            decode_mcu_frame(w2.unwrap()),
+            Ok(McuFrame::Hello(_))
+        ));
+        assert_eq!(
+            bare.encode_next_outbound(10_000 + DEFAULT_HELLO_INTERVAL_US, None, &mut out),
+            Ok((None, false))
+        );
+
+        // 2. Priority order: Pong > due Hello > pending ParamSnapshot > Telemetry.
+        let mut ep = McuTrunkEndpoint::<4>::with_session_nonce(0x2222_0001);
+        let snap1 = make_snap(1, 0.25);
+        ep.set_param_snapshot(snap1);
+        assert!(ep.has_pending_param_snapshot());
+
+        let ping = encode_companion_frame(
+            &CompanionFrame::Ping(PingFrame {
+                ping_seq: 41,
+                t1_companion_tx_us: 5_000,
+            }),
+            &mut cbuf,
+        )
+        .unwrap();
+        let _ = ep.ingest_rx_bytes(10_000, ping);
+        let telem = sample_telemetry(10_000, 0, 0);
+
+        let (f1, u1) = ep
+            .encode_next_outbound(10_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(!u1);
+        assert!(matches!(decode_mcu_frame(f1.unwrap()), Ok(McuFrame::Pong(p)) if p.ping_seq == 41));
+
+        let (f2, u2) = ep
+            .encode_next_outbound(10_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(!u2);
+        assert!(matches!(
+            decode_mcu_frame(f2.unwrap()),
+            Ok(McuFrame::Hello(h)) if h.session_nonce == 0x2222_0001
+        ));
+
+        let (f3, u3) = ep
+            .encode_next_outbound(10_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(!u3);
+        let expected_s1 = ParamSnapshot {
+            session_nonce: 0x2222_0001,
+            ..snap1
+        };
+        assert_eq!(
+            decode_mcu_frame(f3.unwrap()),
+            Ok(McuFrame::ParamSnapshot(expected_s1))
+        );
+        assert!(!ep.has_pending_param_snapshot());
+
+        let (f4, u4) = ep
+            .encode_next_outbound(10_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(u4);
+        assert!(matches!(
+            decode_mcu_frame(f4.unwrap()),
+            Ok(McuFrame::Telemetry(_))
+        ));
+
+        // Re-installing identical bitwise content does not re-queue a duplicate send.
+        ep.set_param_snapshot(snap1);
+        assert!(!ep.has_pending_param_snapshot());
+
+        // 3. Delayed 1 Hz Hello + coincident set_param_snapshot change coalesce into ONE follow-up.
+        let snap2 = make_snap(2, 0.35);
+        ep.set_param_snapshot(snap2);
+        assert!(ep.has_pending_param_snapshot());
+        let delayed_hello_us = 10_000 + DEFAULT_HELLO_INTERVAL_US + 250_000;
+        let (h_wire, u_h) = ep
+            .encode_next_outbound(delayed_hello_us, Some(telem), &mut out)
+            .unwrap();
+        assert!(!u_h);
+        assert!(matches!(
+            decode_mcu_frame(h_wire.unwrap()),
+            Ok(McuFrame::Hello(_))
+        ));
+
+        let (p_wire, u_p) = ep
+            .encode_next_outbound(delayed_hello_us, Some(telem), &mut out)
+            .unwrap();
+        assert!(!u_p);
+        assert_eq!(
+            decode_mcu_frame(p_wire.unwrap()),
+            Ok(McuFrame::ParamSnapshot(ParamSnapshot {
+                session_nonce: 0x2222_0001,
+                ..snap2
+            }))
+        );
+        assert!(!ep.has_pending_param_snapshot());
+        // Next poll goes straight to Telemetry (no second duplicate ParamSnapshot).
+        let (t_wire, u_t) = ep
+            .encode_next_outbound(delayed_hello_us, Some(telem), &mut out)
+            .unwrap();
+        assert!(u_t);
+        assert!(matches!(
+            decode_mcu_frame(t_wire.unwrap()),
+            Ok(McuFrame::Telemetry(_))
+        ));
+
+        // 4. reseed_session_nonce clears pending snapshot so Hello(new) precedes ParamSnapshot(new).
+        let snap3 = make_snap(3, 0.45);
+        ep.set_param_snapshot(snap3);
+        ep.reseed_session_nonce(0x2222_0002);
+        assert!(!ep.has_pending_param_snapshot());
+        let (rh, _) = ep
+            .encode_next_outbound(delayed_hello_us + 1_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(matches!(
+            decode_mcu_frame(rh.unwrap()),
+            Ok(McuFrame::Hello(h)) if h.session_nonce == 0x2222_0002
+        ));
+        assert!(ep.has_pending_param_snapshot());
+        let (rp, _) = ep
+            .encode_next_outbound(delayed_hello_us + 1_000, Some(telem), &mut out)
+            .unwrap();
+        assert_eq!(
+            decode_mcu_frame(rp.unwrap()),
+            Ok(McuFrame::ParamSnapshot(ParamSnapshot {
+                session_nonce: 0x2222_0002,
+                ..snap3
+            }))
+        );
+
+        // 5. Invalid payload clears pending on SerializeFailure so telemetry is not wedged, while
+        //    OutputBufferTooSmall preserves pending for retry.
+        ep.set_param_snapshot(ParamSnapshot {
+            session_nonce: 0,
+            param_status: ParamLoadStatus::Loaded,
+            generation: 4,
+            values: None, // inconsistent -> SerializeFailure
+        });
+        assert!(ep.has_pending_param_snapshot());
+        assert_eq!(
+            ep.encode_next_outbound(delayed_hello_us + 2_000, Some(telem), &mut out),
+            Err(EncodeError::SerializeFailure)
+        );
+        assert!(!ep.has_pending_param_snapshot());
+
+        ep.set_param_snapshot(snap1);
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            ep.encode_next_outbound(delayed_hello_us + 3_000, Some(telem), &mut tiny),
+            Err(EncodeError::OutputBufferTooSmall)
+        );
+        assert!(ep.has_pending_param_snapshot());
+        // Drain snap1 with full buffer so pending clears.
+        let _ = ep
+            .encode_next_outbound(delayed_hello_us + 3_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(!ep.has_pending_param_snapshot());
+
+        // 6. Bitwise change detection catches single-field perturbations across every active field
+        //    group and status/generation change, while treating identical None/None as unchanged.
+        let base_vals = snap1.values.unwrap();
+        let single_field_variants = [
+            ParamSnapshotValues {
+                gyro_bias_rad_s: [
+                    -0.0,
+                    base_vals.gyro_bias_rad_s[1],
+                    base_vals.gyro_bias_rad_s[2],
+                ],
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                accel_bias_m_s2: [
+                    base_vals.accel_bias_m_s2[0] + 0.01,
+                    base_vals.accel_bias_m_s2[1],
+                    base_vals.accel_bias_m_s2[2],
+                ],
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                accel_scale: [
+                    base_vals.accel_scale[0] + 0.01,
+                    base_vals.accel_scale[1],
+                    base_vals.accel_scale[2],
+                ],
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                imu_rotation: 0,
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                vehicle_domain: 2,
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                actuator_pwm_hz: 400,
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                rc_receiver_mode: 1,
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                rc_policy: 1,
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                trunk_baud: 1,
+                ..base_vals
+            },
+            ParamSnapshotValues {
+                gains: {
+                    let mut g = base_vals.gains;
+                    g[19] += 0.05;
+                    g
+                },
+                ..base_vals
+            },
+        ];
+        for (idx, variant) in single_field_variants.into_iter().enumerate() {
+            ep.set_param_snapshot(snap1);
+            if ep.has_pending_param_snapshot() {
+                let _ = ep
+                    .encode_next_outbound(
+                        delayed_hello_us + 4_000 + idx as u64,
+                        Some(telem),
+                        &mut out,
+                    )
+                    .unwrap();
+            }
+            assert!(!ep.has_pending_param_snapshot());
+            let changed = ParamSnapshot {
+                values: Some(variant),
+                ..snap1
+            };
+            ep.set_param_snapshot(changed);
+            assert!(
+                ep.has_pending_param_snapshot(),
+                "single-field change #{idx} must re-queue snapshot"
+            );
+            let _ = ep
+                .encode_next_outbound(delayed_hello_us + 5_000 + idx as u64, Some(telem), &mut out)
+                .unwrap();
+            assert!(!ep.has_pending_param_snapshot());
+        }
+
+        // Non-Loaded (None, None) status change queues; re-installing identical non-Loaded does not.
+        let unprov = ParamSnapshot {
+            session_nonce: 0,
+            param_status: ParamLoadStatus::FlashReadFailed,
+            generation: 0,
+            values: None,
+        };
+        let corrupt = ParamSnapshot {
+            session_nonce: 0,
+            param_status: ParamLoadStatus::CorruptUnrecovered,
+            generation: 0,
+            values: None,
+        };
+        ep.set_param_snapshot(unprov);
+        assert!(ep.has_pending_param_snapshot());
+        let _ = ep
+            .encode_next_outbound(delayed_hello_us + 6_000, Some(telem), &mut out)
+            .unwrap();
+        assert!(!ep.has_pending_param_snapshot());
+        ep.set_param_snapshot(unprov);
+        assert!(!ep.has_pending_param_snapshot());
+        ep.set_param_snapshot(corrupt);
+        assert!(ep.has_pending_param_snapshot());
+        let _ = ep
+            .encode_next_outbound(delayed_hello_us + 6_001, Some(telem), &mut out)
+            .unwrap();
+        assert!(!ep.has_pending_param_snapshot());
     }
 }

@@ -95,18 +95,20 @@ pub fn set_board_arm_inhibit(inhibited: bool, now_mcu_us: u64) {
 /// via [`bbcore::reflex::step_inputs_with_legged`] with the newest companion command and at most
 /// one pending one-shot [`NetworkArmRequest`], applying supervisor fault/idle disarms BEFORE
 /// updating RC bus-scan inhibit and returning `(mux_output, legged_output, configured_domain,
-/// to_mcu_failsafe_count, arm_outcome)`.
+/// to_mcu_failsafe_count, arm_blockers, arm_outcome)`.
 #[must_use]
 pub fn step_mux(
     latest_cmd: Option<(u64, CompanionCommand)>,
     latest_arm: Option<(u64, NetworkArmRequest)>,
     joint_telemetry: Option<&JointBusTelemetry>,
+    vehicle_stationary: bool,
     now_mcu_us: u64,
 ) -> (
     MuxOutput,
     Option<LeggedSupervisorOutput>,
     Option<VehicleDomain>,
     u32,
+    u16,
     Option<Result<(), NetworkArmReject>>,
 ) {
     let empty_telem = JointBusTelemetry::empty();
@@ -128,6 +130,7 @@ pub fn step_mux(
             legged_supervisor.as_mut().map(|sup| (sup, telem)),
             now_mcu_us,
         );
+        let arm_blockers = mux.arm_blockers(now_mcu_us, vehicle_stationary);
         let total_inhibit = mux.is_armed() || *board_arm_inhibit;
         endpoint.note_scan_inhibit(total_inhibit, now_mcu_us);
         (
@@ -135,6 +138,7 @@ pub fn step_mux(
             step.legged,
             mux.domain(),
             mux.transitions().to_mcu_failsafe,
+            arm_blockers,
             step.arm_outcome,
         )
     })

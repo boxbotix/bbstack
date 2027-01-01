@@ -25,7 +25,7 @@ use bbcore::ACTUATOR_CHANNELS;
 use bbsim::{VehicleState, Wgs84Pose};
 use bbwire::{
     CompanionCommand, CompanionMode, ControlAuthority, ImuTelemetry, MAX_JOINTS, McuTelemetry,
-    ParamLoadStatus, VehicleDomain, WIRE_SCHEMA_HASH,
+    ParamLoadStatus, ParamSnapshot, ParamSnapshotValues, VehicleDomain, WIRE_SCHEMA_HASH,
 };
 use foxglove::{
     Context, FoxgloveError, PartialMetadata, RawChannel, Schema, WebSocketServer,
@@ -57,6 +57,8 @@ pub const TOPIC_POLICY_OBSERVATION: &str = "/policy/observation";
 pub const TOPIC_POLICY_ACTION: &str = "/policy/action";
 /// Joint bus telemetry (kinematics, rail/per-servo voltage, temperature, faults, supervisor phase).
 pub const TOPIC_JOINT_TELEMETRY: &str = "/joint/telemetry";
+/// Read-only MCU `BBPM` v2 parameter snapshots (`McuFrame::ParamSnapshot`).
+pub const TOPIC_PARAM_SNAPSHOT: &str = "/mcu/param_snapshot";
 /// Simulated vehicle ground-truth state and WGS84 pose (`bbnav sitl`).
 pub const TOPIC_TRUTH_POSE: &str = "/sim/truth_pose";
 
@@ -181,6 +183,7 @@ pub struct McuTelemetryRecord {
     pub param_status: ParamLoadStatusRecord,
     pub active_authority: AuthorityRecord,
     pub armed: bool,
+    pub arm_blockers: u16,
     pub quat_wxyz: [Option<f32>; 4],
     pub imu_available: bool,
     pub imu_sample_mcu_us: Option<u64>,
@@ -230,6 +233,7 @@ impl McuTelemetryRecord {
             param_status: t.param_status.into(),
             active_authority: t.active_authority.into(),
             armed: t.armed,
+            arm_blockers: t.arm_blockers,
             quat_wxyz: t.quat_wxyz.map(finite),
             imu_available,
             imu_sample_mcu_us: sample.map(|s| s.0),
@@ -645,7 +649,63 @@ impl From<&JointTelemetryTap> for JointTelemetryRecord {
     }
 }
 
-/// The seven trunk recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
+/// Flattened active `BBPM` v2 parameter values inside [`ParamSnapshotRecord`]. Non-finite floats
+/// serialize as JSON `null`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ParamSnapshotValuesRecord {
+    pub gyro_bias_rad_s: [Option<f32>; 3],
+    pub accel_bias_m_s2: [Option<f32>; 3],
+    pub accel_scale: [Option<f32>; 3],
+    pub imu_rotation: u8,
+    pub vehicle_domain: u8,
+    pub actuator_pwm_hz: u16,
+    pub rc_receiver_mode: u8,
+    pub rc_policy: u8,
+    pub trunk_baud: u8,
+    pub gains: [Option<f32>; 20],
+}
+
+impl From<&ParamSnapshotValues> for ParamSnapshotValuesRecord {
+    fn from(v: &ParamSnapshotValues) -> Self {
+        Self {
+            gyro_bias_rad_s: v.gyro_bias_rad_s.map(finite),
+            accel_bias_m_s2: v.accel_bias_m_s2.map(finite),
+            accel_scale: v.accel_scale.map(finite),
+            imu_rotation: v.imu_rotation,
+            vehicle_domain: v.vehicle_domain,
+            actuator_pwm_hz: v.actuator_pwm_hz,
+            rc_receiver_mode: v.rc_receiver_mode,
+            rc_policy: v.rc_policy,
+            trunk_baud: v.trunk_baud,
+            gains: v.gains.map(finite),
+        }
+    }
+}
+
+/// One `/mcu/param_snapshot` message: session-validated Wire v8 [`ParamSnapshot`].
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ParamSnapshotRecord {
+    pub session_nonce: u32,
+    pub param_status: ParamLoadStatusRecord,
+    pub generation: u32,
+    pub values: Option<ParamSnapshotValuesRecord>,
+    pub clock_offset_us: Option<i64>,
+}
+
+impl ParamSnapshotRecord {
+    #[must_use]
+    pub fn new(snap: &ParamSnapshot, clock_offset_us: Option<i64>) -> Self {
+        Self {
+            session_nonce: snap.session_nonce,
+            param_status: snap.param_status.into(),
+            generation: snap.generation,
+            values: snap.values.as_ref().map(ParamSnapshotValuesRecord::from),
+            clock_offset_us,
+        }
+    }
+}
+
+/// The eight trunk recorded channels in a fixed order; [`EncodedMessage::channel`] indexes it.
 #[must_use]
 pub fn channel_specs() -> [ChannelSpec; TRUNK_CHANNEL_COUNT] {
     [
@@ -684,6 +744,11 @@ pub fn channel_specs() -> [ChannelSpec; TRUNK_CHANNEL_COUNT] {
             schema_name: "bbnav.JointTelemetryRecord",
             schema_json: json_schema::<JointTelemetryRecord>(),
         },
+        ChannelSpec {
+            topic: TOPIC_PARAM_SNAPSHOT,
+            schema_name: "bbnav.ParamSnapshotRecord",
+            schema_json: json_schema::<ParamSnapshotRecord>(),
+        },
     ]
 }
 
@@ -704,9 +769,10 @@ const CH_DROPS: usize = 3;
 const CH_POLICY_OBSERVATION: usize = 4;
 const CH_POLICY_ACTION: usize = 5;
 const CH_JOINT_TELEMETRY: usize = 6;
-const TRUNK_CHANNEL_COUNT: usize = 7;
-const CH_TRUTH_POSE: usize = 7;
-const SITL_CHANNEL_COUNT: usize = 8;
+const CH_PARAM_SNAPSHOT: usize = 7;
+const TRUNK_CHANNEL_COUNT: usize = 8;
+const CH_TRUTH_POSE: usize = 8;
+const SITL_CHANNEL_COUNT: usize = 9;
 
 /// A tap item serialized for one channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -853,6 +919,19 @@ pub fn encode_tap_event(event: &TrunkTapEvent) -> EncodedMessage {
                 log_time_ns,
                 publish_time_ns,
                 data: to_json(&JointTelemetryRecord::from(jt.as_ref())),
+            }
+        }
+        TrunkTapEvent::ParamSnapshot {
+            rx_companion_us,
+            clock_offset_us,
+            snapshot,
+        } => {
+            let log_time_ns = us_to_ns(*rx_companion_us);
+            EncodedMessage {
+                channel: CH_PARAM_SNAPSHOT,
+                log_time_ns,
+                publish_time_ns: log_time_ns,
+                data: to_json(&ParamSnapshotRecord::new(snapshot, *clock_offset_us)),
             }
         }
     }
@@ -1200,7 +1279,8 @@ impl<W: Write + Seek> McapRecorder<W> {
             TrunkTapEvent::CommandSent { .. }
             | TrunkTapEvent::PolicyObservation(_)
             | TrunkTapEvent::PolicyAction(_)
-            | TrunkTapEvent::JointTelemetry(_) => {}
+            | TrunkTapEvent::JointTelemetry(_)
+            | TrunkTapEvent::ParamSnapshot { .. } => {}
         }
         let msg = shift_encoded_time(encode_tap_event(event), trunk_boot_offset_us);
         self.write_encoded_for(vehicle_idx, &msg, false)
@@ -2015,6 +2095,7 @@ mod tests {
             param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Sample {
                 sample_mcu_us: uptime_us - 1_000,

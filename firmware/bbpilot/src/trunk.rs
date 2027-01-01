@@ -16,7 +16,7 @@ use core::cell::RefCell;
 
 use bbwire::{
     ArmRequestFrame, CompanionCommand, DEFAULT_PENDING_PONGS, EncodeError, McuTelemetry,
-    McuTrunkEndpoint, TrunkRxStep,
+    McuTrunkEndpoint, ParamSnapshot, TrunkRxStep,
 };
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -141,12 +141,22 @@ pub fn has_pending_pong() -> bool {
     TRUNK_ENDPOINT.lock(|cell| cell.borrow().endpoint.has_pending_pong())
 }
 
-/// Returns `true` when a priority `Pong` or immediate `Hello` control frame awaits TX serialization.
+/// Installs or updates the read-only [`ParamSnapshot`] queued after `Hello` in [`TRUNK_ENDPOINT`]
+/// and wakes the `UART7` TX task immediately.
+pub fn set_param_snapshot(snapshot: ParamSnapshot) {
+    TRUNK_ENDPOINT.lock(|cell| {
+        cell.borrow_mut().endpoint.set_param_snapshot(snapshot);
+    });
+    TRUNK_TX_WAKE.signal(());
+}
+
+/// Returns `true` when a priority `Pong`, immediate `Hello`, or pending `ParamSnapshot` control
+/// frame awaits TX serialization.
 #[must_use]
 pub fn has_pending_control_frame() -> bool {
     TRUNK_ENDPOINT.lock(|cell| {
         let ep = &cell.borrow().endpoint;
-        ep.has_pending_pong() || ep.has_pending_hello()
+        ep.has_pending_pong() || ep.has_pending_hello() || ep.has_pending_param_snapshot()
     })
 }
 
