@@ -264,6 +264,7 @@ impl VirtualReflexNode {
                 _ => TrunkBaudProfile::Standard921k6,
             };
             self.boot_params.active_params.rc_policy = effective_rc_policy;
+            self.pending_telemetry = None;
             self.wire_trunk
                 .set_param_snapshot(self.boot_params.to_wire_snapshot());
         }
@@ -281,6 +282,28 @@ impl VirtualReflexNode {
             true
         };
         self.stationary.is_stationary(now_us) && joints_stationary
+    }
+
+    fn is_telemetry_vehicle_stationary(
+        &self,
+        stationary: &StationaryDetector,
+        now_us: u64,
+    ) -> bool {
+        let joints_stationary = match self.mux.domain() {
+            Some(domain @ (VehicleDomain::Biped | VehicleDomain::Quadruped)) => {
+                self.legged_supervisor.as_ref().is_some_and(|sup| {
+                    sup.config().domain() == domain
+                        && self.joint_telemetry.is_stationary(
+                            sup.config().joint_mask(),
+                            LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+                            now_us,
+                            LEGGED_STATIONARY_MAX_AGE_US,
+                        )
+                })
+            }
+            _ => true,
+        };
+        stationary.is_stationary(now_us) && joints_stationary
     }
 
     pub const fn domain(&self) -> VehicleDomain {
@@ -572,7 +595,7 @@ impl VirtualReflexNode {
             }
         }
 
-        let (quat_wxyz, imu) = if let Some(sim) = &mut self.physics {
+        let (quat_wxyz, imu, post_step_physics_imu) = if let Some(sim) = &mut self.physics {
             let was_airborne =
                 self.domain == VehicleDomain::Quadcopter && sim.state().pos_ned_m[2] < 0.0;
             let _ = sim.step(dt_u64, &env);
@@ -580,14 +603,6 @@ impl VirtualReflexNode {
             if was_airborne && s.pos_ned_m[2] >= 0.0 && s.vel_ned_m_s[2] >= 0.0 {
                 self.mux.note_touchdown();
             }
-            self.stationary.record_poll(
-                now_us,
-                Some(ImuSample {
-                    gyro_rad_s: s.body_rates_rad_s,
-                    accel_m_s2: s.accel_body_m_s2,
-                    temp_c: 25.0,
-                }),
-            );
             (
                 s.quat_wxyz,
                 bbwire::ImuTelemetry::Sample {
@@ -597,20 +612,35 @@ impl VirtualReflexNode {
                     accel_body_m_s2: s.accel_body_m_s2,
                     temp_c: 25.0,
                 },
+                Some(ImuSample {
+                    gyro_rad_s: s.body_rates_rad_s,
+                    accel_m_s2: s.accel_body_m_s2,
+                    temp_c: 25.0,
+                }),
             )
         } else if self.joint_plant.is_some() {
             (
                 self.plant_last_valid_quat.unwrap_or([1.0, 0.0, 0.0, 0.0]),
                 self.plant_imu_tracker.snapshot(),
+                None,
             )
         } else {
-            ([1.0, 0.0, 0.0, 0.0], bbwire::ImuTelemetry::Unavailable)
+            (
+                [1.0, 0.0, 0.0, 0.0],
+                bbwire::ImuTelemetry::Unavailable,
+                None,
+            )
         };
 
         self.tick = self.tick.wrapping_add(1);
+        self.reconcile_active_param_snapshot();
         if self.tick.is_multiple_of(4) {
-            self.reconcile_active_param_snapshot();
-            let telemetry_vehicle_stationary = self.is_vehicle_stationary(now_us);
+            let mut telem_stationary = self.stationary;
+            if let Some(sample) = post_step_physics_imu {
+                telem_stationary.record_poll(now_us, Some(sample));
+            }
+            let telemetry_vehicle_stationary =
+                self.is_telemetry_vehicle_stationary(&telem_stationary, now_us);
             self.pending_telemetry = Some(McuTelemetry {
                 uptime_us: now_us,
                 domain: self.mux.domain(),
@@ -5741,6 +5771,295 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // 3. Exact 510 / 511 / 512 ms admission-boundary preservation on rigid SurfaceBoat:
+        //    post-step telemetry evaluation uses a local copy of StationaryDetector so the
+        //    persistent detector's quiet window still starts at 12 ms (pre-step) and arming
+        //    succeeds at 512 ms, NOT 511 ms!
+        {
+            use bbwire::{ArmRequestFrame, PingFrame};
+
+            for (req_ms, expect_ok) in [(510u64, false), (511, false), (512, true)] {
+                let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+                    VehicleDomain::SurfaceBoat,
+                    RcPolicy::Optional,
+                    SitlConfig::default(),
+                );
+                let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+                let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+                let mut synced_pong: Option<(u32, u64)> = None;
+
+                for ms in 1..=req_ms {
+                    let now_us = ms * 1_000;
+                    if ms == 10 {
+                        node.physics_mut().unwrap().set_current_ned_m_s([4.0, 4.0]);
+                    } else if ms == 11 {
+                        node.physics_mut().unwrap().set_current_ned_m_s([0.0, 0.0]);
+                    }
+                    if ms == 500 {
+                        let ping = PingFrame {
+                            ping_seq: 1,
+                            t1_companion_tx_us: now_us,
+                        };
+                        node.feed_companion_bytes(
+                            now_us,
+                            encode_companion_frame(&CompanionFrame::Ping(ping), &mut cbuf).unwrap(),
+                        );
+                    }
+                    if ms == 501 || ms == 502 {
+                        let mode = if ms == 501 {
+                            CompanionMode::Disarmed
+                        } else {
+                            CompanionMode::HoldPosition
+                        };
+                        let cmd = CompanionCommand {
+                            seq: u32::try_from(ms - 500).unwrap(),
+                            mcu_session_nonce: node.wire_trunk().session_nonce(),
+                            producer_mcu_us: now_us,
+                            source_age_us: 0,
+                            mode,
+                        };
+                        node.feed_companion_bytes(
+                            now_us,
+                            encode_companion_frame(&CompanionFrame::Command(cmd), &mut cbuf)
+                                .unwrap(),
+                        );
+                    }
+                    if ms == req_ms {
+                        let (ping_seq, t3_us) = synced_pong.expect("Pong drained at 500 ms");
+                        let arm_req = ArmRequestFrame {
+                            seq: 1,
+                            mcu_session_nonce: node.wire_trunk().session_nonce(),
+                            timestamp_us: now_us,
+                            sync_ping_seq: ping_seq,
+                            sync_t3_mcu_us: t3_us,
+                        };
+                        node.feed_companion_bytes(
+                            now_us,
+                            encode_companion_frame(&CompanionFrame::ArmRequest(arm_req), &mut cbuf)
+                                .unwrap(),
+                        );
+                    }
+
+                    let _ = node.step_1khz(now_us);
+                    let mut tx = Vec::new();
+                    node.poll_companion_tx(now_us, &mut tx);
+                    for &b in &tx {
+                        if let Some(Ok(McuFrame::Pong(p))) = dec.push_byte(b) {
+                            synced_pong = Some((p.ping_seq, p.t3_mcu_tx_us));
+                        }
+                    }
+                }
+
+                if expect_ok {
+                    assert_eq!(
+                        node.last_arm_outcome(),
+                        Some(Ok(())),
+                        "req_ms={req_ms}: expected Ok(())"
+                    );
+                    assert!(node.mux().is_armed(), "req_ms={req_ms}: expected armed");
+                } else {
+                    assert_eq!(
+                        node.last_arm_outcome(),
+                        Some(Err(bbcore::NetworkArmReject::VehicleNotStationary)),
+                        "req_ms={req_ms}: expected VehicleNotStationary"
+                    );
+                    assert!(!node.mux().is_armed(), "req_ms={req_ms}: expected disarmed");
+                }
+            }
+        }
+    }
+
+    // spec: sitl-physics / VirtualReflexNode active ParamBlock snapshot and arm_blockers emission
+    #[test]
+    fn virtual_reflex_node_discards_pre_change_pending_telemetry_and_enforces_domain_switch_stationarity()
+     {
+        use bbwire::{McuFrame, McuFrameDecoder};
+
+        let drain_frames =
+            |node: &mut VirtualReflexNode,
+             tx_us: u64,
+             dec: &mut McuFrameDecoder<MAX_COBS_BODY_LEN>| {
+                let mut tx = Vec::new();
+                node.poll_companion_tx(tx_us, &mut tx);
+                let mut out = Vec::new();
+                for &b in &tx {
+                    if let Some(Ok(frame)) = dec.push_byte(b) {
+                        out.push(frame);
+                    }
+                }
+                out
+            };
+
+        // 1. Both poll orders on Optional -> Required policy switch:
+        //    skip_504_poll=false (polled at 504 ms) and skip_504_poll=true (pending 504 ms
+        //    telemetry discarded on change at 505 ms). Neither emits pre-change telemetry at 505 ms,
+        //    and both emit RC_LINK_LOST (0x04) at 508 ms.
+        for skip_504_poll in [false, true] {
+            let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+                VehicleDomain::Rover,
+                RcPolicy::Optional,
+                SitlConfig::default(),
+            );
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+            for ms in 1..=504u64 {
+                let now_us = ms * 1_000;
+                if ms == 501 || ms == 502 {
+                    let mode = if ms == 501 {
+                        CompanionMode::Disarmed
+                    } else {
+                        CompanionMode::HoldPosition
+                    };
+                    let cmd = CompanionCommand {
+                        seq: u32::try_from(ms - 500).unwrap(),
+                        mcu_session_nonce: node.wire_trunk().session_nonce(),
+                        producer_mcu_us: now_us,
+                        source_age_us: 0,
+                        mode,
+                    };
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_companion_frame(&CompanionFrame::Command(cmd), &mut cbuf).unwrap(),
+                    );
+                }
+                let _ = node.step_1khz(now_us);
+                if !(skip_504_poll && ms == 504) {
+                    let frames = drain_frames(&mut node, now_us, &mut dec);
+                    if ms == 504 {
+                        let t = frames
+                            .iter()
+                            .find_map(|f| match f {
+                                McuFrame::Telemetry(t) => Some(*t),
+                                _ => None,
+                            })
+                            .expect("504 ms Optional ready telemetry");
+                        assert_eq!(t.arm_blockers, 0);
+                    }
+                }
+            }
+
+            // Switch to Required before 505 ms and poll at 505 ms.
+            node.mux_mut().set_rc_policy(RcPolicy::Required);
+            let frames_505 = drain_frames(&mut node, 505_000, &mut dec);
+            let snap_505 = frames_505
+                .iter()
+                .find_map(|f| match f {
+                    McuFrame::ParamSnapshot(s) => Some(*s),
+                    _ => None,
+                })
+                .expect("505 ms must emit updated Required ParamSnapshot");
+            assert_eq!(
+                snap_505.values.unwrap().rc_policy,
+                RcPolicy::Required.to_raw()
+            );
+            assert!(
+                !frames_505
+                    .iter()
+                    .any(|f| matches!(f, McuFrame::Telemetry(_))),
+                "skip_504_poll={skip_504_poll}: 505 ms must NOT emit stale pre-change telemetry"
+            );
+
+            // Step to 508 ms and verify fresh Required telemetry reports RC_LINK_LOST.
+            let mut telem_508 = None;
+            for ms in 505..=508u64 {
+                let now_us = ms * 1_000;
+                let _ = node.step_1khz(now_us);
+                for f in drain_frames(&mut node, now_us, &mut dec) {
+                    if let McuFrame::Telemetry(t) = f {
+                        telem_508 = Some(t);
+                    }
+                }
+            }
+            let t = telem_508.expect("508 ms fresh telemetry");
+            assert_eq!(t.arm_blockers, bbwire::ARM_BLOCKER_RC_LINK_LOST);
+        }
+
+        // 2. Domain-switch telemetry stationarity matrix (including reverse transitions):
+        //    - Rover -> Biped (no legged supervisor, mask 0): bit 1 set!
+        //    - Rover -> Quadruped (no legged supervisor, mask 0): bit 1 set!
+        //    - Quadruped (0x0fff joints) -> Biped (needs 0x1fff + Biped supervisor): bit 1 set!
+        //    - Biped (0x1fff joints) -> Quadruped (needs Quadruped supervisor): bit 1 set!
+        //    - Reverse: Biped (empty/missing joints, quiet IMU) -> Rover (rigid): bit 1 cleared (0)!
+        //    - Reverse: Quadruped (moving joints, quiet IMU) -> Rover (rigid): bit 1 cleared (0)!
+        //    - Rigid-to-rigid: Rover (quiet IMU) -> Quadcopter: bit 1 cleared (0)!
+        let cases: &[(VehicleDomain, VehicleDomain, bool, bool)] = &[
+            (VehicleDomain::Rover, VehicleDomain::Biped, false, true),
+            (VehicleDomain::Rover, VehicleDomain::Quadruped, false, true),
+            (VehicleDomain::Quadruped, VehicleDomain::Biped, false, true),
+            (VehicleDomain::Biped, VehicleDomain::Quadruped, false, true),
+            (VehicleDomain::Biped, VehicleDomain::Rover, true, false),
+            (VehicleDomain::Quadruped, VehicleDomain::Rover, true, false),
+            (
+                VehicleDomain::Rover,
+                VehicleDomain::Quadcopter,
+                false,
+                false,
+            ),
+        ];
+        for &(start_d, target_d, corrupt_joints, expect_not_stationary_bit) in cases {
+            let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+                start_d,
+                RcPolicy::Optional,
+                SitlConfig::default(),
+            );
+            if corrupt_joints {
+                // Force non-stationary joints on starting legged node to prove reverse transition
+                // to rigid uses IMU-only stationarity.
+                node.set_joint_telemetry(JointBusTelemetry::empty());
+            }
+            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
+            let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+            let mut seq = 1u32;
+
+            for ms in 1..=504u64 {
+                let now_us = ms * 1_000;
+                let _ = node.step_1khz(now_us);
+                let _ = drain_frames(&mut node, now_us, &mut dec);
+            }
+
+            node.mux_mut().set_domain(target_d);
+            let mut telem_508 = None;
+            for ms in 505..=508u64 {
+                let now_us = ms * 1_000;
+                if ms == 505 || ms == 506 {
+                    let mode = if ms == 505 {
+                        CompanionMode::Disarmed
+                    } else {
+                        CompanionMode::HoldPosition
+                    };
+                    let cmd = CompanionCommand {
+                        seq,
+                        mcu_session_nonce: node.wire_trunk().session_nonce(),
+                        producer_mcu_us: now_us,
+                        source_age_us: 0,
+                        mode,
+                    };
+                    seq += 1;
+                    node.feed_companion_bytes(
+                        now_us,
+                        encode_companion_frame(&CompanionFrame::Command(cmd), &mut cbuf).unwrap(),
+                    );
+                }
+                let _ = node.step_1khz(now_us);
+                for f in drain_frames(&mut node, now_us, &mut dec) {
+                    if let McuFrame::Telemetry(t) = f {
+                        telem_508 = Some(t);
+                    }
+                }
+            }
+            let t = telem_508.expect("508 ms post-switch telemetry");
+            assert_eq!(t.domain, Some(target_d), "{start_d:?}->{target_d:?}");
+            let expected_blockers = if expect_not_stationary_bit {
+                bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY
+            } else {
+                0
+            };
+            assert_eq!(
+                t.arm_blockers, expected_blockers,
+                "{start_d:?}->{target_d:?}: unexpected arm_blockers"
+            );
         }
     }
 }

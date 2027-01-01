@@ -1914,3 +1914,175 @@ async fn wire_v8_arm_blockers_and_param_snapshot_validate_in_mcap_and_readonly_f
     assert!(mcap_snaps[2].2["values"]["gyro_bias_rad_s"][0].is_null());
     assert!(mcap_snaps[2].2["values"]["gyro_bias_rad_s"][2].is_null());
 }
+
+// spec: wire-link / Wire v8 read-only ParamSnapshot frame and McuTelemetry arm_blockers
+// spec: sitl-physics / VirtualReflexNode active ParamBlock snapshot and arm_blockers emission
+#[test]
+fn wire_v8_reconfig_param_snapshot_never_pairs_stale_telemetry_across_poll_orders() {
+    use bbcore::{COMPANION_TIMEOUT_US, RcPolicy};
+    use bbnav::CompanionTrunkCore;
+    use bbsim::{SitlConfig, VirtualReflexNode};
+    use bbwire::{CompanionFrame, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, encode_companion_frame};
+
+    // Exercise BOTH poll orders (polled at 504 ms vs skipped 504 ms poll) across both
+    // Optional -> Required policy change and Rover -> Biped domain switch via the real
+    // VirtualReflexNode -> CompanionTrunkCore::observe_state() wire path.
+    for skip_504_poll in [false, true] {
+        let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+            VehicleDomain::Rover,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
+        let mut core = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut tx = Vec::new();
+        let mut seq = 1u32;
+
+        for ms in 1..=504u64 {
+            let now_us = ms * 1_000;
+            if ms == 501 || ms == 502 {
+                let mode = if ms == 501 {
+                    CompanionMode::Disarmed
+                } else {
+                    CompanionMode::HoldPosition
+                };
+                let cmd = CompanionCommand {
+                    seq,
+                    mcu_session_nonce: node.wire_trunk().session_nonce(),
+                    producer_mcu_us: now_us,
+                    source_age_us: 0,
+                    mode,
+                };
+                seq += 1;
+                node.feed_companion_bytes(
+                    now_us,
+                    encode_companion_frame(&CompanionFrame::Command(cmd), &mut cbuf).unwrap(),
+                );
+            }
+            let _ = node.step_1khz(now_us);
+            if !(skip_504_poll && ms == 504) {
+                tx.clear();
+                node.poll_companion_tx(now_us, &mut tx);
+                let _ = core.ingest_rx_bytes(now_us, &tx);
+            }
+        }
+
+        // Pre-change baseline: Optional Rover snapshot paired with telemetry.
+        let obs_pre = core.observe_state(504_000);
+        assert_eq!(
+            obs_pre.param_snapshot.unwrap().0.values.unwrap().rc_policy,
+            RcPolicy::Optional.to_raw()
+        );
+        assert!(obs_pre.telemetry.is_some());
+        if !skip_504_poll {
+            assert_eq!(obs_pre.telemetry.unwrap().0.arm_blockers, 0);
+        }
+
+        // Switch to Required before 505 ms and poll at 505 ms.
+        node.mux_mut().set_rc_policy(RcPolicy::Required);
+        tx.clear();
+        node.poll_companion_tx(505_000, &mut tx);
+        let _ = core.ingest_rx_bytes(505_000, &tx);
+
+        // Reading observe_state() between frames at 505 ms MUST see Required snapshot and MUST NOT
+        // pair it with stale Optional telemetry (arm_blockers=0)!
+        let obs_505 = core.observe_state(505_000);
+        assert_eq!(
+            obs_505.param_snapshot.unwrap().0.values.unwrap().rc_policy,
+            RcPolicy::Required.to_raw(),
+            "skip_504_poll={skip_504_poll}"
+        );
+        assert_eq!(
+            obs_505.telemetry, None,
+            "skip_504_poll={skip_504_poll}: stale pre-change telemetry must not pair with Required"
+        );
+
+        // Advance to first fresh post-change telemetry at 508 ms -> pairs with Required + RC_LINK_LOST.
+        for ms in 505..=508u64 {
+            let now_us = ms * 1_000;
+            let _ = node.step_1khz(now_us);
+            tx.clear();
+            node.poll_companion_tx(now_us, &mut tx);
+            let _ = core.ingest_rx_bytes(now_us, &tx);
+        }
+        let obs_508 = core.observe_state(508_000);
+        assert_eq!(
+            obs_508.param_snapshot.unwrap().0.values.unwrap().rc_policy,
+            RcPolicy::Required.to_raw()
+        );
+        let (t_508, t_rx) = obs_508.telemetry.expect("508 ms fresh Required telemetry");
+        assert_eq!(t_rx, 508_000);
+        assert_eq!(t_508.domain, Some(VehicleDomain::Rover));
+        assert_eq!(t_508.arm_blockers, bbwire::ARM_BLOCKER_RC_LINK_LOST);
+
+        // Switch domain Rover -> Biped before 509 ms: between-frame observe_state at 509 ms
+        // must NOT pair Biped snapshot with Rover telemetry, and 512 ms fresh Biped telemetry
+        // must report RC_LINK_LOST | VEHICLE_NOT_STATIONARY (no legged supervisor).
+        node.mux_mut().set_domain(VehicleDomain::Biped);
+        tx.clear();
+        node.poll_companion_tx(509_000, &mut tx);
+        let _ = core.ingest_rx_bytes(509_000, &tx);
+        let obs_509 = core.observe_state(509_000);
+        assert_eq!(
+            obs_509
+                .param_snapshot
+                .unwrap()
+                .0
+                .values
+                .unwrap()
+                .vehicle_domain,
+            3
+        );
+        assert_eq!(obs_509.telemetry, None);
+
+        for ms in 509..=512u64 {
+            let now_us = ms * 1_000;
+            let _ = node.step_1khz(now_us);
+            tx.clear();
+            node.poll_companion_tx(now_us, &mut tx);
+            let _ = core.ingest_rx_bytes(now_us, &tx);
+        }
+        let obs_512 = core.observe_state(512_000);
+        assert_eq!(
+            obs_512
+                .param_snapshot
+                .unwrap()
+                .0
+                .values
+                .unwrap()
+                .vehicle_domain,
+            3
+        );
+        let (t_512, _) = obs_512.telemetry.expect("512 ms fresh Biped telemetry");
+        assert_eq!(t_512.domain, Some(VehicleDomain::Biped));
+        assert_eq!(
+            t_512.arm_blockers,
+            bbwire::ARM_BLOCKER_RC_LINK_LOST | bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY
+        );
+
+        // Advance past 1 Hz periodic Hello resend (1_512 ms): unchanged refresh preserves telemetry!
+        for ms in 513..=1_512u64 {
+            let now_us = ms * 1_000;
+            let _ = node.step_1khz(now_us);
+            tx.clear();
+            node.poll_companion_tx(now_us, &mut tx);
+            let _ = core.ingest_rx_bytes(now_us, &tx);
+        }
+        let obs_1512 = core.observe_state(1_512_000);
+        assert_eq!(
+            obs_1512
+                .param_snapshot
+                .unwrap()
+                .0
+                .values
+                .unwrap()
+                .vehicle_domain,
+            3
+        );
+        assert!(obs_1512.telemetry.is_some());
+    }
+}

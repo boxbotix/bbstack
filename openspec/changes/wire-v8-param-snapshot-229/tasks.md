@@ -46,3 +46,14 @@
 
 - [x] 5.4 Cover `Optional -> Required` `set_rc_policy` clean-low pending interval in `crates/bbcore/src/mux.rs` and run focused non-destructive `cargo mutants` across `bbwire`, `bbcore`, `bbsim`, and `bbnav` (one crate at a time with `CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`, cleaning mutant temp dirs right after each crate).
   - Premise: `PR #235` Round 1 `issuecomment-8292733212` Finding 4, `crates/bbcore/src/mux.rs:9437-9532`. Acceptance: all 4 crates have recorded scoped mutation detections in the ready handoff and `ateam state spec-check` preserves approved digest `sha256:ef264b48183b`.
+
+## 6. Round 2 Review Follow-Up (PR #235)
+
+- [x] 6.1 Keep persistent pre-step `StationaryDetector` sampling in `crates/bbsim/src/reflex_node.rs` so rigid arm decisions keep the exact 510/511/512 ms admission boundary, evaluating post-step rigid telemetry on a local copy of `StationaryDetector` while retaining post-plant joint/IMU recheck.
+  - Premise: `PR #235` Round 2 `issuecomment-8293104729` Finding 1, `crates/bbsim/src/reflex_node.rs:429-459,583-625`. Acceptance: 510/511 ms reject `VehicleNotStationary`, 512 ms arms, and coincident-tick motion still sets bit 1 on the exact telemetry tick.
+
+- [x] 6.2 Discard pending pre-change telemetry on `VirtualReflexNode` domain/policy reconciliation (`crates/bbsim/src/reflex_node.rs`), add `ParamSnapshot::expected_domain()` (`crates/bbwire/src/lib.rs`), and track `param_snapshot_epoch` / `latest_telemetry_param_epoch` in `CompanionTrunkCore` (`crates/bbnav/src/trunk.rs`) so `observe_state()` never pairs cached old readiness with a changed configuration while preserving unchanged 1 Hz periodic refreshes and existing control state.
+  - Premise: `PR #235` Round 2 `issuecomment-8293104729` Finding 2, `crates/bbsim/src/reflex_node.rs:244-275`, `crates/bbnav/src/trunk.rs:1692-2010`. Acceptance: both poll orders (polled and skipped 504 ms poll) and domain/policy switches pass unit and end-to-end tests.
+
+- [x] 6.3 Require a matching legged supervisor and fresh complete target-domain joint mask for legged telemetry stationarity (and IMU-only stationarity for rigid domains) in `crates/bbsim/src/reflex_node.rs`, preserving existing arm decisions and supervisor fault behavior, and extend the domain-switch matrix (including reverse transitions) to assert exact blocker bits.
+  - Premise: `PR #235` Round 2 `issuecomment-8293104729` Finding 3, `crates/bbsim/src/reflex_node.rs:272-295,605-635`. Acceptance: `Rover -> Biped/Quadruped` and `Quadruped <-> Biped` set bit 1, reverse `Biped/Quadruped -> Rover` clears bit 1 on quiet IMU, and focused `cargo mutants` passes on touched `bbwire`/`bbsim`/`bbnav` diffs.
