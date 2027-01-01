@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Proposal approved by owner — Hold: OPEN-Q proposal awaits owner approval
+- [ ] 1.1 Proposal approved by owner
   - Premise: `.agents/protocol.md:19,35-43`, `openspec/changes/wire-v8-param-snapshot-229/{proposal.md,design.md,specs/{wire-link,crsf-mux,sitl-physics,telemetry-mcap,firmware-bsp}/spec.md}` (planned gate files in `tasks.md`: `none`; parameter fields and preflight blocker semantics bound in `docs/architecture/mavlink-0xb1-setup-contract.md` §§ 3, 5 from `#227` `issuecomment-8289930120`, amended here for reachable `Required`-only bit `8` `PREARM: clean RC disarm pending`; `bsp-lucid-h7` removed in `b2d1211`). Acceptance: owner records `Approved-by:` (or judge records `Judged-by:` under `hold_my_beer`) matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Wire v8 Schema, `arm_blockers`, `ParamSnapshot`, Contract Amendment, and MCU/SITL/Trunk Wiring
