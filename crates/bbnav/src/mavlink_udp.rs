@@ -9,11 +9,14 @@
 //! `initial_peer` stays pinned against redirection by unauthenticated LAN packets while immediate
 //! `#77 COMMAND_ACK` replies still return to each sender.
 
+#[cfg(test)]
+use crate::mavlink::encode_frame;
 use crate::mavlink::{
     AttitudeObservation, EdgeIngress, EdgeStateInput, GroundContact, InterveningStopEvents,
     LinkTier, MAV_COMP_ID_AUTOPILOT1, MAV_MISSION_OPERATION_CANCELLED, MainloopLoad,
     MavlinkEdgeAdapter, MavlinkFrame, MavlinkMessage, MavlinkStreamParser, MavlinkUdpBind,
-    SitlFaultDirective, bind_mavlink_udp, encode_frame,
+    ReceivedFrame, SIGNING_CLOCK_UNSET, SitlFaultDirective, bind_mavlink_udp,
+    signing_timestamp_from_unix_us,
 };
 use crate::sitl::{SimObservation, SitlStopCounters, sitl_edge_state_input};
 use crate::trunk::{
@@ -51,11 +54,12 @@ pub(crate) enum EdgeVehicleSource {
 }
 
 /// Outbound frame paired with an optional explicit UDP destination (`None` routes to the active
-/// telemetry peer `last_peer`).
+/// telemetry peer `last_peer`) and its adapter-encoded wire bytes (signed on `NetworkSigned`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoutedFrame {
     pub(crate) dest: Option<SocketAddr>,
     pub(crate) frame: MavlinkFrame,
+    pub(crate) wire: Vec<u8>,
 }
 
 /// One vehicle as the shared UDP edge loop sees it.
@@ -135,6 +139,7 @@ impl EdgeVehicle {
         if let Some(domain) = loaded_domain {
             self.adapter.set_domain(domain);
         }
+        self.adapter.set_mcu_build_id(obs.health.peer_build_id);
         (obs, loaded_domain.is_some())
     }
 
@@ -189,13 +194,16 @@ impl EdgeVehicle {
     }
 
     fn route_inbound_replies(
+        adapter: &mut MavlinkEdgeAdapter,
+        now_signing_ts: u64,
         prev_owner: Option<((u8, u8), SocketAddr)>,
         src: SocketAddr,
         frames: Vec<MavlinkFrame>,
     ) -> Vec<RoutedFrame> {
         frames
             .into_iter()
-            .map(|frame| {
+            .filter_map(|frame| {
+                let wire = adapter.encode_outbound(&frame, now_signing_ts).ok()?;
                 let dest = match (&frame.message, prev_owner) {
                     (MavlinkMessage::MissionAck(ack), Some((owner_peer, owner_sock)))
                         if ack.ack_type == MAV_MISSION_OPERATION_CANCELLED
@@ -205,18 +213,21 @@ impl EdgeVehicle {
                     }
                     _ => Some(src),
                 };
-                RoutedFrame { dest, frame }
+                Some(RoutedFrame { dest, frame, wire })
             })
             .collect()
     }
 
     fn route_tick_frames(
+        adapter: &mut MavlinkEdgeAdapter,
+        now_signing_ts: u64,
         prev_owner: Option<((u8, u8), SocketAddr)>,
         frames: Vec<MavlinkFrame>,
     ) -> Vec<RoutedFrame> {
         frames
             .into_iter()
-            .map(|frame| {
+            .filter_map(|frame| {
+                let wire = adapter.encode_outbound(&frame, now_signing_ts).ok()?;
                 let dest = match (&frame.message, prev_owner) {
                     (MavlinkMessage::MissionRequestInt(req), Some((owner_peer, owner_sock)))
                         if (req.target_system, req.target_component) == owner_peer =>
@@ -231,20 +242,22 @@ impl EdgeVehicle {
                     }
                     _ => None,
                 };
-                RoutedFrame { dest, frame }
+                Some(RoutedFrame { dest, frame, wire })
             })
             .collect()
     }
 
-    /// Processes one decoded inbound frame stamped with datagram arrival `rx_at` / `rx_us` and
-    /// sender socket `src`.
+    /// Processes one decoded inbound frame (signed or unsigned) stamped with datagram arrival
+    /// `rx_at` / `rx_us`, local signing time `now_signing_ts`, and sender socket `src`. Returns
+    /// `(admitted, routed_replies)`.
     fn handle_inbound(
         &mut self,
         rx_at: Instant,
         rx_us: Option<u64>,
+        now_signing_ts: u64,
         src: SocketAddr,
-        frame: &MavlinkFrame,
-    ) -> Vec<RoutedFrame> {
+        rx: &ReceivedFrame,
+    ) -> (bool, Vec<RoutedFrame>) {
         match self.source {
             EdgeVehicleSource::DirectBench { .. } => {
                 let (obs, boot_confirmed) = self.sync_direct_bench();
@@ -260,27 +273,48 @@ impl EdgeVehicle {
                         (Some(rx), Some(confirmed_us)) if rx > confirmed_us
                     );
                 if !eligible_at_rx {
+                    if self.adapter.ingress() == EdgeIngress::NetworkSigned || rx.signed().is_some()
+                    {
+                        return (false, Vec::new());
+                    }
                     // On `LoopbackTrusted` before current-boot `Loaded` confirmation (or for a
                     // delayed pre-confirmation datagram), allow GCS `HEARTBEAT` liveness without
                     // staging commands; deny addressed `#76` and drop `#84`. On
                     // `UntrustedNetworkTelemetryOnly`, `deny_if_addressed` matches
                     // `handle_inbound_frame` identically.
                     if self.adapter.ingress() == EdgeIngress::LoopbackTrusted
-                        && matches!(frame.message, MavlinkMessage::Heartbeat(_))
+                        && matches!(rx.frame().message, MavlinkMessage::Heartbeat(_))
                     {
-                        let frames = self
-                            .adapter
-                            .handle_inbound_frame(rx_us.unwrap_or(0), frame)
-                            .outbound_frames;
-                        return Self::route_inbound_replies(None, src, frames);
+                        let (admitted, out) = self.adapter.handle_inbound_received_checked(
+                            rx_us.unwrap_or(0),
+                            now_signing_ts,
+                            rx,
+                        );
+                        let routed = Self::route_inbound_replies(
+                            &mut self.adapter,
+                            now_signing_ts,
+                            None,
+                            src,
+                            out.outbound_frames,
+                        );
+                        return (admitted, routed);
                     }
-                    let frames = self.adapter.deny_if_addressed(frame).outbound_frames;
-                    return Self::route_inbound_replies(None, src, frames);
+                    let frames = self.adapter.deny_if_addressed(rx.frame()).outbound_frames;
+                    let routed = Self::route_inbound_replies(
+                        &mut self.adapter,
+                        now_signing_ts,
+                        None,
+                        src,
+                        frames,
+                    );
+                    return (true, routed);
                 }
                 let rx_us = rx_us.expect("eligible_at_rx requires Some(rx_us)");
                 let prev_owner = self.active_upload_owner;
-                let out = self.adapter.handle_inbound_frame(rx_us, frame);
-                self.update_upload_owner_after_inbound(src, frame, &out.outbound_frames);
+                let (admitted, out) =
+                    self.adapter
+                        .handle_inbound_received_checked(rx_us, now_signing_ts, rx);
+                self.update_upload_owner_after_inbound(src, rx.frame(), &out.outbound_frames);
                 if let Some(cmd) = out.command {
                     if matches!(cmd.mode, CompanionMode::TeleopVelocity { .. }) {
                         self.last_teleop_rx_us = Some(rx_us);
@@ -288,7 +322,16 @@ impl EdgeVehicle {
                     let now = self.cmd.now_companion_us();
                     self.stage_mode(now, Some(obs.boot_session_epoch));
                 }
-                Self::route_inbound_replies(prev_owner, src, out.outbound_frames)
+                (
+                    admitted,
+                    Self::route_inbound_replies(
+                        &mut self.adapter,
+                        now_signing_ts,
+                        prev_owner,
+                        src,
+                        out.outbound_frames,
+                    ),
+                )
             }
             EdgeVehicleSource::Sitl(_) => {
                 // Drain tap telemetry AND 1 kHz SITL stop latches first so even a brief
@@ -313,6 +356,7 @@ impl EdgeVehicle {
                     }
                     EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
+                self.adapter.set_mcu_build_id(health.peer_build_id);
                 let rx_us = rx_us.unwrap_or(0);
                 let mode_before_stop = self.adapter.staged_mode();
                 let stop_frames = self.adapter.apply_intervening_stop_events(rx_us, events);
@@ -340,8 +384,10 @@ impl EdgeVehicle {
                     }
                 }
                 let prev_owner = self.active_upload_owner;
-                let out = self.adapter.handle_inbound_frame(rx_us, frame);
-                self.update_upload_owner_after_inbound(src, frame, &out.outbound_frames);
+                let (admitted, out) =
+                    self.adapter
+                        .handle_inbound_received_checked(rx_us, now_signing_ts, rx);
+                self.update_upload_owner_after_inbound(src, rx.frame(), &out.outbound_frames);
                 if let Some(directive) = out.sitl_fault
                     && let EdgeVehicleSource::Sitl(sitl) = &self.source
                 {
@@ -360,23 +406,33 @@ impl EdgeVehicle {
                 }
                 let mut routed: Vec<RoutedFrame> = stop_frames
                     .into_iter()
-                    .map(|f| RoutedFrame {
-                        dest: None,
-                        frame: f,
+                    .filter_map(|frame| {
+                        let wire = self.adapter.encode_outbound(&frame, now_signing_ts).ok()?;
+                        Some(RoutedFrame {
+                            dest: None,
+                            frame,
+                            wire,
+                        })
                     })
                     .collect();
                 routed.extend(Self::route_inbound_replies(
+                    &mut self.adapter,
+                    now_signing_ts,
                     prev_owner,
                     src,
                     out.outbound_frames,
                 ));
-                routed
+                (admitted, routed)
             }
         }
     }
 
     /// Runs one periodic `20 ms` edge tick: restages active mode and polls outbound telemetry.
     pub(crate) fn tick(&mut self) -> Vec<RoutedFrame> {
+        self.tick_at_signing_ts(current_signing_timestamp())
+    }
+
+    pub(crate) fn tick_at_signing_ts(&mut self, now_signing_ts: u64) -> Vec<RoutedFrame> {
         let prev_owner = self.active_upload_owner;
         match self.source {
             EdgeVehicleSource::DirectBench { .. } => {
@@ -400,7 +456,7 @@ impl EdgeVehicle {
                 if self.adapter.active_upload_peer().is_none() {
                     self.active_upload_owner = None;
                 }
-                Self::route_tick_frames(prev_owner, frames)
+                Self::route_tick_frames(&mut self.adapter, now_signing_ts, prev_owner, frames)
             }
             EdgeVehicleSource::Sitl(_) => {
                 let (events, latest, health, truth) = match &mut self.source {
@@ -422,6 +478,7 @@ impl EdgeVehicle {
                     }
                     EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
+                self.adapter.set_mcu_build_id(health.peer_build_id);
                 // Sample companion time AFTER draining the telemetry tap (matching DirectBench's
                 // observe-then-now order) so a sample received concurrently on the trunk reader
                 // thread never appears future-dated relative to `now`.
@@ -444,7 +501,7 @@ impl EdgeVehicle {
                 // Stage after polling so Pure Pursuit velocity updates, completion HoldPosition,
                 // and intervening or current stop transitions reach the trunk on the same tick.
                 self.stage_mode(now, None);
-                Self::route_tick_frames(prev_owner, frames)
+                Self::route_tick_frames(&mut self.adapter, now_signing_ts, prev_owner, frames)
             }
         }
     }
@@ -525,6 +582,7 @@ pub(crate) fn direct_bench_edge_state_input(
         crsf_link_healthy: telemetry.active_authority == ControlAuthority::DirectCrsfOverride,
         companion_trunk_healthy: health.state == LinkHealthState::Healthy,
         last_rtt_us: health.last_rtt_us,
+        mcu_build_id: health.peer_build_id,
         local_position: None,
         global_position: None,
     }
@@ -623,8 +681,19 @@ fn drain_telemetry_tap(
     events
 }
 
+/// Returns the current host wall-clock MAVLink v2 signing timestamp (10 us ticks since
+/// 2015-01-01 UTC), or `SIGNING_CLOCK_UNSET` (`0`) if the host clock is before the signing epoch.
+pub(crate) fn current_signing_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map_or(SIGNING_CLOCK_UNSET, |d| {
+            signing_timestamp_from_unix_us(u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        })
+}
+
 /// Returns `true` when `msg` is eligible to select/update `last_peer` on an unpinned UDP socket.
-// shortcut: treat Slice-1 deferred setup frames (#20-#23, #148) as ineligible to select `last_peer` until #228/#230/#231 implement runtime setup services
+// shortcut: treat deferred #20-#23 PARAM_* frames as ineligible to select `last_peer` until #230 implements read-only parameter serving (inbound #148 AUTOPILOT_VERSION stays vehicle-ignored)
 const fn is_peer_selecting_message(msg: &MavlinkMessage) -> bool {
     !matches!(
         msg,
@@ -638,28 +707,42 @@ const fn is_peer_selecting_message(msg: &MavlinkMessage) -> bool {
 
 /// Offers every frame of one datagram from `src` to every vehicle, stamping inbound frames and
 /// teleop source time with the datagram's arrival `rx_at`, never with dispatch time. Returns
-/// whether any peer-selecting (non-deferred) frame decoded and the routed replies.
+/// whether any admitted peer-selecting (non-deferred) frame decoded and the routed replies.
 pub(crate) fn dispatch_datagram_from(
     vehicles: &mut [EdgeVehicle],
     datagram: &[u8],
     rx_at: Instant,
     src: SocketAddr,
 ) -> (bool, Vec<RoutedFrame>) {
+    dispatch_datagram_from_at(vehicles, datagram, rx_at, current_signing_timestamp(), src)
+}
+
+/// Deterministic [`dispatch_datagram_from`] entrypoint accepting an explicit local signing
+/// timestamp `now_signing_ts` (used directly by unit tests and via `current_signing_timestamp()`).
+pub(crate) fn dispatch_datagram_from_at(
+    vehicles: &mut [EdgeVehicle],
+    datagram: &[u8],
+    rx_at: Instant,
+    now_signing_ts: u64,
+    src: SocketAddr,
+) -> (bool, Vec<RoutedFrame>) {
     // UDP datagrams are self-contained: a fresh parser per datagram keeps a corrupt tail from
     // prefixing the next sender's frame.
-    let frames = MavlinkStreamParser::new().push_bytes(datagram);
+    let frames = MavlinkStreamParser::new().push_received(datagram);
     let rx_us: Vec<Option<u64>> = vehicles
         .iter()
         .map(|v| v.cmd.companion_us_at(rx_at))
         .collect();
     let mut selects_peer = false;
     let mut replies = Vec::new();
-    for frame in frames.into_iter().flatten() {
-        if is_peer_selecting_message(&frame.message) {
-            selects_peer = true;
-        }
+    for rx in frames.into_iter().flatten() {
+        let peer_msg = is_peer_selecting_message(&rx.frame().message);
         for (v, &rx_us) in vehicles.iter_mut().zip(&rx_us) {
-            replies.extend(v.handle_inbound(rx_at, rx_us, src, &frame));
+            let (admitted, routed) = v.handle_inbound(rx_at, rx_us, now_signing_ts, src, &rx);
+            if admitted && peer_msg {
+                selects_peer = true;
+            }
+            replies.extend(routed);
         }
     }
     (selects_peer, replies)
@@ -677,20 +760,16 @@ pub(crate) fn dispatch_datagram(
     (decoded, routed.into_iter().map(|r| r.frame).collect())
 }
 
-async fn send_frame(socket: &UdpSocket, peer: SocketAddr, frame: &MavlinkFrame) {
-    if let Ok(bytes) = encode_frame(frame) {
-        let _ = socket.send_to(&bytes, peer).await;
-    }
-}
-
 /// Shared async MAVLink v2 UDP edge loop used by both `bbnav sitl` and `bbnav trunk`.
 ///
 /// Outbound telemetry starts at `initial_peer` (`--mavlink-peer`). On
 /// [`EdgeIngress::UntrustedNetworkTelemetryOnly`], an explicit `initial_peer` stays pinned so
 /// unauthenticated LAN frames cannot redirect telemetry away from the configured ground station
 /// (immediate replies still return to each sender); on [`EdgeIngress::LoopbackTrusted`] or when
-/// `initial_peer` is `None`, any decoded peer-selecting (non-deferred) inbound frame updates the
-/// telemetry destination to `src`.
+/// `initial_peer` is `None`, any admitted peer-selecting (non-deferred) inbound frame updates the
+/// telemetry destination to `src`. On [`EdgeIngress::NetworkSigned`], inbound frames are verified
+/// against each adapter's key and replay table before admitting replies or updating `last_peer`,
+/// and every outbound frame is signed via [`MavlinkEdgeAdapter::encode_outbound`].
 /// Active mission upload retries, expiry ACKs, and cancellation ACKs route to the upload owner's
 /// socket per vehicle.
 pub(crate) async fn run_mavlink_udp_edge(
@@ -717,7 +796,7 @@ pub(crate) async fn run_mavlink_udp_edge(
                 }
                 for rf in &replies {
                     let target = rf.dest.or(last_peer).unwrap_or(src);
-                    send_frame(&socket, target, &rf.frame).await;
+                    let _ = socket.send_to(&rf.wire, target).await;
                 }
             }
             _ = tick.tick() => {
@@ -725,7 +804,7 @@ pub(crate) async fn run_mavlink_udp_edge(
                     let frames = v.tick();
                     for rf in &frames {
                         if let Some(target) = rf.dest.or(last_peer) {
-                            send_frame(&socket, target, &rf.frame).await;
+                            let _ = socket.send_to(&rf.wire, target).await;
                         }
                     }
                 }
@@ -859,11 +938,32 @@ mod tests {
             assert!(input.clock_sync_locked);
             assert!(input.companion_trunk_healthy);
             assert_eq!(input.last_rtt_us, Some(820));
+            assert_eq!(input.mcu_build_id, None);
             assert_eq!(
                 input.crsf_link_healthy, expected_crsf_healthy,
                 "authority={authority:?}"
             );
         }
+        health.peer_build_id = Some(0x1122_3344_5566_7788);
+        let telem = McuTelemetry {
+            uptime_us: 100_000,
+            domain: Some(VehicleDomain::Rover),
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_020,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        assert_eq!(
+            direct_bench_edge_state_input(telem, 43_000, &health).mcu_build_id,
+            Some(0x1122_3344_5566_7788)
+        );
     }
 
     // spec: mavlink-edge / DirectBench current-boot domain and guarded-write epoch gating
@@ -1649,6 +1749,7 @@ mod tests {
             crsf_link_healthy: true,
             companion_trunk_healthy: true,
             last_rtt_us: Some(500),
+            mcu_build_id: None,
             local_position: Some(crate::mavlink::LocalPositionSample {
                 pos_ned_m: [0.0, 0.0, 0.0],
                 vel_ned_m_s: [0.0, 0.0, 0.0],
@@ -3312,5 +3413,347 @@ mod tests {
                 let _ = h.shutdown().await;
             }
         }
+    }
+
+    // spec: mavlink-edge / Runtime #148 AUTOPILOT_VERSION discovery via MAV_CMD_REQUEST_MESSAGE (512)
+    #[tokio::test]
+    async fn live_sitl_udp_network_signed_and_untrusted_autopilot_version() {
+        use crate::mavlink::{
+            CommandAckMsg, CommandLongMsg, MAV_CMD_REQUEST_MESSAGE,
+            MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_INT,
+            MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_RESULT_ACCEPTED,
+            MAV_RESULT_DENIED, MavlinkSigningKey, decode_received, encode_signed_frame,
+            signature_verifies,
+        };
+        use crate::sitl::{FaultState, Transition};
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbsim::{VehicleState, Wgs84Origin};
+        use bbwire::{HelloFrame, MAX_WIRE_FRAME_LEN, McuFrame, WIRE_BUILD_ID, encode_mcu_frame};
+        use tokio::io::AsyncWriteExt;
+
+        let make_sitl_obs = || SimObservation {
+            mcu_us: 100_000,
+            authority: ControlAuthority::McuFailsafe,
+            authority_since: Transition::default(),
+            reported_authority: ControlAuthority::McuFailsafe,
+            reported_authority_since: Transition::default(),
+            armed: false,
+            has_launched: false,
+            zero_motion: true,
+            zero_motion_since: Transition::default(),
+            zero_motion_command_source_mcu_us: None,
+            state: VehicleState::at_origin_rest(),
+            pose: Wgs84Origin::default().project_ned([0.0; 3], 0.0),
+            last_command_rx_mcu_us: None,
+            last_command_source_mcu_us: None,
+            last_command_producer_mcu_us: None,
+            stop_counters: SitlStopCounters::default(),
+            faults: FaultState::default(),
+        };
+
+        let req_512_frame = |seq: u8, p7: f32| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                command: MAV_CMD_REQUEST_MESSAGE,
+                confirmation: 0,
+                param1: 148.0,
+                param2: 0.0,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: p7,
+            }),
+        };
+
+        // 1. Live bbnav sitl loopback UDP configured for NetworkSigned:
+        //    - Pre-Hello fresh signed 512(148) with 6 s clock skew returns signed #77 ACCEPTED
+        //      and signed #148 (flight_custom_version == [0; 8]) to the requester;
+        //    - Replaying that exact signed frame produces neither reply;
+        //    - Sending 512(148) unsigned produces neither reply (and never steals last_peer);
+        //    - Post-Hello fresh signed 512(148) with 6 s clock skew returns updated build_id.
+        let key = MavlinkSigningKey::from_bytes([0x42; 32]);
+        let wrong_key = MavlinkSigningKey::from_bytes([0x99; 32]);
+        let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+        let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+        let cfg = TrunkConfig {
+            tap_capacity: Some(64),
+            ..TrunkConfig::default()
+        };
+        let handle = spawn_companion_trunk_io(comp_rd, comp_wr, cfg).unwrap();
+        let health_rx = handle.health_receiver();
+        let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+        let (_truth_tx, truth_rx) = watch::channel(make_sitl_obs());
+        let adapter = MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            MavlinkSigningKey::from_bytes([0x42; 32]),
+            7,
+        )
+        .unwrap();
+        let vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
+
+        let edge_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_sock.local_addr().unwrap();
+        let gcs_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rogue_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let edge_task = tokio::spawn(run_mavlink_udp_edge(
+            edge_sock,
+            EdgeIngress::NetworkSigned,
+            None,
+            vec![vehicle],
+            stop_rx,
+        ));
+
+        let now_ts = current_signing_timestamp();
+        assert!(now_ts > 600_000, "host clock must be after signing epoch");
+        let skewed_ts_1 = now_ts + 600_000; // +6 s clock skew (> 5 s start bound)
+        let signed_req_1 = encode_signed_frame(&req_512_frame(1, 0.0), &key, 3, skewed_ts_1)
+            .expect("valid signed 512(148)");
+        gcs_sock.send_to(&signed_req_1, edge_addr).await.unwrap();
+
+        let mut got_ack = None;
+        let mut got_ver = None;
+        let mut rx_buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (got_ack.is_none() || got_ver.is_none()) && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (n, _) = tokio::time::timeout(rem, gcs_sock.recv_from(&mut rx_buf))
+                .await
+                .expect("expected signed #77 + #148 replies")
+                .unwrap();
+            let rx = decode_received(&rx_buf[..n]).expect("valid signed outbound frame");
+            let signed_part = rx.signed().expect("NetworkSigned reply must be signed");
+            assert_eq!(signed_part.trailer().link_id(), 7);
+            assert!(
+                signature_verifies(&key, signed_part),
+                "NetworkSigned reply signature must verify with key"
+            );
+            match rx.frame().message {
+                MavlinkMessage::CommandAck(ack) if ack.command == MAV_CMD_REQUEST_MESSAGE => {
+                    got_ack = Some(ack);
+                }
+                MavlinkMessage::AutopilotVersion(ver) => {
+                    got_ver = Some(ver);
+                }
+                _ => {}
+            }
+        }
+        let ack1 = got_ack.expect("missing #77 COMMAND_ACK");
+        assert_eq!(ack1.result, MAV_RESULT_ACCEPTED);
+        assert_eq!(ack1.target_system, 255);
+        assert_eq!(ack1.target_component, 190);
+        let ver1 = got_ver.expect("missing #148 AUTOPILOT_VERSION");
+        assert_eq!(ver1.flight_custom_version, [0u8; 8]);
+        assert_eq!(ver1.middleware_custom_version, WIRE_BUILD_ID.to_le_bytes());
+        assert_eq!(ver1.flight_sw_version, 0x0001_0000);
+        assert_eq!(ver1.middleware_sw_version, 0x0001_0000);
+        assert_eq!(
+            ver1.capabilities,
+            MAV_PROTOCOL_CAPABILITY_MAVLINK2
+                | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+                | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+        );
+
+        // Replay of the exact signed frame produces neither #77 nor #148.
+        gcs_sock.send_to(&signed_req_1, edge_addr).await.unwrap();
+        let replay_res =
+            tokio::time::timeout(Duration::from_millis(120), gcs_sock.recv_from(&mut rx_buf)).await;
+        assert!(
+            replay_res.is_err(),
+            "replayed signed 512(148) must produce no reply"
+        );
+
+        // Unsigned 512(148) and wrong-key signed 512(148) from rogue_sock produce neither reply.
+        let unsigned_req = encode_frame(&req_512_frame(2, 0.0)).unwrap();
+        rogue_sock.send_to(&unsigned_req, edge_addr).await.unwrap();
+        let forged_req =
+            encode_signed_frame(&req_512_frame(3, 0.0), &wrong_key, 3, skewed_ts_1 + 10).unwrap();
+        rogue_sock.send_to(&forged_req, edge_addr).await.unwrap();
+        let rogue_res = tokio::time::timeout(
+            Duration::from_millis(120),
+            rogue_sock.recv_from(&mut rx_buf),
+        )
+        .await;
+        assert!(
+            rogue_res.is_err(),
+            "unsigned or wrong-key 512(148) on NetworkSigned must produce no reply"
+        );
+
+        // Inject HelloFrame with a distinct custom build_id and verify immediate post-Hello
+        // signed 512(148) at +6 s skew returns that exact build_id (even without telemetry).
+        let custom_build_id: u64 = 0x1122_3344_5566_7788;
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut hello = HelloFrame::current(77);
+        hello.build_id = custom_build_id;
+        let hello_bytes = encode_mcu_frame(&McuFrame::Hello(hello), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&hello_bytes).await.unwrap();
+        let mut health_watch = health_rx;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            health_watch.wait_for(|h| h.peer_build_id == Some(custom_build_id)),
+        )
+        .await
+        .expect("trunk must observe HelloFrame.build_id")
+        .unwrap();
+
+        let skewed_ts_2 = skewed_ts_1 + 20;
+        let signed_req_2 = encode_signed_frame(&req_512_frame(4, 1.0), &key, 3, skewed_ts_2)
+            .expect("valid post-Hello signed 512(148)");
+        gcs_sock.send_to(&signed_req_2, edge_addr).await.unwrap();
+
+        let mut got_ack2 = None;
+        let mut got_ver2 = None;
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while (got_ack2.is_none() || got_ver2.is_none()) && Instant::now() < deadline2 {
+            let rem = deadline2.saturating_duration_since(Instant::now());
+            let (n, _) = tokio::time::timeout(rem, gcs_sock.recv_from(&mut rx_buf))
+                .await
+                .expect("expected post-Hello signed #77 + #148 replies")
+                .unwrap();
+            let rx = decode_received(&rx_buf[..n]).expect("valid signed outbound frame");
+            let signed_part = rx.signed().expect("post-Hello reply must be signed");
+            assert!(signature_verifies(&key, signed_part));
+            match rx.frame().message {
+                MavlinkMessage::CommandAck(ack) if ack.command == MAV_CMD_REQUEST_MESSAGE => {
+                    got_ack2 = Some(ack);
+                }
+                MavlinkMessage::AutopilotVersion(ver) => {
+                    got_ver2 = Some(ver);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(got_ack2.unwrap().result, MAV_RESULT_ACCEPTED);
+        assert_eq!(
+            got_ver2.unwrap().flight_custom_version,
+            custom_build_id.to_le_bytes()
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = edge_task.await;
+
+        // 2. Deterministic dispatch_datagram_from_at check: unsigned / forged / replay / skewed
+        //    malformed frames on NetworkSigned never set selects_peer, while valid skewed 512(148)
+        //    sets selects_peer and produces signed wire bytes.
+        let (comp_io2, _mcu_io2) = tokio::io::duplex(8192);
+        let (comp_rd2, comp_wr2) = tokio::io::split(comp_io2);
+        let handle2 = spawn_companion_trunk_io(
+            comp_rd2,
+            comp_wr2,
+            TrunkConfig {
+                tap_capacity: Some(64),
+                ..TrunkConfig::default()
+            },
+        )
+        .unwrap();
+        let (faults_tx2, _faults_rx2) = mpsc::unbounded_channel();
+        let (_truth_tx2, truth_rx2) = watch::channel(make_sitl_obs());
+        let adapter2 = MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            MavlinkSigningKey::from_bytes([0x42; 32]),
+            5,
+        )
+        .unwrap();
+        let mut vehicles2 = vec![EdgeVehicle::new_sitl(
+            adapter2, handle2, faults_tx2, truth_rx2,
+        )];
+        let src: SocketAddr = "127.0.0.1:45555".parse().unwrap();
+        let base_ts: u64 = 30_000_000_000;
+        let (sel_u, rep_u) =
+            dispatch_datagram_from_at(&mut vehicles2, &unsigned_req, Instant::now(), base_ts, src);
+        assert!(!sel_u);
+        assert!(rep_u.is_empty());
+
+        let skewed_ok =
+            encode_signed_frame(&req_512_frame(1, 0.0), &key, 9, base_ts + 600_000).unwrap();
+        let (sel_ok, rep_ok) =
+            dispatch_datagram_from_at(&mut vehicles2, &skewed_ok, Instant::now(), base_ts, src);
+        assert!(sel_ok);
+        assert_eq!(rep_ok.len(), 2);
+        for rf in &rep_ok {
+            let dec = decode_received(&rf.wire).expect("signed wire bytes");
+            let sp = dec.signed().unwrap();
+            assert_eq!(sp.trailer().link_id(), 5);
+            assert!(signature_verifies(&key, sp));
+        }
+        let (sel_rep, rep_rep) =
+            dispatch_datagram_from_at(&mut vehicles2, &skewed_ok, Instant::now(), base_ts, src);
+        assert!(!sel_rep);
+        assert!(rep_rep.is_empty());
+        vehicles2.remove(0).shutdown().await;
+
+        // 3. UntrustedNetworkTelemetryOnly over live loopback UDP denies 512(148) with no #148.
+        let (comp_io3, _mcu_io3) = tokio::io::duplex(8192);
+        let (comp_rd3, comp_wr3) = tokio::io::split(comp_io3);
+        let handle3 = spawn_companion_trunk_io(
+            comp_rd3,
+            comp_wr3,
+            TrunkConfig {
+                tap_capacity: Some(64),
+                ..TrunkConfig::default()
+            },
+        )
+        .unwrap();
+        let (faults_tx3, _faults_rx3) = mpsc::unbounded_channel();
+        let (_truth_tx3, truth_rx3) = watch::channel(make_sitl_obs());
+        let adapter3 = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+        )
+        .unwrap();
+        let vehicle3 = EdgeVehicle::new_sitl(adapter3, handle3, faults_tx3, truth_rx3);
+        let edge_sock3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr3 = edge_sock3.local_addr().unwrap();
+        let client3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (stop_tx3, stop_rx3) = watch::channel(false);
+        let edge_task3 = tokio::spawn(run_mavlink_udp_edge(
+            edge_sock3,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+            None,
+            vec![vehicle3],
+            stop_rx3,
+        ));
+        client3.send_to(&unsigned_req, edge_addr3).await.unwrap();
+        let (n3, _) = tokio::time::timeout(Duration::from_secs(1), client3.recv_from(&mut rx_buf))
+            .await
+            .expect("expected DENIED ack")
+            .unwrap();
+        let rx3 = decode_received(&rx_buf[..n3]).unwrap();
+        assert!(rx3.signed().is_none());
+        assert_eq!(
+            rx3.frame().message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                command: MAV_CMD_REQUEST_MESSAGE,
+                result: MAV_RESULT_DENIED,
+                progress: 0,
+                result_param2: 0,
+                target_system: 255,
+                target_component: 190,
+            })
+        );
+        let extra3 =
+            tokio::time::timeout(Duration::from_millis(120), client3.recv_from(&mut rx_buf)).await;
+        assert!(
+            extra3.is_err(),
+            "UntrustedNetworkTelemetryOnly must not emit #148"
+        );
+        let _ = stop_tx3.send(true);
+        let _ = edge_task3.await;
     }
 }

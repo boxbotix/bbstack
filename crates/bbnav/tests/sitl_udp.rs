@@ -3,15 +3,18 @@
 //! `bbnav sitl` over real loopback UDP (#24): three simulated vehicles behind one ephemeral
 //! MAVLink socket, driven by a test GCS. Bounds are on the simulated MCU clock.
 
-use bbnav::mavlink::{CommandAckMsg, CommandLongMsg, HeartbeatMsg, SetPositionTargetLocalNedMsg};
+use bbnav::mavlink::{
+    AutopilotVersionMsg, CommandAckMsg, CommandLongMsg, HeartbeatMsg, SetPositionTargetLocalNedMsg,
+};
 use bbnav::sitl::{SimObservation, SitlRunConfig, SitlRunner, Transition, start_sitl};
 use bbnav::{
-    LinkHealthState, MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_USER_1, MAV_FRAME_LOCAL_NED,
-    MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED, MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage,
-    MavlinkStreamParser, POSITION_TARGET_VELOCITY_YAW_RATE_MASK, decode_vehicle_heartbeat,
-    encode_frame,
+    LinkHealthState, MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_REQUEST_MESSAGE, MAV_CMD_USER_1,
+    MAV_FRAME_LOCAL_NED, MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_INT,
+    MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
+    MAV_RESULT_UNSUPPORTED, MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage, MavlinkStreamParser,
+    POSITION_TARGET_VELOCITY_YAW_RATE_MASK, decode_vehicle_heartbeat, encode_frame,
 };
-use bbwire::{ControlAuthority, VehicleDomain};
+use bbwire::{ControlAuthority, VehicleDomain, WIRE_BUILD_ID};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -30,6 +33,8 @@ struct Seen {
     heartbeats: BTreeMap<u8, VehicleDomain>,
     /// `(sysid, command, result)` of every `COMMAND_ACK`.
     acks: Vec<(u8, u16, u8)>,
+    /// `(sysid, msg)` of every `AUTOPILOT_VERSION`.
+    versions: Vec<(u8, AutopilotVersionMsg)>,
     /// sysid -> each change of the advertised companion-trunk-healthy flag.
     trunk_healthy: BTreeMap<u8, Vec<bool>>,
 }
@@ -70,6 +75,9 @@ impl Gcs {
                         MavlinkMessage::CommandAck(CommandAckMsg {
                             command, result, ..
                         }) => seen.acks.push((frame.system_id, command, result)),
+                        MavlinkMessage::AutopilotVersion(ver) => {
+                            seen.versions.push((frame.system_id, ver));
+                        }
                         _ => {}
                     }
                 }
@@ -110,6 +118,17 @@ impl Gcs {
     }
 
     async fn command(&mut self, sysid: u8, command: u16, params: [f32; 5]) {
+        self.command_all(
+            sysid,
+            command,
+            [
+                params[0], params[1], params[2], params[3], params[4], 0.0, 0.0,
+            ],
+        )
+        .await;
+    }
+
+    async fn command_all(&mut self, sysid: u8, command: u16, params: [f32; 7]) {
         self.send(MavlinkMessage::CommandLong(CommandLongMsg {
             target_system: sysid,
             target_component: 1,
@@ -120,8 +139,8 @@ impl Gcs {
             param3: params[2],
             param4: params[3],
             param5: params[4],
-            param6: 0.0,
-            param7: 0.0,
+            param6: params[5],
+            param7: params[6],
         }))
         .await;
     }
@@ -697,4 +716,191 @@ async fn network_bind_is_telemetry_only_and_leaves_the_simulation_untouched() {
         ]
     );
     runner.shutdown().await;
+}
+
+// spec: mavlink-edge / Runtime #148 AUTOPILOT_VERSION discovery via MAV_CMD_REQUEST_MESSAGE (512)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sitl_udp_serves_autopilot_version_pre_and_post_hello_and_denies_untrusted() {
+    // 1. Live multi-vehicle loopback SITL: post-Hello -> blackout-cleared ([0; 8]) -> recovered,
+    //    plus unsupported 512(300), deprecated 519, and denied param7=2.0 broadcast reply selection.
+    let runner = start(
+        &[VehicleDomain::Quadcopter, VehicleDomain::Rover],
+        "127.0.0.1:0",
+        false,
+    )
+    .await;
+    let mut gcs = Gcs::new(runner.local_addr()).await;
+    let quad = runner.sysids()[0];
+    let rover = runner.sysids()[1];
+
+    // Wait for both trunks to receive HelloFrame (peer_build_id == Some(WIRE_BUILD_ID)).
+    for idx in [0, 1] {
+        let mut health = runner.trunk_health(idx);
+        tokio::time::timeout(
+            WAIT,
+            health.wait_for(|h| h.peer_build_id == Some(WIRE_BUILD_ID)),
+        )
+        .await
+        .expect("SITL trunk must observe HelloFrame.build_id")
+        .unwrap();
+    }
+
+    let expected_caps = MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+        | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED;
+
+    for sysid in [quad, rover] {
+        let before_len = gcs.seen.lock().unwrap().versions.len();
+        gcs.command_all(
+            sysid,
+            MAV_CMD_REQUEST_MESSAGE,
+            [148.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .await;
+        let ver = tokio::time::timeout(WAIT, async {
+            loop {
+                let versions = gcs.seen.lock().unwrap().versions.clone();
+                if let Some((_, v)) = versions[before_len..].iter().find(|(s, _)| *s == sysid) {
+                    return *v;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("post-Hello #148 AUTOPILOT_VERSION");
+        assert_eq!(ver.flight_sw_version, 0x0001_0000);
+        assert_eq!(ver.middleware_sw_version, 0x0001_0000);
+        assert_eq!(ver.flight_custom_version, WIRE_BUILD_ID.to_le_bytes());
+        assert_eq!(ver.middleware_custom_version, WIRE_BUILD_ID.to_le_bytes());
+        assert_eq!(ver.capabilities, expected_caps);
+        assert!(
+            gcs.acks()
+                .contains(&(sysid, MAV_CMD_REQUEST_MESSAGE, MAV_RESULT_ACCEPTED))
+        );
+    }
+
+    // Trigger a 400 ms trunk blackout on Quad so peer_build_id clears to None (> 200 ms stale),
+    // verify #148 returns all-zero flight_custom_version while peer_build_id is absent, then wait
+    // for recovery and confirm WIRE_BUILD_ID returns.
+    gcs.user_1(quad, [400.0, -1.0, 0.0, 0.0, -1.0]).await;
+    let mut quad_health = runner.trunk_health(0);
+    tokio::time::timeout(WAIT, quad_health.wait_for(|h| h.peer_build_id.is_none()))
+        .await
+        .expect("blackout must clear peer_build_id")
+        .unwrap();
+    let before_zero = gcs.seen.lock().unwrap().versions.len();
+    gcs.command_all(
+        quad,
+        MAV_CMD_REQUEST_MESSAGE,
+        [148.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    )
+    .await;
+    let ver_zero = tokio::time::timeout(WAIT, async {
+        loop {
+            let versions = gcs.seen.lock().unwrap().versions.clone();
+            if let Some((_, v)) = versions[before_zero..].iter().find(|(s, _)| *s == quad) {
+                return *v;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("blackout-cleared #148 AUTOPILOT_VERSION");
+    assert_eq!(ver_zero.flight_custom_version, [0u8; 8]);
+    assert_eq!(
+        ver_zero.middleware_custom_version,
+        WIRE_BUILD_ID.to_le_bytes()
+    );
+
+    tokio::time::timeout(
+        WAIT,
+        quad_health.wait_for(|h| h.peer_build_id == Some(WIRE_BUILD_ID)),
+    )
+    .await
+    .expect("trunk must recover HelloFrame.build_id after blackout")
+    .unwrap();
+    let before_rec = gcs.seen.lock().unwrap().versions.len();
+    gcs.command_all(
+        quad,
+        MAV_CMD_REQUEST_MESSAGE,
+        [148.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    )
+    .await;
+    let ver_rec = tokio::time::timeout(WAIT, async {
+        loop {
+            let versions = gcs.seen.lock().unwrap().versions.clone();
+            if let Some((_, v)) = versions[before_rec..].iter().find(|(s, _)| *s == quad) {
+                return *v;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("post-recovery #148 AUTOPILOT_VERSION");
+    assert_eq!(ver_rec.flight_custom_version, WIRE_BUILD_ID.to_le_bytes());
+
+    // Unsupported 512(300), deprecated 519, and denied broadcast reply selection (param7 = 2.0).
+    let versions_before_neg = gcs.seen.lock().unwrap().versions.len();
+    gcs.command_all(
+        rover,
+        MAV_CMD_REQUEST_MESSAGE,
+        [300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    )
+    .await;
+    gcs.command_all(rover, 519, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        .await;
+    gcs.command_all(
+        rover,
+        MAV_CMD_REQUEST_MESSAGE,
+        [148.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
+    )
+    .await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let acks = gcs.acks();
+            if acks.contains(&(rover, MAV_CMD_REQUEST_MESSAGE, MAV_RESULT_UNSUPPORTED))
+                && acks.contains(&(rover, 519, MAV_RESULT_UNSUPPORTED))
+                && acks.contains(&(rover, MAV_CMD_REQUEST_MESSAGE, MAV_RESULT_DENIED))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected UNSUPPORTED/DENIED acks");
+    assert_eq!(
+        gcs.seen.lock().unwrap().versions.len(),
+        versions_before_neg,
+        "unsupported/denied 512 and deprecated 519 must not emit #148"
+    );
+    runner.shutdown().await;
+
+    // 2. Untrusted network bind denies 512(148) with zero #148 emitted.
+    let net_runner = start(&[VehicleDomain::Rover], "0.0.0.0:0", true).await;
+    let net_port = net_runner.local_addr().port();
+    let mut net_gcs = Gcs::new(SocketAddr::from(([127, 0, 0, 1], net_port))).await;
+    net_gcs
+        .command_all(
+            1,
+            MAV_CMD_REQUEST_MESSAGE,
+            [148.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .await;
+    tokio::time::timeout(WAIT, async {
+        while !net_gcs
+            .acks()
+            .contains(&(1, MAV_CMD_REQUEST_MESSAGE, MAV_RESULT_DENIED))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("untrusted network bind must deny 512(148)");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        net_gcs.seen.lock().unwrap().versions.is_empty(),
+        "untrusted network bind must never emit #148"
+    );
+    net_runner.shutdown().await;
 }
