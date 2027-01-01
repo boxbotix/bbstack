@@ -730,27 +730,6 @@ impl ParamSnapshot {
                 _ => false,
             }
     }
-
-    /// Returns the expected [`McuTelemetry::domain`] corresponding to this snapshot:
-    /// `Some(domain)` when `param_status` is [`ParamLoadStatus::Loaded`] with a valid
-    /// `values.vehicle_domain`, or `None` for non-`Loaded` failure snapshots.
-    #[must_use]
-    pub const fn expected_domain(&self) -> Option<VehicleDomain> {
-        if !matches!(self.param_status, ParamLoadStatus::Loaded) {
-            return None;
-        }
-        let Some(values) = self.values else {
-            return None;
-        };
-        match values.vehicle_domain {
-            0 => Some(VehicleDomain::Quadcopter),
-            1 => Some(VehicleDomain::Rover),
-            2 => Some(VehicleDomain::SurfaceBoat),
-            3 => Some(VehicleDomain::Biped),
-            4 => Some(VehicleDomain::Quadruped),
-            _ => None,
-        }
-    }
 }
 
 impl HelloFrame {
@@ -3014,44 +2993,6 @@ mod tests {
         assert_eq!(
             decode_mcu_frame(v7_mcu),
             Err(DecodeError::UnsupportedVersion(7))
-        );
-
-        // 6. ParamSnapshot::expected_domain maps Loaded domains 0..=4 and fails closed on
-        //    non-Loaded or out-of-range domain IDs.
-        for (raw, expected) in [
-            (0u8, Some(VehicleDomain::Quadcopter)),
-            (1, Some(VehicleDomain::Rover)),
-            (2, Some(VehicleDomain::SurfaceBoat)),
-            (3, Some(VehicleDomain::Biped)),
-            (4, Some(VehicleDomain::Quadruped)),
-            (5, None),
-        ] {
-            let s = ParamSnapshot {
-                values: Some(ParamSnapshotValues {
-                    vehicle_domain: raw,
-                    ..vals
-                }),
-                ..loaded_snap
-            };
-            assert_eq!(s.expected_domain(), expected);
-        }
-        assert_eq!(
-            ParamSnapshot {
-                param_status: ParamLoadStatus::CorruptUnrecovered,
-                values: Some(vals),
-                ..loaded_snap
-            }
-            .expected_domain(),
-            None
-        );
-        assert_eq!(
-            ParamSnapshot {
-                param_status: ParamLoadStatus::Loaded,
-                values: None,
-                ..loaded_snap
-            }
-            .expected_domain(),
-            None
         );
     }
 }

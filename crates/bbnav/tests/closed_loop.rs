@@ -1528,9 +1528,11 @@ fn closed_loop_cross_core_intent_and_resident_pong_mcu_expiry() {
     assert_eq!(intent_a.boot_session_epoch(), 1);
     core_a.note_stream_closed();
 
-    let mut node_b =
-        VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
-    node_b.mux_mut().set_rc_policy(RcPolicy::Optional);
+    let mut node_b = VirtualReflexNode::with_physics_and_rc_policy(
+        VehicleDomain::Quadcopter,
+        RcPolicy::Optional,
+        SitlConfig::default(),
+    );
     dwell_stationary_510ms(&mut node_b);
     let mut core_b = CompanionTrunkCore::with_session_nonce(
         COMPANION_TIMEOUT_US,
@@ -1630,9 +1632,11 @@ fn closed_loop_cross_core_intent_and_resident_pong_mcu_expiry() {
     //    1_000_000 us MCU Pong age (1_520_170) and CompanionUnhealthyOrUnlocked with nine zeros
     //    at 1_000_001 us MCU Pong age (1_520_171).
     let mut run_resident_pong_age = |mcu_pong_age_us: u64| {
-        let mut node =
-            VirtualReflexNode::with_physics(VehicleDomain::Quadcopter, SitlConfig::default());
-        node.mux_mut().set_rc_policy(RcPolicy::Optional);
+        let mut node = VirtualReflexNode::with_physics_and_rc_policy(
+            VehicleDomain::Quadcopter,
+            RcPolicy::Optional,
+            SitlConfig::default(),
+        );
         dwell_stationary_510ms(&mut node);
 
         let mut core = CompanionTrunkCore::with_session_nonce(

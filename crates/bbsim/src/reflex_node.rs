@@ -164,6 +164,7 @@ impl VirtualReflexNode {
             _ => JointBusTelemetry::empty(),
         };
         let mut wire_trunk = McuTrunkEndpoint::new();
+        // Configuration is fixed for a boot session, per the #227 owner decision.
         wire_trunk.set_param_snapshot(boot_params.to_wire_snapshot());
         Self {
             domain,
@@ -239,35 +240,6 @@ impl VirtualReflexNode {
         let mut node = Self::with_rc_policy(domain, rc_policy);
         node.physics = Some(SitlVehicle::new(domain, config));
         node
-    }
-
-    fn reconcile_active_param_snapshot(&mut self) {
-        if !matches!(self.boot_params.status, BootParamStatus::Loaded { .. }) {
-            return;
-        }
-        let Some(effective_domain) = self.mux.domain() else {
-            return;
-        };
-        let effective_rc_policy = self.mux.rc_policy();
-        let expected_domain_raw = encode_vehicle_domain(effective_domain);
-        if self.boot_params.active_params.vehicle_domain != expected_domain_raw
-            || self.boot_params.active_params.rc_policy != effective_rc_policy
-        {
-            let actuator_config = domain_actuator_config(effective_domain);
-            self.boot_params.actuator_config = actuator_config;
-            self.boot_params.active_params.vehicle_domain = expected_domain_raw;
-            self.boot_params.active_params.actuator_pwm_hz =
-                u16::try_from(actuator_config.pwm_hz())
-                    .expect("domain actuator PWM frequency fits in u16");
-            self.boot_params.active_params.trunk_baud = match effective_domain {
-                VehicleDomain::Biped | VehicleDomain::Quadruped => TrunkBaudProfile::HighSpeed3M,
-                _ => TrunkBaudProfile::Standard921k6,
-            };
-            self.boot_params.active_params.rc_policy = effective_rc_policy;
-            self.pending_telemetry = None;
-            self.wire_trunk
-                .set_param_snapshot(self.boot_params.to_wire_snapshot());
-        }
     }
 
     fn is_vehicle_stationary(&self, now_us: u64) -> bool {
@@ -633,7 +605,6 @@ impl VirtualReflexNode {
         };
 
         self.tick = self.tick.wrapping_add(1);
-        self.reconcile_active_param_snapshot();
         if self.tick.is_multiple_of(4) {
             let mut telem_stationary = self.stationary;
             if let Some(sample) = post_step_physics_imu {
@@ -698,7 +669,6 @@ impl VirtualReflexNode {
     /// ascending sample time (`McuTelemetry` first on ties) with original timestamps, skipping any
     /// `JointTelemetry` strictly older than telemetry already sent.
     pub fn poll_companion_tx(&mut self, tx_us: u64, dest: &mut Vec<u8>) {
-        self.reconcile_active_param_snapshot();
         let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
         loop {
             match self.wire_trunk.encode_next_outbound(tx_us, None, &mut buf) {
@@ -5326,164 +5296,6 @@ mod tests {
 
     // spec: sitl-physics / VirtualReflexNode active ParamBlock snapshot and arm_blockers emission
     #[test]
-    fn virtual_reflex_node_reconciles_param_snapshot_across_mux_rc_policy_and_domain_mutations() {
-        use bbwire::{McuFrame, McuFrameDecoder};
-
-        let drain_frames =
-            |node: &mut VirtualReflexNode,
-             tx_us: u64,
-             dec: &mut McuFrameDecoder<MAX_COBS_BODY_LEN>| {
-                let mut tx = Vec::new();
-                node.poll_companion_tx(tx_us, &mut tx);
-                let mut out = Vec::new();
-                for &b in &tx {
-                    if let Some(Ok(frame)) = dec.push_byte(b) {
-                        out.push(frame);
-                    }
-                }
-                out
-            };
-
-        // 1. Pre-first-tick mux_mut().set_rc_policy(Optional) on Rover: both initial (4 ms) and
-        //    1 Hz periodic resend (1_004 ms) ParamSnapshots report Optional (1) matching blockers.
-        {
-            let mut node =
-                VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
-            node.mux_mut().set_rc_policy(RcPolicy::Optional);
-            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
-            let mut snaps = Vec::new();
-            let mut latest_telem = None;
-            for ms in 1..=1_004u64 {
-                let now_us = ms * 1_000;
-                let _ = node.step_1khz(now_us);
-                for frame in drain_frames(&mut node, now_us, &mut dec) {
-                    match frame {
-                        McuFrame::ParamSnapshot(s) => snaps.push((ms, s)),
-                        McuFrame::Telemetry(t) => latest_telem = Some(t),
-                        _ => {}
-                    }
-                }
-            }
-            assert_eq!(snaps.len(), 2, "boot + 1 Hz periodic resend");
-            for (ms, snap) in &snaps {
-                let v = snap.values.expect("Loaded snapshot");
-                assert_eq!(v.vehicle_domain, 1, "ms={ms}: Rover");
-                assert_eq!(v.actuator_pwm_hz, 50, "ms={ms}: Rover 50 Hz");
-                assert_eq!(v.trunk_baud, 0, "ms={ms}: Standard921k6");
-                assert_eq!(
-                    v.rc_policy,
-                    RcPolicy::Optional.to_raw(),
-                    "ms={ms}: Optional"
-                );
-            }
-            let t = latest_telem.expect("250 Hz telemetry");
-            assert_eq!(t.domain, Some(VehicleDomain::Rover));
-            assert_eq!(
-                t.arm_blockers,
-                bbwire::ARM_BLOCKER_MISSING_PRIOR_COMPANION_DISARM
-                    | bbwire::ARM_BLOCKER_COMPANION_SETPOINT_NOT_NEUTRAL
-            );
-        }
-
-        // 2. Mid-run set_domain(Quadcopter) + set_rc_policy(Optional) + set_domain(Biped) reconcile
-        //    domain-dependent fields (actuator_pwm_hz, trunk_baud), immediately queue changed
-        //    snapshots, agree with McuTelemetry.domain, and persist across 1 Hz periodic resends.
-        {
-            let mut node =
-                VirtualReflexNode::with_physics(VehicleDomain::Rover, SitlConfig::default());
-            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
-            let mut initial_snap = None;
-            let mut initial_telem = None;
-            for ms in 1..=4u64 {
-                let now_us = ms * 1_000;
-                let _ = node.step_1khz(now_us);
-                for frame in drain_frames(&mut node, now_us, &mut dec) {
-                    match frame {
-                        McuFrame::ParamSnapshot(s) => initial_snap = Some(s),
-                        McuFrame::Telemetry(t) => initial_telem = Some(t),
-                        _ => {}
-                    }
-                }
-            }
-            let v0 = initial_snap
-                .expect("initial Rover snapshot")
-                .values
-                .unwrap();
-            assert_eq!(v0.vehicle_domain, 1);
-            assert_eq!(v0.actuator_pwm_hz, 50);
-            assert_eq!(v0.trunk_baud, 0);
-            assert_eq!(v0.rc_policy, RcPolicy::Required.to_raw());
-            assert_eq!(initial_telem.unwrap().domain, Some(VehicleDomain::Rover));
-
-            // Switch to Quadcopter + Optional before the next telemetry tick.
-            node.mux_mut().set_domain(VehicleDomain::Quadcopter);
-            node.mux_mut().set_rc_policy(RcPolicy::Optional);
-            let mut quad_snaps = Vec::new();
-            let mut quad_telem = None;
-            for ms in 5..=1_004u64 {
-                let now_us = ms * 1_000;
-                let _ = node.step_1khz(now_us);
-                for frame in drain_frames(&mut node, now_us, &mut dec) {
-                    match frame {
-                        McuFrame::ParamSnapshot(s) => quad_snaps.push((ms, s)),
-                        McuFrame::Telemetry(t) => quad_telem = Some(t),
-                        _ => {}
-                    }
-                }
-            }
-            assert_eq!(
-                quad_snaps.len(),
-                2,
-                "immediate change send + 1 Hz periodic resend"
-            );
-            assert_eq!(quad_snaps[0].0, 5, "queued immediately on mutation");
-            for (ms, snap) in &quad_snaps {
-                let v = snap.values.unwrap();
-                assert_eq!(v.vehicle_domain, 0, "ms={ms}: Quadcopter");
-                assert_eq!(v.actuator_pwm_hz, 400, "ms={ms}: Quad 400 Hz");
-                assert_eq!(v.trunk_baud, 0, "ms={ms}: Standard921k6");
-                assert_eq!(
-                    v.rc_policy,
-                    RcPolicy::Optional.to_raw(),
-                    "ms={ms}: Optional"
-                );
-            }
-            assert_eq!(quad_telem.unwrap().domain, Some(VehicleDomain::Quadcopter));
-
-            // Switch to Biped: trunk_baud updates to HighSpeed3M (1) and persists on resend.
-            node.mux_mut().set_domain(VehicleDomain::Biped);
-            let mut biped_snaps = Vec::new();
-            let mut biped_telem = None;
-            for ms in 1_005..=2_004u64 {
-                let now_us = ms * 1_000;
-                let _ = node.step_1khz(now_us);
-                for frame in drain_frames(&mut node, now_us, &mut dec) {
-                    match frame {
-                        McuFrame::ParamSnapshot(s) => biped_snaps.push((ms, s)),
-                        McuFrame::Telemetry(t) => biped_telem = Some(t),
-                        _ => {}
-                    }
-                }
-            }
-            assert_eq!(biped_snaps.len(), 2);
-            assert_eq!(biped_snaps[0].0, 1_005);
-            for (ms, snap) in &biped_snaps {
-                let v = snap.values.unwrap();
-                assert_eq!(v.vehicle_domain, 3, "ms={ms}: Biped");
-                assert_eq!(v.actuator_pwm_hz, 400, "ms={ms}: Biped 400 Hz");
-                assert_eq!(v.trunk_baud, 1, "ms={ms}: HighSpeed3M");
-                assert_eq!(
-                    v.rc_policy,
-                    RcPolicy::Optional.to_raw(),
-                    "ms={ms}: Optional"
-                );
-            }
-            assert_eq!(biped_telem.unwrap().domain, Some(VehicleDomain::Biped));
-        }
-    }
-
-    // spec: sitl-physics / VirtualReflexNode active ParamBlock snapshot and arm_blockers emission
-    #[test]
     fn virtual_reflex_node_updates_arm_blockers_on_coincident_tick_plant_motion_failure_and_recovery()
      {
         use bbwire::{McuFrame, McuFrameDecoder};
@@ -5873,8 +5685,7 @@ mod tests {
 
     // spec: sitl-physics / VirtualReflexNode active ParamBlock snapshot and arm_blockers emission
     #[test]
-    fn virtual_reflex_node_discards_pre_change_pending_telemetry_and_enforces_domain_switch_stationarity()
-     {
+    fn virtual_reflex_node_enforces_target_domain_telemetry_stationarity_across_domain_switches() {
         use bbwire::{McuFrame, McuFrameDecoder};
 
         let drain_frames =
@@ -5892,91 +5703,7 @@ mod tests {
                 out
             };
 
-        // 1. Both poll orders on Optional -> Required policy switch:
-        //    skip_504_poll=false (polled at 504 ms) and skip_504_poll=true (pending 504 ms
-        //    telemetry discarded on change at 505 ms). Neither emits pre-change telemetry at 505 ms,
-        //    and both emit RC_LINK_LOST (0x04) at 508 ms.
-        for skip_504_poll in [false, true] {
-            let mut node = VirtualReflexNode::with_physics_and_rc_policy(
-                VehicleDomain::Rover,
-                RcPolicy::Optional,
-                SitlConfig::default(),
-            );
-            let mut dec = McuFrameDecoder::<MAX_COBS_BODY_LEN>::new();
-            let mut cbuf = [0u8; MAX_WIRE_FRAME_LEN];
-            for ms in 1..=504u64 {
-                let now_us = ms * 1_000;
-                if ms == 501 || ms == 502 {
-                    let mode = if ms == 501 {
-                        CompanionMode::Disarmed
-                    } else {
-                        CompanionMode::HoldPosition
-                    };
-                    let cmd = CompanionCommand {
-                        seq: u32::try_from(ms - 500).unwrap(),
-                        mcu_session_nonce: node.wire_trunk().session_nonce(),
-                        producer_mcu_us: now_us,
-                        source_age_us: 0,
-                        mode,
-                    };
-                    node.feed_companion_bytes(
-                        now_us,
-                        encode_companion_frame(&CompanionFrame::Command(cmd), &mut cbuf).unwrap(),
-                    );
-                }
-                let _ = node.step_1khz(now_us);
-                if !(skip_504_poll && ms == 504) {
-                    let frames = drain_frames(&mut node, now_us, &mut dec);
-                    if ms == 504 {
-                        let t = frames
-                            .iter()
-                            .find_map(|f| match f {
-                                McuFrame::Telemetry(t) => Some(*t),
-                                _ => None,
-                            })
-                            .expect("504 ms Optional ready telemetry");
-                        assert_eq!(t.arm_blockers, 0);
-                    }
-                }
-            }
-
-            // Switch to Required before 505 ms and poll at 505 ms.
-            node.mux_mut().set_rc_policy(RcPolicy::Required);
-            let frames_505 = drain_frames(&mut node, 505_000, &mut dec);
-            let snap_505 = frames_505
-                .iter()
-                .find_map(|f| match f {
-                    McuFrame::ParamSnapshot(s) => Some(*s),
-                    _ => None,
-                })
-                .expect("505 ms must emit updated Required ParamSnapshot");
-            assert_eq!(
-                snap_505.values.unwrap().rc_policy,
-                RcPolicy::Required.to_raw()
-            );
-            assert!(
-                !frames_505
-                    .iter()
-                    .any(|f| matches!(f, McuFrame::Telemetry(_))),
-                "skip_504_poll={skip_504_poll}: 505 ms must NOT emit stale pre-change telemetry"
-            );
-
-            // Step to 508 ms and verify fresh Required telemetry reports RC_LINK_LOST.
-            let mut telem_508 = None;
-            for ms in 505..=508u64 {
-                let now_us = ms * 1_000;
-                let _ = node.step_1khz(now_us);
-                for f in drain_frames(&mut node, now_us, &mut dec) {
-                    if let McuFrame::Telemetry(t) = f {
-                        telem_508 = Some(t);
-                    }
-                }
-            }
-            let t = telem_508.expect("508 ms fresh telemetry");
-            assert_eq!(t.arm_blockers, bbwire::ARM_BLOCKER_RC_LINK_LOST);
-        }
-
-        // 2. Domain-switch telemetry stationarity matrix (including reverse transitions):
+        // Domain-switch telemetry stationarity matrix (including reverse transitions):
         //    - Rover -> Biped (no legged supervisor, mask 0): bit 1 set!
         //    - Rover -> Quadruped (no legged supervisor, mask 0): bit 1 set!
         //    - Quadruped (0x0fff joints) -> Biped (needs 0x1fff + Biped supervisor): bit 1 set!
