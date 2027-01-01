@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //
-// Clean-room MAVLink v2 (`0xFD`) 17-message `0xB1` wire codec (9 core telemetry/command +
-// 8 integer waypoint mission messages) derived strictly from MIT-licensed `mavlink/mavlink` XML
+// Clean-room MAVLink v2 (`0xFD`) 22-message `0xB1` wire codec (9 core telemetry/command +
+// 8 integer waypoint mission + 5 vehicle setup messages) derived strictly from MIT-licensed `mavlink/mavlink` XML
 // schema definitions (`message_definitions/v1.0/{minimal,standard,common}.xml`
 // @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`; Copyright (c) 2009-2026 Lorenz Meier and MAVLink
 // Contributors; see `THIRD_PARTY_NOTICES`). Zero `ardupilotmega` or GPLv3 sources.
@@ -122,6 +122,10 @@ pub const MAV_CMD_DO_SET_MISSION_CURRENT: u16 = 224;
 pub const MAV_CMD_MISSION_START: u16 = 300;
 /// `common.xml` `MAV_CMD_COMPONENT_ARM_DISARM = 400`.
 pub const MAV_CMD_COMPONENT_ARM_DISARM: u16 = 400;
+/// `common.xml` `MAV_CMD_RUN_PREARM_CHECKS = 401`.
+pub const MAV_CMD_RUN_PREARM_CHECKS: u16 = 401;
+/// `common.xml` `MAV_CMD_REQUEST_MESSAGE = 512`.
+pub const MAV_CMD_REQUEST_MESSAGE: u16 = 512;
 /// `common.xml` `MAV_CMD_USER_1 = 31010` (`SitlLocal`-only fault & drift lab command).
 pub const MAV_CMD_USER_1: u16 = 31_010;
 
@@ -162,6 +166,8 @@ pub const MISSION_STATE_COMPLETE: u8 = 5;
 
 /// `common.xml` `MAV_RESULT_ACCEPTED = 0`.
 pub const MAV_RESULT_ACCEPTED: u8 = 0;
+/// `common.xml` `MAV_RESULT_TEMPORARILY_REJECTED = 1`.
+pub const MAV_RESULT_TEMPORARILY_REJECTED: u8 = 1;
 /// `common.xml` `MAV_RESULT_DENIED = 2`.
 pub const MAV_RESULT_DENIED: u8 = 2;
 /// `common.xml` `MAV_RESULT_UNSUPPORTED = 3`.
@@ -169,15 +175,60 @@ pub const MAV_RESULT_UNSUPPORTED: u8 = 3;
 /// `common.xml` `MAV_RESULT_FAILED = 4`.
 pub const MAV_RESULT_FAILED: u8 = 4;
 
+/// `common.xml` `MAV_SYS_STATUS_SENSOR` preflight/observed sensor bitmask constants.
+pub const MAV_SYS_STATUS_SENSOR_3D_GYRO: u32 = 0x0000_0001;
+pub const MAV_SYS_STATUS_SENSOR_3D_ACCEL: u32 = 0x0000_0002;
+pub const MAV_SYS_STATUS_SENSOR_RC_RECEIVER: u32 = 0x0001_0000;
+pub const MAV_SYS_STATUS_PREARM_CHECK: u32 = 0x1000_0000;
+
+/// `common.xml` `MAV_PARAM_TYPE` values (`1..=10`).
+pub const MAV_PARAM_TYPE_UINT8: u8 = 1;
+pub const MAV_PARAM_TYPE_INT8: u8 = 2;
+pub const MAV_PARAM_TYPE_UINT16: u8 = 3;
+pub const MAV_PARAM_TYPE_INT16: u8 = 4;
+pub const MAV_PARAM_TYPE_UINT32: u8 = 5;
+pub const MAV_PARAM_TYPE_INT32: u8 = 6;
+pub const MAV_PARAM_TYPE_UINT64: u8 = 7;
+pub const MAV_PARAM_TYPE_INT64: u8 = 8;
+pub const MAV_PARAM_TYPE_REAL32: u8 = 9;
+pub const MAV_PARAM_TYPE_REAL64: u8 = 10;
+
+/// `standard.xml` `MAV_PROTOCOL_CAPABILITY` bitmask constants (`#148 AUTOPILOT_VERSION.capabilities`).
+pub const MAV_PROTOCOL_CAPABILITY_MISSION_FLOAT: u64 = 1;
+pub const MAV_PROTOCOL_CAPABILITY_MISSION_INT: u64 = 1 << 2;
+pub const MAV_PROTOCOL_CAPABILITY_COMMAND_INT: u64 = 1 << 3;
+pub const MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE: u64 = 1 << 4;
+pub const MAV_PROTOCOL_CAPABILITY_FTP: u64 = 1 << 5;
+pub const MAV_PROTOCOL_CAPABILITY_SET_ATTITUDE_TARGET: u64 = 1 << 6;
+pub const MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED: u64 = 1 << 7;
+pub const MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_GLOBAL_INT: u64 = 1 << 8;
+pub const MAV_PROTOCOL_CAPABILITY_TERRAIN: u64 = 1 << 9;
+pub const MAV_PROTOCOL_CAPABILITY_FLIGHT_TERMINATION: u64 = 1 << 11;
+pub const MAV_PROTOCOL_CAPABILITY_COMPASS_CALIBRATION: u64 = 1 << 12;
+pub const MAV_PROTOCOL_CAPABILITY_MAVLINK2: u64 = 1 << 13;
+pub const MAV_PROTOCOL_CAPABILITY_MISSION_FENCE: u64 = 1 << 14;
+pub const MAV_PROTOCOL_CAPABILITY_MISSION_RALLY: u64 = 1 << 15;
+pub const MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST: u64 = 1 << 17;
+
+/// Maximum `PARAM_*.param_id` byte capacity (`common.xml` `char[16]`).
+pub const MAX_PARAM_ID_LEN: usize = 16;
+
+/// Maximum full v2 payload length across the 22-message `0xB1` contract (`#148 AUTOPILOT_VERSION`: `60 B` base + `18 B` `uid2`).
+const MAX_CONTRACT_PAYLOAD_LEN: usize = 78;
+
 /// Maximum `STATUSTEXT.text` character capacity (`common.xml` `char[50]`).
 pub const MAX_STATUSTEXT_LEN: usize = 50;
 
 /// Maximum valid `SYS_STATUS.load` processor utilization (`common.xml` `0..=1_000 d%` = `100.0%`).
 pub const MAX_SYS_STATUS_LOAD_DPERCENT: u16 = 1_000;
 
-/// Closed 17-message `0xB1` edge contract message IDs (`minimal.xml` + `standard.xml` + `common.xml`).
+/// Closed 22-message `0xB1` edge contract message IDs (`minimal.xml` + `standard.xml` + `common.xml`).
 pub const MSG_ID_HEARTBEAT: u32 = 0;
 pub const MSG_ID_SYS_STATUS: u32 = 1;
+pub const MSG_ID_PARAM_REQUEST_READ: u32 = 20;
+pub const MSG_ID_PARAM_REQUEST_LIST: u32 = 21;
+pub const MSG_ID_PARAM_VALUE: u32 = 22;
+pub const MSG_ID_PARAM_SET: u32 = 23;
 pub const MSG_ID_ATTITUDE_QUATERNION: u32 = 31;
 pub const MSG_ID_LOCAL_POSITION_NED: u32 = 32;
 pub const MSG_ID_GLOBAL_POSITION_INT: u32 = 33;
@@ -192,10 +243,15 @@ pub const MSG_ID_MISSION_ITEM_INT: u32 = 73;
 pub const MSG_ID_COMMAND_LONG: u32 = 76;
 pub const MSG_ID_COMMAND_ACK: u32 = 77;
 pub const MSG_ID_SET_POSITION_TARGET_LOCAL_NED: u32 = 84;
+pub const MSG_ID_AUTOPILOT_VERSION: u32 = 148;
 pub const MSG_ID_STATUSTEXT: u32 = 253;
 
 const CRC_EXTRA_HEARTBEAT: u8 = 50;
 const CRC_EXTRA_SYS_STATUS: u8 = 124;
+pub const CRC_EXTRA_PARAM_REQUEST_READ: u8 = 214;
+pub const CRC_EXTRA_PARAM_REQUEST_LIST: u8 = 159;
+pub const CRC_EXTRA_PARAM_VALUE: u8 = 220;
+pub const CRC_EXTRA_PARAM_SET: u8 = 168;
 const CRC_EXTRA_ATTITUDE_QUATERNION: u8 = 246;
 const CRC_EXTRA_LOCAL_POSITION_NED: u8 = 185;
 const CRC_EXTRA_GLOBAL_POSITION_INT: u8 = 104;
@@ -210,6 +266,7 @@ pub const CRC_EXTRA_MISSION_ITEM_INT: u8 = 38;
 const CRC_EXTRA_COMMAND_LONG: u8 = 152;
 const CRC_EXTRA_COMMAND_ACK: u8 = 143;
 const CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED: u8 = 143;
+pub const CRC_EXTRA_AUTOPILOT_VERSION: u8 = 178;
 const CRC_EXTRA_STATUSTEXT: u8 = 83;
 
 /// Outbound scheduler intervals in microseconds.
@@ -798,11 +855,68 @@ pub struct MissionItemIntMsg {
     pub mission_type: u8,
 }
 
-/// Closed 17-message `0xB1` MAVLink v2 contract payload union.
+/// `#20 PARAM_REQUEST_READ` (`common.xml`, `CRC_EXTRA = 214`, `20` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamRequestReadMsg {
+    pub param_index: i16,
+    pub target_system: u8,
+    pub target_component: u8,
+    pub param_id: [u8; MAX_PARAM_ID_LEN],
+}
+
+/// `#21 PARAM_REQUEST_LIST` (`common.xml`, `CRC_EXTRA = 159`, `2` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamRequestListMsg {
+    pub target_system: u8,
+    pub target_component: u8,
+}
+
+/// `#22 PARAM_VALUE` (`common.xml`, `CRC_EXTRA = 220`, `25` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParamValueMsg {
+    pub param_value: f32,
+    pub param_count: u16,
+    pub param_index: u16,
+    pub param_id: [u8; MAX_PARAM_ID_LEN],
+    pub param_type: u8,
+}
+
+/// `#23 PARAM_SET` (`common.xml`, `CRC_EXTRA = 168`, `23` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParamSetMsg {
+    pub param_value: f32,
+    pub target_system: u8,
+    pub target_component: u8,
+    pub param_id: [u8; MAX_PARAM_ID_LEN],
+    pub param_type: u8,
+}
+
+/// `#148 AUTOPILOT_VERSION` (`standard.xml` included by `common.xml`, `CRC_EXTRA = 178`, `60` base + `18` v2 extension bytes = `78` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutopilotVersionMsg {
+    pub capabilities: u64,
+    pub uid: u64,
+    pub flight_sw_version: u32,
+    pub middleware_sw_version: u32,
+    pub os_sw_version: u32,
+    pub board_version: u32,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub flight_custom_version: [u8; 8],
+    pub middleware_custom_version: [u8; 8],
+    pub os_custom_version: [u8; 8],
+    pub uid2: [u8; 18],
+}
+
+/// Closed 22-message `0xB1` MAVLink v2 contract payload union.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MavlinkMessage {
     Heartbeat(HeartbeatMsg),
     SysStatus(SysStatusMsg),
+    ParamRequestRead(ParamRequestReadMsg),
+    ParamRequestList(ParamRequestListMsg),
+    ParamValue(ParamValueMsg),
+    ParamSet(ParamSetMsg),
     AttitudeQuaternion(AttitudeQuaternionMsg),
     LocalPositionNed(LocalPositionNedMsg),
     GlobalPositionInt(GlobalPositionIntMsg),
@@ -817,6 +931,7 @@ pub enum MavlinkMessage {
     CommandLong(CommandLongMsg),
     CommandAck(CommandAckMsg),
     SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg),
+    AutopilotVersion(AutopilotVersionMsg),
     StatusText(StatusTextMsg),
 }
 
@@ -826,6 +941,10 @@ impl MavlinkMessage {
         match *self {
             Self::Heartbeat(_) => MSG_ID_HEARTBEAT,
             Self::SysStatus(_) => MSG_ID_SYS_STATUS,
+            Self::ParamRequestRead(_) => MSG_ID_PARAM_REQUEST_READ,
+            Self::ParamRequestList(_) => MSG_ID_PARAM_REQUEST_LIST,
+            Self::ParamValue(_) => MSG_ID_PARAM_VALUE,
+            Self::ParamSet(_) => MSG_ID_PARAM_SET,
             Self::AttitudeQuaternion(_) => MSG_ID_ATTITUDE_QUATERNION,
             Self::LocalPositionNed(_) => MSG_ID_LOCAL_POSITION_NED,
             Self::GlobalPositionInt(_) => MSG_ID_GLOBAL_POSITION_INT,
@@ -840,6 +959,7 @@ impl MavlinkMessage {
             Self::CommandLong(_) => MSG_ID_COMMAND_LONG,
             Self::CommandAck(_) => MSG_ID_COMMAND_ACK,
             Self::SetPositionTargetLocalNed(_) => MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
+            Self::AutopilotVersion(_) => MSG_ID_AUTOPILOT_VERSION,
             Self::StatusText(_) => MSG_ID_STATUSTEXT,
         }
     }
@@ -1054,7 +1174,7 @@ impl fmt::Display for MavlinkError {
             Self::UnsupportedMessageId(id) => {
                 write!(
                     f,
-                    "unsupported MAVLink message #{id} outside 17-message 0xB1 contract"
+                    "unsupported MAVLink message #{id} outside 22-message 0xB1 contract"
                 )
             }
             Self::SysStatusLoadOutOfRange(load) => {
@@ -1114,6 +1234,10 @@ const fn message_spec(msg_id: u32) -> Option<(u8, usize)> {
     match msg_id {
         MSG_ID_HEARTBEAT => Some((CRC_EXTRA_HEARTBEAT, 9)),
         MSG_ID_SYS_STATUS => Some((CRC_EXTRA_SYS_STATUS, 43)),
+        MSG_ID_PARAM_REQUEST_READ => Some((CRC_EXTRA_PARAM_REQUEST_READ, 20)),
+        MSG_ID_PARAM_REQUEST_LIST => Some((CRC_EXTRA_PARAM_REQUEST_LIST, 2)),
+        MSG_ID_PARAM_VALUE => Some((CRC_EXTRA_PARAM_VALUE, 25)),
+        MSG_ID_PARAM_SET => Some((CRC_EXTRA_PARAM_SET, 23)),
         MSG_ID_ATTITUDE_QUATERNION => Some((CRC_EXTRA_ATTITUDE_QUATERNION, 48)),
         MSG_ID_LOCAL_POSITION_NED => Some((CRC_EXTRA_LOCAL_POSITION_NED, 28)),
         MSG_ID_GLOBAL_POSITION_INT => Some((CRC_EXTRA_GLOBAL_POSITION_INT, 28)),
@@ -1128,6 +1252,7 @@ const fn message_spec(msg_id: u32) -> Option<(u8, usize)> {
         MSG_ID_COMMAND_LONG => Some((CRC_EXTRA_COMMAND_LONG, 33)),
         MSG_ID_COMMAND_ACK => Some((CRC_EXTRA_COMMAND_ACK, 10)),
         MSG_ID_SET_POSITION_TARGET_LOCAL_NED => Some((CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED, 53)),
+        MSG_ID_AUTOPILOT_VERSION => Some((CRC_EXTRA_AUTOPILOT_VERSION, 78)),
         MSG_ID_STATUSTEXT => Some((CRC_EXTRA_STATUSTEXT, 54)),
         _ => None,
     }
@@ -1165,7 +1290,7 @@ fn encode_frame_with(
         });
     }
 
-    let mut full_payload = [0u8; 64];
+    let mut full_payload = [0u8; MAX_CONTRACT_PAYLOAD_LEN];
     let (msg_id, crc_extra, full_len) = match &frame.message {
         MavlinkMessage::Heartbeat(m) => {
             full_payload[0..4].copy_from_slice(&m.custom_mode.to_le_bytes());
@@ -1197,6 +1322,34 @@ fn encode_frame_with(
             full_payload[35..39].copy_from_slice(&m.sensors_enabled_extended.to_le_bytes());
             full_payload[39..43].copy_from_slice(&m.sensors_health_extended.to_le_bytes());
             (MSG_ID_SYS_STATUS, CRC_EXTRA_SYS_STATUS, 43)
+        }
+        MavlinkMessage::ParamRequestRead(m) => {
+            full_payload[0..2].copy_from_slice(&m.param_index.to_le_bytes());
+            full_payload[2] = m.target_system;
+            full_payload[3] = m.target_component;
+            full_payload[4..20].copy_from_slice(&m.param_id);
+            (MSG_ID_PARAM_REQUEST_READ, CRC_EXTRA_PARAM_REQUEST_READ, 20)
+        }
+        MavlinkMessage::ParamRequestList(m) => {
+            full_payload[0] = m.target_system;
+            full_payload[1] = m.target_component;
+            (MSG_ID_PARAM_REQUEST_LIST, CRC_EXTRA_PARAM_REQUEST_LIST, 2)
+        }
+        MavlinkMessage::ParamValue(m) => {
+            full_payload[0..4].copy_from_slice(&m.param_value.to_le_bytes());
+            full_payload[4..6].copy_from_slice(&m.param_count.to_le_bytes());
+            full_payload[6..8].copy_from_slice(&m.param_index.to_le_bytes());
+            full_payload[8..24].copy_from_slice(&m.param_id);
+            full_payload[24] = m.param_type;
+            (MSG_ID_PARAM_VALUE, CRC_EXTRA_PARAM_VALUE, 25)
+        }
+        MavlinkMessage::ParamSet(m) => {
+            full_payload[0..4].copy_from_slice(&m.param_value.to_le_bytes());
+            full_payload[4] = m.target_system;
+            full_payload[5] = m.target_component;
+            full_payload[6..22].copy_from_slice(&m.param_id);
+            full_payload[22] = m.param_type;
+            (MSG_ID_PARAM_SET, CRC_EXTRA_PARAM_SET, 23)
         }
         MavlinkMessage::AttitudeQuaternion(m) => {
             full_payload[0..4].copy_from_slice(&m.time_boot_ms.to_le_bytes());
@@ -1368,6 +1521,21 @@ fn encode_frame_with(
                 53,
             )
         }
+        MavlinkMessage::AutopilotVersion(m) => {
+            full_payload[0..8].copy_from_slice(&m.capabilities.to_le_bytes());
+            full_payload[8..16].copy_from_slice(&m.uid.to_le_bytes());
+            full_payload[16..20].copy_from_slice(&m.flight_sw_version.to_le_bytes());
+            full_payload[20..24].copy_from_slice(&m.middleware_sw_version.to_le_bytes());
+            full_payload[24..28].copy_from_slice(&m.os_sw_version.to_le_bytes());
+            full_payload[28..32].copy_from_slice(&m.board_version.to_le_bytes());
+            full_payload[32..34].copy_from_slice(&m.vendor_id.to_le_bytes());
+            full_payload[34..36].copy_from_slice(&m.product_id.to_le_bytes());
+            full_payload[36..44].copy_from_slice(&m.flight_custom_version);
+            full_payload[44..52].copy_from_slice(&m.middleware_custom_version);
+            full_payload[52..60].copy_from_slice(&m.os_custom_version);
+            full_payload[60..78].copy_from_slice(&m.uid2);
+            (MSG_ID_AUTOPILOT_VERSION, CRC_EXTRA_AUTOPILOT_VERSION, 78)
+        }
         MavlinkMessage::StatusText(m) => {
             let bytes = m.text.as_bytes();
             if bytes.len() > MAX_STATUSTEXT_LEN {
@@ -1529,7 +1697,7 @@ pub fn decode_received(bytes: &[u8]) -> Result<ReceivedFrame, MavlinkError> {
         });
     }
 
-    let mut padded = [0u8; 64];
+    let mut padded = [0u8; MAX_CONTRACT_PAYLOAD_LEN];
     padded[..payload_len]
         .copy_from_slice(&bytes[MAVLINK_V2_HEADER_LEN..MAVLINK_V2_HEADER_LEN + payload_len]);
     let message = decode_padded_payload(msg_id, &padded)?;
@@ -1575,11 +1743,33 @@ fn read_i32(buf: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+fn read_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
 fn read_f32(buf: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn decode_padded_payload(msg_id: u32, p: &[u8; 64]) -> Result<MavlinkMessage, MavlinkError> {
+fn read_bytes<const N: usize>(buf: &[u8], off: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&buf[off..off + N]);
+    out
+}
+
+fn decode_padded_payload(
+    msg_id: u32,
+    p: &[u8; MAX_CONTRACT_PAYLOAD_LEN],
+) -> Result<MavlinkMessage, MavlinkError> {
     match msg_id {
         MSG_ID_HEARTBEAT => Ok(MavlinkMessage::Heartbeat(HeartbeatMsg {
             custom_mode: read_u32(p, 0),
@@ -1613,6 +1803,30 @@ fn decode_padded_payload(msg_id: u32, p: &[u8; 64]) -> Result<MavlinkMessage, Ma
                 sensors_health_extended: read_u32(p, 39),
             }))
         }
+        MSG_ID_PARAM_REQUEST_READ => Ok(MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+            param_index: read_i16(p, 0),
+            target_system: p[2],
+            target_component: p[3],
+            param_id: read_bytes(p, 4),
+        })),
+        MSG_ID_PARAM_REQUEST_LIST => Ok(MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+            target_system: p[0],
+            target_component: p[1],
+        })),
+        MSG_ID_PARAM_VALUE => Ok(MavlinkMessage::ParamValue(ParamValueMsg {
+            param_value: read_f32(p, 0),
+            param_count: read_u16(p, 4),
+            param_index: read_u16(p, 6),
+            param_id: read_bytes(p, 8),
+            param_type: p[24],
+        })),
+        MSG_ID_PARAM_SET => Ok(MavlinkMessage::ParamSet(ParamSetMsg {
+            param_value: read_f32(p, 0),
+            target_system: p[4],
+            target_component: p[5],
+            param_id: read_bytes(p, 6),
+            param_type: p[22],
+        })),
         MSG_ID_ATTITUDE_QUATERNION => {
             Ok(MavlinkMessage::AttitudeQuaternion(AttitudeQuaternionMsg {
                 time_boot_ms: read_u32(p, 0),
@@ -1755,6 +1969,20 @@ fn decode_padded_payload(msg_id: u32, p: &[u8; 64]) -> Result<MavlinkMessage, Ma
                 coordinate_frame: p[52],
             },
         )),
+        MSG_ID_AUTOPILOT_VERSION => Ok(MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+            capabilities: read_u64(p, 0),
+            uid: read_u64(p, 8),
+            flight_sw_version: read_u32(p, 16),
+            middleware_sw_version: read_u32(p, 20),
+            os_sw_version: read_u32(p, 24),
+            board_version: read_u32(p, 28),
+            vendor_id: read_u16(p, 32),
+            product_id: read_u16(p, 34),
+            flight_custom_version: read_bytes(p, 36),
+            middleware_custom_version: read_bytes(p, 44),
+            os_custom_version: read_bytes(p, 52),
+            uid2: read_bytes(p, 60),
+        })),
         MSG_ID_STATUSTEXT => {
             let text_slice = &p[1..51];
             let end = text_slice
@@ -3440,7 +3668,13 @@ impl MavlinkEdgeAdapter {
             | MavlinkMessage::MissionItemReached(_)
             | MavlinkMessage::MissionAck(_)
             | MavlinkMessage::CommandAck(_)
-            | MavlinkMessage::StatusText(_) => InboundOutcome::none(),
+            | MavlinkMessage::StatusText(_)
+            // shortcut: ignore decoded #20-#23 PARAM_* and #148 AUTOPILOT_VERSION frames in Slice 1, upgrade when #228/#230/#231 implement runtime version, parameter, and preflight services
+            | MavlinkMessage::ParamRequestRead(_)
+            | MavlinkMessage::ParamRequestList(_)
+            | MavlinkMessage::ParamValue(_)
+            | MavlinkMessage::ParamSet(_)
+            | MavlinkMessage::AutopilotVersion(_) => InboundOutcome::none(),
         }
     }
 
@@ -4559,7 +4793,7 @@ mod tests {
             Err(MavlinkError::StatusTextInvalidUtf8)
         );
 
-        for banned_id in [70u32, 20, 21, 22, 23, 37, 38, 39, 40, 41, 256, 11_000] {
+        for banned_id in [70u32, 37, 38, 39, 40, 41, 110, 256, 300, 11_000] {
             let pkt = build_raw_v2_packet(1, 255, 190, banned_id, &[1, 2, 3, 4], 99);
             assert_eq!(
                 decode_frame(&pkt),
@@ -11044,6 +11278,826 @@ mod tests {
                     "mesh tier {tier:?} emitted unsupported msg id {id}"
                 );
             }
+        }
+    }
+
+    // spec: mavlink-edge / 0xB1 vehicle setup, parameter, and preflight wire contract
+    #[test]
+    fn setup_contract_constants_and_message_ids_match_pinned_xml() {
+        assert_eq!(MAX_PARAM_ID_LEN, 16);
+        assert_eq!(MAV_CMD_RUN_PREARM_CHECKS, 401);
+        assert_eq!(MAV_CMD_REQUEST_MESSAGE, 512);
+        assert_eq!(MAV_RESULT_TEMPORARILY_REJECTED, 1);
+
+        assert_eq!(MAV_SYS_STATUS_SENSOR_3D_GYRO, 0x0000_0001);
+        assert_eq!(MAV_SYS_STATUS_SENSOR_3D_ACCEL, 0x0000_0002);
+        assert_eq!(MAV_SYS_STATUS_SENSOR_RC_RECEIVER, 0x0001_0000);
+        assert_eq!(MAV_SYS_STATUS_PREARM_CHECK, 0x1000_0000);
+
+        assert_eq!(MAV_PARAM_TYPE_UINT8, 1);
+        assert_eq!(MAV_PARAM_TYPE_INT8, 2);
+        assert_eq!(MAV_PARAM_TYPE_UINT16, 3);
+        assert_eq!(MAV_PARAM_TYPE_INT16, 4);
+        assert_eq!(MAV_PARAM_TYPE_UINT32, 5);
+        assert_eq!(MAV_PARAM_TYPE_INT32, 6);
+        assert_eq!(MAV_PARAM_TYPE_UINT64, 7);
+        assert_eq!(MAV_PARAM_TYPE_INT64, 8);
+        assert_eq!(MAV_PARAM_TYPE_REAL32, 9);
+        assert_eq!(MAV_PARAM_TYPE_REAL64, 10);
+
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_MISSION_FLOAT, 1);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_MISSION_INT, 4);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_COMMAND_INT, 8);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE, 16);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_FTP, 32);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_SET_ATTITUDE_TARGET, 64);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, 128);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_GLOBAL_INT, 256);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_TERRAIN, 512);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_FLIGHT_TERMINATION, 2048);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_COMPASS_CALIBRATION, 4096);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_MAVLINK2, 8192);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_MISSION_FENCE, 16384);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_MISSION_RALLY, 32768);
+        assert_eq!(MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST, 131072);
+
+        assert_eq!(MSG_ID_PARAM_REQUEST_READ, 20);
+        assert_eq!(MSG_ID_PARAM_REQUEST_LIST, 21);
+        assert_eq!(MSG_ID_PARAM_VALUE, 22);
+        assert_eq!(MSG_ID_PARAM_SET, 23);
+        assert_eq!(MSG_ID_AUTOPILOT_VERSION, 148);
+
+        assert_eq!(CRC_EXTRA_PARAM_REQUEST_READ, 214);
+        assert_eq!(CRC_EXTRA_PARAM_REQUEST_LIST, 159);
+        assert_eq!(CRC_EXTRA_PARAM_VALUE, 220);
+        assert_eq!(CRC_EXTRA_PARAM_SET, 168);
+        assert_eq!(CRC_EXTRA_AUTOPILOT_VERSION, 178);
+        assert!(
+            MavlinkError::UnsupportedMessageId(300)
+                .to_string()
+                .contains("22-message")
+        );
+
+        assert_eq!(
+            MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                param_index: -1,
+                target_system: 1,
+                target_component: 1,
+                param_id: [0; MAX_PARAM_ID_LEN],
+            })
+            .message_id(),
+            20
+        );
+        assert_eq!(
+            MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: 1,
+                target_component: 1,
+            })
+            .message_id(),
+            21
+        );
+        assert_eq!(
+            MavlinkMessage::ParamValue(ParamValueMsg {
+                param_value: 0.0,
+                param_count: 35,
+                param_index: 0,
+                param_id: [0; MAX_PARAM_ID_LEN],
+                param_type: MAV_PARAM_TYPE_REAL32,
+            })
+            .message_id(),
+            22
+        );
+        assert_eq!(
+            MavlinkMessage::ParamSet(ParamSetMsg {
+                param_value: 0.0,
+                target_system: 1,
+                target_component: 1,
+                param_id: [0; MAX_PARAM_ID_LEN],
+                param_type: MAV_PARAM_TYPE_REAL32,
+            })
+            .message_id(),
+            23
+        );
+        assert_eq!(
+            MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+                capabilities: 0,
+                uid: 0,
+                flight_sw_version: 0,
+                middleware_sw_version: 0,
+                os_sw_version: 0,
+                board_version: 0,
+                vendor_id: 0,
+                product_id: 0,
+                flight_custom_version: [0; 8],
+                middleware_custom_version: [0; 8],
+                os_custom_version: [0; 8],
+                uid2: [0; 18],
+            })
+            .message_id(),
+            148
+        );
+    }
+
+    // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    // spec: mavlink-edge / Sans-I/O PARAM_* and AUTOPILOT_VERSION wire codecs and Slice-1 ignored-message deferral
+    #[test]
+    fn setup_wire_golden_vectors_uid2_trimming_param_id_and_crc_extra_oracle() {
+        let assert_golden = |frame: &MavlinkFrame, want_payload: &[u8], crc_extra: u8| {
+            let wire = encode_frame(frame).expect("encode setup frame");
+            let msg_id = frame.message.message_id();
+            let id_le = msg_id.to_le_bytes();
+            let mut expected = Vec::with_capacity(MAVLINK_V2_HEADER_LEN + want_payload.len() + 2);
+            expected.extend_from_slice(&[
+                0xFD,
+                want_payload.len() as u8,
+                0x00,
+                0x00,
+                frame.sequence,
+                frame.system_id,
+                frame.component_id,
+                id_le[0],
+                id_le[1],
+                id_le[2],
+            ]);
+            expected.extend_from_slice(want_payload);
+            let crc = oracle_crc16_x25_bitwise(&expected[1..], crc_extra);
+            expected.extend_from_slice(&crc.to_le_bytes());
+            assert_eq!(wire, expected, "golden wire mismatch for msg #{msg_id}");
+            assert_eq!(
+                decode_frame(&wire).expect("decode golden setup frame"),
+                *frame
+            );
+        };
+
+        // 1. #20 PARAM_REQUEST_READ (CRC_EXTRA = 214, full 20 B):
+        //    (a) full 16-byte non-NUL param_id ("QUAD_RATE_YAW_KP") with param_index = -1 (0xFFFF)
+        let prr_full = MavlinkFrame {
+            sequence: 11,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                param_index: -1,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: *b"QUAD_RATE_YAW_KP",
+            }),
+        };
+        let want_prr_full: [u8; 20] = [
+            0xFF, 0xFF, // param_index = -1
+            0x01, // target_system
+            0x01, // target_component
+            b'Q', b'U', b'A', b'D', b'_', b'R', b'A', b'T', b'E', b'_', b'Y', b'A', b'W', b'_',
+            b'K', b'P',
+        ];
+        assert_golden(&prr_full, &want_prr_full, 214);
+
+        //    (b) NUL-padded param_id ("SYS_RC_POLICY\0\0\0") trims trailing zeros to 17 B on wire
+        let prr_trimmed = MavlinkFrame {
+            sequence: 12,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                param_index: 13,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: *b"SYS_RC_POLICY\0\0\0",
+            }),
+        };
+        let want_prr_trimmed: [u8; 17] = [
+            0x0D, 0x00, // param_index = 13
+            0x01, 0x01, b'S', b'Y', b'S', b'_', b'R', b'C', b'_', b'P', b'O', b'L', b'I', b'C',
+            b'Y',
+        ];
+        assert_golden(&prr_trimmed, &want_prr_trimmed, 214);
+        //    (c) untrimmed 20 B payload decodes identically to trimmed
+        let untrimmed_prr = build_raw_v2_packet(
+            12,
+            255,
+            190,
+            20,
+            &[
+                0x0D, 0x00, 0x01, 0x01, b'S', b'Y', b'S', b'_', b'R', b'C', b'_', b'P', b'O', b'L',
+                b'I', b'C', b'Y', 0, 0, 0,
+            ],
+            214,
+        );
+        assert_eq!(decode_frame(&untrimmed_prr).unwrap(), prr_trimmed);
+        //    (d) oversized payload rejected
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(1, 255, 190, 20, &[0x11; 21], 214)),
+            Err(MavlinkError::PayloadTooLong {
+                message_id: 20,
+                len: 21,
+                max: 20,
+            })
+        );
+
+        // 2. #21 PARAM_REQUEST_LIST (CRC_EXTRA = 159, full 2 B):
+        let prl_full = MavlinkFrame {
+            sequence: 13,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+            }),
+        };
+        assert_golden(&prl_full, &[0x01, 0x01], 159);
+        let prl_bcast_comp = MavlinkFrame {
+            sequence: 14,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: 7,
+                target_component: 0,
+            }),
+        };
+        assert_golden(&prl_bcast_comp, &[0x07], 159);
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(14, 255, 190, 21, &[0x07, 0x00], 159)).unwrap(),
+            prl_bcast_comp
+        );
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(1, 255, 190, 21, &[1, 1, 0], 159)),
+            Err(MavlinkError::PayloadTooLong {
+                message_id: 21,
+                len: 3,
+                max: 2,
+            })
+        );
+
+        // 3. #22 PARAM_VALUE (CRC_EXTRA = 220, full 25 B):
+        //    C-cast f32 encoding of 400.0 (0x43C8_0000 -> LE [0x00, 0x00, 0xC8, 0x43]) + full 16 B param_id
+        let pv_full = MavlinkFrame {
+            sequence: 15,
+            system_id: 1,
+            component_id: MAV_COMP_ID_AUTOPILOT1,
+            message: MavlinkMessage::ParamValue(ParamValueMsg {
+                param_value: 400.0,
+                param_count: 35,
+                param_index: 34,
+                param_id: *b"BOAT_LAT_TRIM_KP",
+                param_type: MAV_PARAM_TYPE_REAL32,
+            }),
+        };
+        let want_pv_full: [u8; 25] = [
+            0x00, 0x00, 0xC8, 0x43, // param_value = 400.0f32
+            0x23, 0x00, // param_count = 35
+            0x22, 0x00, // param_index = 34
+            b'B', b'O', b'A', b'T', b'_', b'L', b'A', b'T', b'_', b'T', b'R', b'I', b'M', b'_',
+            b'K', b'P', 0x09, // MAV_PARAM_TYPE_REAL32
+        ];
+        assert_golden(&pv_full, &want_pv_full, 220);
+        //    Zero-extension from 1-byte minimal payload
+        let pv_min = decode_frame(&build_raw_v2_packet(16, 1, 1, 22, &[0x00], 220)).unwrap();
+        assert_eq!(
+            pv_min.message,
+            MavlinkMessage::ParamValue(ParamValueMsg {
+                param_value: 0.0,
+                param_count: 0,
+                param_index: 0,
+                param_id: [0; 16],
+                param_type: 0,
+            })
+        );
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(1, 1, 1, 22, &[0x22; 26], 220)),
+            Err(MavlinkError::PayloadTooLong {
+                message_id: 22,
+                len: 26,
+                max: 25,
+            })
+        );
+
+        // 4. #23 PARAM_SET (CRC_EXTRA = 168, full 23 B):
+        //    param_value = 0.5 (0x3F00_0000 -> LE [0x00, 0x00, 0x00, 0x3F])
+        let ps_full = MavlinkFrame {
+            sequence: 17,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamSet(ParamSetMsg {
+                param_value: 0.5,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: *b"QUAD_HOVER_THR\0\0",
+                param_type: MAV_PARAM_TYPE_REAL32,
+            }),
+        };
+        let want_ps_full: [u8; 23] = [
+            0x00, 0x00, 0x00, 0x3F, // param_value = 0.5f32
+            0x01, 0x01, // target_system, target_component
+            b'Q', b'U', b'A', b'D', b'_', b'H', b'O', b'V', b'E', b'R', b'_', b'T', b'H', b'R',
+            0x00, 0x00, 0x09, // MAV_PARAM_TYPE_REAL32
+        ];
+        assert_golden(&ps_full, &want_ps_full, 168);
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(1, 255, 190, 23, &[0x33; 24], 168)),
+            Err(MavlinkError::PayloadTooLong {
+                message_id: 23,
+                len: 24,
+                max: 23,
+            })
+        );
+
+        // 5. #148 AUTOPILOT_VERSION (standard.xml, CRC_EXTRA = 178, 60 B base + 18 B uid2 = 78 B):
+        //    (a) full 78 B payload with every byte offset distinct (verifying read_u64 & uid2)
+        let av_full = MavlinkFrame {
+            sequence: 18,
+            system_id: 1,
+            component_id: MAV_COMP_ID_AUTOPILOT1,
+            message: MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+                capabilities: 0x0102_0304_0506_2084,
+                uid: 0x1112_1314_1516_1718,
+                flight_sw_version: 0x0001_0203,
+                middleware_sw_version: 0x0405_0607,
+                os_sw_version: 0x0809_0A0B,
+                board_version: 0x0C0D_0E0F,
+                vendor_id: 0x1A2B,
+                product_id: 0x3C4D,
+                flight_custom_version: [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7],
+                middleware_custom_version: [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7],
+                os_custom_version: [0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7],
+                uid2: [
+                    0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC,
+                    0xDD, 0xDE, 0xDF, 0xE0, 0xE1,
+                ],
+            }),
+        };
+        let want_av_full: [u8; 78] = [
+            0x84, 0x20, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // capabilities (0..8)
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // uid (8..16)
+            0x03, 0x02, 0x01, 0x00, // flight_sw_version (16..20)
+            0x07, 0x06, 0x05, 0x04, // middleware_sw_version (20..24)
+            0x0B, 0x0A, 0x09, 0x08, // os_sw_version (24..28)
+            0x0F, 0x0E, 0x0D, 0x0C, // board_version (28..32)
+            0x2B, 0x1A, // vendor_id (32..34)
+            0x4D, 0x3C, // product_id (34..36)
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // flight_custom_version (36..44)
+            0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6,
+            0xB7, // middleware_custom_version (44..52)
+            0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, // os_custom_version (52..60)
+            0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD,
+            0xDE, 0xDF, 0xE0, 0xE1, // uid2 (60..78)
+        ];
+        assert_golden(&av_full, &want_av_full, 178);
+
+        //    (b) zeroed uid2 + os_custom_version trims to 52 B (<= 60 B base), and untrimmed 60 B
+        //        and 78 B zero-extended packets decode identically
+        let av_trimmed = MavlinkFrame {
+            sequence: 19,
+            system_id: 1,
+            component_id: MAV_COMP_ID_AUTOPILOT1,
+            message: MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+                capabilities: MAV_PROTOCOL_CAPABILITY_MAVLINK2
+                    | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+                    | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+                    | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST,
+                uid: 0,
+                flight_sw_version: 0x0001_0000,
+                middleware_sw_version: 0x0001_0000,
+                os_sw_version: 0,
+                board_version: 0,
+                vendor_id: 0,
+                product_id: 0,
+                flight_custom_version: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+                middleware_custom_version: [0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01],
+                os_custom_version: [0; 8],
+                uid2: [0; 18],
+            }),
+        };
+        let mut want_av_52 = [0u8; 52];
+        // capabilities = 8192 + 4 + 128 + 131072 = 139396 = 0x0002_2084
+        want_av_52[0..8].copy_from_slice(&0x0000_0000_0002_2084u64.to_le_bytes());
+        want_av_52[16..20].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        want_av_52[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        want_av_52[36..44].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        want_av_52[44..52].copy_from_slice(&[0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01]);
+        assert_golden(&av_trimmed, &want_av_52, 178);
+
+        let mut base_60 = [0u8; 60];
+        base_60[..52].copy_from_slice(&want_av_52);
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(19, 1, 1, 148, &base_60, 178)).unwrap(),
+            av_trimmed
+        );
+        let mut full_78 = [0u8; 78];
+        full_78[..52].copy_from_slice(&want_av_52);
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(19, 1, 1, 148, &full_78, 178)).unwrap(),
+            av_trimmed
+        );
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(1, 1, 1, 148, &[0x44; 79], 178)),
+            Err(MavlinkError::PayloadTooLong {
+                message_id: 148,
+                len: 79,
+                max: 78,
+            })
+        );
+    }
+
+    // spec: mavlink-edge / Clean-room MAVLink v2 common-subset wire framing and 0xB1 HEARTBEAT custom_mode codec
+    // spec: mavlink-edge / Bounded MavlinkStreamParser input, retained buffer, outcomes, and resynchronization work
+    // spec: mavlink-edge / Sans-I/O PARAM_* and AUTOPILOT_VERSION wire codecs and Slice-1 ignored-message deferral
+    #[test]
+    fn setup_stream_parser_chunked_resync_and_excluded_ids() {
+        let frames = vec![
+            MavlinkFrame {
+                sequence: 1,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                    param_index: -1,
+                    target_system: 1,
+                    target_component: 1,
+                    param_id: *b"SYS_VEH_DOMAIN\0\0",
+                }),
+            },
+            MavlinkFrame {
+                sequence: 2,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                    target_system: 1,
+                    target_component: 1,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 3,
+                system_id: 1,
+                component_id: 1,
+                message: MavlinkMessage::ParamValue(ParamValueMsg {
+                    param_value: 1.0,
+                    param_count: 35,
+                    param_index: 10,
+                    param_id: *b"SYS_VEH_DOMAIN\0\0",
+                    param_type: MAV_PARAM_TYPE_UINT8,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 4,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamSet(ParamSetMsg {
+                    param_value: 2.0,
+                    target_system: 1,
+                    target_component: 1,
+                    param_id: *b"ROVER_MAX_SPD\0\0\0",
+                    param_type: MAV_PARAM_TYPE_REAL32,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 5,
+                system_id: 1,
+                component_id: 1,
+                message: MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+                    capabilities: MAV_PROTOCOL_CAPABILITY_MAVLINK2,
+                    uid: 0x0123_4567_89AB_CDEF,
+                    flight_sw_version: 0x0001_0000,
+                    middleware_sw_version: 0x0001_0000,
+                    os_sw_version: 0,
+                    board_version: 0,
+                    vendor_id: 0,
+                    product_id: 0,
+                    flight_custom_version: [1, 2, 3, 4, 5, 6, 7, 8],
+                    middleware_custom_version: [9, 10, 11, 12, 13, 14, 15, 16],
+                    os_custom_version: [0; 8],
+                    uid2: [0x5A; 18],
+                }),
+            },
+        ];
+
+        let excluded_ids = [37u32, 38, 39, 40, 41, 70, 110, 256, 300];
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x00, 0xFE, 0xFD, 0x01, 0x02]); // noise + bad incompat
+        for (i, f) in frames.iter().enumerate() {
+            let mut bad_crc = encode_frame(f).unwrap();
+            let last = bad_crc.len() - 1;
+            bad_crc[last] ^= 0xFF;
+            stream.extend_from_slice(&bad_crc);
+            if let Some(&excl) = excluded_ids.get(i) {
+                stream.extend_from_slice(&build_raw_v2_packet(
+                    i as u8,
+                    255,
+                    190,
+                    excl,
+                    &[0xAA, 0xBB],
+                    42,
+                ));
+            }
+            stream.extend_from_slice(&encode_frame(f).unwrap());
+        }
+        for &excl in &excluded_ids[frames.len()..] {
+            stream.extend_from_slice(&build_raw_v2_packet(9, 255, 190, excl, &[0xCC], 77));
+        }
+
+        for chunk_size in [1usize, 2, 3, 7, 19, 64, 280, stream.len()] {
+            let mut parser = MavlinkStreamParser::new();
+            let mut ok_frames = Vec::new();
+            let mut unsupported_seen = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                for outcome in parser.push_bytes(chunk) {
+                    match outcome {
+                        Ok(f) => ok_frames.push(f),
+                        Err(MavlinkError::UnsupportedMessageId(id)) => unsupported_seen.push(id),
+                        Err(_) => {}
+                    }
+                }
+                assert!(parser.buf.len() < MAVLINK_V2_MAX_FRAME_LEN);
+            }
+            assert_eq!(
+                ok_frames, frames,
+                "decoded frames differ at chunk={chunk_size}"
+            );
+            for &excl in &excluded_ids {
+                assert!(
+                    unsupported_seen.contains(&excl),
+                    "excluded id #{excl} not reported at chunk={chunk_size}"
+                );
+            }
+        }
+    }
+
+    // spec: mavlink-edge / Sans-I/O PARAM_* and AUTOPILOT_VERSION wire codecs and Slice-1 ignored-message deferral
+    #[test]
+    fn setup_slice1_adapter_ignores_new_messages_and_preserves_ingress_dispatch_and_deadman() {
+        let setup_frames = [
+            MavlinkFrame {
+                sequence: 1,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                    param_index: -1,
+                    target_system: 1,
+                    target_component: 1,
+                    param_id: *b"SYS_RC_POLICY\0\0\0",
+                }),
+            },
+            MavlinkFrame {
+                sequence: 2,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                    target_system: 1,
+                    target_component: 1,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 3,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamValue(ParamValueMsg {
+                    param_value: 0.0,
+                    param_count: 35,
+                    param_index: 0,
+                    param_id: *b"CAL_GYRO0_XOFF\0\0",
+                    param_type: MAV_PARAM_TYPE_REAL32,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 4,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::ParamSet(ParamSetMsg {
+                    param_value: 1.0,
+                    target_system: 1,
+                    target_component: 1,
+                    param_id: *b"SYS_RC_POLICY\0\0\0",
+                    param_type: MAV_PARAM_TYPE_UINT8,
+                }),
+            },
+            MavlinkFrame {
+                sequence: 5,
+                system_id: 255,
+                component_id: 190,
+                message: MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+                    capabilities: MAV_PROTOCOL_CAPABILITY_MAVLINK2,
+                    uid: 0,
+                    flight_sw_version: 0,
+                    middleware_sw_version: 0,
+                    os_sw_version: 0,
+                    board_version: 0,
+                    vendor_id: 0,
+                    product_id: 0,
+                    flight_custom_version: [0; 8],
+                    middleware_custom_version: [0; 8],
+                    os_custom_version: [0; 8],
+                    uid2: [0; 18],
+                }),
+            },
+        ];
+
+        let cmd_frame = |seq: u8, target_sys: u8, command: u16, param1: f32| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::CommandLong(CommandLongMsg {
+                param1,
+                param2: 0.0,
+                param3: 0.0,
+                param4: 0.0,
+                param5: 0.0,
+                param6: 0.0,
+                param7: 0.0,
+                command,
+                target_system: target_sys,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                confirmation: 0,
+            }),
+        };
+
+        let teleop_cmd = MavlinkFrame {
+            sequence: 10,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                time_boot_ms: 0,
+                target_system: 1,
+                target_component: 1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.5,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            }),
+        };
+
+        // 1. LoopbackTrusted: active teleop unaffected by setup frames; deadman still clamps at >300ms;
+        //    addressed 512/401 answer UNSUPPORTED; off-target 512/401 stay silent.
+        let mut lb = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+        assert!(
+            lb.handle_inbound_frame(1_000_000, &teleop_cmd)
+                .command
+                .is_some()
+        );
+        for (i, f) in setup_frames.iter().enumerate() {
+            assert_eq!(
+                lb.handle_inbound_frame(1_050_000 + (i as u64) * 1_000, f),
+                InboundOutcome::none()
+            );
+        }
+        assert_eq!(
+            lb.current_companion_mode(1_200_000),
+            Some(CompanionMode::TeleopVelocity {
+                vx_m_s: 1.5,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            })
+        );
+        assert_eq!(
+            lb.mission_runner_state(),
+            crate::mission::MissionRunnerState::Idle
+        );
+        for (cmd_id, p1) in [
+            (MAV_CMD_REQUEST_MESSAGE, 148.0),
+            (MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+        ] {
+            let out = lb.handle_inbound_frame(1_210_000, &cmd_frame(20, 1, cmd_id, p1));
+            assert!(out.command.is_none());
+            assert_eq!(out.outbound_frames.len(), 1);
+            assert!(matches!(
+                out.outbound_frames[0].message,
+                MavlinkMessage::CommandAck(CommandAckMsg {
+                    command,
+                    result: MAV_RESULT_UNSUPPORTED,
+                    ..
+                }) if command == cmd_id
+            ));
+            // Off-target stays silent.
+            assert_eq!(
+                lb.handle_inbound_frame(1_215_000, &cmd_frame(21, 99, cmd_id, p1)),
+                InboundOutcome::none()
+            );
+        }
+        // Deadman still clamps to zero past 300_000 us despite setup frames at 1_050_000..1_054_000.
+        assert_eq!(
+            lb.current_companion_mode(1_300_001),
+            Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode())
+        );
+
+        // 2. UntrustedNetworkTelemetryOnly: setup frames silent, 512/401 DENIED.
+        let mut untrusted = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::DirectBench,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+        )
+        .unwrap();
+        for f in &setup_frames {
+            assert_eq!(
+                untrusted.handle_inbound_frame(1_000_000, f),
+                InboundOutcome::none()
+            );
+        }
+        for (cmd_id, p1) in [
+            (MAV_CMD_REQUEST_MESSAGE, 148.0),
+            (MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+        ] {
+            let out = untrusted.handle_inbound_frame(1_010_000, &cmd_frame(30, 1, cmd_id, p1));
+            assert!(out.command.is_none());
+            assert_eq!(out.outbound_frames.len(), 1);
+            assert!(matches!(
+                out.outbound_frames[0].message,
+                MavlinkMessage::CommandAck(CommandAckMsg {
+                    command,
+                    result: MAV_RESULT_DENIED,
+                    ..
+                }) if command == cmd_id
+            ));
+            assert_eq!(
+                untrusted.handle_inbound_frame(1_015_000, &cmd_frame(31, 99, cmd_id, p1)),
+                InboundOutcome::none()
+            );
+        }
+
+        // 3. NetworkSigned: unsigned/forged/skewed silent; admitted setup frames silent;
+        //    admitted 512/401 answer UNSUPPORTED.
+        let key = test_key();
+        let bad_key = MavlinkSigningKey::from_bytes([0xCC; 32]);
+        let mut signed = MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::DirectBench,
+            test_key(),
+            1,
+        )
+        .unwrap();
+        // Seed start watermark NOW_TS via unsigned setup frame (must drop silently).
+        let unsigned_prl = decode_received(&encode_frame(&setup_frames[1]).unwrap()).unwrap();
+        assert_eq!(
+            signed.handle_inbound_received(1_000_000, NOW_TS, &unsigned_prl),
+            InboundOutcome::none()
+        );
+        let past_wm = NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET + 100;
+        // Wrong key and 6s-skewed 512/401 stay silent.
+        let forged_512 = signed_rx(
+            &cmd_frame(40, 1, MAV_CMD_REQUEST_MESSAGE, 148.0),
+            &bad_key,
+            1,
+            past_wm,
+        );
+        assert_eq!(
+            signed.handle_inbound_received(1_010_000, past_wm, &forged_512),
+            InboundOutcome::none()
+        );
+        let skewed_401 = signed_rx(
+            &cmd_frame(41, 1, MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+            &key,
+            1,
+            past_wm + 600_000,
+        );
+        assert_eq!(
+            signed.handle_inbound_received(1_020_000, past_wm, &skewed_401),
+            InboundOutcome::none()
+        );
+        // Admitted setup frames remain silent in Slice 1.
+        for (i, f) in setup_frames.iter().enumerate() {
+            let ts = past_wm + (i as u64) + 1;
+            let rx = signed_rx(f, &key, 1, ts);
+            assert_eq!(
+                signed.handle_inbound_received(1_030_000 + (i as u64) * 1_000, ts, &rx),
+                InboundOutcome::none()
+            );
+        }
+        // Admitted 512 & 401 answer UNSUPPORTED in Slice 1.
+        for (i, (cmd_id, p1)) in [
+            (MAV_CMD_REQUEST_MESSAGE, 148.0),
+            (MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = past_wm + 20 + (i as u64);
+            let rx = signed_rx(&cmd_frame(50 + i as u8, 1, cmd_id, p1), &key, 1, ts);
+            let out = signed.handle_inbound_received(1_040_000 + (i as u64) * 1_000, ts, &rx);
+            assert!(out.command.is_none());
+            assert_eq!(out.outbound_frames.len(), 1);
+            assert!(matches!(
+                out.outbound_frames[0].message,
+                MavlinkMessage::CommandAck(CommandAckMsg {
+                    command,
+                    result: MAV_RESULT_UNSUPPORTED,
+                    ..
+                }) if command == cmd_id
+            ));
         }
     }
 }
