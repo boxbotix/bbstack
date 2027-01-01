@@ -32,3 +32,17 @@
 
 - [ ] 4.1 Run scoped non-destructive `cargo mutants` on changed modules, disposable `/tmp` `openspec archive` dry-run, and full `task verify` (including `firmware/bbpilot` dev + release ELF gates); run `cargo clean` (and remove any temporary directories created by this run) in the worktree so host free disk stays above `10.0 GiB` before ready handoff; pass CI and independent cross-provider review; archive `openspec/changes/wire-v8-param-snapshot-229/` in one docs-only commit after `Verdict: APPROVE`; arm auto-merge only when instructed by the coordinator.
   - Premise: `.agents/protocol.md:23-24,35-43`, `.agents/contracts/developer.md:13-19`, `Taskfile.yml` (verification reference only; unmodified). Acceptance: `task verify` exits `0`, required CI checks pass, approving `reviewed-by:` record is posted, and post-review archive commit passes `ateam state spec-check`.
+
+## 5. Round 1 Review Follow-Up (PR #235)
+
+- [x] 5.1 Reject pre-`Hello` and mismatched-nonce `ParamSnapshot` frames in `crates/bbnav/src/trunk.rs` right after `expire_if_stale` and BEFORE successful RX accounting (`rx_frames_ok`, `last_rx_companion_us`, stale reset), with regression tests covering pre-`Hello`, wrong-nonce, matching control, and post-expiry snapshots asserting stale deadline, command suppression, counters, cache, and tap.
+  - Premise: `PR #235` Round 1 `issuecomment-8292733212` Finding 1, `crates/bbnav/src/trunk.rs:1621-1785`. Acceptance: ignored snapshots never extend command liveness or RX counters and `companion_trunk_core_ignored_param_snapshot_never_extends_liveness_or_counters` passes.
+
+- [x] 5.2 Reconcile `VirtualReflexNode` `boot_params` and queued `ParamSnapshot` with live `mux.domain()` and `mux.rc_policy()` (updating domain-dependent fields while preserving `legged_supervisor` mismatch tests) before publication in `crates/bbsim/src/reflex_node.rs`, with regression tests asserting decoded snapshots before/after mutations and on 1 Hz periodic resends.
+  - Premise: `PR #235` Round 1 `issuecomment-8292733212` Finding 2, `crates/bbsim/src/reflex_node.rs:147-170,260,573-670`. Acceptance: `virtual_reflex_node_reconciles_param_snapshot_across_mux_rc_policy_and_domain_mutations` and existing supervisor mismatch tests pass.
+
+- [x] 5.3 Reuse the shared `is_vehicle_stationary` predicate in `crates/bbsim/src/reflex_node.rs` at arm-request evaluation and again after `joint_plant` / `physics` updates for `McuTelemetry.arm_blockers` emission, with coincident-tick motion, failure, and recovery regression tests across both `Required` and `Optional` policies.
+  - Premise: `PR #235` Round 1 `issuecomment-8292733212` Finding 3, `crates/bbsim/src/reflex_node.rs:404-590`. Acceptance: `virtual_reflex_node_updates_arm_blockers_on_coincident_tick_plant_motion_failure_and_recovery` passes.
+
+- [x] 5.4 Cover `Optional -> Required` `set_rc_policy` clean-low pending interval in `crates/bbcore/src/mux.rs` and run focused non-destructive `cargo mutants` across `bbwire`, `bbcore`, `bbsim`, and `bbnav` (one crate at a time with `CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`, cleaning mutant temp dirs right after each crate).
+  - Premise: `PR #235` Round 1 `issuecomment-8292733212` Finding 4, `crates/bbcore/src/mux.rs:9437-9532`. Acceptance: all 4 crates have recorded scoped mutation detections in the ready handoff and `ateam state spec-check` preserves approved digest `sha256:ef264b48183b`.

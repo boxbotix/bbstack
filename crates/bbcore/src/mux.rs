@@ -9530,6 +9530,44 @@ mod tests {
                 );
             }
 
+            //     Path 3: Optional -> Required set_rc_policy() with fresh low idle RC cached ->
+            //     bit 6 | bit 8 until the next clean low RC frame.
+            {
+                let mut m = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+                assert!(m.seen_clean_disarm());
+
+                m.set_rc_policy(RcPolicy::Required);
+                assert!(!m.seen_clean_disarm());
+                let pending = m.arm_blockers(now_us, true);
+                assert_eq!(
+                    pending,
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                        | bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING
+                );
+                assert_eq!(pending & bbwire::ARM_BLOCKER_RC_ARM_SWITCH_HOT, 0);
+                let mut probe = m.clone();
+                probe.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_on
+                });
+                assert!(!probe.step(now_us).armed);
+
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+                assert_eq!(
+                    m.arm_blockers(now_us, true),
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                );
+                let mut probe_after = m.clone();
+                probe_after.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_on
+                });
+                assert!(probe_after.step(now_us).armed);
+            }
+
             // (d) Independent complete stationarity for Required readiness (including missing,
             //     stale, or moving legged joints).
             if let Some(sup_cfg) = LeggedSupervisorConfig::default_for_domain(domain) {

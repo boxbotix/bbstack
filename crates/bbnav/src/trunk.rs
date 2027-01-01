@@ -1606,9 +1606,9 @@ impl CompanionTrunkCore {
     /// Ingests an arbitrary COBS byte slice stamped with companion monotonic receive timestamp
     /// `rx_companion_us` (`t4`), returning the freshest `McuTelemetry` decoded in this slice.
     ///
-    /// Echoed companion-originated frames (`CompanionFrame`) and pre-deserialize version/schema
-    /// mismatches are counted in `rx_schema_mismatches` / `rx_wrong_direction` and **never**
-    /// refresh `last_rx_companion_us`.
+    /// Echoed companion-originated frames (`CompanionFrame`), pre-deserialize version/schema
+    /// mismatches, and ignored pre-`Hello` or mismatched-nonce `ParamSnapshot` frames **never**
+    /// advance `rx_frames_ok`, refresh `last_rx_companion_us`, or clear stale invalidation.
     pub fn ingest_rx_bytes(&mut self, rx_companion_us: u64, bytes: &[u8]) -> Option<McuTelemetry> {
         let mut chunk_telemetry = None;
 
@@ -1620,6 +1620,13 @@ impl CompanionTrunkCore {
             match outcome {
                 Ok(frame) => {
                     self.expire_if_stale(rx_companion_us);
+                    if let McuFrame::ParamSnapshot(snap) = frame
+                        && !self
+                            .peer_hello
+                            .is_some_and(|hello| hello.session_nonce == snap.session_nonce)
+                    {
+                        continue;
+                    }
                     let had_deadline = self.next_stale_deadline_us().is_some();
                     self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                     self.last_rx_companion_us = Some(rx_companion_us);
@@ -1770,18 +1777,13 @@ impl CompanionTrunkCore {
                             self.latest_joint_telemetry_clock = Some(JointClockDomain::Mcu);
                         }
                         McuFrame::ParamSnapshot(snap) => {
-                            if self
-                                .peer_hello
-                                .is_some_and(|hello| hello.session_nonce == snap.session_nonce)
-                            {
-                                self.latest_param_snapshot = Some(snap);
-                                self.latest_param_snapshot_rx_companion_us = Some(rx_companion_us);
-                                self.publish_tap(TrunkTapEvent::ParamSnapshot {
-                                    rx_companion_us,
-                                    clock_offset_us: self.locked_clock_offset_us(),
-                                    snapshot: snap,
-                                });
-                            }
+                            self.latest_param_snapshot = Some(snap);
+                            self.latest_param_snapshot_rx_companion_us = Some(rx_companion_us);
+                            self.publish_tap(TrunkTapEvent::ParamSnapshot {
+                                rx_companion_us,
+                                clock_offset_us: self.locked_clock_offset_us(),
+                                snapshot: snap,
+                            });
                         }
                     }
                 }
@@ -16136,5 +16138,221 @@ mod tests {
         assert_eq!(obs_reg.boot_session_epoch, epoch_a + 2);
         assert_eq!(obs_reg.param_snapshot, None);
         assert_eq!(obs_reg.telemetry, Some((regressed, 55_000)));
+    }
+
+    // spec: wire-link / Wire v8 read-only ParamSnapshot frame and McuTelemetry arm_blockers
+    #[test]
+    fn companion_trunk_core_ignored_param_snapshot_never_extends_liveness_or_counters() {
+        use bbwire::{ParamLoadStatus, ParamSnapshot, ParamSnapshotValues, PongFrame};
+
+        let make_loaded = |nonce: u32, generation: u32| ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 0,
+                vehicle_domain: 1,
+                actuator_pwm_hz: 50,
+                rc_receiver_mode: 2,
+                rc_policy: 0,
+                trunk_baud: 0,
+                gains: [
+                    0.50, 0.35, 0.45, 0.52, 2.0, 0.2, 0.15, 4.5, 0.15, 0.25, 6.0, 2.0, 0.3, 0.25,
+                    1.5, 4.0, 1.5, 0.35, 0.3, 0.2,
+                ],
+            }),
+        };
+
+        let establish_locked_session = || {
+            let mut core = CompanionTrunkCore::new(
+                COMPANION_TIMEOUT_US,
+                DEFAULT_MAX_RTT_US,
+                DEFAULT_MAX_SLEW_US,
+            );
+            let (tap_tx, tap_rx) = broadcast::channel(16);
+            core.set_tap(tap_tx);
+            let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // Hello(100) at 10_000 us, Ping at 10_050 us, matched Pong at 10_200 us -> locked.
+            let hello = HelloFrame::current(100);
+            let w = encode_mcu_frame(&McuFrame::Hello(hello), &mut buf).unwrap();
+            let _ = core.ingest_rx_bytes(10_000, w);
+
+            let mut ping_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let ping_wire = core.encode_ping(10_050, &mut ping_buf).unwrap();
+            let CompanionFrame::Ping(ping) = decode_companion_frame(ping_wire).unwrap() else {
+                panic!("expected Ping");
+            };
+            let pong = PongFrame {
+                ping_seq: ping.ping_seq,
+                t1_companion_tx_us: ping.t1_companion_tx_us,
+                t2_mcu_rx_us: 100_100,
+                t3_mcu_tx_us: 100_120,
+            };
+            let w = encode_mcu_frame(&McuFrame::Pong(pong), &mut buf).unwrap();
+            let _ = core.ingest_rx_bytes(10_200, w);
+
+            assert_eq!(core.snapshot(10_200).state, LinkHealthState::Healthy);
+            assert_eq!(core.snapshot(10_200).rx_frames_ok, 2);
+            assert_eq!(
+                core.next_stale_deadline_us(),
+                Some(10_200 + COMPANION_TIMEOUT_US + 1)
+            );
+            (core, tap_rx)
+        };
+
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut cmd_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Pre-Hello ParamSnapshot never advances rx_frames_ok, last_rx_age_us, deadline,
+        //    cache, tap, or command admission.
+        {
+            let mut core = CompanionTrunkCore::new(
+                COMPANION_TIMEOUT_US,
+                DEFAULT_MAX_RTT_US,
+                DEFAULT_MAX_SLEW_US,
+            );
+            let (tap_tx, mut tap_rx) = broadcast::channel(16);
+            core.set_tap(tap_tx);
+            let snap = make_loaded(100, 1);
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(snap), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(10_000, w), None);
+            let h = core.snapshot(10_000);
+            assert_eq!(h.rx_frames_ok, 0);
+            assert_eq!(h.last_rx_age_us, None);
+            assert_eq!(h.state, LinkHealthState::Connecting);
+            assert_eq!(core.next_stale_deadline_us(), None);
+            assert_eq!(core.observe_state(10_000).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+            assert_eq!(
+                core.encode_command_staged(
+                    10_000,
+                    10_000,
+                    10_000,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap(),
+                None
+            );
+        }
+
+        // 2. Wrong-nonce FlashReadFailed snapshot at 200_000 us never refreshes RX accounting or
+        //    stale deadline; at 210_201 us the link expires to Stale and suppresses commands.
+        {
+            let (mut core, mut tap_rx) = establish_locked_session();
+            let wrong = ParamSnapshot {
+                session_nonce: 200,
+                param_status: ParamLoadStatus::FlashReadFailed,
+                generation: 0,
+                values: None,
+            };
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(wrong), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(200_000, w), None);
+
+            let h_mid = core.snapshot(200_000);
+            assert_eq!(h_mid.rx_frames_ok, 2);
+            assert_eq!(h_mid.last_rx_age_us, Some(200_000 - 10_200));
+            assert_eq!(
+                core.next_stale_deadline_us(),
+                Some(10_200 + COMPANION_TIMEOUT_US + 1)
+            );
+            assert_eq!(core.observe_state(200_000).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+
+            let past_deadline = 10_200 + COMPANION_TIMEOUT_US + 1;
+            let h_stale = core.snapshot(past_deadline);
+            assert_eq!(h_stale.state, LinkHealthState::Stale);
+            assert_eq!(h_stale.rx_frames_ok, 2);
+            assert_eq!(
+                core.encode_command_staged(
+                    past_deadline,
+                    past_deadline,
+                    past_deadline,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(core.next_stale_deadline_us(), None);
+            assert_eq!(core.observe_state(past_deadline).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+        }
+
+        // 3. Matching-nonce control at 200_000 us DOES count as valid RX, refreshes stale
+        //    deadline, caches snapshot, emits tap, and keeps commands enabled at 210_201 us.
+        {
+            let (mut core, mut tap_rx) = establish_locked_session();
+            let matching = make_loaded(100, 3);
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(matching), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(200_000, w), None);
+
+            let past_old_deadline = 10_200 + COMPANION_TIMEOUT_US + 1;
+            let h = core.snapshot(past_old_deadline);
+            assert_eq!(h.state, LinkHealthState::Healthy);
+            assert_eq!(h.rx_frames_ok, 3);
+            assert_eq!(h.last_rx_age_us, Some(past_old_deadline - 200_000));
+            assert_eq!(
+                core.next_stale_deadline_us(),
+                Some(200_000 + COMPANION_TIMEOUT_US + 1)
+            );
+            assert_eq!(
+                core.observe_state(past_old_deadline).param_snapshot,
+                Some((matching, 200_000))
+            );
+            assert!(matches!(
+                tap_rx.try_recv(),
+                Ok(TrunkTapEvent::ParamSnapshot {
+                    rx_companion_us: 200_000,
+                    snapshot,
+                    ..
+                }) if snapshot == matching
+            ));
+            assert!(
+                core.encode_command_staged(
+                    past_old_deadline,
+                    past_old_deadline,
+                    past_old_deadline,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+
+        // 4. Post-expiry snapshot (even carrying old nonce 100!) arrives at 210_201 us after
+        //    silence: expire_if_stale clears peer_hello first, so the snapshot is ignored before
+        //    RX accounting, leaving the session Stale with commands suppressed.
+        {
+            let (mut core, mut tap_rx) = establish_locked_session();
+            let past_deadline = 10_200 + COMPANION_TIMEOUT_US + 1;
+            let old_nonce_snap = make_loaded(100, 4);
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(old_nonce_snap), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(past_deadline, w), None);
+
+            let h = core.snapshot(past_deadline);
+            assert_eq!(h.state, LinkHealthState::Stale);
+            assert_eq!(h.rx_frames_ok, 2);
+            assert_eq!(h.last_rx_age_us, Some(past_deadline - 10_200));
+            assert_eq!(core.next_stale_deadline_us(), None);
+            assert_eq!(core.observe_state(past_deadline).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+            assert_eq!(
+                core.encode_command_staged(
+                    past_deadline,
+                    past_deadline,
+                    past_deadline,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap(),
+                None
+            );
+        }
     }
 }
