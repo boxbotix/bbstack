@@ -11964,9 +11964,20 @@ mod tests {
             lb.mission_runner_state(),
             crate::mission::MissionRunnerState::Idle
         );
+        // Deprecated #300 PROTOCOL_VERSION fails wire decoding (UnsupportedMessageId), whereas
+        // deprecated MAV_CMD_REQUEST_PROTOCOL_VERSION (519) decodes as #76 COMMAND_LONG and takes
+        // the existing command-dispatch path (UNSUPPORTED / telemetry-only DENIED / silent off-target
+        // or failed signed admission).
+        const MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED: u16 = 519;
+        assert_eq!(
+            decode_frame(&build_raw_v2_packet(1, 255, 190, 300, &[1, 2, 3, 4], 217)),
+            Err(MavlinkError::UnsupportedMessageId(300))
+        );
+
         for (cmd_id, p1) in [
             (MAV_CMD_REQUEST_MESSAGE, 148.0),
             (MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+            (MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED, 1.0),
         ] {
             let out = lb.handle_inbound_frame(1_210_000, &cmd_frame(20, 1, cmd_id, p1));
             assert!(out.command.is_none());
@@ -11985,6 +11996,21 @@ mod tests {
                 InboundOutcome::none()
             );
         }
+        // Non-finite parameter on #76(519) answers DENIED.
+        let nan_519 = lb.handle_inbound_frame(
+            1_216_000,
+            &cmd_frame(22, 1, MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED, f32::NAN),
+        );
+        assert!(nan_519.command.is_none());
+        assert_eq!(nan_519.outbound_frames.len(), 1);
+        assert!(matches!(
+            nan_519.outbound_frames[0].message,
+            MavlinkMessage::CommandAck(CommandAckMsg {
+                command: MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED,
+                result: MAV_RESULT_DENIED,
+                ..
+            })
+        ));
         // Deadman still clamps to zero past 300_000 us despite setup frames at 1_050_000..1_054_000.
         assert_eq!(
             lb.current_companion_mode(1_300_001),
@@ -12009,6 +12035,7 @@ mod tests {
         for (cmd_id, p1) in [
             (MAV_CMD_REQUEST_MESSAGE, 148.0),
             (MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+            (MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED, 1.0),
         ] {
             let out = untrusted.handle_inbound_frame(1_010_000, &cmd_frame(30, 1, cmd_id, p1));
             assert!(out.command.is_none());
@@ -12047,7 +12074,7 @@ mod tests {
             InboundOutcome::none()
         );
         let past_wm = NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET + 100;
-        // Wrong key and 6s-skewed 512/401 stay silent.
+        // Wrong key and 6s-skewed 512/401/519 stay silent.
         let forged_512 = signed_rx(
             &cmd_frame(40, 1, MAV_CMD_REQUEST_MESSAGE, 148.0),
             &bad_key,
@@ -12068,6 +12095,16 @@ mod tests {
             signed.handle_inbound_received(1_020_000, past_wm, &skewed_401),
             InboundOutcome::none()
         );
+        let forged_519 = signed_rx(
+            &cmd_frame(42, 1, MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED, 1.0),
+            &bad_key,
+            1,
+            past_wm,
+        );
+        assert_eq!(
+            signed.handle_inbound_received(1_025_000, past_wm, &forged_519),
+            InboundOutcome::none()
+        );
         // Admitted setup frames remain silent in Slice 1.
         for (i, f) in setup_frames.iter().enumerate() {
             let ts = past_wm + (i as u64) + 1;
@@ -12077,10 +12114,11 @@ mod tests {
                 InboundOutcome::none()
             );
         }
-        // Admitted 512 & 401 answer UNSUPPORTED in Slice 1.
+        // Admitted 512, 401, and deprecated 519 answer UNSUPPORTED in Slice 1.
         for (i, (cmd_id, p1)) in [
             (MAV_CMD_REQUEST_MESSAGE, 148.0),
             (MAV_CMD_RUN_PREARM_CHECKS, 0.0),
+            (MAV_CMD_REQUEST_PROTOCOL_VERSION_DEPRECATED, 1.0),
         ]
         .into_iter()
         .enumerate()

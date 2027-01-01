@@ -33,8 +33,11 @@ The `0xB1` MAVLink v2 (`0xFD`) closed allowlist expands from 17 messages (9 core
 | `23` | `PARAM_SET` | `common.xml` | `168` | `23 B` | `23 B` | GCS -> Vehicle | Read-only in M2.6: mutates nothing, echoes unchanged `#22` + `#253` warning |
 | `148` | `AUTOPILOT_VERSION` | `standard.xml` | `178` | `60 B` | `78 B` | Vehicle -> GCS | Firmware/companion versions and implemented-only protocol capabilities |
 
-**Excluded setup / legacy messages `(Owner, XML)`:**
-- `#110 FILE_TRANSFER_PROTOCOL` (firmware updates remain out-of-band OS/SSH), `#256 SETUP_SIGNING` (local-only key provisioning), `#300 PROTOCOL_VERSION` and `MAV_CMD_REQUEST_PROTOCOL_VERSION (519)` (upstream-deprecated in `standard.xml` / `common.xml`), `#117`–`#122 LOG_*` (`.mcap` retrieval is out-of-band OS SFTP/HTTPS), `PARAM_EXT_*`, `#37`–`#41`, and `#70 RC_CHANNELS_OVERRIDE` stay outside the allowlist (`UnsupportedMessageId`).
+**Excluded setup / legacy message IDs (rejected at wire decoder with `UnsupportedMessageId`) `(Owner, XML)`:**
+- `#110 FILE_TRANSFER_PROTOCOL` (firmware updates remain out-of-band OS/SSH), `#256 SETUP_SIGNING` (local-only key provisioning), `#300 PROTOCOL_VERSION` (upstream-deprecated in `standard.xml`), `#117`–`#122 LOG_*` (`.mcap` retrieval is out-of-band OS SFTP/HTTPS), `PARAM_EXT_*`, `#37`–`#41`, and `#70 RC_CHANNELS_OVERRIDE` stay outside the allowlist and fail wire decoding with `MavlinkError::UnsupportedMessageId`.
+
+**Deprecated / unsupported `MAV_CMD` inside `#76 COMMAND_LONG` `(Owner, XML)`:**
+- `MAV_CMD_REQUEST_PROTOCOL_VERSION (519)` (upstream-deprecated in `common.xml`) is a `MAV_CMD` carried inside a decodable `#76 COMMAND_LONG`, not a message ID. It follows the existing `#76` command-dispatch rules: addressed finite `519` answers `#77 COMMAND_ACK(MAV_RESULT_UNSUPPORTED = 3)` on admitted trusted ingress (`LoopbackTrusted` and verified `NetworkSigned`), answers `#77 COMMAND_ACK(MAV_RESULT_DENIED = 2)` on `UntrustedNetworkTelemetryOnly` or non-finite parameters, and stays silent (`InboundOutcome::none()`) when off-target or on failed `NetworkSigned` admission.
 
 ### 1.2 Exact Little-Endian Wire Field Layouts `(XML)`
 
@@ -220,11 +223,13 @@ Every non-padding field of `bbcore::param::ParamBlock` (`crates/bbcore/src/param
 | :--- | ---: | :--- |
 | `MAV_PROTOCOL_CAPABILITY_MAVLINK2` | `8192` | **Always set** |
 | `MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED` | `128` | **Set** when `LinkTier != MeshSupervisory` and rigid domain (`Quadcopter`, `Rover`, `SurfaceBoat`); **cleared** on `MeshSupervisory` or legged domains |
-| `MAV_PROTOCOL_CAPABILITY_MISSION_INT` | `4` | **Set** when `LinkTier == SitlLocal` and domain in `{Rover, SurfaceBoat}`; **cleared** otherwise |
+| `MAV_PROTOCOL_CAPABILITY_MISSION_INT` | `4` | **Set** whenever integer `MISSION_ITEM_INT` transfer (`#43`–`#45`, `#47`, `#51`, `#73`) is supported by the adapter (`standard.xml` lines 27–30); always set on `MavlinkEdgeAdapter` today independent of mission-execution domain/tier gates |
 | `MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST` | `131072` | **Set** once `#230` read-only `PARAM_*` service is active; **cleared** prior to `#230` |
 | `FLIGHT_TERMINATION`, `FTP`, `MISSION_FLOAT`, `MISSION_FENCE`, `MISSION_RALLY`, `COMMAND_INT`, `PARAM_ENCODE_BYTEWISE`, and all other bits | — | **Always cleared (`0`)** in M2.6 |
 
-**Trigger (`#228`):** Requested via `COMMAND_LONG(MAV_CMD_REQUEST_MESSAGE = 512, param1 = 148.0)` on trusted ingress (`LoopbackTrusted` or verified `NetworkSigned`, query-exempt from the `5 s` start clock bound; `MAV_RESULT_DENIED` on `UntrustedNetworkTelemetryOnly`), replying `#77 COMMAND_ACK(MAV_RESULT_ACCEPTED)` + `#148 AUTOPILOT_VERSION`. Deprecated `#300 PROTOCOL_VERSION` and command `519` remain rejected.
+**Mission execution restriction (separate from `MISSION_INT` bit `4`):** `MAV_PROTOCOL_CAPABILITY_MISSION_INT (4)` advertises integer mission-item wire/store transfer support (`#43`–`#45`, `#47`, `#51`, `#73`), which works on trusted ingress across vehicle domains and tiers (`mavlink.rs` / `mission.rs`). Mission **execution** commands (`MAV_CMD_MISSION_START = 300`, `MAV_CMD_DO_PAUSE_CONTINUE = 193`, `MAV_CMD_DO_SET_MISSION_CURRENT = 224`) remain independently gated to `LinkTier::SitlLocal` on `VehicleDomain::Rover` and `VehicleDomain::SurfaceBoat` per [`docs/architecture/mavlink-0xb1-mission-contract.md`](./mavlink-0xb1-mission-contract.md) § 4 (`MAV_RESULT_DENIED` on `Quadcopter`, `Biped`, `Quadruped`, `DirectBench`, `MeshHighRate`, `MeshSupervisory`, and `UntrustedNetworkTelemetryOnly`).
+
+**Trigger (`#228`):** Requested via `COMMAND_LONG(MAV_CMD_REQUEST_MESSAGE = 512, param1 = 148.0)` on trusted ingress (`LoopbackTrusted` or verified `NetworkSigned`, query-exempt from the `5 s` start clock bound; `MAV_RESULT_DENIED` on `UntrustedNetworkTelemetryOnly`), replying `#77 COMMAND_ACK(MAV_RESULT_ACCEPTED)` + `#148 AUTOPILOT_VERSION`. Deprecated `#300 PROTOCOL_VERSION` fails wire decoding (`UnsupportedMessageId`), while deprecated `#76 COMMAND_LONG(MAV_CMD_REQUEST_PROTOCOL_VERSION = 519)` follows the existing unsupported-command path (`MAV_RESULT_UNSUPPORTED` on admitted trusted ingress, `MAV_RESULT_DENIED` on `UntrustedNetworkTelemetryOnly` or non-finite parameters, silent when off-target or on failed `NetworkSigned` admission).
 
 ---
 
@@ -234,29 +239,33 @@ Every non-padding field of `bbcore::param::ParamBlock` (`crates/bbcore/src/param
 
 - **`MAV_SYS_STATUS_PREARM_CHECK (0x1000_0000)`:**
   - `present = 1`, `enabled = 1` on every emitted `#1 SYS_STATUS`.
-  - `health = 1` when `McuTelemetry.armed == true` (`common.xml`: always healthy when armed) **OR** when disarmed and zero vehicle/trunk/sensor/parameter/setpoint blockers in `§ 5.2` are active. Per `#227` item 2, a disarmed physical RC arm switch (`rc_arm_switch_low` on a healthy RC link) is normal preflight state and keeps `PREARM_CHECK` `health = 1`.
-  - `health = 0` when disarmed and any blocker in `§ 5.2` is active (including RC link loss under `RcPolicy::Required` or missing current-boot `HelloFrame` / `McuTelemetry`).
+  - `health = 1` when `McuTelemetry.armed == true` (`common.xml`: always healthy when armed) **OR** when disarmed and zero applicable blockers in `§ 5.2` are active for the vehicle's configured `RcPolicy` (`Required` vs `Optional`).
+  - Under `RcPolicy::Required` with a healthy RC link, idle propulsion, and `seen_clean_disarm == true`, a disarmed physical RC arm switch (`arm_switch_active == false`) is normal preflight state and keeps `PREARM_CHECK` `health = 1` (`PREARM: ready (RC arm switch low)`).
+  - Under `RcPolicy::Optional` (network arming via `CommandMux::request_network_arm_at`), a fresh valid RC snapshot (`<= 150 ms`, `LQ > 0`, finite axes) with `arm_switch_active == false` is an explicit `NetworkArmReject::RcSwitchVeto` (`PREARM_CHECK` `health = 0`, `PREARM: RC arm switch veto`), whereas an absent, stale (`> 150 ms`), or `LQ == 0` RC link does **not** veto. `RcPolicy::Optional` also requires a prior `CompanionMode::Disarmed` command (`seen_companion_disarm == true`) followed by a fresh neutral companion setpoint (`HoldPosition` or zeroed velocity) and no fresh RC override.
+  - `health = 0` when disarmed and any applicable blocker in `§ 5.2` is active (including missing current-boot `HelloFrame` / `McuTelemetry`).
 - **Observed hardware/link bits (`present`, `enabled`, `health`):**
   - `MAV_SYS_STATUS_SENSOR_3D_GYRO (0x0000_0001)` & `MAV_SYS_STATUS_SENSOR_3D_ACCEL (0x0000_0002)`: present/enabled when IMU telemetry is reported (`ImuTelemetry::Sample`); healthy iff `latest_read_ok` and fresh within `MAX_IMU_SAMPLE_AGE_US` (`50_000 us`).
   - `MAV_SYS_STATUS_SENSOR_RC_RECEIVER (0x0001_0000)`: present/enabled when `RcPolicy::Required` or RC link observed; healthy iff `crsf_link_healthy`.
 
 ### 5.2 Fixed `<= 50 B` `#253 STATUSTEXT` Blocker & Readiness Table
 
-Every line is strict ASCII `<= 50 B` (`MAX_STATUSTEXT_LEN = 50`) and maps 1-to-1 to a real `bbcore::mux` / `bbcore::param` / `bbcore::imu::StationaryDetector` / `bbnav::trunk` gate:
+Every line is strict ASCII `<= 50 B` (`MAX_STATUSTEXT_LEN = 50`) and maps 1-to-1 to a real `bbcore::mux` (`update_crsf` / `request_network_arm_at`), `bbcore::param`, `bbcore::imu::StationaryDetector`, or `bbnav::trunk` gate scoped to the vehicle's active `RcPolicy` (`Required` vs `Optional`) and actual RC observation:
 
-| Blocker / State | Source Gate (`bbcore` / `bbnav`) | `PREARM_CHECK` Health | `#253 STATUSTEXT` (`<= 50 B`) | Bytes | Severity |
-| :--- | :--- | :---: | :--- | ---: | :--- |
-| Trunk offline / stale | `bbnav::trunk` (`> 200 ms` or no current-boot `Hello`/`McuTelemetry`) | `0` | `PREARM: trunk offline` | `21` | `WARNING (4)` |
-| Clock sync unlocked | `bbwire::ClockSync::is_locked() == false` (`NetworkArmReject::CompanionUnhealthyOrUnlocked`) | `0` | `PREARM: clock sync unlocked` | `27` | `WARNING (4)` |
-| Parameters not loaded | `ParamLoadStatus != Loaded` (`BootParamState` / `NetworkArmReject::ParamsNotLoaded`) | `0` | `PREARM: params not loaded` | `25` | `WARNING (4)` |
-| IMU fault or stale | `ImuTelemetry::Unavailable` or `!latest_read_ok` / stale IMU sample | `0` | `PREARM: IMU fault or stale` | `26` | `WARNING (4)` |
-| Vehicle not stationary | `StationaryDetector` quiet window unmet (`NetworkArmReject::VehicleNotStationary`) | `0` | `PREARM: vehicle not stationary` | `30` | `WARNING (4)` |
-| RC link lost (`Required`) | Stale / absent RC or `LQ == 0` under `RcPolicy::Required` (`CommandMux::update_crsf`) | `0` | `PREARM: RC link lost` | `20` | `WARNING (4)` |
-| RC propulsion not idle | `!DomainManualControl::is_raw_propulsion_idle` (`CommandMux::update_crsf`) | `0` | `PREARM: RC throttle not idle` | `28` | `WARNING (4)` |
-| RC arm switch hot | `!seen_clean_disarm` (arm switch high on boot/reconnect without cycling low) | `0` | `PREARM: RC arm switch hot at boot` | `33` | `WARNING (4)` |
-| Companion setpoint active | `!has_fresh_neutral_companion_cmd` / active override (`NetworkArmReject::SetpointNotNeutral`) | `0` | `PREARM: companion setpoint not neutral` | `38` | `WARNING (4)` |
-| All gates pass (clear) | Zero blockers above, no physical RC switch note | `1` | `PREARM: ready` | `13` | `NOTICE (5)` |
-| All gates pass (RC low) | Zero blockers above, healthy RC with physical arm switch low (`is_rc_arm_switch_low`) | `1` | `PREARM: ready (RC arm switch low)` | `33` | `NOTICE (5)` |
+| Blocker / State | `RcPolicy` Scope | Exact Source Gate (`bbcore` / `bbnav`) | `PREARM_CHECK` Health | `#253 STATUSTEXT` (`<= 50 B`) | Bytes | Severity |
+| :--- | :--- | :--- | :---: | :--- | ---: | :--- |
+| Trunk offline / stale | Both | `bbnav::trunk` (`> 200 ms` or no current-boot `Hello`/`McuTelemetry`) | `0` | `PREARM: trunk offline` | `21` | `WARNING (4)` |
+| Clock sync unlocked | Both | `bbwire::ClockSync::is_locked() == false` (`NetworkArmReject::CompanionUnhealthyOrUnlocked`) | `0` | `PREARM: clock sync unlocked` | `27` | `WARNING (4)` |
+| Parameters not loaded | Both | `ParamLoadStatus != Loaded` / `CommandMux.config == None` (`NetworkArmReject::ParamsNotLoaded`) | `0` | `PREARM: params not loaded` | `25` | `WARNING (4)` |
+| IMU fault or stale | Both | `ImuTelemetry::Unavailable` or `!latest_read_ok` / stale IMU sample | `0` | `PREARM: IMU fault or stale` | `26` | `WARNING (4)` |
+| Vehicle not stationary | Both | `StationaryDetector` quiet window unmet (`NetworkArmReject::VehicleNotStationary`) | `0` | `PREARM: vehicle not stationary` | `30` | `WARNING (4)` |
+| RC link lost | `Required` only | Absent, stale (`> 150 ms` / link-stats timeout), `LQ == 0`, or non-finite RC (`CommandMux::update_crsf`) | `0` | `PREARM: RC link lost` | `20` | `WARNING (4)` |
+| RC propulsion not idle | `Required` only | Fresh valid RC with `!DomainManualControl::is_raw_propulsion_idle(domain, &rc)` (`CommandMux::update_crsf`) | `0` | `PREARM: RC throttle not idle` | `28` | `WARNING (4)` |
+| RC arm switch hot | `Required` only | Fresh valid RC with `arm_switch_active == true && !seen_clean_disarm` (never triggered by absent RC or low switch with non-idle throttle) | `0` | `PREARM: RC arm switch hot at boot` | `33` | `WARNING (4)` |
+| Prior companion disarm missing | `Optional` only | `!seen_companion_disarm` (e.g., `HoldPosition` sent first without prior `CompanionMode::Disarmed`; `NetworkArmReject::MissingPriorDisarmCommand`) | `0` | `PREARM: prior companion disarm required` | `39` | `WARNING (4)` |
+| RC arm switch veto | `Optional` only | Fresh valid RC (`<= 150 ms`, `LQ > 0`, finite axes) with `arm_switch_active == false` (`NetworkArmReject::RcSwitchVeto`; stale/absent/`LQ == 0` RC does not veto) | `0` | `PREARM: RC arm switch veto` | `26` | `WARNING (4)` |
+| Companion setpoint / override not neutral | Both | `Required`: fresh RC with `!override_switch_active && !has_fresh_neutral_companion_command`; `Optional`: `fresh_rc.is_some_and(\|rc\| rc.override_switch_active) \|\| !has_fresh_neutral_companion_cmd` (`NetworkArmReject::SetpointNotNeutral`) | `0` | `PREARM: companion setpoint not neutral` | `38` | `WARNING (4)` |
+| All gates pass (`Optional` / no RC veto) | `Optional` | Zero blockers above (`seen_companion_disarm == true`, fresh neutral companion setpoint, no fresh RC override, and RC absent/stale/`LQ == 0` or `arm_switch_active == true`) | `1` | `PREARM: ready` | `13` | `NOTICE (5)` |
+| All gates pass (`Required` healthy RC low) | `Required` | Zero blockers above and healthy RC with `arm_switch_active == false`, idle propulsion, and `seen_clean_disarm == true` (`is_rc_arm_switch_low`) | `1` | `PREARM: ready (RC arm switch low)` | `33` | `NOTICE (5)` |
 
 ### 5.3 `MAV_CMD_RUN_PREARM_CHECKS (401)` Behavior `(Owner)`
 

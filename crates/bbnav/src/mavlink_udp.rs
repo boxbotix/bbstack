@@ -623,9 +623,22 @@ fn drain_telemetry_tap(
     events
 }
 
+/// Returns `true` when `msg` is eligible to select/update `last_peer` on an unpinned UDP socket.
+// shortcut: treat Slice-1 deferred setup frames (#20-#23, #148) as ineligible to select `last_peer` until #228/#230/#231 implement runtime setup services
+const fn is_peer_selecting_message(msg: &MavlinkMessage) -> bool {
+    !matches!(
+        msg,
+        MavlinkMessage::ParamRequestRead(_)
+            | MavlinkMessage::ParamRequestList(_)
+            | MavlinkMessage::ParamValue(_)
+            | MavlinkMessage::ParamSet(_)
+            | MavlinkMessage::AutopilotVersion(_)
+    )
+}
+
 /// Offers every frame of one datagram from `src` to every vehicle, stamping inbound frames and
 /// teleop source time with the datagram's arrival `rx_at`, never with dispatch time. Returns
-/// whether any frame decoded and the routed replies.
+/// whether any peer-selecting (non-deferred) frame decoded and the routed replies.
 pub(crate) fn dispatch_datagram_from(
     vehicles: &mut [EdgeVehicle],
     datagram: &[u8],
@@ -639,15 +652,17 @@ pub(crate) fn dispatch_datagram_from(
         .iter()
         .map(|v| v.cmd.companion_us_at(rx_at))
         .collect();
-    let mut decoded = false;
+    let mut selects_peer = false;
     let mut replies = Vec::new();
     for frame in frames.into_iter().flatten() {
-        decoded = true;
+        if is_peer_selecting_message(&frame.message) {
+            selects_peer = true;
+        }
         for (v, &rx_us) in vehicles.iter_mut().zip(&rx_us) {
             replies.extend(v.handle_inbound(rx_at, rx_us, src, &frame));
         }
     }
-    (decoded, replies)
+    (selects_peer, replies)
 }
 
 /// Test helper preserving the single-peer `dispatch_datagram` signature.
@@ -674,7 +689,8 @@ async fn send_frame(socket: &UdpSocket, peer: SocketAddr, frame: &MavlinkFrame) 
 /// [`EdgeIngress::UntrustedNetworkTelemetryOnly`], an explicit `initial_peer` stays pinned so
 /// unauthenticated LAN frames cannot redirect telemetry away from the configured ground station
 /// (immediate replies still return to each sender); on [`EdgeIngress::LoopbackTrusted`] or when
-/// `initial_peer` is `None`, any decoded inbound frame updates the telemetry destination to `src`.
+/// `initial_peer` is `None`, any decoded peer-selecting (non-deferred) inbound frame updates the
+/// telemetry destination to `src`.
 /// Active mission upload retries, expiry ACKs, and cancellation ACKs route to the upload owner's
 /// socket per vehicle.
 pub(crate) async fn run_mavlink_udp_edge(
@@ -695,8 +711,8 @@ pub(crate) async fn run_mavlink_udp_edge(
             recv = socket.recv_from(&mut buf) => {
                 let Ok((n, src)) = recv else { continue };
                 let rx_at = Instant::now();
-                let (decoded, replies) = dispatch_datagram_from(&mut vehicles, &buf[..n], rx_at, src);
-                if decoded && !pin_peer {
+                let (selects_peer, replies) = dispatch_datagram_from(&mut vehicles, &buf[..n], rx_at, src);
+                if selects_peer && !pin_peer {
                     last_peer = Some(src);
                 }
                 for rf in &replies {
@@ -2973,5 +2989,328 @@ mod tests {
         }
 
         vehicles.remove(0).shutdown().await;
+    }
+
+    // spec: mavlink-edge / Sans-I/O PARAM_* and AUTOPILOT_VERSION wire codecs and Slice-1 ignored-message deferral
+    #[tokio::test]
+    async fn setup_only_datagrams_do_not_select_or_redirect_udp_last_peer_while_mixed_datagrams_do()
+    {
+        use crate::mavlink::{
+            AutopilotVersionMsg, HeartbeatMsg, MAV_PARAM_TYPE_REAL32, MAV_PARAM_TYPE_UINT8,
+            MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_TYPE_GCS, MAVLINK_VERSION_V2,
+            ParamRequestListMsg, ParamRequestReadMsg, ParamSetMsg, ParamValueMsg,
+        };
+        use crate::sitl::{FaultState, SimObservation, Transition};
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbsim::{VehicleState, Wgs84Origin};
+        use bbwire::{HelloFrame, MAX_WIRE_FRAME_LEN, McuFrame, encode_mcu_frame};
+        use tokio::io::AsyncWriteExt;
+
+        let make_wire = |msg: MavlinkMessage| -> Vec<u8> {
+            encode_frame(&MavlinkFrame {
+                sequence: 1,
+                system_id: 255,
+                component_id: 190,
+                message: msg,
+            })
+            .unwrap()
+        };
+
+        let gcs_hb = make_wire(MavlinkMessage::Heartbeat(HeartbeatMsg {
+            custom_mode: 0,
+            mav_type: MAV_TYPE_GCS,
+            autopilot: 8,
+            base_mode: 0,
+            system_status: 4,
+            mavlink_version: MAVLINK_VERSION_V2,
+        }));
+        let setup_datagrams: [(&str, Vec<u8>); 5] = [
+            (
+                "#20 PARAM_REQUEST_READ",
+                make_wire(MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                    param_index: -1,
+                    target_system: 1,
+                    target_component: MAV_COMP_ID_AUTOPILOT1,
+                    param_id: *b"SYS_RC_POLICY\0\0\0",
+                })),
+            ),
+            (
+                "#21 PARAM_REQUEST_LIST",
+                make_wire(MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                    target_system: 1,
+                    target_component: MAV_COMP_ID_AUTOPILOT1,
+                })),
+            ),
+            (
+                "#22 PARAM_VALUE",
+                make_wire(MavlinkMessage::ParamValue(ParamValueMsg {
+                    param_value: 1.0,
+                    param_count: 35,
+                    param_index: 10,
+                    param_id: *b"SYS_VEH_DOMAIN\0\0",
+                    param_type: MAV_PARAM_TYPE_UINT8,
+                })),
+            ),
+            (
+                "#23 PARAM_SET",
+                make_wire(MavlinkMessage::ParamSet(ParamSetMsg {
+                    param_value: 0.5,
+                    target_system: 1,
+                    target_component: MAV_COMP_ID_AUTOPILOT1,
+                    param_id: *b"QUAD_HOVER_THR\0\0",
+                    param_type: MAV_PARAM_TYPE_REAL32,
+                })),
+            ),
+            (
+                "#148 AUTOPILOT_VERSION",
+                make_wire(MavlinkMessage::AutopilotVersion(AutopilotVersionMsg {
+                    capabilities: MAV_PROTOCOL_CAPABILITY_MAVLINK2,
+                    uid: 0,
+                    flight_sw_version: 0,
+                    middleware_sw_version: 0,
+                    os_sw_version: 0,
+                    board_version: 0,
+                    vendor_id: 0,
+                    product_id: 0,
+                    flight_custom_version: [0; 8],
+                    middleware_custom_version: [0; 8],
+                    os_custom_version: [0; 8],
+                    uid2: [0; 18],
+                })),
+            ),
+        ];
+        let mut all_setup_batch = Vec::new();
+        for (_, d) in &setup_datagrams {
+            all_setup_batch.extend_from_slice(d);
+        }
+        let mut mixed_setup_then_hb = setup_datagrams[1].1.clone();
+        mixed_setup_then_hb.extend_from_slice(&gcs_hb);
+        let mut mixed_hb_then_setup = gcs_hb.clone();
+        mixed_hb_then_setup.extend_from_slice(&setup_datagrams[4].1);
+
+        // 1. Direct dispatch_datagram_from unit assertions (kills any single-variant mutant in
+        //    is_peer_selecting_message across all 5 deferred setup IDs + mixed datagrams).
+        {
+            let (comp_io, _mcu_io) = tokio::io::duplex(4096);
+            let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+            let handle =
+                spawn_companion_trunk_io(comp_rd, comp_wr, TrunkConfig::default()).unwrap();
+            let adapter = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::DirectBench,
+                EdgeIngress::LoopbackTrusted,
+            )
+            .unwrap();
+            let mut vehicles = vec![EdgeVehicle::new_direct_bench(
+                adapter,
+                handle.command_handle(),
+            )];
+            let src: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+            let now = Instant::now();
+            for (label, d) in &setup_datagrams {
+                let (selects_peer, replies) = dispatch_datagram_from(&mut vehicles, d, now, src);
+                assert!(!selects_peer, "{label} alone must not select last_peer");
+                assert!(replies.is_empty(), "{label} alone must emit no replies");
+            }
+            let (selects_batch, replies_batch) =
+                dispatch_datagram_from(&mut vehicles, &all_setup_batch, now, src);
+            assert!(!selects_batch, "setup-only batch must not select last_peer");
+            assert!(replies_batch.is_empty());
+
+            let (selects_hb, _) = dispatch_datagram_from(&mut vehicles, &gcs_hb, now, src);
+            assert!(selects_hb, "GCS heartbeat must select last_peer");
+            let (selects_m1, _) =
+                dispatch_datagram_from(&mut vehicles, &mixed_setup_then_hb, now, src);
+            assert!(
+                selects_m1,
+                "setup + heartbeat mixed datagram must select last_peer"
+            );
+            let (selects_m2, _) =
+                dispatch_datagram_from(&mut vehicles, &mixed_hb_then_setup, now, src);
+            assert!(
+                selects_m2,
+                "heartbeat + setup mixed datagram must select last_peer"
+            );
+
+            vehicles.remove(0).shutdown().await;
+            let _ = handle.shutdown().await;
+        }
+
+        // 2. Live two-socket loopback UDP regression across BOTH unpinned SitlLocal and unpinned
+        //    DirectBench:
+        //    (a) no prior peer -> all 5 setup-only datagrams produce zero telemetry to socket B;
+        //    (b) socket A active -> all 5 setup-only datagrams from socket B never redirect telemetry;
+        //    (c) mixed datagram (setup + heartbeat) from socket B DOES select socket B.
+        for is_sitl in [true, false] {
+            let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+            let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+            let cfg = TrunkConfig {
+                tap_capacity: Some(64),
+                ..TrunkConfig::default()
+            };
+            let handle = spawn_companion_trunk_io(comp_rd, comp_wr, cfg).unwrap();
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let hello = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(7)), &mut wire_buf)
+                .unwrap()
+                .to_vec();
+            let telem = McuTelemetry {
+                uptime_us: 100_000,
+                domain: Some(VehicleDomain::Rover),
+                param_status: ParamLoadStatus::Loaded,
+                active_authority: ControlAuthority::McuFailsafe,
+                armed: false,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu: bbwire::ImuTelemetry::Unavailable,
+                imu_fault_count: 0,
+                loop_dt_us: 1_000,
+                max_loop_dt_us: 1_000,
+                failsafe_count: 0,
+                crc_error_count: 0,
+                schema_mismatch_count: 0,
+            };
+            let telem_bytes = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire_buf)
+                .unwrap()
+                .to_vec();
+            mcu_io.write_all(&hello).await.unwrap();
+            mcu_io.write_all(&telem_bytes).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let (vehicle, bench_handle) = if is_sitl {
+                let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+                let obs = SimObservation {
+                    mcu_us: 100_000,
+                    authority: ControlAuthority::McuFailsafe,
+                    authority_since: Transition::default(),
+                    reported_authority: ControlAuthority::McuFailsafe,
+                    reported_authority_since: Transition::default(),
+                    armed: false,
+                    has_launched: false,
+                    zero_motion: true,
+                    zero_motion_since: Transition::default(),
+                    zero_motion_command_source_mcu_us: None,
+                    state: VehicleState::at_origin_rest(),
+                    pose: Wgs84Origin::default().project_ned([0.0; 3], 0.0),
+                    last_command_rx_mcu_us: None,
+                    last_command_source_mcu_us: None,
+                    last_command_producer_mcu_us: None,
+                    stop_counters: SitlStopCounters::default(),
+                    faults: FaultState::default(),
+                };
+                let (_truth_tx, truth_rx) = watch::channel(obs);
+                let adapter = MavlinkEdgeAdapter::new(
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    VehicleDomain::Rover,
+                    LinkTier::SitlLocal,
+                    EdgeIngress::LoopbackTrusted,
+                )
+                .unwrap();
+                (
+                    EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx),
+                    None,
+                )
+            } else {
+                let cmd = handle.command_handle();
+                let adapter = MavlinkEdgeAdapter::new(
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    VehicleDomain::Rover,
+                    LinkTier::DirectBench,
+                    EdgeIngress::LoopbackTrusted,
+                )
+                .unwrap();
+                (EdgeVehicle::new_direct_bench(adapter, cmd), Some(handle))
+            };
+
+            let edge_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = edge_sock.local_addr().unwrap();
+            let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let edge_task = tokio::spawn(run_mavlink_udp_edge(
+                edge_sock,
+                EdgeIngress::LoopbackTrusted,
+                None,
+                vec![vehicle],
+                stop_rx,
+            ));
+
+            // (a) No prior peer: setup-only datagrams from sock_b must NOT establish last_peer.
+            let mut rx_buf = [0u8; 512];
+            for (label, d) in &setup_datagrams {
+                sock_b.send_to(d, edge_addr).await.unwrap();
+                let res =
+                    tokio::time::timeout(Duration::from_millis(70), sock_b.recv_from(&mut rx_buf))
+                        .await;
+                assert!(
+                    res.is_err(),
+                    "is_sitl={is_sitl}: {label} with no prior peer must not trigger telemetry to sock_b"
+                );
+            }
+
+            // (b) Sock A claims last_peer via GCS heartbeat and receives periodic telemetry.
+            sock_a.send_to(&gcs_hb, edge_addr).await.unwrap();
+            let (n_a0, _) =
+                tokio::time::timeout(Duration::from_millis(500), sock_a.recv_from(&mut rx_buf))
+                    .await
+                    .expect("sock_a should receive initial periodic telemetry")
+                    .unwrap();
+            assert!(n_a0 > 0);
+
+            // Sock B sends each of the 5 deferred setup datagrams + batch -> sock_b gets ZERO frames
+            // while sock_a keeps receiving periodic telemetry (SYS_STATUS at 500 ms / HEARTBEAT at 1 s).
+            for (label, d) in &setup_datagrams {
+                sock_b.send_to(d, edge_addr).await.unwrap();
+                let res_b =
+                    tokio::time::timeout(Duration::from_millis(60), sock_b.recv_from(&mut rx_buf))
+                        .await;
+                assert!(
+                    res_b.is_err(),
+                    "is_sitl={is_sitl}: {label} from sock_b must not steal telemetry from sock_a"
+                );
+            }
+            sock_b.send_to(&all_setup_batch, edge_addr).await.unwrap();
+            let res_b_batch =
+                tokio::time::timeout(Duration::from_millis(60), sock_b.recv_from(&mut rx_buf))
+                    .await;
+            assert!(
+                res_b_batch.is_err(),
+                "is_sitl={is_sitl}: batched setup-only datagram from sock_b must not steal telemetry"
+            );
+
+            // Confirm sock_a STILL receives the next periodic telemetry burst (within 650 ms).
+            let (n_a1, _) = tokio::time::timeout(
+                Duration::from_millis(650),
+                sock_a.recv_from(&mut rx_buf),
+            )
+            .await
+            .expect("sock_a must continue receiving periodic telemetry after sock_b setup-only datagrams")
+            .unwrap();
+            assert!(n_a1 > 0);
+
+            // (c) Mixed datagram (#21 setup + #0 heartbeat) from sock_b DOES select sock_b.
+            sock_b
+                .send_to(&mixed_setup_then_hb, edge_addr)
+                .await
+                .unwrap();
+            let (n_b, _) = tokio::time::timeout(
+                Duration::from_millis(650),
+                sock_b.recv_from(&mut rx_buf),
+            )
+            .await
+            .expect(
+                "mixed datagram with GCS heartbeat from sock_b must select sock_b for telemetry",
+            )
+            .unwrap();
+            assert!(n_b > 0);
+
+            let _ = stop_tx.send(true);
+            let _ = edge_task.await;
+            if let Some(h) = bench_handle {
+                let _ = h.shutdown().await;
+            }
+        }
     }
 }
