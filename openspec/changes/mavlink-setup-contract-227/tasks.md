@@ -1,7 +1,6 @@
 ## 1. Approval Gate
 
 - [ ] 1.1 Proposal approved by owner
-  - Hold: OPEN-Q proposal awaits owner approval
   - Premise: `.agents/protocol.md:19,35-43`, `openspec/changes/mavlink-setup-contract-227/{proposal.md,design.md,specs/mavlink-edge/spec.md}` (planned gate files in `tasks.md`: `none`; all owner roadmap, permanent read-only fence, and Slice-1 scope rulings are recorded in `#227` `issuecomment-8289930120`). Acceptance: owner records `Approved-by:` (or judge records `Judged-by:` under `hold_my_beer`) matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Single Normative `0xB1` Vehicle Setup Contract, Provenance & Spec Sync
