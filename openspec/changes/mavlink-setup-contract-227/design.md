@@ -1,0 +1,54 @@
+# Design: `0xB1` Vehicle Setup Wire Contract and Sans-I/O `PARAM_*` / `AUTOPILOT_VERSION` Codecs (Slice 1)
+
+## Context
+
+Inventory opened this session (`origin/main` at `c322715`; owner 6-item roadmap, permanent read-only parameter fence, and Slice-1 DoD on `#227` `issuecomment-8289930120`; paired with `#228`–`#231` and `boxbotix/bbops#202`; Tier-1 MIT `mavlink/mavlink` `message_definitions/v1.0/{standard,common}.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`):
+
+- `crates/bbnav/src/mavlink.rs:106-210`: closed 17-message `0xB1` allowlist (`#0`, `#1`, `#31`–`#33`, `#42`–`#47`, `#51`, `#73`, `#76`, `#77`, `#84`, `#253`), `MAV_CMD_*`, `MAV_RESULT_*`, `MSG_ID_*`, and `CRC_EXTRA_*` constants.
+- `crates/bbnav/src/mavlink.rs:803-845,1113-1135`: `MavlinkMessage` enum, `message_id()`, and `message_spec(msg_id) -> Option<(u8, usize)>`.
+- `crates/bbnav/src/mavlink.rs:41,1157-1170,1532-1584,1788-1905`: `encode_frame_with`, `decode_received`, and `decode_padded_payload` use fixed `[0u8; 64]` scratch buffers and `read_{u16,i16,u32,i32,f32}`. `#148 AUTOPILOT_VERSION` (`standard.xml`) has `60 B` base + `18 B` `uid2` extension = `78 B` full v2 payload (with `u64` `capabilities` and `uid`), exceeding `64 B`, while `MavlinkStreamParser` already bounds frames to `MAVLINK_V2_MAX_FRAME_LEN = 280`.
+- `crates/bbnav/src/mavlink.rs:3291-3545`: `exempt_from_start_clock_bound`, `evaluate_trusted` (existing ignored-message arm at `3435-3443`), and `translate_command_long` already answer addressed unknown `MAV_CMD`s (`512`, `401`) with `MAV_RESULT_UNSUPPORTED` on admitted trusted ingress and `MAV_RESULT_DENIED` on `UntrustedNetworkTelemetryOnly`, and stay silent on failed signed admission and off-target commands.
+- `crates/bbnav/src/mavlink.rs:4562-4568`: `banned_id` test currently rejects `#20..#23` alongside `#70`, `#37..#41`, `#256`, `#11_000`; `#37..#41`, `#70`, `#110`, `#256`, `#300`, `#11_000` remain rejected in Slice 1.
+- `crates/bbnav/src/lib.rs:33-64`: re-exports public `mavlink` types and constants; `mavlink_udp.rs`, `sitl.rs`, `bblink_ipc.rs`, and `mission.rs` have no exhaustive match on `MavlinkMessage`; `tools/check_boundary.sh:6-7` and `crates/bbnav/Cargo.toml:9-26` confirm zero MAVLink imports outside `bbnav`.
+- `crates/bbcore/src/param.rs:75-245`, `crates/bbcore/src/mixer.rs:113-138`, `crates/bbcore/src/mux.rs:1455-1625`: `BBPM` v2 `ParamBlock` (`129` used bytes including `DomainGains` `20 × f32` and the 9 permanently read-only safety-fence parameters) and real `CommandMux` pre-arm gates.
+- `openspec/specs/mavlink-edge/spec.md:1-14`, `THIRD_PARTY_NOTICES:76-84`, `docs/architecture/ras-a-iop-v1.2-assessment.md:77-78,102,117,238-259`: 17-message `0xB1` contract and `#64` rows `N6`, `N7`, `T14`, `C10`.
+
+## Goals / Non-Goals
+
+- **Goals:** Publish `docs/architecture/mavlink-0xb1-setup-contract.md` following the proven `#223` Option-B Slice-1 pattern; update `THIRD_PARTY_NOTICES` and `openspec/specs/mavlink-edge/spec.md` (preserving every base sentence verbatim with minimal token edits); implement pure, panic-free, sans-I/O `#20`–`#23` and `#148` codecs, `CRC_EXTRA`, constants, and independent-oracle golden/stream-resync/ingress tests in `crates/bbnav/src/{mavlink.rs,lib.rs}`; unblock `boxbotix/bbops#202` on merge.
+- **Non-Goals:** Implementing `#148` / `512` runtime handling (`#228`), Wire v8 `ParamSnapshot` / `arm_blockers` (`#229`), read-only `PARAM_*` serving (`#230`), or `SYS_STATUS` `PREARM_CHECK` / `401` / `STATUSTEXT` preflight reporting (`#231`); adding parameter writes, `#110 FILE_TRANSFER_PROTOCOL`, deprecated `#300 PROTOCOL_VERSION` / `519`, MAVLink imports outside `bbnav`, or new Cargo dependencies.
+
+## Decisions
+
+### Decision 1: Bind wire tables, constants, permanent read-only fence, and owner roadmap in Slice 1 while marking `#228`–`#231` runtime rules provisional
+- **Option A (Recommended — proven `#223` Option-B Slice-1 pattern):** In `docs/architecture/mavlink-0xb1-setup-contract.md`, bind only what Slice 1 tests or quotes verbatim: § 1 wire layouts, `CRC_EXTRA`, and enum/command/capability constants for `#20`–`#23` (`common.xml`) and `#148` (`standard.xml` included by `common.xml` line 3) @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`; the verbatim 6-item `bbops` roadmap & mechanism table and permanent 9-parameter read-only safety fence (`#227` `issuecomment-8289930120`); and the `#64` row adoption record (`N6`, `N7` implemented-only subset, `C10` read-only, pre-arm readiness). Keep `#228`–`#231` runtime behaviour sections (`#148` field/capability mapping & `512`, `param_id` `C-cast` projection & `#20`–`#23` service, `#1` `PREARM_CHECK` + `401` + `<= 50 B` `#253 STATUSTEXT` blocker table) intact under one explicit provisional-for-`#228`–`#231` banner until each slice's approved design and executable tests adopt or revise them. Apply only the minimal `17 -> 22` allowlist/exclusion token edits to `openspec/specs/mavlink-edge/spec.md:4,8-13` directly while keeping this change's `specs/mavlink-edge/spec.md` strictly `## ADDED Requirements`.
+  - *Cost / Blast radius:* Docs + spec delta only; prevents prose-only churn before `#228`–`#231` tests exist. *Forecloses:* `bbops#202` treating provisional `#228`–`#231` runtime edge rules as final before those slices merge. *Adopter seam:* `bbops#202` builds wire codecs, capability parsing, and roadmap sequencing against § 1 + verbatim owner decisions now; `#228`–`#231` promote or revise provisional sections alongside executable tests. If nobody acts, provisional rules stay non-binding.
+- **Option B:** Bind every `#228`–`#231` runtime rule (exact `param_id` list, `STATUSTEXT` reason text, `401`/`512` edge responses) in Slice 1 before Wire v8 and runtime handlers exist.
+  - *Cost / Blast radius:* High risk of binding untested prose that later slices must revise after `bbops` pins the SHA. *Forecloses:* Adjusting runtime edge details in `#228`–`#231` without breaking a bound Slice-1 doc. *Adopter seam:* Downstream slices and `bbops` would be locked to unverified runtime details.
+
+### Decision 2: Expand `mavlink.rs` fixed stack payload scratch buffers to `78 B` (`MAX_CONTRACT_PAYLOAD_LEN`) and add `read_u64` for `#148 AUTOPILOT_VERSION`
+- **Option A (Recommended):** Replace `[0u8; 64]` in `encode_frame_with`, `decode_received`, and `decode_padded_payload` (`crates/bbnav/src/mavlink.rs:1168,1532,1582`) with `[0u8; MAX_CONTRACT_PAYLOAD_LEN]` (`78`), add `read_u64`, and keep `param_id: [u8; 16]` raw wire bytes on `ParamRequestReadMsg`, `ParamValueMsg`, and `ParamSetMsg` (`Copy`, zero-allocation, lossless). Preserve standard v2 trailing-zero trimming and zero-extension across `#148`'s `60 B` base + `18 B` `uid2` extension (`1..=78 B`) while leaving `MavlinkStreamParser` (`MAVLINK_V2_MAX_FRAME_LEN = 280`) unchanged.
+  - *Cost / Blast radius:* `14` extra stack bytes in `mavlink.rs` only; zero heap allocations, zero external API breakage. *Forecloses:* Nothing; future messages up to `255 B` can raise `MAX_CONTRACT_PAYLOAD_LEN`. *Adopter seam:* Callers encode/decode full `#148` frames with or without `uid2` and raw 16-byte `param_id`s without special cases; if omitted, `#148` with `uid2` would fail `PayloadTooLong` or panic.
+- **Option B:** Heap-allocate per-frame `Vec<u8>` scratch buffers or truncate `#148` at `60 B` (dropping `uid2`).
+  - *Cost / Blast radius:* Heap churn per frame, or rejecting valid `61..=78 B` MAVLink v2 `#148` frames from compliant peers. *Forecloses:* Full `standard.xml` v2 parity for `#148`. *Adopter seam:* Peers populating `uid2` would fail to decode.
+
+### Decision 3: Ignore decoded `#20`–`#23` and `#148` variants in `evaluate_trusted` and leave command dispatch/ingress unchanged in Slice 1 (`#227`)
+- **Option A (Recommended):** Add the 5 new `MavlinkMessage` variants (`ParamRequestRead`, `ParamRequestList`, `ParamValue`, `ParamSet`, `AutopilotVersion`) to `evaluate_trusted`'s existing ignored-message arm (`crates/bbnav/src/mavlink.rs:3435-3443`) with a `// shortcut:` tag deferring runtime handling to `#228` / `#230` / `#231`. Leave `translate_command_long`, `exempt_from_start_clock_bound`, and ingress checks unchanged so addressed `512`/`401` answer `MAV_RESULT_UNSUPPORTED` on admitted trusted traffic and `MAV_RESULT_DENIED` on `UntrustedNetworkTelemetryOnly`, failed signed admission and off-target commands stay silent, and teleop/mission/safety behavior stays untouched.
+  - *Cost / Blast radius:* Minimal (`crates/bbnav/src/mavlink.rs` only; zero change to `sitl.rs`, `mavlink_udp.rs`, `bblink_ipc.rs`, `mission.rs`, or safety paths). *Forecloses:* Throwaway Slice-1 runtime stubs before `#228`–`#231`. *Adopter seam:* Existing `bbnav` callers need zero updates; `#228`, `#230`, and `#231` each replace only their marked deferral.
+- **Option B:** Add temporary Slice-1 runtime handlers replying with empty `#148` or placeholder `PARAM_VALUE` / `401` frames.
+  - *Cost / Blast radius:* Throwaway code immediately rewritten in `#228`–`#231` and risks reporting fabricated defaults before MCU `HelloFrame` / Wire v8 `ParamSnapshot` plumbing exists. *Forecloses:* Honest `UNSUPPORTED` / silent deferral until real MCU data is wired. *Adopter seam:* `bbops` could mistake placeholder responses for real vehicle state.
+
+## Risks / Trade-offs
+
+- **Wire parity accuracy:** Any `CRC_EXTRA` or offset error breaks `bbops` interop; mitigated by deriving every layout and `CRC_EXTRA` directly from pinned `standard.xml` / `common.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c` (`#20=214`, `#21=159`, `#22=220`, `#23=168`, `#148=178`) and testing against hand-derived static fixtures and an independent bitwise X.25 CRC oracle.
+- **Provisional runtime sections:** `bbops#202` may read provisional `#228`–`#231` tables early; mitigated by one clear provisional status banner separating binding Slice-1 wire/owner content from provisional runtime behavior.
+- **Zero gate files:** `Taskfile.yml`, `.github/workflows/`, `.agents/review-policy.json`, and `.agents/hosts/` are untouched.
+
+## Migration Plan
+
+1. Obtain proposal approval (`Approved-by:` / `Judged-by:`) on this digest and clear Task `1.1`.
+2. Implement Tasks `2.1`–`5.1` (`docs/architecture/mavlink-0xb1-setup-contract.md`, `THIRD_PARTY_NOTICES`, `openspec/specs/mavlink-edge/spec.md`, `crates/bbnav/src/{mavlink.rs,lib.rs}`, independent-oracle golden/stream-resync/ingress tests, scoped `cargo mutants`, disposable `/tmp` archive dry-run, `task verify`, `cargo clean`), pass CI + cross-provider review, archive in one docs-only commit, and arm auto-merge only on coordinator release. Rollback: `git revert`.
+
+## Open Questions
+
+None. Owner decisions for the 6-item `bbops` roadmap, permanent read-only parameter safety fence, and Slice-1 scope are recorded in `#227` `issuecomment-8289930120` (2027-01-01). Only formal proposal approval on this digest remains before clearing Task `1.1`.
