@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal approval recorded in proposal.md via Judged-by.
   - Premise: `.agents/protocol.md:19,35-43`, `openspec/changes/mavlink-autopilot-version-228/{proposal.md,design.md,specs/mavlink-edge/spec.md}` (planned gate files in `tasks.md`: `none`; `#148` fields/capabilities and ingress rules are bound in `docs/architecture/mavlink-0xb1-setup-contract.md:202-234`, with Decisions 1–3 resolving `#228` runtime details). Acceptance: owner records `Approved-by:` (or judge records `Judged-by:` under `hold_my_beer`) matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Plumb `mcu_build_id` & Implement `MAV_CMD_REQUEST_MESSAGE (512)` -> `#148 AUTOPILOT_VERSION`

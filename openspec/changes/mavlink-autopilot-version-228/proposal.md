@@ -4,6 +4,7 @@ Track: `design` (adds a `mavlink-edge` Requirement and extends `EdgeStateInput` 
 Addresses: #228
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:bb1b5508f9d4
 
 ## Decisions you are making by approving
 
