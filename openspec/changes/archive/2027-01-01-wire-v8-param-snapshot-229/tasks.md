@@ -30,7 +30,7 @@
 
 ## 4. Verification, Cleanup, Review, and Archive
 
-- [ ] 4.1 Run scoped non-destructive `cargo mutants` on changed modules, disposable `/tmp` `openspec archive` dry-run, and full `task verify` (including `firmware/bbpilot` dev + release ELF gates); run `cargo clean` (and remove any temporary directories created by this run) in the worktree so host free disk stays above `10.0 GiB` before ready handoff; pass CI and independent cross-provider review; archive `openspec/changes/wire-v8-param-snapshot-229/` in one docs-only commit after `Verdict: APPROVE`; arm auto-merge only when instructed by the coordinator.
+- [x] 4.1 Run scoped non-destructive `cargo mutants` on changed modules, disposable `/tmp` `openspec archive` dry-run, and full `task verify` (including `firmware/bbpilot` dev + release ELF gates); run `cargo clean` (and remove any temporary directories created by this run) in the worktree so host free disk stays above `10.0 GiB` before ready handoff; pass CI and independent cross-provider review; archive `openspec/changes/wire-v8-param-snapshot-229/` in one docs-only commit after `Verdict: APPROVE`; arm auto-merge only when instructed by the coordinator.
   - Premise: `.agents/protocol.md:23-24,35-43`, `.agents/contracts/developer.md:13-19`, `Taskfile.yml` (verification reference only; unmodified). Acceptance: `task verify` exits `0`, required CI checks pass, approving `reviewed-by:` record is posted, and post-review archive commit passes `ateam state spec-check`.
 
 ## 5. Round 1 Review Follow-Up (PR #235)
