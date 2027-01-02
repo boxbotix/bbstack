@@ -1164,7 +1164,8 @@ where
                     Ok(
                         TrunkTapEvent::PolicyObservation(_)
                         | TrunkTapEvent::PolicyAction(_)
-                        | TrunkTapEvent::JointTelemetry(_),
+                        | TrunkTapEvent::JointTelemetry(_)
+                        | TrunkTapEvent::ParamSnapshot { .. },
                     ) => {}
                 }
             }

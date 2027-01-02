@@ -117,7 +117,7 @@ fn step_mux_with_inputs(
     stationary: &StationaryDetector,
     configured_domain: Option<VehicleDomain>,
     now_mcu_us: u64,
-) -> (bbcore::MuxOutput, Option<VehicleDomain>, u32) {
+) -> (bbcore::MuxOutput, Option<VehicleDomain>, u32, u16) {
     // Decoded RC snapshots were already applied directly to `CommandMux::update_crsf` in wire
     // arrival order under `RC_STATE`; apply the newest `CompanionCommand` since the last step,
     // then at most one pending one-shot `ArmRequestFrame` evaluated against MCU sent-`Pong` echo
@@ -127,15 +127,16 @@ fn step_mux_with_inputs(
     let latest_cmd = cmd_rx
         .try_changed()
         .map(|stamped| (stamped.rx_mcu_us, stamped.command));
+    let joints_stationary = !matches!(
+        configured_domain,
+        Some(VehicleDomain::Biped | VehicleDomain::Quadruped)
+    );
+    let vehicle_stationary = stationary.is_stationary(now_mcu_us) && joints_stationary;
     let latest_arm = trunk::take_pending_arm_request().map(|stamped| {
         let clock_locked = trunk::matches_recent_sent_pong(
             now_mcu_us,
             stamped.request.sync_ping_seq,
             stamped.request.sync_t3_mcu_us,
-        );
-        let joints_stationary = !matches!(
-            configured_domain,
-            Some(VehicleDomain::Biped | VehicleDomain::Quadruped)
         );
         (
             stamped.rx_mcu_us,
@@ -143,12 +144,12 @@ fn step_mux_with_inputs(
                 seq: stamped.request.seq,
                 timestamp_us: stamped.request.timestamp_us,
                 clock_locked,
-                vehicle_stationary: stationary.is_stationary(now_mcu_us) && joints_stationary,
+                vehicle_stationary,
             },
         )
     });
-    let (mux_out, _legged_out, mux_domain, mux_failsafe_count, arm_outcome) =
-        rc::step_mux(latest_cmd, latest_arm, None, now_mcu_us);
+    let (mux_out, _legged_out, mux_domain, mux_failsafe_count, arm_blockers, arm_outcome) =
+        rc::step_mux(latest_cmd, latest_arm, None, vehicle_stationary, now_mcu_us);
     if let Some(outcome) = arm_outcome {
         match outcome {
             Ok(()) if mux_out.armed => defmt::info!(
@@ -163,7 +164,7 @@ fn step_mux_with_inputs(
             ),
         }
     }
-    (mux_out, mux_domain, mux_failsafe_count)
+    (mux_out, mux_domain, mux_failsafe_count, arm_blockers)
 }
 
 #[embassy_executor::main]
@@ -193,6 +194,7 @@ async fn main(spawner: Spawner) {
     let configured_domain = matches!(boot_params.status, BootParamStatus::Loaded { .. })
         .then(|| decode_vehicle_domain(boot_params.active_params.vehicle_domain));
     rc::install_command_mux(CommandMux::from_boot_params(boot_params));
+    trunk::set_param_snapshot(boot_params.to_wire_snapshot());
     publish_board_arm_inhibit(&board, Instant::now().as_micros());
     let rc_online = board.spawn_rc_receiver(spawner, rc_mode);
 
@@ -307,7 +309,7 @@ async fn main(spawner: Spawner) {
 
         // shortcut: physical PE6 (`nARMED`) stays high-Z and PWM outputs stay disarmed, wire bbcore::mix_safe_envelope and a tested physical arming path once bench hardware and M2.1 EKF attitude fusion arrive
         board.enforce_disarmed();
-        let (mux_out, mux_domain, mux_failsafe_count) = step_mux_with_inputs(
+        let (mux_out, mux_domain, mux_failsafe_count, arm_blockers) = step_mux_with_inputs(
             &mut cmd_rx,
             &stationary_detector,
             configured_domain,
@@ -329,6 +331,7 @@ async fn main(spawner: Spawner) {
                 param_status,
                 active_authority: mux_out.authority(),
                 armed: board.is_armed(),
+                arm_blockers,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 imu: imu_wire,
                 imu_fault_count: board.imu_health().total_faults(),

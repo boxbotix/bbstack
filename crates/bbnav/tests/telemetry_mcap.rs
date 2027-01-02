@@ -71,6 +71,7 @@ fn telemetry(now_mcu_us: u64, domain: VehicleDomain) -> McuTelemetry {
         param_status: bbwire::ParamLoadStatus::Loaded,
         active_authority: ControlAuthority::McuFailsafe,
         armed: false,
+        arm_blockers: 0,
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         imu: ImuTelemetry::Sample {
             sample_mcu_us: now_mcu_us,
@@ -1649,4 +1650,267 @@ async fn trunk_health_power_telemetry_validates_mcap_and_readonly_foxglove_schem
             );
         }
     }
+}
+
+// spec: telemetry-mcap / Wire v8 arm_blockers and /mcu/param_snapshot observability in .mcap and Foxglove
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_v8_arm_blockers_and_param_snapshot_validate_in_mcap_and_readonly_foxglove() {
+    use bbnav::TrunkTapEvent;
+    use bbnav::mcap_log::{
+        TOPIC_JOINT_TELEMETRY, TOPIC_PARAM_SNAPSHOT, TOPIC_POLICY_ACTION, TOPIC_POLICY_OBSERVATION,
+        channel_specs,
+    };
+    use bbwire::{ParamLoadStatus, ParamSnapshot, ParamSnapshotValues};
+
+    // 1. Verify all 7 prior trunk channel names stay intact, `/mcu/param_snapshot` is the 8th
+    //    channel, and `/trunk/health` keeps its schema without duplicate blocker/snapshot fields.
+    let specs = channel_specs();
+    let topics: Vec<&str> = specs.iter().map(|s| s.topic).collect();
+    assert_eq!(
+        topics,
+        [
+            TOPIC_TELEMETRY,
+            TOPIC_COMMAND,
+            TOPIC_HEALTH,
+            TOPIC_DROPS,
+            TOPIC_POLICY_OBSERVATION,
+            TOPIC_POLICY_ACTION,
+            TOPIC_JOINT_TELEMETRY,
+            TOPIC_PARAM_SNAPSHOT,
+        ]
+    );
+    let health_schema: serde_json::Value = serde_json::from_slice(&specs[2].schema_json).unwrap();
+    let health_props = health_schema["properties"].as_object().unwrap();
+    assert!(!health_props.contains_key("mcu_arm_blockers"));
+    assert!(!health_props.contains_key("rx_param_snapshot_frames"));
+
+    let (tap_tx, mcap_rx) = tokio::sync::broadcast::channel::<TrunkTapEvent>(64);
+    let live_rx = tap_tx.subscribe();
+    let live = start_foxglove_live("127.0.0.1:0".parse().unwrap(), live_rx)
+        .await
+        .expect("start read-only foxglove server");
+    let mut ws = foxglove_client(live.port()).await;
+
+    let mut telem_ch_id = None;
+    let mut snap_ch_id = None;
+    let mut telem_validator = None;
+    let mut snap_validator = None;
+    let mut saw_server_info = false;
+
+    while telem_ch_id.is_none() || snap_ch_id.is_none() || !saw_server_info {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("foxglove advertise timeout")
+            .expect("ws open")
+            .expect("ws frame");
+        if let Message::Text(txt) = msg {
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            match v["op"].as_str() {
+                Some("serverInfo") => {
+                    let caps = v["capabilities"].as_array().unwrap();
+                    assert!(
+                        !caps.iter().any(|c| matches!(
+                            c.as_str(),
+                            Some("clientPublish" | "parameters" | "services")
+                        )),
+                        "Foxglove must stay read-only: {caps:?}"
+                    );
+                    saw_server_info = true;
+                }
+                Some("advertise") => {
+                    for ch in v["channels"].as_array().unwrap() {
+                        let topic = ch["topic"].as_str().unwrap();
+                        let schema: serde_json::Value =
+                            serde_json::from_str(ch["schema"].as_str().unwrap()).unwrap();
+                        let compiled = jsonschema::validator_for(&schema).unwrap();
+                        if topic == TOPIC_TELEMETRY {
+                            telem_ch_id = Some(ch["id"].as_u64().unwrap());
+                            telem_validator = Some(compiled);
+                        } else if topic == TOPIC_PARAM_SNAPSHOT {
+                            snap_ch_id = Some(ch["id"].as_u64().unwrap());
+                            snap_validator = Some(compiled);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let telem_validator = telem_validator.unwrap();
+    let snap_validator = snap_validator.unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({
+            "op": "subscribe",
+            "subscriptions": [
+                { "id": 1, "channelId": telem_ch_id.unwrap() },
+                { "id": 2, "channelId": snap_ch_id.unwrap() }
+            ]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("subscribe telemetry and param_snapshot");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let recorder = McapRecorder::new(Cursor::new(Vec::new()), 1, 1_700_000_000_000_000_000, 0)
+        .expect("new mcap recorder");
+    let rec_handle = spawn_mcap_recorder(mcap_rx, recorder, |err| {
+        panic!("unexpected mcap error: {err}")
+    });
+
+    // Emit Loaded snapshot, non-Loaded snapshot (values: None), and non-finite float fixture,
+    // plus disarmed (non-zero arm_blockers) and armed (0 arm_blockers) telemetry.
+    let loaded_vals = ParamSnapshotValues {
+        gyro_bias_rad_s: [-0.01, 0.02, -0.03],
+        accel_bias_m_s2: [0.1, -0.2, 0.3],
+        accel_scale: [1.01, 0.99, 1.02],
+        imu_rotation: 1,
+        vehicle_domain: 1,
+        actuator_pwm_hz: 50,
+        rc_receiver_mode: 2,
+        rc_policy: 0,
+        trunk_baud: 0,
+        gains: [
+            0.50, 0.35, 0.45, 0.52, 2.0, 0.2, 0.15, 4.5, 0.15, 0.25, 6.0, 2.0, 0.3, 0.25, 1.5, 4.0,
+            1.5, 0.35, 0.3, 0.2,
+        ],
+    };
+    let snap_loaded = ParamSnapshot {
+        session_nonce: 77,
+        param_status: ParamLoadStatus::Loaded,
+        generation: 5,
+        values: Some(loaded_vals),
+    };
+    let snap_corrupt = ParamSnapshot {
+        session_nonce: 77,
+        param_status: ParamLoadStatus::CorruptUnrecovered,
+        generation: 0,
+        values: None,
+    };
+    let snap_non_finite = ParamSnapshot {
+        session_nonce: 77,
+        param_status: ParamLoadStatus::Loaded,
+        generation: 6,
+        values: Some(ParamSnapshotValues {
+            gyro_bias_rad_s: [f32::NAN, 0.0, f32::INFINITY],
+            ..loaded_vals
+        }),
+    };
+
+    let mut t_blocked = telemetry(100_000, VehicleDomain::Rover);
+    t_blocked.arm_blockers =
+        bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW | bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING;
+    let mut t_armed = telemetry(104_000, VehicleDomain::Rover);
+    t_armed.armed = true;
+    t_armed.arm_blockers = 0;
+
+    let _ = tap_tx.send(TrunkTapEvent::ParamSnapshot {
+        rx_companion_us: 100_000,
+        clock_offset_us: Some(1_000),
+        snapshot: snap_loaded,
+    });
+    let _ = tap_tx.send(TrunkTapEvent::ParamSnapshot {
+        rx_companion_us: 120_000,
+        clock_offset_us: None,
+        snapshot: snap_corrupt,
+    });
+    let _ = tap_tx.send(TrunkTapEvent::ParamSnapshot {
+        rx_companion_us: 140_000,
+        clock_offset_us: Some(1_000),
+        snapshot: snap_non_finite,
+    });
+    let _ = tap_tx.send(TrunkTapEvent::Telemetry {
+        rx_companion_us: 100_000,
+        clock_offset_us: Some(1_000),
+        telemetry: t_blocked,
+    });
+    let _ = tap_tx.send(TrunkTapEvent::Telemetry {
+        rx_companion_us: 104_000,
+        clock_offset_us: Some(1_000),
+        telemetry: t_armed,
+    });
+
+    let mut fg_telem = Vec::new();
+    let mut fg_snaps = Vec::new();
+    while fg_telem.len() < 2 || fg_snaps.len() < 3 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("foxglove message timeout")
+            .expect("ws open")
+            .expect("ws frame");
+        if let Message::Binary(bin) = msg
+            && bin.first() == Some(&1u8)
+            && bin.len() > 13
+        {
+            let sub_id = u32::from_le_bytes(bin[1..5].try_into().unwrap());
+            let json: serde_json::Value = serde_json::from_slice(&bin[13..]).unwrap();
+            if sub_id == 1 {
+                telem_validator
+                    .validate(&json)
+                    .expect("foxglove /mcu/telemetry schema");
+                fg_telem.push(json);
+            } else if sub_id == 2 {
+                snap_validator
+                    .validate(&json)
+                    .expect("foxglove /mcu/param_snapshot schema");
+                fg_snaps.push(json);
+            }
+        }
+    }
+
+    drop(tap_tx);
+    let _ = ws.close(None).await;
+    let _ = live.stop().await;
+    let (cursor, rec_summary) = rec_handle.join().unwrap().unwrap();
+    assert_eq!(rec_summary.dropped, 0);
+    assert_eq!(rec_summary.messages, 5);
+
+    // Independent MCAP reader validates every message against its embedded jsonschema.
+    let rb = read_back(&cursor.into_inner());
+    let mcap_telem = &rb.by_topic[TOPIC_TELEMETRY];
+    let mcap_snaps = &rb.by_topic[TOPIC_PARAM_SNAPSHOT];
+    assert_eq!(mcap_telem.len(), 2);
+    assert_eq!(mcap_snaps.len(), 3);
+
+    let expected_blocked = u64::from(
+        bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW | bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING,
+    );
+    for (mcap_t, fg_t, exp_blockers) in [
+        (&mcap_telem[0].2, &fg_telem[0], expected_blocked),
+        (&mcap_telem[1].2, &fg_telem[1], 0u64),
+    ] {
+        assert_eq!(mcap_t["arm_blockers"].as_u64(), Some(exp_blockers));
+        assert_eq!(fg_t["arm_blockers"].as_u64(), Some(exp_blockers));
+    }
+
+    // Verify log_time == publish_time == rx_companion_us * 1_000 on /mcu/param_snapshot.
+    assert_eq!(mcap_snaps[0].0, 100_000_000);
+    assert_eq!(mcap_snaps[0].1, 100_000_000);
+    assert_eq!(mcap_snaps[1].0, 120_000_000);
+    assert_eq!(mcap_snaps[1].1, 120_000_000);
+    assert_eq!(mcap_snaps[2].0, 140_000_000);
+    assert_eq!(mcap_snaps[2].1, 140_000_000);
+
+    for (mcap_s, fg_s) in [
+        (&mcap_snaps[0].2, &fg_snaps[0]),
+        (&mcap_snaps[1].2, &fg_snaps[1]),
+        (&mcap_snaps[2].2, &fg_snaps[2]),
+    ] {
+        assert_eq!(mcap_s, fg_s);
+    }
+    assert_eq!(mcap_snaps[0].2["session_nonce"].as_u64(), Some(77));
+    assert_eq!(mcap_snaps[0].2["param_status"].as_str(), Some("Loaded"));
+    assert_eq!(mcap_snaps[0].2["generation"].as_u64(), Some(5));
+    assert_eq!(
+        mcap_snaps[0].2["values"]["actuator_pwm_hz"].as_u64(),
+        Some(50)
+    );
+    assert_eq!(
+        mcap_snaps[1].2["param_status"].as_str(),
+        Some("CorruptUnrecovered")
+    );
+    assert!(mcap_snaps[1].2["values"].is_null());
+    assert!(mcap_snaps[2].2["values"]["gyro_bias_rad_s"][0].is_null());
+    assert!(mcap_snaps[2].2["values"]["gyro_bias_rad_s"][2].is_null());
 }

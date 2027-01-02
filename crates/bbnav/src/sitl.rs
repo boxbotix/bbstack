@@ -1666,6 +1666,7 @@ mod tests {
             param_status: bbwire::ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::McuFailsafe,
             armed: false,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Sample {
                 sample_mcu_us: 5_000_000,

@@ -184,6 +184,7 @@ fn make_telemetry(
         param_status,
         active_authority: authority,
         armed: false,
+        arm_blockers: 0,
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         imu: ImuTelemetry::Sample {
             sample_mcu_us: uptime_us,

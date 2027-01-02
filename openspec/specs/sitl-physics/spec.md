@@ -113,3 +113,11 @@ For an active `VehicleDomain::Rover` velocity command above `1/32 m/s`, `mix_saf
 - **WHEN** `50 Hz` `bbpolicy::PolicyRunner` (`mlp_4dof.onnx`) and `bbnav::PolicySupervisor` drive `VirtualReflexNode` over `tokio::io::duplex` and loopback UDP for `Biped`/`XL430` and `Quadruped`/`moteus`, followed by a simulated companion kill with an off-cycle timeout onset
 - **THEN** the loop locks clock sync, tracks live `50 Hz` policy joint targets across the `200 Hz` UDP plant, enters `McuFailsafe(CrouchSafe)` within `201 ms`, and runs the `700 ms` `P1_CROUCH_SAFE` cosine ramp toward `q_belly_rest_rad`
 - **AND** the supervisor requests `TorqueOff` and disarm at `crouch_start + 700 ms`, the plant receives `TorqueOff` on the first scheduled bus cycle at or after that tick (`0–4 ms` later at `1 kHz`), and returning companion torque is refused without a fresh arm cycle
+
+### Requirement: VirtualReflexNode active ParamBlock snapshot and arm_blockers emission
+`bbsim::VirtualReflexNode` SHALL derive one active `BootParamState` from `(VehicleDomain, RcPolicy)` (`CrsfFullDuplex`, `Identity` IMU, `domain_actuator_config(domain).pwm_hz()`, `DomainGains::SEED_DEFAULTS`) for both `CommandMux::from_boot_params` execution and Wire v8 reporting, emit `CommandMux::arm_blockers` on `McuTelemetry`, and queue `McuFrame::ParamSnapshot` via the existing `1 Hz` `Hello` (keeping failure-state injection in `#[cfg(test)]` fixtures).
+
+#### Scenario: VirtualReflexNode emits active ParamBlock gains and live arm_blockers across Loaded and test failure fixtures
+- **WHEN** `VirtualReflexNode` runs across all five domains (`RcPolicy::Required` and `Optional`, stationary vs moving, disarmed vs armed) and a `#[cfg(test)]` failure fixture exercises a non-`Loaded` boot state (`CorruptUnrecovered`)
+- **THEN** outbound Wire v8 bytes emit `Hello` followed by one `ParamSnapshot` carrying the node's real active `ParamBlock` / `DomainGains` (`Some` when `Loaded`, `None` when non-`Loaded`) and repeat with the existing `1 Hz` `Hello`
+- **AND** `McuTelemetry.arm_blockers` matches `CommandMux::arm_blockers`, reports `ARM_BLOCKER_PARAMS_NOT_LOADED` on the non-`Loaded` fixture, and clears to `0` when armed

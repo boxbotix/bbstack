@@ -1,0 +1,10 @@
+## ADDED Requirements
+
+### Requirement: Drift-free CommandMux arm_blockers bitmask equivalent to pre-arm gates
+`bbcore::CommandMux` SHALL expose `arm_blockers(&self, now_us: u64, vehicle_stationary: bool) -> u16` using canonical `bbwire` bit constants directly (no duplicate export) from its own pre-arm checks with zero arming/failsafe behavior change, returning `0` when armed, preserving `Required` clean-disarm pending (amending setup contract § 5.2 to health `0`, `PREARM: clean RC disarm pending`, clearing on clean disarm), and projecting all 35 `BootParamState` fields (gains pinned to § 3 `15..=34`).
+
+#### Scenario: Arm-gate equivalence across both RcPolicy modes, clean-disarm pending interval, and pinned 35-field projection
+- **WHEN** `CommandMux::arm_blockers` runs across all five domains for unloaded params, armed states, and disarmed `Required` (comparing admission on the same fresh RC sample with only `arm_switch_active` raised, testing missing/stale RC separately without refreshing it, testing the pending interval from `set_domain`/`set_rc_policy` and `AutonomousAction::Disarm` through the next clean low frame)
+- **AND** runs disarmed `Required` complete stationarity (including missing, stale, or moving legged joints) independently, disarmed `Optional` (keeping veto and stationarity in `request_network_arm_at`), and `BootParamState::to_wire_snapshot` (all 35 fields with 20 distinguishable gains at § 3 `15..=34`, plus every non-`Loaded` failure status)
+- **THEN** armed states return `0`; disarmed `Optional` has `arm_blockers == 0` iff `request_network_arm_at` returns `Ok(())`; disarmed `Required` matches same-sample switch-raised admission once `RC_ARM_SWITCH_LOW` (and `VEHICLE_NOT_STATIONARY` when moving) are masked, sets bit `8` during pending clean disarm and clears it on the next clean low frame, and reports non-stationary legged/rigid states independently
+- **AND** all 35 projected fields (including every distinguishable gain at indices `15..=34`) match an independent expected vector when `Loaded` and emit `values: None` for every failure status

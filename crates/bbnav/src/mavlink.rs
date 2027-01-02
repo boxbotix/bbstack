@@ -4281,6 +4281,7 @@ mod tests {
             param_status: ParamLoadStatus::Loaded,
             active_authority: ControlAuthority::CompanionTeleop,
             armed: true,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Sample {
                 sample_mcu_us: 2_500_000,

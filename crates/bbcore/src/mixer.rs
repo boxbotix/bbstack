@@ -173,7 +173,7 @@ impl DomainGains {
     }
 
     #[must_use]
-    const fn as_array(&self) -> [f32; 20] {
+    pub(crate) const fn as_array(&self) -> [f32; 20] {
         [
             self.quad_hover_throttle_norm,
             self.quad_descent_throttle_norm,

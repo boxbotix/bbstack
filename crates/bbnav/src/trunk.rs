@@ -24,7 +24,7 @@ use bbwire::{
     DEFAULT_HELLO_INTERVAL_US, DEFAULT_MAX_RTT_US, DEFAULT_MAX_SLEW_US, DEFAULT_MAX_SYNC_AGE_US,
     DEFAULT_TRUNK_BAUD, DecodeError, EncodeError, HelloFrame, ImuTelemetry, JointTelemetry,
     MAX_COBS_BODY_LEN, MAX_JOINTS, MAX_TRUNK_BAUD, MAX_WIRE_FRAME_LEN, MIN_TRUNK_BAUD, McuFrame,
-    McuFrameDecoder, McuTelemetry, ParamLoadStatus, PingFrame, VehicleDomain,
+    McuFrameDecoder, McuTelemetry, ParamLoadStatus, ParamSnapshot, PingFrame, VehicleDomain,
     encode_companion_frame, is_valid_trunk_baud, scale_interval_upper_bound_us, seq_is_newer,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -555,6 +555,7 @@ pub struct TrunkStateObservation {
     pub boot_loaded_confirmed_us: Option<u64>,
     pub telemetry: Option<(McuTelemetry, u64)>,
     pub telemetry_in_current_lock_session: bool,
+    pub param_snapshot: Option<(ParamSnapshot, u64)>,
     pub joint_telemetry: Option<(JointTelemetry, u64)>,
     pub joint_telemetry_clock: Option<JointClockDomain>,
     pub clock_sync_bounds: Option<ClockSyncBounds>,
@@ -663,6 +664,12 @@ pub enum TrunkTapEvent {
     /// A joint telemetry sample (per-servo kinematics, voltage, temperature, faults) for
     /// `/joint/telemetry`.
     JointTelemetry(Arc<JointTelemetryTap>),
+    /// A session-validated read-only [`ParamSnapshot`] decoded for `/mcu/param_snapshot`.
+    ParamSnapshot {
+        rx_companion_us: u64,
+        clock_offset_us: Option<i64>,
+        snapshot: ParamSnapshot,
+    },
 }
 
 /// Maximum companion-clock elapsed age (`199_980 us`) whose `100 ppm` skew upper bound remains
@@ -823,6 +830,8 @@ pub struct CompanionTrunkCore {
     latest_telemetry: Option<McuTelemetry>,
     latest_telemetry_rx_companion_us: Option<u64>,
     latest_telemetry_lock_epoch: Option<u64>,
+    latest_param_snapshot: Option<ParamSnapshot>,
+    latest_param_snapshot_rx_companion_us: Option<u64>,
     latest_joint_telemetry: Option<JointTelemetry>,
     latest_joint_telemetry_rx_companion_us: Option<u64>,
     latest_joint_telemetry_clock: Option<JointClockDomain>,
@@ -898,6 +907,8 @@ impl CompanionTrunkCore {
             latest_telemetry: None,
             latest_telemetry_rx_companion_us: None,
             latest_telemetry_lock_epoch: None,
+            latest_param_snapshot: None,
+            latest_param_snapshot_rx_companion_us: None,
             latest_joint_telemetry: None,
             latest_joint_telemetry_rx_companion_us: None,
             latest_joint_telemetry_clock: None,
@@ -1031,6 +1042,8 @@ impl CompanionTrunkCore {
         self.latest_telemetry = None;
         self.latest_telemetry_rx_companion_us = None;
         self.latest_telemetry_lock_epoch = None;
+        self.latest_param_snapshot = None;
+        self.latest_param_snapshot_rx_companion_us = None;
         self.latest_joint_telemetry = None;
         self.latest_joint_telemetry_rx_companion_us = None;
         self.latest_joint_telemetry_clock = None;
@@ -1593,9 +1606,9 @@ impl CompanionTrunkCore {
     /// Ingests an arbitrary COBS byte slice stamped with companion monotonic receive timestamp
     /// `rx_companion_us` (`t4`), returning the freshest `McuTelemetry` decoded in this slice.
     ///
-    /// Echoed companion-originated frames (`CompanionFrame`) and pre-deserialize version/schema
-    /// mismatches are counted in `rx_schema_mismatches` / `rx_wrong_direction` and **never**
-    /// refresh `last_rx_companion_us`.
+    /// Echoed companion-originated frames (`CompanionFrame`), pre-deserialize version/schema
+    /// mismatches, and ignored pre-`Hello` or mismatched-nonce `ParamSnapshot` frames **never**
+    /// advance `rx_frames_ok`, refresh `last_rx_companion_us`, or clear stale invalidation.
     pub fn ingest_rx_bytes(&mut self, rx_companion_us: u64, bytes: &[u8]) -> Option<McuTelemetry> {
         let mut chunk_telemetry = None;
 
@@ -1607,6 +1620,13 @@ impl CompanionTrunkCore {
             match outcome {
                 Ok(frame) => {
                     self.expire_if_stale(rx_companion_us);
+                    if let McuFrame::ParamSnapshot(snap) = frame
+                        && !self
+                            .peer_hello
+                            .is_some_and(|hello| hello.session_nonce == snap.session_nonce)
+                    {
+                        continue;
+                    }
                     let had_deadline = self.next_stale_deadline_us().is_some();
                     self.rx_frames_ok = self.rx_frames_ok.saturating_add(1);
                     self.last_rx_companion_us = Some(rx_companion_us);
@@ -1755,6 +1775,15 @@ impl CompanionTrunkCore {
                             self.latest_joint_telemetry = Some(jt);
                             self.latest_joint_telemetry_rx_companion_us = Some(rx_companion_us);
                             self.latest_joint_telemetry_clock = Some(JointClockDomain::Mcu);
+                        }
+                        McuFrame::ParamSnapshot(snap) => {
+                            self.latest_param_snapshot = Some(snap);
+                            self.latest_param_snapshot_rx_companion_us = Some(rx_companion_us);
+                            self.publish_tap(TrunkTapEvent::ParamSnapshot {
+                                rx_companion_us,
+                                clock_offset_us: self.locked_clock_offset_us(),
+                                snapshot: snap,
+                            });
                         }
                     }
                 }
@@ -1976,6 +2005,9 @@ impl CompanionTrunkCore {
                 .latest_telemetry
                 .zip(self.latest_telemetry_rx_companion_us),
             telemetry_in_current_lock_session,
+            param_snapshot: self
+                .latest_param_snapshot
+                .zip(self.latest_param_snapshot_rx_companion_us),
             joint_telemetry: self
                 .latest_joint_telemetry
                 .zip(self.latest_joint_telemetry_rx_companion_us),
@@ -4028,6 +4060,7 @@ mod tests {
             param_status: ParamLoadStatus::Loaded,
             active_authority: authority,
             armed: false,
+            arm_blockers: 0,
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             imu: ImuTelemetry::Sample {
                 sample_mcu_us: uptime_us,
@@ -15991,5 +16024,427 @@ mod tests {
             assert_eq!(outcome.snapshot.state, LinkHealthState::Stale);
             assert_eq!(outcome.snapshot.power, PowerTelemetry::Unavailable);
         }
+    }
+
+    // spec: wire-link / Companion boot-session ParamSnapshot caching and arm_blockers exposure
+    #[test]
+    fn companion_trunk_core_validates_param_snapshot_session_nonce_and_clears_atomically_on_reboot()
+    {
+        use bbwire::{ParamSnapshotValues, encode_mcu_frame};
+
+        let make_snap = |nonce: u32, generation: u32| ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 1,
+                vehicle_domain: 0,
+                actuator_pwm_hz: 400,
+                rc_receiver_mode: 2,
+                rc_policy: 0,
+                trunk_baud: 0,
+                gains: [
+                    0.50, 0.35, 0.45, 0.52, 2.0, 0.2, 0.15, 4.5, 0.15, 0.25, 6.0, 2.0, 0.3, 0.25,
+                    1.5, 4.0, 1.5, 0.35, 0.3, 0.2,
+                ],
+            }),
+        };
+
+        let mut core = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let (tap_tx, mut tap_rx) = broadcast::channel(16);
+        core.set_tap(tap_tx);
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Pre-Hello ParamSnapshot is ignored without caching or publishing to the tap.
+        let pre_snap = make_snap(100, 1);
+        let w = encode_mcu_frame(&McuFrame::ParamSnapshot(pre_snap), &mut buf).unwrap();
+        assert_eq!(core.ingest_rx_bytes(10_000, w), None);
+        assert_eq!(core.observe_state(10_000).param_snapshot, None);
+        assert!(tap_rx.try_recv().is_err());
+
+        // 2. Hello(nonce A=100) establishes boot epoch 1; mismatched nonce B=200 is ignored.
+        let hello_a = HelloFrame::current(100);
+        let w = encode_mcu_frame(&McuFrame::Hello(hello_a), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(20_000, w);
+        let epoch_a = core.observe_state(20_000).boot_session_epoch;
+        assert_eq!(epoch_a, 1);
+
+        let wrong_snap = make_snap(200, 2);
+        let w = encode_mcu_frame(&McuFrame::ParamSnapshot(wrong_snap), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(25_000, w);
+        assert_eq!(core.observe_state(25_000).param_snapshot, None);
+        assert!(tap_rx.try_recv().is_err());
+
+        // 3. Matching ParamSnapshot(nonce A=100) + McuTelemetry with non-zero arm_blockers appear
+        //    together atomically on observe_state().
+        let snap_a = make_snap(100, 3);
+        let w = encode_mcu_frame(&McuFrame::ParamSnapshot(snap_a), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(30_000, w);
+        let mut telem_a = sample_mcu_telemetry(500_000, ControlAuthority::McuFailsafe, 0, 0);
+        telem_a.arm_blockers =
+            bbwire::ARM_BLOCKER_RC_LINK_LOST | bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY;
+        let w = encode_mcu_frame(&McuFrame::Telemetry(telem_a), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(35_000, w);
+
+        let obs = core.observe_state(35_000);
+        assert_eq!(obs.boot_session_epoch, epoch_a);
+        assert_eq!(obs.param_snapshot, Some((snap_a, 30_000)));
+        assert_eq!(obs.telemetry, Some((telem_a, 35_000)));
+        assert_eq!(
+            obs.telemetry.unwrap().0.arm_blockers,
+            bbwire::ARM_BLOCKER_RC_LINK_LOST | bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY
+        );
+        assert!(matches!(
+            tap_rx.try_recv(),
+            Ok(TrunkTapEvent::ParamSnapshot {
+                rx_companion_us: 30_000,
+                snapshot,
+                ..
+            }) if snapshot == snap_a
+        ));
+
+        // 4. Reboot via Hello(nonce C=300) clears both param_snapshot and telemetry atomically.
+        let hello_c = HelloFrame::current(300);
+        let w = encode_mcu_frame(&McuFrame::Hello(hello_c), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(40_000, w);
+        let obs_after_hello = core.observe_state(40_000);
+        assert_eq!(obs_after_hello.boot_session_epoch, epoch_a + 1);
+        assert_eq!(obs_after_hello.param_snapshot, None);
+        assert_eq!(obs_after_hello.telemetry, None);
+
+        // 5. Reboot via McuTelemetry uptime regression also clears cached ParamSnapshot.
+        let snap_c = make_snap(300, 4);
+        let w = encode_mcu_frame(&McuFrame::ParamSnapshot(snap_c), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(45_000, w);
+        let telem_c = sample_mcu_telemetry(800_000, ControlAuthority::McuFailsafe, 0, 0);
+        let w = encode_mcu_frame(&McuFrame::Telemetry(telem_c), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(50_000, w);
+        assert_eq!(
+            core.observe_state(50_000).param_snapshot,
+            Some((snap_c, 45_000))
+        );
+
+        let regressed = sample_mcu_telemetry(10_000, ControlAuthority::McuFailsafe, 0, 0);
+        let w = encode_mcu_frame(&McuFrame::Telemetry(regressed), &mut buf).unwrap();
+        let _ = core.ingest_rx_bytes(55_000, w);
+        let obs_reg = core.observe_state(55_000);
+        assert_eq!(obs_reg.boot_session_epoch, epoch_a + 2);
+        assert_eq!(obs_reg.param_snapshot, None);
+        assert_eq!(obs_reg.telemetry, Some((regressed, 55_000)));
+    }
+
+    // spec: wire-link / Wire v8 read-only ParamSnapshot frame and McuTelemetry arm_blockers
+    #[test]
+    fn companion_trunk_core_ignored_param_snapshot_never_extends_liveness_or_counters() {
+        use bbwire::{ParamLoadStatus, ParamSnapshot, ParamSnapshotValues, PongFrame};
+
+        let make_loaded = |nonce: u32, generation: u32| ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 0,
+                vehicle_domain: 1,
+                actuator_pwm_hz: 50,
+                rc_receiver_mode: 2,
+                rc_policy: 0,
+                trunk_baud: 0,
+                gains: [
+                    0.50, 0.35, 0.45, 0.52, 2.0, 0.2, 0.15, 4.5, 0.15, 0.25, 6.0, 2.0, 0.3, 0.25,
+                    1.5, 4.0, 1.5, 0.35, 0.3, 0.2,
+                ],
+            }),
+        };
+
+        let establish_locked_session = || {
+            let mut core = CompanionTrunkCore::new(
+                COMPANION_TIMEOUT_US,
+                DEFAULT_MAX_RTT_US,
+                DEFAULT_MAX_SLEW_US,
+            );
+            let (tap_tx, tap_rx) = broadcast::channel(16);
+            core.set_tap(tap_tx);
+            let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+            // Hello(100) at 10_000 us, Ping at 10_050 us, matched Pong at 10_200 us -> locked.
+            let hello = HelloFrame::current(100);
+            let w = encode_mcu_frame(&McuFrame::Hello(hello), &mut buf).unwrap();
+            let _ = core.ingest_rx_bytes(10_000, w);
+
+            let mut ping_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let ping_wire = core.encode_ping(10_050, &mut ping_buf).unwrap();
+            let CompanionFrame::Ping(ping) = decode_companion_frame(ping_wire).unwrap() else {
+                panic!("expected Ping");
+            };
+            let pong = PongFrame {
+                ping_seq: ping.ping_seq,
+                t1_companion_tx_us: ping.t1_companion_tx_us,
+                t2_mcu_rx_us: 100_100,
+                t3_mcu_tx_us: 100_120,
+            };
+            let w = encode_mcu_frame(&McuFrame::Pong(pong), &mut buf).unwrap();
+            let _ = core.ingest_rx_bytes(10_200, w);
+
+            assert_eq!(core.snapshot(10_200).state, LinkHealthState::Healthy);
+            assert_eq!(core.snapshot(10_200).rx_frames_ok, 2);
+            assert_eq!(
+                core.next_stale_deadline_us(),
+                Some(10_200 + COMPANION_TIMEOUT_US + 1)
+            );
+            (core, tap_rx)
+        };
+
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut cmd_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // 1. Pre-Hello ParamSnapshot never advances rx_frames_ok, last_rx_age_us, deadline,
+        //    cache, tap, or command admission.
+        {
+            let mut core = CompanionTrunkCore::new(
+                COMPANION_TIMEOUT_US,
+                DEFAULT_MAX_RTT_US,
+                DEFAULT_MAX_SLEW_US,
+            );
+            let (tap_tx, mut tap_rx) = broadcast::channel(16);
+            core.set_tap(tap_tx);
+            let snap = make_loaded(100, 1);
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(snap), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(10_000, w), None);
+            let h = core.snapshot(10_000);
+            assert_eq!(h.rx_frames_ok, 0);
+            assert_eq!(h.last_rx_age_us, None);
+            assert_eq!(h.state, LinkHealthState::Connecting);
+            assert_eq!(core.next_stale_deadline_us(), None);
+            assert_eq!(core.observe_state(10_000).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+            assert_eq!(
+                core.encode_command_staged(
+                    10_000,
+                    10_000,
+                    10_000,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap(),
+                None
+            );
+        }
+
+        // 2. Wrong-nonce FlashReadFailed snapshot at 200_000 us never refreshes RX accounting or
+        //    stale deadline; at 210_201 us the link expires to Stale and suppresses commands.
+        {
+            let (mut core, mut tap_rx) = establish_locked_session();
+            let wrong = ParamSnapshot {
+                session_nonce: 200,
+                param_status: ParamLoadStatus::FlashReadFailed,
+                generation: 0,
+                values: None,
+            };
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(wrong), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(200_000, w), None);
+
+            let h_mid = core.snapshot(200_000);
+            assert_eq!(h_mid.rx_frames_ok, 2);
+            assert_eq!(h_mid.last_rx_age_us, Some(200_000 - 10_200));
+            assert_eq!(
+                core.next_stale_deadline_us(),
+                Some(10_200 + COMPANION_TIMEOUT_US + 1)
+            );
+            assert_eq!(core.observe_state(200_000).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+
+            let past_deadline = 10_200 + COMPANION_TIMEOUT_US + 1;
+            let h_stale = core.snapshot(past_deadline);
+            assert_eq!(h_stale.state, LinkHealthState::Stale);
+            assert_eq!(h_stale.rx_frames_ok, 2);
+            assert_eq!(
+                core.encode_command_staged(
+                    past_deadline,
+                    past_deadline,
+                    past_deadline,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(core.next_stale_deadline_us(), None);
+            assert_eq!(core.observe_state(past_deadline).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+        }
+
+        // 3. Matching-nonce control at 200_000 us DOES count as valid RX, refreshes stale
+        //    deadline, caches snapshot, emits tap, and keeps commands enabled at 210_201 us.
+        {
+            let (mut core, mut tap_rx) = establish_locked_session();
+            let matching = make_loaded(100, 3);
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(matching), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(200_000, w), None);
+
+            let past_old_deadline = 10_200 + COMPANION_TIMEOUT_US + 1;
+            let h = core.snapshot(past_old_deadline);
+            assert_eq!(h.state, LinkHealthState::Healthy);
+            assert_eq!(h.rx_frames_ok, 3);
+            assert_eq!(h.last_rx_age_us, Some(past_old_deadline - 200_000));
+            assert_eq!(
+                core.next_stale_deadline_us(),
+                Some(200_000 + COMPANION_TIMEOUT_US + 1)
+            );
+            assert_eq!(
+                core.observe_state(past_old_deadline).param_snapshot,
+                Some((matching, 200_000))
+            );
+            assert!(matches!(
+                tap_rx.try_recv(),
+                Ok(TrunkTapEvent::ParamSnapshot {
+                    rx_companion_us: 200_000,
+                    snapshot,
+                    ..
+                }) if snapshot == matching
+            ));
+            assert!(
+                core.encode_command_staged(
+                    past_old_deadline,
+                    past_old_deadline,
+                    past_old_deadline,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+
+        // 4. Post-expiry snapshot (even carrying old nonce 100!) arrives at 210_201 us after
+        //    silence: expire_if_stale clears peer_hello first, so the snapshot is ignored before
+        //    RX accounting, leaving the session Stale with commands suppressed.
+        {
+            let (mut core, mut tap_rx) = establish_locked_session();
+            let past_deadline = 10_200 + COMPANION_TIMEOUT_US + 1;
+            let old_nonce_snap = make_loaded(100, 4);
+            let w = encode_mcu_frame(&McuFrame::ParamSnapshot(old_nonce_snap), &mut buf).unwrap();
+            assert_eq!(core.ingest_rx_bytes(past_deadline, w), None);
+
+            let h = core.snapshot(past_deadline);
+            assert_eq!(h.state, LinkHealthState::Stale);
+            assert_eq!(h.rx_frames_ok, 2);
+            assert_eq!(h.last_rx_age_us, Some(past_deadline - 10_200));
+            assert_eq!(core.next_stale_deadline_us(), None);
+            assert_eq!(core.observe_state(past_deadline).param_snapshot, None);
+            assert!(tap_rx.try_recv().is_err());
+            assert_eq!(
+                core.encode_command_staged(
+                    past_deadline,
+                    past_deadline,
+                    past_deadline,
+                    CompanionMode::HoldPosition,
+                    &mut cmd_buf,
+                )
+                .unwrap(),
+                None
+            );
+        }
+    }
+
+    // spec: wire-link / Companion boot-session ParamSnapshot caching and arm_blockers exposure
+    #[test]
+    fn companion_trunk_core_same_session_param_snapshot_generation_update_preserves_armed_telemetry()
+     {
+        use bbwire::{ParamLoadStatus, ParamSnapshot, ParamSnapshotValues, PongFrame};
+
+        let make_snap = |nonce: u32, generation: u32| ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 0,
+                vehicle_domain: 3, // Biped
+                actuator_pwm_hz: 400,
+                rc_receiver_mode: 2,
+                rc_policy: 1,
+                trunk_baud: 1,
+                gains: [
+                    0.50, 0.35, 0.45, 0.52, 2.0, 0.2, 0.15, 4.5, 0.15, 0.25, 6.0, 2.0, 0.3, 0.25,
+                    1.5, 4.0, 1.5, 0.35, 0.3, 0.2,
+                ],
+            }),
+        };
+
+        let mut core = CompanionTrunkCore::new(
+            COMPANION_TIMEOUT_US,
+            DEFAULT_MAX_RTT_US,
+            DEFAULT_MAX_SLEW_US,
+        );
+        let mut buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let mut ping_buf = [0u8; MAX_WIRE_FRAME_LEN];
+
+        // Establish a locked boot session with Hello(100) + matched Pong.
+        let _ = core.ingest_rx_bytes(
+            10_000,
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(100)), &mut buf).unwrap(),
+        );
+        let ping_wire = core.encode_ping(10_050, &mut ping_buf).unwrap();
+        let CompanionFrame::Ping(ping) = decode_companion_frame(ping_wire).unwrap() else {
+            panic!("expected Ping");
+        };
+        let _ = core.ingest_rx_bytes(
+            10_200,
+            encode_mcu_frame(
+                &McuFrame::Pong(PongFrame {
+                    ping_seq: ping.ping_seq,
+                    t1_companion_tx_us: ping.t1_companion_tx_us,
+                    t2_mcu_rx_us: 100_100,
+                    t3_mcu_tx_us: 100_120,
+                }),
+                &mut buf,
+            )
+            .unwrap(),
+        );
+
+        // Cache an initial snapshot (generation 1) and an armed telemetry sample in the locked session.
+        let snap_gen1 = make_snap(100, 1);
+        let _ = core.ingest_rx_bytes(
+            20_000,
+            encode_mcu_frame(&McuFrame::ParamSnapshot(snap_gen1), &mut buf).unwrap(),
+        );
+        let mut armed_telem =
+            sample_mcu_telemetry(504_000, ControlAuthority::CompanionAutonomous, 0, 0);
+        armed_telem.domain = Some(VehicleDomain::Biped);
+        armed_telem.armed = true;
+        armed_telem.arm_blockers = 0;
+        let _ = core.ingest_rx_bytes(
+            24_000,
+            encode_mcu_frame(&McuFrame::Telemetry(armed_telem), &mut buf).unwrap(),
+        );
+
+        let obs_before = core.observe_state(24_000);
+        assert_eq!(obs_before.param_snapshot, Some((snap_gen1, 20_000)));
+        assert_eq!(obs_before.telemetry, Some((armed_telem, 24_000)));
+        assert!(obs_before.telemetry_in_current_lock_session);
+
+        // A same-session ParamSnapshot differing only in `generation` replaces `param_snapshot`
+        // while leaving `observe_state().telemetry` and `telemetry_in_current_lock_session` unchanged.
+        let snap_gen2 = make_snap(100, 2);
+        let _ = core.ingest_rx_bytes(
+            30_000,
+            encode_mcu_frame(&McuFrame::ParamSnapshot(snap_gen2), &mut buf).unwrap(),
+        );
+        let obs_after = core.observe_state(30_000);
+        assert_eq!(obs_after.param_snapshot, Some((snap_gen2, 30_000)));
+        assert_eq!(obs_after.telemetry, Some((armed_telem, 24_000)));
+        assert!(obs_after.telemetry_in_current_lock_session);
     }
 }

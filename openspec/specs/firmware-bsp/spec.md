@@ -110,3 +110,10 @@ On `bsp-ark-h7`, `firmware/bbpilot` SHALL omit `DxlUartBus`, `USART1`/`DMA1_CH6`
 - **WHEN** `task check:firmware` builds and verifies dev and release `bsp-ark-h7` ELFs on `thumbv7em-none-eabihf` and `task check:nostd` + `cargo test -p bbdxl -p bbcore -p bbsim` run
 - **THEN** `firmware/bbpilot` compiles and links cleanly within Bank 1 (`< 0x0810_0000`) with zero warnings, no `DxlUartBus` symbols and no dedicated `USART1`/`DMA1_STREAM6`/`DMA1_STREAM7` handler or driver (preserving only vector-table `DefaultHandler` aliases), `PB6`–`PB9` untouched across all domains, and `PE6` (`nARMED`) locked disarmed
 - **AND** `crates/bbdxl`, `crates/bbcore::legged`, Wire v7 `bbwire` joint frames, and `bbsim::VirtualReflexNode` continue passing without modification
+
+### Requirement: ARK FPV Wire v8 arm_blockers and ParamSnapshot emission (bsp-ark-h7)
+On `bsp-ark-h7` (sole supported board feature after `b2d1211` removed `bsp-lucid-h7`), `firmware/bbpilot` SHALL install `boot_params.to_wire_snapshot()` into the `UART7` trunk endpoint at boot, emit `CommandMux::arm_blockers(now_mcu_us, vehicle_stationary)` computed under `RC_STATE` on `250 Hz` `McuTelemetry`, and emit `McuFrame::ParamSnapshot` queued via the existing `1 Hz` `Hello` while keeping `board.enforce_disarmed()` (`PE6` high-Z, all 9 PWM pins disarmed) unchanged.
+
+#### Scenario: bsp-ark-h7 dev and release ELFs link cleanly with Wire v8 arm_blockers and ParamSnapshot emission
+- **WHEN** `task check:firmware` builds and verifies dev and release `bsp-ark-h7` ELFs on `thumbv7em-none-eabihf`
+- **THEN** `firmware/bbpilot` compiles and links cleanly within Bank 1 (`< 0x0810_0000`) with zero warnings, installs `boot_params` into `trunk` before spawning `UART7` tasks, publishes `arm_blockers` from `rc::step_mux` on `McuTelemetry`, and keeps `PE6` (`nARMED`) and all 9 PWM outputs locked disarmed

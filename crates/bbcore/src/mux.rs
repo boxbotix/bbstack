@@ -1267,18 +1267,92 @@ impl CommandMux {
         core::mem::replace(&mut self.legged_rc_arm_low_latched, false)
     }
 
+    #[inline]
+    fn fresh_rc_at(&self, now_us: u64) -> Option<CrsfInput> {
+        self.crsf
+            .filter(|rc| rc.link_quality > 0 && rc.has_finite_axes() && rc.is_fresh_at(now_us))
+    }
+
     /// Returns `true` when the latest fresh, finite RC snapshot explicitly holds
     /// `arm_switch_active == false`.
     #[must_use]
     pub fn is_rc_arm_switch_low(&self, now_us: u64) -> bool {
-        matches!(
-            self.crsf,
-            Some(rc)
-                if rc.link_quality > 0
-                    && rc.has_finite_axes()
-                    && rc.is_fresh_at(now_us)
+        self.fresh_rc_at(now_us)
+            .is_some_and(|rc| !rc.arm_switch_active)
+    }
+
+    /// Computes the Wire v8 pre-arm blocker bitmask directly from this multiplexer's own
+    /// pre-arm checks (`config`, `fresh_rc_at`, `DomainManualControl::is_raw_propulsion_idle`,
+    /// `has_fresh_neutral_companion_command`, `seen_clean_disarm`, `seen_companion_disarm`) and
+    /// complete MCU stationarity (`vehicle_stationary`), without mutating any multiplexer state.
+    ///
+    /// Returns `0` whenever already armed. Uses canonical `bbwire::ARM_BLOCKER_*` constants
+    /// directly.
+    #[must_use]
+    pub fn arm_blockers(&self, now_us: u64, vehicle_stationary: bool) -> u16 {
+        if self.armed {
+            return 0;
+        }
+
+        let mut blockers: u16 = 0;
+        if !vehicle_stationary {
+            blockers |= bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY;
+        }
+
+        let Some((domain, rc_policy)) = self.config else {
+            return blockers | bbwire::ARM_BLOCKER_PARAMS_NOT_LOADED;
+        };
+
+        let eval_now_us = self
+            .last_step_us
+            .unwrap_or(now_us)
+            .max(now_us)
+            .max(self.last_valid_crsf.map_or(0, ValidCrsfStamps::latest_us));
+        let fresh_rc = self.fresh_rc_at(eval_now_us);
+
+        match rc_policy {
+            RcPolicy::Required => match fresh_rc {
+                None => {
+                    blockers |= bbwire::ARM_BLOCKER_RC_LINK_LOST;
+                }
+                Some(rc) => {
+                    let idle_propulsion = DomainManualControl::is_raw_propulsion_idle(domain, &rc);
+                    if !idle_propulsion {
+                        blockers |= bbwire::ARM_BLOCKER_RC_PROPULSION_NOT_IDLE;
+                    }
+                    if !rc.arm_switch_active {
+                        blockers |= bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW;
+                        if idle_propulsion && !self.seen_clean_disarm {
+                            blockers |= bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING;
+                        }
+                    } else if !self.seen_clean_disarm {
+                        blockers |= bbwire::ARM_BLOCKER_RC_ARM_SWITCH_HOT;
+                    }
+                    if !rc.override_switch_active
+                        && !self.has_fresh_neutral_companion_command(eval_now_us)
+                    {
+                        blockers |= bbwire::ARM_BLOCKER_COMPANION_SETPOINT_NOT_NEUTRAL;
+                    }
+                }
+            },
+            RcPolicy::Optional => {
+                if !self.seen_companion_disarm {
+                    blockers |= bbwire::ARM_BLOCKER_MISSING_PRIOR_COMPANION_DISARM;
+                }
+                if let Some(rc) = fresh_rc
                     && !rc.arm_switch_active
-        )
+                {
+                    blockers |= bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW;
+                }
+                if fresh_rc.is_some_and(|rc| rc.override_switch_active)
+                    || !self.has_fresh_neutral_companion_command(eval_now_us)
+                {
+                    blockers |= bbwire::ARM_BLOCKER_COMPANION_SETPOINT_NOT_NEUTRAL;
+                }
+            }
+        }
+
+        blockers
     }
 
     fn disarm_now(&mut self) {
@@ -1489,9 +1563,7 @@ impl CommandMux {
             return Err(NetworkArmReject::ReplayOrStaleRequest);
         }
 
-        let fresh_rc = self.crsf.filter(|rc| {
-            rc.link_quality > 0 && rc.has_finite_axes() && rc.is_fresh_at(eval_now_us)
-        });
+        let fresh_rc = self.fresh_rc_at(eval_now_us);
         if let Some(rc) = fresh_rc
             && !rc.arm_switch_active
         {
@@ -1800,12 +1872,7 @@ impl CommandMux {
         self.expire_stale_launch_sources(now_us);
         self.launch_interrupted_at_us = None;
 
-        let fresh_crsf = match self.crsf {
-            Some(rc) if rc.link_quality > 0 && rc.has_finite_axes() && rc.is_fresh_at(now_us) => {
-                Some(rc)
-            }
-            _ => None,
-        };
+        let fresh_crsf = self.fresh_rc_at(now_us);
         if fresh_crsf.is_none() {
             self.rc_launch_since_us = None;
             self.seen_clean_disarm = false;
@@ -9095,6 +9162,580 @@ mod tests {
             mux.update_crsf(make_rc(50_000, true));
             let armed = mux.step(50_000);
             assert!(armed.armed);
+        }
+    }
+
+    // spec: crsf-mux / Drift-free CommandMux arm_blockers bitmask equivalent to pre-arm gates
+    #[test]
+    fn command_mux_arm_blockers_matches_arm_gate_across_all_domains_policies_and_pending_disarm() {
+        use crate::legged::{
+            JointBusTelemetry, LEGGED_STATIONARY_JOINT_VEL_RAD_S, LEGGED_STATIONARY_MAX_AGE_US,
+            LeggedSupervisorConfig,
+        };
+        use crate::param::{BootParamState, BootParamStatus, ParamBlock};
+
+        let all_domains = [
+            VehicleDomain::Quadcopter,
+            VehicleDomain::Rover,
+            VehicleDomain::SurfaceBoat,
+            VehicleDomain::Biped,
+            VehicleDomain::Quadruped,
+        ];
+        let make_rc = |now_us: u64,
+                       stats_us: u64,
+                       timeout: RcLinkStatsTimeout,
+                       arm: bool,
+                       ov: bool,
+                       throttle: f32,
+                       pitch: f32,
+                       roll: f32| CrsfInput {
+            last_frame_us: now_us,
+            last_link_stats_us: stats_us,
+            link_stats_timeout: timeout,
+            link_quality: 99,
+            arm_switch_active: arm,
+            override_switch_active: ov,
+            aux_posture_stand: false,
+            roll_norm: roll,
+            pitch_norm: pitch,
+            yaw_norm: 0.0,
+            throttle_norm: throttle,
+        };
+        let make_cmd = |seq: u32, ts: u64, mode: CompanionMode| CompanionCommand {
+            seq,
+            mcu_session_nonce: 1,
+            producer_mcu_us: ts,
+            source_age_us: 0,
+            mode,
+        };
+
+        // 1. Unloaded parameters: PARAMS_NOT_LOADED (+ VEHICLE_NOT_STATIONARY when moving).
+        for status in [
+            BootParamStatus::UnsupportedNewerVersion {
+                version: 3,
+                generation: 5,
+            },
+            BootParamStatus::CorruptUnrecovered,
+            BootParamStatus::FlashReadFailed,
+        ] {
+            let boot = BootParamState {
+                active_params: ParamBlock::default(),
+                actuator_config: crate::actuator::ActuatorConfig::all_zero_safe(),
+                status,
+            };
+            let mux = CommandMux::from_boot_params(&boot);
+            assert_eq!(
+                mux.arm_blockers(10_000, true),
+                bbwire::ARM_BLOCKER_PARAMS_NOT_LOADED
+            );
+            assert_eq!(
+                mux.arm_blockers(10_000, false),
+                bbwire::ARM_BLOCKER_PARAMS_NOT_LOADED | bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY
+            );
+        }
+
+        // 2. Disarmed RcPolicy::Required — same-sample switch-raised admission oracle, missing/stale
+        //    RC tested separately without refreshing, clean-disarm pending intervals, and
+        //    independent complete stationarity (including legged joints).
+        for domain in all_domains {
+            let legged = is_legged_domain(domain);
+            let now_us = 1_000_000u64;
+
+            // (a) Missing/stale RC tested separately without injecting a fresh RC frame.
+            let fresh_boot = CommandMux::for_domain(domain);
+            assert_eq!(
+                fresh_boot.arm_blockers(now_us, true),
+                bbwire::ARM_BLOCKER_RC_LINK_LOST
+            );
+
+            // Stale frame (150_001 us), stale GHST stats (150_001 us), stale CRSF stats (300_001 us),
+            // LQ == 0, and non-finite axes all report RC_LINK_LOST (never RC_ARM_SWITCH_LOW).
+            let stale_cases = [
+                make_rc(
+                    now_us - CRSF_TIMEOUT_US - 1,
+                    now_us,
+                    RcLinkStatsTimeout::Standard150Ms,
+                    false,
+                    true,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                make_rc(
+                    now_us,
+                    now_us - CRSF_TIMEOUT_US - 1,
+                    RcLinkStatsTimeout::Standard150Ms,
+                    false,
+                    true,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                make_rc(
+                    now_us,
+                    now_us - CRSF_LINK_STATS_TIMEOUT_US - 1,
+                    RcLinkStatsTimeout::Crsf300Ms,
+                    false,
+                    true,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                CrsfInput {
+                    link_quality: 0,
+                    ..make_rc(
+                        now_us,
+                        now_us,
+                        RcLinkStatsTimeout::Standard150Ms,
+                        false,
+                        true,
+                        0.0,
+                        0.0,
+                        0.0,
+                    )
+                },
+                CrsfInput {
+                    roll_norm: f32::NAN,
+                    ..make_rc(
+                        now_us,
+                        now_us,
+                        RcLinkStatsTimeout::Standard150Ms,
+                        false,
+                        true,
+                        0.0,
+                        0.0,
+                        0.0,
+                    )
+                },
+            ];
+            for rc in stale_cases {
+                let mut m = CommandMux::for_domain(domain);
+                m.update_crsf(rc);
+                let _ = m.step(now_us);
+                let b = m.arm_blockers(now_us, true);
+                assert_eq!(b, bbwire::ARM_BLOCKER_RC_LINK_LOST);
+                assert_eq!(b & bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW, 0);
+            }
+
+            // (b) Fresh RC grid: compare arm_blockers (stationary) minus RC_ARM_SWITCH_LOW against
+            //     actual update_crsf admission on the EXACT same fresh sample with only
+            //     arm_switch_active raised to true.
+            let non_idle_rc = match domain {
+                VehicleDomain::Quadcopter => make_rc(
+                    now_us,
+                    now_us,
+                    RcLinkStatsTimeout::Standard150Ms,
+                    false,
+                    true,
+                    0.20,
+                    0.0,
+                    0.0,
+                ),
+                VehicleDomain::Rover | VehicleDomain::SurfaceBoat => make_rc(
+                    now_us,
+                    now_us,
+                    RcLinkStatsTimeout::Standard150Ms,
+                    false,
+                    true,
+                    0.0,
+                    0.20,
+                    0.0,
+                ),
+                VehicleDomain::Biped | VehicleDomain::Quadruped => make_rc(
+                    now_us,
+                    now_us,
+                    RcLinkStatsTimeout::Standard150Ms,
+                    false,
+                    true,
+                    0.0,
+                    0.0,
+                    0.20,
+                ),
+            };
+            let idle_rc_ov_off = make_rc(
+                now_us,
+                now_us,
+                RcLinkStatsTimeout::Standard150Ms,
+                false,
+                false,
+                0.0,
+                0.0,
+                0.0,
+            );
+            let idle_rc_ov_on = CrsfInput {
+                override_switch_active: true,
+                ..idle_rc_ov_off
+            };
+            let hot_rc = CrsfInput {
+                arm_switch_active: true,
+                ..idle_rc_ov_on
+            };
+
+            let non_neutral_mode = if legged {
+                CompanionMode::LeggedJointTargets(bbwire::LeggedJointTargets {
+                    active_mask: 0x0001,
+                    pos_le: [0; 32],
+                    vel_le: [0; 32],
+                    trq_le: [0; 32],
+                    kp_scale: [0; 16],
+                    kd_scale: [0; 16],
+                })
+            } else {
+                CompanionMode::TeleopVelocity {
+                    vx_m_s: 0.5,
+                    vy_m_s: 0.0,
+                    vz_m_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                }
+            };
+            let neutral_modes: [Option<CompanionMode>; 3] = [
+                None,
+                Some(CompanionMode::HoldPosition),
+                Some(non_neutral_mode),
+            ];
+            let rc_variants = [idle_rc_ov_off, idle_rc_ov_on, non_idle_rc, hot_rc];
+
+            for &rc in &rc_variants {
+                for &comp_opt in &neutral_modes {
+                    let mut m = CommandMux::for_domain(domain);
+                    if let Some(mode) = comp_opt {
+                        m.update_companion_command(now_us, make_cmd(1, now_us, mode));
+                    }
+                    m.update_crsf(rc);
+                    let _ = m.step(now_us);
+                    assert!(!m.is_armed());
+
+                    let blockers_stat = m.arm_blockers(now_us, true);
+                    let blockers_moving = m.arm_blockers(now_us, false);
+                    assert_eq!(
+                        blockers_moving,
+                        blockers_stat | bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY
+                    );
+
+                    // Probe admission on the exact same fresh sample with only arm_switch_active raised.
+                    let mut probe = m.clone();
+                    let raised = CrsfInput {
+                        arm_switch_active: true,
+                        ..rc
+                    };
+                    probe.update_crsf(raised);
+                    let out = probe.step(now_us);
+                    let ready_bar_low =
+                        (blockers_stat & !bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW) == 0;
+                    assert_eq!(
+                        ready_bar_low, out.armed,
+                        "Required arm_blockers mismatch for {domain:?} rc={rc:?} comp={comp_opt:?} blockers={blockers_stat:#06x}"
+                    );
+                    if out.armed {
+                        // Armed state always reports 0 regardless of vehicle_stationary.
+                        assert_eq!(probe.arm_blockers(now_us, true), 0);
+                        assert_eq!(probe.arm_blockers(now_us, false), 0);
+                    }
+                }
+            }
+
+            // (c) Clean-disarm pending interval (bit 8):
+            //     Path 1: set_domain() with fresh low idle RC cached -> bit 6 | bit 8 until next clean low.
+            {
+                let other = if domain == VehicleDomain::Quadcopter {
+                    VehicleDomain::Rover
+                } else {
+                    VehicleDomain::Quadcopter
+                };
+                let mut m = CommandMux::for_domain(other);
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+                assert!(m.seen_clean_disarm());
+
+                m.set_domain(domain);
+                assert!(!m.seen_clean_disarm());
+                let pending = m.arm_blockers(now_us, true);
+                assert_eq!(
+                    pending,
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                        | bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING
+                );
+                assert_eq!(pending & bbwire::ARM_BLOCKER_RC_ARM_SWITCH_HOT, 0);
+                // Same-sample switch raise fails admission during pending interval.
+                let mut probe = m.clone();
+                probe.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_on
+                });
+                assert!(!probe.step(now_us).armed);
+                // Next clean low RC frame clears bit 8 and restores admission.
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+                assert_eq!(
+                    m.arm_blockers(now_us, true),
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                );
+                let mut probe_after = m.clone();
+                probe_after.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_on
+                });
+                assert!(probe_after.step(now_us).armed);
+            }
+
+            //     Path 2: CandidateCmd::CompanionAutonomous(AutonomousAction::Disarm) followed by
+            //     HoldPosition before the next low RC frame -> bit 6 | bit 8 until next clean low.
+            {
+                let mut m = CommandMux::for_domain(domain);
+                m.update_crsf(idle_rc_ov_off);
+                let _ = m.step(now_us);
+                assert!(m.seen_clean_disarm());
+
+                m.update_companion_command(
+                    now_us + 1_000,
+                    make_cmd(1, now_us + 1_000, CompanionMode::Disarmed),
+                );
+                let _ = m.step(now_us + 1_000);
+                assert!(!m.seen_clean_disarm());
+
+                m.update_companion_command(
+                    now_us + 4_000,
+                    make_cmd(2, now_us + 4_000, CompanionMode::HoldPosition),
+                );
+                let _ = m.step(now_us + 4_000);
+                let pending = m.arm_blockers(now_us + 4_000, true);
+                assert_eq!(
+                    pending,
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                        | bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING
+                );
+                let mut probe = m.clone();
+                probe.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_off
+                });
+                assert!(!probe.step(now_us + 4_000).armed);
+
+                // Next clean low RC frame clears bit 8.
+                let fresh_low = make_rc(
+                    now_us + 20_000,
+                    now_us + 20_000,
+                    RcLinkStatsTimeout::Standard150Ms,
+                    false,
+                    false,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                m.update_crsf(fresh_low);
+                let _ = m.step(now_us + 20_000);
+                assert_eq!(
+                    m.arm_blockers(now_us + 20_000, true),
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                );
+            }
+
+            //     Path 3: Optional -> Required set_rc_policy() with fresh low idle RC cached ->
+            //     bit 6 | bit 8 until the next clean low RC frame.
+            {
+                let mut m = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+                assert!(m.seen_clean_disarm());
+
+                m.set_rc_policy(RcPolicy::Required);
+                assert!(!m.seen_clean_disarm());
+                let pending = m.arm_blockers(now_us, true);
+                assert_eq!(
+                    pending,
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                        | bbwire::ARM_BLOCKER_RC_CLEAN_DISARM_PENDING
+                );
+                assert_eq!(pending & bbwire::ARM_BLOCKER_RC_ARM_SWITCH_HOT, 0);
+                let mut probe = m.clone();
+                probe.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_on
+                });
+                assert!(!probe.step(now_us).armed);
+
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+                assert_eq!(
+                    m.arm_blockers(now_us, true),
+                    bbwire::ARM_BLOCKER_RC_ARM_SWITCH_LOW
+                );
+                let mut probe_after = m.clone();
+                probe_after.update_crsf(CrsfInput {
+                    arm_switch_active: true,
+                    ..idle_rc_ov_on
+                });
+                assert!(probe_after.step(now_us).armed);
+            }
+
+            // (d) Independent complete stationarity for Required readiness (including missing,
+            //     stale, or moving legged joints).
+            if let Some(sup_cfg) = LeggedSupervisorConfig::default_for_domain(domain) {
+                let mut m = CommandMux::for_domain(domain);
+                m.update_crsf(idle_rc_ov_on);
+                let _ = m.step(now_us);
+
+                let mask = sup_cfg.joint_mask();
+                let quiet_jt = JointBusTelemetry {
+                    uptime_us: now_us,
+                    active_mask: mask,
+                    ..JointBusTelemetry::empty()
+                };
+                assert!(quiet_jt.is_stationary(
+                    mask,
+                    LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+                    now_us,
+                    LEGGED_STATIONARY_MAX_AGE_US,
+                ));
+                assert_eq!(
+                    m.arm_blockers(now_us, true) & bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY,
+                    0
+                );
+
+                // Missing bit, stale > 20_000 us, and moving > 0.08 rad/s each force non-stationary.
+                let bad_jts = [
+                    JointBusTelemetry {
+                        active_mask: mask & !1,
+                        ..quiet_jt
+                    },
+                    JointBusTelemetry {
+                        uptime_us: now_us - LEGGED_STATIONARY_MAX_AGE_US - 1,
+                        ..quiet_jt
+                    },
+                    JointBusTelemetry {
+                        vel_rad_s: {
+                            let mut v = [0.0; 16];
+                            v[0] = LEGGED_STATIONARY_JOINT_VEL_RAD_S + 0.01;
+                            v
+                        },
+                        ..quiet_jt
+                    },
+                ];
+                for jt in bad_jts {
+                    let joints_stat = jt.is_stationary(
+                        mask,
+                        LEGGED_STATIONARY_JOINT_VEL_RAD_S,
+                        now_us,
+                        LEGGED_STATIONARY_MAX_AGE_US,
+                    );
+                    assert!(!joints_stat);
+                    assert_ne!(
+                        m.arm_blockers(now_us, joints_stat)
+                            & bbwire::ARM_BLOCKER_VEHICLE_NOT_STATIONARY,
+                        0
+                    );
+                    // Physical RC admission ignores motion (unchanged CommandMux behavior).
+                    let mut rc_probe = m.clone();
+                    rc_probe.update_crsf(CrsfInput {
+                        arm_switch_active: true,
+                        ..idle_rc_ov_on
+                    });
+                    assert!(rc_probe.step(now_us).armed);
+                }
+            }
+
+            // 3. Disarmed RcPolicy::Optional: arm_blockers == 0 iff request_network_arm_at == Ok(()),
+            //    keeping RC_ARM_SWITCH_LOW veto and complete stationarity inside the actual oracle.
+            for prior_disarm in [false, true] {
+                for comp_case in [0u8, 1, 2] {
+                    // 0 = none, 1 = neutral HoldPosition, 2 = non-neutral
+                    for rc_case in [0u8, 1, 2, 3, 4] {
+                        // 0 = absent, 1 = stale low, 2 = fresh low (veto), 3 = fresh high + ov off, 4 = fresh high + ov on (veto)
+                        for vehicle_stationary in [false, true] {
+                            let mut m = CommandMux::with_rc_policy(domain, RcPolicy::Optional);
+                            let mut seq = 1u32;
+                            if prior_disarm {
+                                m.update_companion_command(
+                                    now_us - 10_000,
+                                    make_cmd(seq, now_us - 10_000, CompanionMode::Disarmed),
+                                );
+                                let _ = m.step(now_us - 10_000);
+                                seq += 1;
+                            }
+                            match comp_case {
+                                1 => {
+                                    m.update_companion_command(
+                                        now_us,
+                                        make_cmd(seq, now_us, CompanionMode::HoldPosition),
+                                    );
+                                }
+                                2 => {
+                                    m.update_companion_command(
+                                        now_us,
+                                        make_cmd(seq, now_us, non_neutral_mode),
+                                    );
+                                }
+                                _ => {}
+                            }
+                            match rc_case {
+                                1 => m.update_crsf(make_rc(
+                                    now_us - CRSF_TIMEOUT_US - 1,
+                                    now_us,
+                                    RcLinkStatsTimeout::Standard150Ms,
+                                    false,
+                                    false,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                )),
+                                2 => m.update_crsf(make_rc(
+                                    now_us,
+                                    now_us,
+                                    RcLinkStatsTimeout::Standard150Ms,
+                                    false,
+                                    false,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                )),
+                                3 => m.update_crsf(make_rc(
+                                    now_us,
+                                    now_us,
+                                    RcLinkStatsTimeout::Standard150Ms,
+                                    true,
+                                    false,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                )),
+                                4 => m.update_crsf(make_rc(
+                                    now_us,
+                                    now_us,
+                                    RcLinkStatsTimeout::Standard150Ms,
+                                    true,
+                                    true,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                )),
+                                _ => {}
+                            }
+                            let _ = m.step(now_us);
+                            let blockers = m.arm_blockers(now_us, vehicle_stationary);
+
+                            let mut probe = m.clone();
+                            let outcome = probe.request_network_arm_at(
+                                now_us,
+                                now_us,
+                                NetworkArmRequest {
+                                    seq: 1,
+                                    timestamp_us: now_us,
+                                    clock_locked: true,
+                                    vehicle_stationary,
+                                },
+                            );
+                            assert_eq!(
+                                blockers == 0,
+                                outcome.is_ok(),
+                                "Optional arm_blockers mismatch for {domain:?} prior_disarm={prior_disarm} comp={comp_case} rc={rc_case} stat={vehicle_stationary}: blockers={blockers:#06x} outcome={outcome:?}"
+                            );
+                            if outcome.is_ok() {
+                                assert_eq!(probe.arm_blockers(now_us, false), 0);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

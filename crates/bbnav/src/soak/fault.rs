@@ -384,6 +384,7 @@ where
                 param_status: bbwire::ParamLoadStatus::Loaded,
                 active_authority: prev_authority,
                 armed: true,
+                arm_blockers: 0,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 imu: bbwire::ImuTelemetry::Unavailable,
                 imu_fault_count: 0,
@@ -1312,6 +1313,7 @@ mod tests {
                 param_status: bbwire::ParamLoadStatus::Loaded,
                 active_authority: ControlAuthority::CompanionAutonomous,
                 armed: true,
+                arm_blockers: 0,
                 quat_wxyz: [1.0, 0.0, 0.0, 0.0],
                 imu: bbwire::ImuTelemetry::Unavailable,
                 imu_fault_count: 0,
@@ -1505,7 +1507,7 @@ mod tests {
             if (6_027..=6_032).contains(&tick) {
                 checked_pre_arrival_ticks += 1;
                 assert_eq!(obs.boot_session_epoch, 1);
-                assert_eq!(obs.health.rx_frames_ok, 1_707);
+                assert_eq!(obs.health.rx_frames_ok, 1_714);
                 assert_eq!(obs.health.rx_telemetry_frames, 1_506);
                 assert_eq!(obs.health.rx_pong_frames, 194);
                 assert_eq!(obs.health.valid_clock_samples, 194);
@@ -1519,7 +1521,7 @@ mod tests {
                 checked_arrival_tick = true;
                 assert_eq!(now_comp_us, 6_284_900);
                 assert_eq!(obs.boot_session_epoch, 1);
-                assert_eq!(obs.health.rx_frames_ok, 1_710);
+                assert_eq!(obs.health.rx_frames_ok, 1_717);
                 assert_eq!(obs.health.rx_telemetry_frames, 1_508);
                 assert_eq!(obs.health.rx_pong_frames, 195);
                 assert_eq!(obs.health.valid_clock_samples, 194);
