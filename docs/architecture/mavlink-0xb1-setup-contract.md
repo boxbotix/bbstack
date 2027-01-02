@@ -192,10 +192,11 @@ Every non-padding field of `bbcore::param::ParamBlock` (`crates/bbcore/src/param
 | `33` | `BOAT_YAWR_KP` | `12` | `gains.boat_yaw_rate_kp` | `120..124` | `REAL32 (9)` | `norm/(rad/s)` | Read-only in M2.6 (`1b` candidate) |
 | `34` | `BOAT_LAT_TRIM_KP` | `16` | `gains.boat_lat_trim_kp` | `124..128` | `REAL32 (9)` | `(rad/s)/(m/s)` | Read-only in M2.6 (`1b` candidate) |
 
-**Bound M2.6 ingress & read-only rules (`#227` `issuecomment-8289930120`, implemented in `#230`):**
-- On `UntrustedNetworkTelemetryOnly`, inbound `#20`, `#21`, and `#23` are silently dropped (`~35x` UDP amplification guard).
-- Before a current-boot Wire v8 `ParamSnapshot` arrives (`#229`), the adapter withholds `#22 PARAM_VALUE` replies rather than fabricating defaults.
-- In M2.6, `#23 PARAM_SET` on trusted ingress (`LoopbackTrusted` or verified `NetworkSigned`) mutates zero state, echoes `#22 PARAM_VALUE` with the unchanged MCU value when the target `param_id` exists in the snapshot, and emits a `<= 50 B` `#253 STATUSTEXT` (`MAV_SEVERITY_WARNING`) refusal notice.
+**Bound M2.6 ingress & read-only rules (`#227` `issuecomment-8289930120`, bound in `#230`):**
+- On `UntrustedNetworkTelemetryOnly`, inbound `#20`, `#21`, and `#23` are silently dropped (`~35x` UDP amplification guard) and never select or redirect `last_peer`.
+- Before a current-boot valid `Loaded` Wire v8 `ParamSnapshot` arrives (`#229`), or after reboot/blackout clears it, the adapter withholds `#22 PARAM_VALUE` replies rather than fabricating defaults.
+- On trusted ingress (`LoopbackTrusted` and verified `NetworkSigned`), addressed `#21 PARAM_REQUEST_LIST` emits a synchronous burst of all `35` `#22 PARAM_VALUE` frames (`0..=34`) and addressed `#20 PARAM_REQUEST_READ` resolves `param_index == -1` by first-NUL `param_id` slice or `param_index in 0..35` by index (ignoring `param_id`) and stays silent on unknown `param_id` or out-of-range/invalid `param_index`. `#21` and valid `#20` share the same resolver for `NetworkSigned` `5 s` start clock-bound / startup-watermark exemption (while enforcing signature and replay checks; skewed invalid/unknown `#20` fails signed admission silently with replay state unchanged). All `#22`/`#253` replies route strictly to the requesting peer socket without redirecting periodic telemetry `last_peer`; inbound `#22` stays permanently ignored.
+- In M2.6, `#23 PARAM_SET` stays subject to the existing `NetworkSigned` `5 s` start clock bound, startup watermark, and target addressing rules. For every admitted, addressed `#23`, the adapter mutates zero parameter, vehicle, or teleop state, echoes `#22 PARAM_VALUE` with the unchanged MCU value first only if `param_id` resolves and a valid current-boot `Loaded` snapshot is available, and always follows the echo (or responds alone) with one `#253 STATUSTEXT` (`MAV_SEVERITY_WARNING`) containing the fixed ASCII text `PARAM: read-only` (`16 B <= 50 B`). All nine permanent safety exclusions in `§ 2.2` remain enforced unconditionally in M2.6 and MUST be preserved when future item `1b` introduces writes.
 
 ---
 
@@ -283,6 +284,6 @@ Every line is strict ASCII `<= 50 B` (`MAX_STATUSTEXT_LEN = 50`) and maps 1-to-1
 
 ---
 
-## 6. Provisional Runtime Details Left Open for `#229`–`#231` `(Provisional)`
+## 6. Provisional Runtime Details Left Open for `#231` `(Provisional)`
 
-> **Provisional Status:** `#228`'s `MAV_CMD_REQUEST_MESSAGE (512)` parameter-validation and `DirectBench` pre-`Loaded` gating rules are now bound in `§ 4.2`. Only additional runtime details left open by the owner decisions in `#227` `issuecomment-8289930120` — such as `#21 PARAM_REQUEST_LIST` burst vs. paced per-tick emission scheduling, unknown `param_id` / out-of-range `param_index` reply handling on `#20` / `#23`, exact `arm_blockers` Wire v8 bit positions (`#229`), and disarmed `STATUSTEXT` transition debounce cadence (`#231`) — remain provisional until `#229`–`#231`'s own approved designs and executable tests adopt or revise them.
+> **Provisional Status:** `#228`'s `MAV_CMD_REQUEST_MESSAGE (512)` parameter-validation and `DirectBench` pre-`Loaded` gating rules are bound in `§ 4.2`, `#229`'s Wire v8 `ParamSnapshot` and `arm_blockers` bit positions (`0..=8`) are bound in `bbwire` and `§ 5.2`, and `#230`'s `#21` synchronous 35-frame burst, `#20` first-NUL lookup / silent unknown handling, requester-only routing, and `#23` unconditional `PARAM: read-only` refusal rules are bound in `§ 3`. Only additional `#231` runtime details left open by the owner decisions in `#227` `issuecomment-8289930120` — such as disarmed `STATUSTEXT` transition debounce cadence — remain provisional until `#231`'s own approved design and executable tests adopt or revise them.

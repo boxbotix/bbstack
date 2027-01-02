@@ -24,7 +24,7 @@ use bbcore::{
 };
 use bbwire::{
     CompanionCommand, CompanionMode, ControlAuthority, McuTelemetry, ParamLoadStatus,
-    VehicleDomain, WIRE_BUILD_ID,
+    ParamSnapshot, ParamSnapshotValues, VehicleDomain, WIRE_BUILD_ID,
 };
 use sha2::{Digest, Sha256};
 
@@ -2647,6 +2647,10 @@ pub struct EdgeStateInput {
     /// Current-boot MCU `HelloFrame.build_id` from `TrunkHealthSnapshot.peer_build_id` (`None`
     /// prior to the first current-boot `HelloFrame` or after boot/stale invalidation).
     pub mcu_build_id: Option<u64>,
+    /// Current-boot session-validated Wire v8 `ParamSnapshot` from
+    /// `TrunkStateObservation.param_snapshot` (`None` prior to snapshot arrival or after
+    /// boot/stale invalidation).
+    pub param_snapshot: Option<ParamSnapshot>,
     pub local_position: Option<LocalPositionSample>,
     pub global_position: Option<GlobalPositionSample>,
 }
@@ -2734,6 +2738,7 @@ pub struct MavlinkEdgeAdapter {
     latest_trunk_state: Option<TrunkStateCache>,
     latest_pose_2d: Option<Pose2dCache>,
     latest_mcu_build_id: Option<u64>,
+    latest_param_snapshot: Option<ParamSnapshotValues>,
     mission: crate::mission::MissionController,
     last_emitted_hb: Option<EmittedHeartbeatState>,
     last_heartbeat_tx_us: Option<u64>,
@@ -2784,6 +2789,7 @@ impl MavlinkEdgeAdapter {
             latest_trunk_state: None,
             latest_pose_2d: None,
             latest_mcu_build_id: None,
+            latest_param_snapshot: None,
             mission: crate::mission::MissionController::new(),
             last_emitted_hb: None,
             last_heartbeat_tx_us: None,
@@ -2898,6 +2904,15 @@ impl MavlinkEdgeAdapter {
         self.latest_mcu_build_id = build_id;
     }
 
+    /// Refreshes the cached current-boot validated `Loaded` `ParamSnapshotValues` from live trunk
+    /// state before UDP dispatch so `#20`–`#23` reflect newly arrived snapshots (or boot/blackout
+    /// clears) immediately without waiting for the next `20 ms` `poll_outbound` tick.
+    pub(crate) fn set_param_snapshot(&mut self, snapshot: Option<ParamSnapshot>) {
+        self.latest_param_snapshot = snapshot
+            .filter(ParamSnapshot::is_valid)
+            .and_then(|s| s.values);
+    }
+
     /// Clears any staged companion mode and teleop deadman latch (e.g. on an MCU boot-session
     /// change) so stale pre-reboot modes are never restaged onto a freshly booted MCU.
     pub fn clear_staged_mode(&mut self) {
@@ -2908,6 +2923,7 @@ impl MavlinkEdgeAdapter {
         self.latest_trunk_state = None;
         self.latest_pose_2d = None;
         self.latest_mcu_build_id = None;
+        self.latest_param_snapshot = None;
         self.mission.clear_upload_staging();
     }
 
@@ -3202,6 +3218,7 @@ impl MavlinkEdgeAdapter {
     pub fn poll_outbound(&mut self, now_us: u64, input: &EdgeStateInput) -> Vec<MavlinkFrame> {
         self.link_tier = input.link_tier;
         self.latest_mcu_build_id = input.mcu_build_id;
+        self.set_param_snapshot(input.mcu_build_id.and(input.param_snapshot));
         let param_status = input.telemetry.param_status;
         let param_fault = param_status != ParamLoadStatus::Loaded;
         if !param_fault && let Some(domain) = input.telemetry.domain {
@@ -3579,12 +3596,16 @@ impl MavlinkEdgeAdapter {
         (true, self.evaluate_trusted(now_us, &rx.frame))
     }
 
-    /// Stop commands, heartbeats, and supported read-only `#148 AUTOPILOT_VERSION` queries skip
-    /// the start-command clock bound (`OPEN-Q-4`, `#228`). Every other frame, including commands
-    /// this adapter does not translate, is held to it (fail closed).
+    /// Stop commands, heartbeats, supported read-only `#148 AUTOPILOT_VERSION` queries (`#228`),
+    /// and valid read-only `#21 PARAM_REQUEST_LIST` / `#20 PARAM_REQUEST_READ` queries (`#230`)
+    /// skip the start-command clock bound (`OPEN-Q-4`). Every other frame, including `#23
+    /// PARAM_SET` and commands this adapter does not translate, is held to it (fail closed).
     fn exempt_from_start_clock_bound(&self, message: &MavlinkMessage) -> bool {
         match message {
-            MavlinkMessage::Heartbeat(_) => true,
+            MavlinkMessage::Heartbeat(_) | MavlinkMessage::ParamRequestList(_) => true,
+            MavlinkMessage::ParamRequestRead(req) => {
+                resolve_param_read_index(req.param_index, &req.param_id).is_some()
+            }
             MavlinkMessage::CommandLong(cmd) => match cmd.command {
                 MAV_CMD_NAV_LOITER_UNLIM => true,
                 MAV_CMD_COMPONENT_ARM_DISARM => cmd.param1 == 0.0,
@@ -3727,6 +3748,69 @@ impl MavlinkEdgeAdapter {
                     sitl_fault: None,
                 }
             }
+            MavlinkMessage::ParamRequestList(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let Some(values) = self.latest_param_snapshot else {
+                    return InboundOutcome::none();
+                };
+                let outbound_frames = (0..PARAM_DESCRIPTORS.len())
+                    .map(|idx| {
+                        self.next_frame(MavlinkMessage::ParamValue(project_param_value(
+                            idx, &values,
+                        )))
+                    })
+                    .collect();
+                InboundOutcome {
+                    command: None,
+                    outbound_frames,
+                    sitl_fault: None,
+                }
+            }
+            MavlinkMessage::ParamRequestRead(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let (Some(idx), Some(values)) = (
+                    resolve_param_read_index(msg.param_index, &msg.param_id),
+                    self.latest_param_snapshot,
+                ) else {
+                    return InboundOutcome::none();
+                };
+                InboundOutcome {
+                    command: None,
+                    outbound_frames: vec![self.next_frame(MavlinkMessage::ParamValue(
+                        project_param_value(idx, &values),
+                    ))],
+                    sitl_fault: None,
+                }
+            }
+            MavlinkMessage::ParamSet(msg) => {
+                if !self.targets_this_node(msg.target_system, msg.target_component) {
+                    return InboundOutcome::none();
+                }
+                let mut outbound_frames = Vec::with_capacity(2);
+                if let (Some(idx), Some(values)) = (
+                    lookup_param_index_by_id(&msg.param_id),
+                    self.latest_param_snapshot,
+                ) {
+                    outbound_frames.push(self.next_frame(MavlinkMessage::ParamValue(
+                        project_param_value(idx, &values),
+                    )));
+                }
+                outbound_frames.push(self.next_frame(MavlinkMessage::StatusText(StatusTextMsg {
+                    severity: MAV_SEVERITY_WARNING,
+                    text: PARAM_READ_ONLY_STATUSTEXT.to_string(),
+                    id: 0,
+                    chunk_seq: 0,
+                })));
+                InboundOutcome {
+                    command: None,
+                    outbound_frames,
+                    sitl_fault: None,
+                }
+            }
             MavlinkMessage::SysStatus(_)
             | MavlinkMessage::AttitudeQuaternion(_)
             | MavlinkMessage::LocalPositionNed(_)
@@ -3737,11 +3821,7 @@ impl MavlinkEdgeAdapter {
             | MavlinkMessage::CommandAck(_)
             | MavlinkMessage::StatusText(_)
             | MavlinkMessage::AutopilotVersion(_)
-            // shortcut: ignore decoded #20-#23 PARAM_* frames until #230 implements read-only parameter serving
-            | MavlinkMessage::ParamRequestRead(_)
-            | MavlinkMessage::ParamRequestList(_)
-            | MavlinkMessage::ParamValue(_)
-            | MavlinkMessage::ParamSet(_) => InboundOutcome::none(),
+            | MavlinkMessage::ParamValue(_) => InboundOutcome::none(),
         }
     }
 
@@ -3989,8 +4069,9 @@ impl MavlinkEdgeAdapter {
     }
 
     fn autopilot_version_capabilities(&self) -> u64 {
-        // shortcut: omit MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST until #230 activates read-only PARAM_* serving
-        let mut caps = MAV_PROTOCOL_CAPABILITY_MAVLINK2 | MAV_PROTOCOL_CAPABILITY_MISSION_INT;
+        let mut caps = MAV_PROTOCOL_CAPABILITY_MAVLINK2
+            | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+            | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST;
         let is_rigid = matches!(
             self.domain,
             VehicleDomain::Quadcopter | VehicleDomain::Rover | VehicleDomain::SurfaceBoat
@@ -4016,6 +4097,224 @@ impl MavlinkEdgeAdapter {
             os_custom_version: [0u8; 8],
             uid2: [0u8; 18],
         }
+    }
+}
+
+/// Fixed `#253 STATUSTEXT` refusal text for M2.6 read-only `#23 PARAM_SET` (`16 B <= 50 B` ASCII).
+const PARAM_READ_ONLY_STATUSTEXT: &str = "PARAM: read-only";
+
+struct ParamDescriptor {
+    name: &'static [u8],
+    param_type: u8,
+    extract: fn(&ParamSnapshotValues) -> f32,
+}
+
+/// Fixed 35-entry `<= 16 B` `param_id` projection of `BBPM` v2 `ParamBlock` / `DomainGains`
+/// (`docs/architecture/mavlink-0xb1-setup-contract.md` § 3, indices `0..=34`).
+const PARAM_DESCRIPTORS: [ParamDescriptor; 35] = [
+    ParamDescriptor {
+        name: b"CAL_GYRO0_XOFF",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gyro_bias_rad_s[0],
+    },
+    ParamDescriptor {
+        name: b"CAL_GYRO0_YOFF",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gyro_bias_rad_s[1],
+    },
+    ParamDescriptor {
+        name: b"CAL_GYRO0_ZOFF",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gyro_bias_rad_s[2],
+    },
+    ParamDescriptor {
+        name: b"CAL_ACC0_XOFF",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.accel_bias_m_s2[0],
+    },
+    ParamDescriptor {
+        name: b"CAL_ACC0_YOFF",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.accel_bias_m_s2[1],
+    },
+    ParamDescriptor {
+        name: b"CAL_ACC0_ZOFF",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.accel_bias_m_s2[2],
+    },
+    ParamDescriptor {
+        name: b"CAL_ACC0_XSCALE",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.accel_scale[0],
+    },
+    ParamDescriptor {
+        name: b"CAL_ACC0_YSCALE",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.accel_scale[1],
+    },
+    ParamDescriptor {
+        name: b"CAL_ACC0_ZSCALE",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.accel_scale[2],
+    },
+    ParamDescriptor {
+        name: b"SYS_IMU_ROT",
+        param_type: MAV_PARAM_TYPE_UINT8,
+        extract: |v| f32::from(v.imu_rotation),
+    },
+    ParamDescriptor {
+        name: b"SYS_VEH_DOMAIN",
+        param_type: MAV_PARAM_TYPE_UINT8,
+        extract: |v| f32::from(v.vehicle_domain),
+    },
+    ParamDescriptor {
+        name: b"SYS_ACT_PWM_HZ",
+        param_type: MAV_PARAM_TYPE_UINT16,
+        extract: |v| f32::from(v.actuator_pwm_hz),
+    },
+    ParamDescriptor {
+        name: b"SYS_RC_RX_MODE",
+        param_type: MAV_PARAM_TYPE_UINT8,
+        extract: |v| f32::from(v.rc_receiver_mode),
+    },
+    ParamDescriptor {
+        name: b"SYS_RC_POLICY",
+        param_type: MAV_PARAM_TYPE_UINT8,
+        extract: |v| f32::from(v.rc_policy),
+    },
+    ParamDescriptor {
+        name: b"SYS_TRUNK_BAUD",
+        param_type: MAV_PARAM_TYPE_UINT8,
+        extract: |v| f32::from(v.trunk_baud),
+    },
+    ParamDescriptor {
+        name: b"QUAD_HOVER_THR",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[0],
+    },
+    ParamDescriptor {
+        name: b"QUAD_DESC_THR",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[1],
+    },
+    ParamDescriptor {
+        name: b"QUAD_DESC_MAX",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[2],
+    },
+    ParamDescriptor {
+        name: b"QUAD_MAX_TILT",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[3],
+    },
+    ParamDescriptor {
+        name: b"QUAD_MAX_YAWR",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[4],
+    },
+    ParamDescriptor {
+        name: b"QUAD_VEL_XY_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[5],
+    },
+    ParamDescriptor {
+        name: b"QUAD_VEL_Z_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[6],
+    },
+    ParamDescriptor {
+        name: b"QUAD_ATT_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[7],
+    },
+    ParamDescriptor {
+        name: b"QUAD_RATE_RP_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[8],
+    },
+    ParamDescriptor {
+        name: b"QUAD_RATE_YAW_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[9],
+    },
+    ParamDescriptor {
+        name: b"ROVER_MAX_SPD",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[10],
+    },
+    ParamDescriptor {
+        name: b"ROVER_MAX_YAWR",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[11],
+    },
+    ParamDescriptor {
+        name: b"ROVER_SPD_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[12],
+    },
+    ParamDescriptor {
+        name: b"ROVER_YAWR_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[13],
+    },
+    ParamDescriptor {
+        name: b"ROVER_COURSE_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[14],
+    },
+    ParamDescriptor {
+        name: b"BOAT_MAX_SURGE",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[15],
+    },
+    ParamDescriptor {
+        name: b"BOAT_MAX_YAWR",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[16],
+    },
+    ParamDescriptor {
+        name: b"BOAT_SURGE_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[17],
+    },
+    ParamDescriptor {
+        name: b"BOAT_YAWR_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[18],
+    },
+    ParamDescriptor {
+        name: b"BOAT_LAT_TRIM_KP",
+        param_type: MAV_PARAM_TYPE_REAL32,
+        extract: |v| v.gains[19],
+    },
+];
+
+fn lookup_param_index_by_id(raw: &[u8; MAX_PARAM_ID_LEN]) -> Option<usize> {
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(MAX_PARAM_ID_LEN);
+    let needle = &raw[..len];
+    PARAM_DESCRIPTORS.iter().position(|d| d.name == needle)
+}
+
+fn resolve_param_read_index(param_index: i16, param_id: &[u8; MAX_PARAM_ID_LEN]) -> Option<usize> {
+    if param_index == -1 {
+        lookup_param_index_by_id(param_id)
+    } else {
+        usize::try_from(param_index)
+            .ok()
+            .filter(|&idx| idx < PARAM_DESCRIPTORS.len())
+    }
+}
+
+fn project_param_value(idx: usize, values: &ParamSnapshotValues) -> ParamValueMsg {
+    let desc = &PARAM_DESCRIPTORS[idx];
+    let mut param_id = [0u8; MAX_PARAM_ID_LEN];
+    param_id[..desc.name.len()].copy_from_slice(desc.name);
+    ParamValueMsg {
+        param_value: (desc.extract)(values),
+        param_count: PARAM_DESCRIPTORS.len() as u16,
+        param_index: idx as u16,
+        param_id,
+        param_type: desc.param_type,
     }
 }
 
@@ -4323,6 +4622,7 @@ mod tests {
             companion_trunk_healthy: true,
             last_rtt_us: Some(420),
             mcu_build_id: Some(WIRE_BUILD_ID),
+            param_snapshot: None,
             local_position: Some(LocalPositionSample {
                 pos_ned_m: [12.5, -4.25, 0.0],
                 vel_ned_m_s: [1.8, 0.35, 0.0],
@@ -12088,10 +12388,23 @@ mod tests {
                 .is_some()
         );
         for (i, f) in setup_frames.iter().enumerate() {
-            assert_eq!(
-                lb.handle_inbound_frame(1_050_000 + (i as u64) * 1_000, f),
-                InboundOutcome::none()
-            );
+            let out = lb.handle_inbound_frame(1_050_000 + (i as u64) * 1_000, f);
+            if matches!(f.message, MavlinkMessage::ParamSet(_)) {
+                assert!(out.command.is_none());
+                assert!(out.sitl_fault.is_none());
+                assert_eq!(out.outbound_frames.len(), 1);
+                assert_eq!(
+                    out.outbound_frames[0].message,
+                    MavlinkMessage::StatusText(StatusTextMsg {
+                        severity: MAV_SEVERITY_WARNING,
+                        text: "PARAM: read-only".to_string(),
+                        id: 0,
+                        chunk_seq: 0,
+                    })
+                );
+            } else {
+                assert_eq!(out, InboundOutcome::none());
+            }
         }
         assert_eq!(
             lb.current_companion_mode(1_200_000),
@@ -12247,14 +12560,28 @@ mod tests {
             signed.handle_inbound_received(1_025_000, past_wm, &forged_519),
             InboundOutcome::none()
         );
-        // Admitted setup frames remain silent in Slice 1.
+        // Admitted setup frames before ParamSnapshot: #20/#21 withheld, #22/#148 permanently
+        // ignored, and #23 emits only the read-only STATUSTEXT refusal (zero #22, zero mutation).
         for (i, f) in setup_frames.iter().enumerate() {
             let ts = past_wm + (i as u64) + 1;
             let rx = signed_rx(f, &key, 1, ts);
-            assert_eq!(
-                signed.handle_inbound_received(1_030_000 + (i as u64) * 1_000, ts, &rx),
-                InboundOutcome::none()
-            );
+            let out = signed.handle_inbound_received(1_030_000 + (i as u64) * 1_000, ts, &rx);
+            if matches!(f.message, MavlinkMessage::ParamSet(_)) {
+                assert!(out.command.is_none());
+                assert!(out.sitl_fault.is_none());
+                assert_eq!(out.outbound_frames.len(), 1);
+                assert_eq!(
+                    out.outbound_frames[0].message,
+                    MavlinkMessage::StatusText(StatusTextMsg {
+                        severity: MAV_SEVERITY_WARNING,
+                        text: "PARAM: read-only".to_string(),
+                        id: 0,
+                        chunk_seq: 0,
+                    })
+                );
+            } else {
+                assert_eq!(out, InboundOutcome::none());
+            }
         }
         // Admitted unsupported 512(300), 401, and deprecated 519 answer UNSUPPORTED.
         for (i, (cmd_id, p1)) in [
@@ -12398,7 +12725,7 @@ mod tests {
             assert_eq!(v.middleware_custom_version, WIRE_BUILD_ID.to_le_bytes());
             assert_eq!(v.os_custom_version, [0u8; 8]);
             assert_eq!(v.uid2, [0u8; 18]);
-            assert_eq!(v.capabilities, 8_192 | 4 | 128);
+            assert_eq!(v.capabilities, 8_192 | 4 | 131_072 | 128);
         }
         // Querying #148 does not refresh the 300_000 us teleop deadman.
         assert_eq!(
@@ -12476,8 +12803,7 @@ mod tests {
             | MAV_PROTOCOL_CAPABILITY_FLIGHT_TERMINATION
             | MAV_PROTOCOL_CAPABILITY_COMPASS_CALIBRATION
             | MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
-            | MAV_PROTOCOL_CAPABILITY_MISSION_RALLY
-            | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST;
+            | MAV_PROTOCOL_CAPABILITY_MISSION_RALLY;
 
         let domains = [
             (VehicleDomain::Quadcopter, true),
@@ -12512,9 +12838,9 @@ mod tests {
                     ),
                 ));
                 let expected_caps = if is_rigid && allows_vel {
-                    8_192 | 4 | 128
+                    8_192 | 4 | 131_072 | 128
                 } else {
-                    8_192 | 4
+                    8_192 | 4 | 131_072
                 };
                 assert_eq!(
                     v.capabilities, expected_caps,
@@ -12923,5 +13249,794 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // spec: mavlink-edge / Runtime read-only 0xB1 MAVLink PARAM_* list/read service and permanent safety fence
+    #[test]
+    fn param_service_reference_model_withholding_lookup_fence_and_ingress() {
+        let pad_id = |name: &[u8]| -> [u8; MAX_PARAM_ID_LEN] {
+            let mut out = [0u8; MAX_PARAM_ID_LEN];
+            out[..name.len()].copy_from_slice(name);
+            out
+        };
+
+        // Independent 35-field distinguishable snapshot matching docs/architecture/mavlink-0xb1-setup-contract.md § 3.
+        let vals1 = ParamSnapshotValues {
+            gyro_bias_rad_s: [-0.0125, 0.025, -0.0375],
+            accel_bias_m_s2: [0.125, -0.25, 0.375],
+            accel_scale: [1.01, 0.99, 1.02],
+            imu_rotation: 1,
+            vehicle_domain: 2,
+            actuator_pwm_hz: 400,
+            rc_receiver_mode: 3,
+            rc_policy: 1,
+            trunk_baud: 1,
+            gains: [
+                0.55, // 15 QUAD_HOVER_THR
+                0.35, // 16 QUAD_DESC_THR
+                0.45, // 17 QUAD_DESC_MAX
+                0.61, // 18 QUAD_MAX_TILT
+                1.72, // 19 QUAD_MAX_YAWR
+                0.23, // 20 QUAD_VEL_XY_KP
+                0.34, // 21 QUAD_VEL_Z_KP
+                4.56, // 22 QUAD_ATT_KP
+                0.17, // 23 QUAD_RATE_RP_KP
+                0.28, // 24 QUAD_RATE_YAW_KP (16 B)
+                2.59, // 25 ROVER_MAX_SPD
+                1.81, // 26 ROVER_MAX_YAWR
+                0.72, // 27 ROVER_SPD_KP
+                0.63, // 28 ROVER_YAWR_KP
+                1.44, // 29 ROVER_COURSE_KP
+                1.95, // 30 BOAT_MAX_SURGE
+                1.16, // 31 BOAT_MAX_YAWR
+                0.87, // 32 BOAT_SURGE_KP
+                0.58, // 33 BOAT_YAWR_KP
+                0.49, // 34 BOAT_LAT_TRIM_KP (16 B)
+            ],
+        };
+        let snap1 = ParamSnapshot {
+            session_nonce: 0x1001,
+            param_status: ParamLoadStatus::Loaded,
+            generation: 1,
+            values: Some(vals1),
+        };
+        assert!(snap1.is_valid());
+
+        // Independent literal oracle table derived directly from contract § 3.
+        let expected_table: [(&[u8], u8, f32); 35] = [
+            (b"CAL_GYRO0_XOFF", MAV_PARAM_TYPE_REAL32, -0.0125),
+            (b"CAL_GYRO0_YOFF", MAV_PARAM_TYPE_REAL32, 0.025),
+            (b"CAL_GYRO0_ZOFF", MAV_PARAM_TYPE_REAL32, -0.0375),
+            (b"CAL_ACC0_XOFF", MAV_PARAM_TYPE_REAL32, 0.125),
+            (b"CAL_ACC0_YOFF", MAV_PARAM_TYPE_REAL32, -0.25),
+            (b"CAL_ACC0_ZOFF", MAV_PARAM_TYPE_REAL32, 0.375),
+            (b"CAL_ACC0_XSCALE", MAV_PARAM_TYPE_REAL32, 1.01),
+            (b"CAL_ACC0_YSCALE", MAV_PARAM_TYPE_REAL32, 0.99),
+            (b"CAL_ACC0_ZSCALE", MAV_PARAM_TYPE_REAL32, 1.02),
+            (b"SYS_IMU_ROT", MAV_PARAM_TYPE_UINT8, 1.0),
+            (b"SYS_VEH_DOMAIN", MAV_PARAM_TYPE_UINT8, 2.0),
+            (b"SYS_ACT_PWM_HZ", MAV_PARAM_TYPE_UINT16, 400.0),
+            (b"SYS_RC_RX_MODE", MAV_PARAM_TYPE_UINT8, 3.0),
+            (b"SYS_RC_POLICY", MAV_PARAM_TYPE_UINT8, 1.0),
+            (b"SYS_TRUNK_BAUD", MAV_PARAM_TYPE_UINT8, 1.0),
+            (b"QUAD_HOVER_THR", MAV_PARAM_TYPE_REAL32, 0.55),
+            (b"QUAD_DESC_THR", MAV_PARAM_TYPE_REAL32, 0.35),
+            (b"QUAD_DESC_MAX", MAV_PARAM_TYPE_REAL32, 0.45),
+            (b"QUAD_MAX_TILT", MAV_PARAM_TYPE_REAL32, 0.61),
+            (b"QUAD_MAX_YAWR", MAV_PARAM_TYPE_REAL32, 1.72),
+            (b"QUAD_VEL_XY_KP", MAV_PARAM_TYPE_REAL32, 0.23),
+            (b"QUAD_VEL_Z_KP", MAV_PARAM_TYPE_REAL32, 0.34),
+            (b"QUAD_ATT_KP", MAV_PARAM_TYPE_REAL32, 4.56),
+            (b"QUAD_RATE_RP_KP", MAV_PARAM_TYPE_REAL32, 0.17),
+            (b"QUAD_RATE_YAW_KP", MAV_PARAM_TYPE_REAL32, 0.28),
+            (b"ROVER_MAX_SPD", MAV_PARAM_TYPE_REAL32, 2.59),
+            (b"ROVER_MAX_YAWR", MAV_PARAM_TYPE_REAL32, 1.81),
+            (b"ROVER_SPD_KP", MAV_PARAM_TYPE_REAL32, 0.72),
+            (b"ROVER_YAWR_KP", MAV_PARAM_TYPE_REAL32, 0.63),
+            (b"ROVER_COURSE_KP", MAV_PARAM_TYPE_REAL32, 1.44),
+            (b"BOAT_MAX_SURGE", MAV_PARAM_TYPE_REAL32, 1.95),
+            (b"BOAT_MAX_YAWR", MAV_PARAM_TYPE_REAL32, 1.16),
+            (b"BOAT_SURGE_KP", MAV_PARAM_TYPE_REAL32, 0.87),
+            (b"BOAT_YAWR_KP", MAV_PARAM_TYPE_REAL32, 0.58),
+            (b"BOAT_LAT_TRIM_KP", MAV_PARAM_TYPE_REAL32, 0.49),
+        ];
+        let expected_msg = |idx: usize| -> ParamValueMsg {
+            let (name, param_type, param_value) = expected_table[idx];
+            ParamValueMsg {
+                param_value,
+                param_count: 35,
+                param_index: idx as u16,
+                param_id: pad_id(name),
+                param_type,
+            }
+        };
+        let expected_warn = MavlinkMessage::StatusText(StatusTextMsg {
+            severity: MAV_SEVERITY_WARNING,
+            text: "PARAM: read-only".to_string(),
+            id: 0,
+            chunk_seq: 0,
+        });
+
+        let req_list = |seq: u8, target_sys: u8, target_comp: u8| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: target_sys,
+                target_component: target_comp,
+            }),
+        };
+        let req_read =
+            |seq: u8, target_sys: u8, target_comp: u8, param_index: i16, param_id: [u8; 16]| {
+                MavlinkFrame {
+                    sequence: seq,
+                    system_id: 255,
+                    component_id: 190,
+                    message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                        param_index,
+                        target_system: target_sys,
+                        target_component: target_comp,
+                        param_id,
+                    }),
+                }
+            };
+        let req_set = |seq: u8,
+                       target_sys: u8,
+                       target_comp: u8,
+                       param_id: [u8; 16],
+                       param_value: f32,
+                       param_type: u8| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamSet(ParamSetMsg {
+                param_value,
+                target_system: target_sys,
+                target_component: target_comp,
+                param_id,
+                param_type,
+            }),
+        };
+
+        let mut lb = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::SurfaceBoat,
+            LinkTier::SitlLocal,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+
+        // 1. Pre-snapshot withholding: #21/#20 emit nothing; #23 emits only PARAM: read-only.
+        assert_eq!(
+            lb.handle_inbound_frame(1_000, &req_list(1, 1, MAV_COMP_ID_AUTOPILOT1)),
+            InboundOutcome::none()
+        );
+        assert_eq!(
+            lb.handle_inbound_frame(
+                2_000,
+                &req_read(2, 1, MAV_COMP_ID_AUTOPILOT1, -1, pad_id(b"SYS_RC_POLICY"))
+            ),
+            InboundOutcome::none()
+        );
+        assert_eq!(
+            lb.handle_inbound_frame(3_000, &req_read(3, 1, MAV_COMP_ID_AUTOPILOT1, 0, [0; 16])),
+            InboundOutcome::none()
+        );
+        let pre_set = lb.handle_inbound_frame(
+            4_000,
+            &req_set(
+                4,
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                pad_id(b"SYS_RC_POLICY"),
+                0.0,
+                MAV_PARAM_TYPE_UINT8,
+            ),
+        );
+        assert!(pre_set.command.is_none());
+        assert!(pre_set.sitl_fault.is_none());
+        assert_eq!(pre_set.outbound_frames.len(), 1);
+        assert_eq!(pre_set.outbound_frames[0].message, expected_warn);
+
+        // 2. Non-Loaded and invalid snapshots must never populate the cache.
+        let mut bad_pwm = vals1;
+        bad_pwm.actuator_pwm_hz = 49;
+        let mut bad_nan = vals1;
+        bad_nan.gyro_bias_rad_s[0] = f32::NAN;
+        let mut bad_quad = vals1;
+        bad_quad.gains[1] = 0.50;
+        bad_quad.gains[2] = 0.45;
+        let rejected_snaps = [
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::CorruptUnrecovered,
+                generation: 0,
+                values: None,
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::FlashReadFailed,
+                generation: 0,
+                values: None,
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::UnsupportedNewerVersion,
+                generation: 2,
+                values: None,
+            },
+            ParamSnapshot {
+                session_nonce: 0,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 1,
+                values: Some(vals1),
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 0,
+                values: Some(vals1),
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: u32::MAX,
+                values: Some(vals1),
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 1,
+                values: Some(bad_pwm),
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 1,
+                values: Some(bad_nan),
+            },
+            ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 1,
+                values: Some(bad_quad),
+            },
+        ];
+        for bad in rejected_snaps {
+            lb.set_param_snapshot(Some(bad));
+            assert_eq!(
+                lb.handle_inbound_frame(5_000, &req_list(5, 1, MAV_COMP_ID_AUTOPILOT1)),
+                InboundOutcome::none(),
+                "invalid/non-Loaded snapshot must withhold #22: {bad:?}"
+            );
+        }
+
+        // 3. Valid Loaded snapshot via poll_outbound -> full 35-item #21 burst matches oracle bit-for-bit.
+        let mut input = sample_edge_input(LinkTier::SitlLocal);
+        input.param_snapshot = Some(snap1);
+        let _ = lb.poll_outbound(10_000, &input);
+
+        // Broadcast target (0, 0) and exact target (1, 1) both emit all 35 values in order 0..=34.
+        for (target_sys, target_comp) in [(1, MAV_COMP_ID_AUTOPILOT1), (0, 0)] {
+            let list_out = lb.handle_inbound_frame(11_000, &req_list(6, target_sys, target_comp));
+            assert!(list_out.command.is_none());
+            assert!(list_out.sitl_fault.is_none());
+            assert_eq!(list_out.outbound_frames.len(), 35);
+            for (idx, frame) in list_out.outbound_frames.iter().enumerate() {
+                assert_eq!(frame.system_id, 1);
+                assert_eq!(frame.component_id, MAV_COMP_ID_AUTOPILOT1);
+                match frame.message {
+                    MavlinkMessage::ParamValue(got) => {
+                        let want = expected_msg(idx);
+                        assert_eq!(got.param_index, want.param_index);
+                        assert_eq!(got.param_count, want.param_count);
+                        assert_eq!(got.param_id, want.param_id);
+                        assert_eq!(got.param_type, want.param_type);
+                        assert_eq!(got.param_value.to_bits(), want.param_value.to_bits());
+                    }
+                    ref other => panic!("expected #22 at idx {idx}, got {other:?}"),
+                }
+            }
+        }
+        // Off-target #21 stays silent.
+        assert_eq!(
+            lb.handle_inbound_frame(12_000, &req_list(7, 2, MAV_COMP_ID_AUTOPILOT1)),
+            InboundOutcome::none()
+        );
+        assert_eq!(
+            lb.handle_inbound_frame(12_500, &req_list(8, 1, 99)),
+            InboundOutcome::none()
+        );
+
+        // Distinguish all three binary {0, 1} fields (imu_rotation=9, rc_policy=13, trunk_baud=14)
+        // one-hot against literal triples so swapping any pair of extractors fails immediately.
+        for (imu_rot, rc_pol, baud, expected_triple) in [
+            (1u8, 0u8, 0u8, [1.0f32, 0.0, 0.0]),
+            (0, 1, 0, [0.0, 1.0, 0.0]),
+            (0, 0, 1, [0.0, 0.0, 1.0]),
+        ] {
+            let mut v = vals1;
+            v.imu_rotation = imu_rot;
+            v.rc_policy = rc_pol;
+            v.trunk_baud = baud;
+            lb.set_param_snapshot(Some(ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 1,
+                values: Some(v),
+            }));
+            let out = lb.handle_inbound_frame(13_000, &req_list(9, 1, MAV_COMP_ID_AUTOPILOT1));
+            assert_eq!(out.outbound_frames.len(), 35);
+            let got_triple = [9usize, 13, 14].map(|idx| match out.outbound_frames[idx].message {
+                MavlinkMessage::ParamValue(pv) => {
+                    assert_eq!(pv.param_index, idx as u16);
+                    assert_eq!(pv.param_type, MAV_PARAM_TYPE_UINT8);
+                    pv.param_value
+                }
+                ref other => panic!("expected #22 at idx {idx}, got {other:?}"),
+            });
+            assert_eq!(
+                got_triple, expected_triple,
+                "binary fields (imu_rotation, rc_policy, trunk_baud) mismatch"
+            );
+        }
+        lb.set_param_snapshot(Some(snap1));
+
+        // 4. #20 PARAM_REQUEST_READ by param_id (all 35 including 16 B names and NUL + trailing
+        //    junk) and by param_index (0..=34 ignoring param_id), plus invalid/unknown/off-target.
+        for idx in 0..35 {
+            let want = expected_msg(idx);
+            let by_name = lb.handle_inbound_frame(
+                20_000 + idx as u64,
+                &req_read(idx as u8, 1, MAV_COMP_ID_AUTOPILOT1, -1, want.param_id),
+            );
+            assert_eq!(by_name.outbound_frames.len(), 1);
+            assert_eq!(
+                by_name.outbound_frames[0].message,
+                MavlinkMessage::ParamValue(want)
+            );
+
+            let by_idx = lb.handle_inbound_frame(
+                30_000 + idx as u64,
+                &req_read(idx as u8, 1, MAV_COMP_ID_AUTOPILOT1, idx as i16, [0xFF; 16]),
+            );
+            assert_eq!(by_idx.outbound_frames.len(), 1);
+            assert_eq!(
+                by_idx.outbound_frames[0].message,
+                MavlinkMessage::ParamValue(want)
+            );
+        }
+        // First-NUL C-string slice matches despite trailing non-zero bytes after NUL.
+        let mut nul_junk = *b"SYS_RC_POLICY\0XX";
+        let junk_out = lb.handle_inbound_frame(
+            35_000,
+            &req_read(40, 1, MAV_COMP_ID_AUTOPILOT1, -1, nul_junk),
+        );
+        assert_eq!(junk_out.outbound_frames.len(), 1);
+        assert_eq!(
+            junk_out.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(expected_msg(13))
+        );
+        // Invalid indices, unknown/empty/non-UTF-8 param_id, and off-target #20 stay silent.
+        for (target_sys, target_comp, p_idx, p_id) in [
+            (1, MAV_COMP_ID_AUTOPILOT1, -2, pad_id(b"SYS_RC_POLICY")),
+            (1, MAV_COMP_ID_AUTOPILOT1, i16::MIN, [0; 16]),
+            (1, MAV_COMP_ID_AUTOPILOT1, 35, [0; 16]),
+            (1, MAV_COMP_ID_AUTOPILOT1, i16::MAX, [0; 16]),
+            (1, MAV_COMP_ID_AUTOPILOT1, -1, [0; 16]),
+            (1, MAV_COMP_ID_AUTOPILOT1, -1, pad_id(b"NO_SUCH_PARAM")),
+            (1, MAV_COMP_ID_AUTOPILOT1, -1, [0xFF; 16]),
+            (2, MAV_COMP_ID_AUTOPILOT1, 0, [0; 16]),
+            (1, 99, -1, pad_id(b"SYS_RC_POLICY")),
+        ] {
+            assert_eq!(
+                lb.handle_inbound_frame(
+                    36_000,
+                    &req_read(41, target_sys, target_comp, p_idx, p_id)
+                ),
+                InboundOutcome::none()
+            );
+        }
+
+        // 5. #23 PARAM_SET refusal & immutability: stage active teleop first, then exercise all 9
+        //    contract § 2.2 permanent exclusions by name, other IDs, malformed values, unknown &
+        //    non-UTF-8 IDs, and off-target framing.
+        let teleop_cmd = MavlinkFrame {
+            sequence: 50,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNedMsg {
+                time_boot_ms: 0,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                coordinate_frame: MAV_FRAME_LOCAL_NED,
+                type_mask: POSITION_TARGET_VELOCITY_YAW_RATE_MASK,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 1.25,
+                vy: 0.0,
+                vz: 0.0,
+                afx: 0.0,
+                afy: 0.0,
+                afz: 0.0,
+                yaw: 0.0,
+                yaw_rate: 0.0,
+            }),
+        };
+        assert!(
+            lb.handle_inbound_frame(1_000_000, &teleop_cmd)
+                .command
+                .is_some()
+        );
+
+        // All 9 permanent read-only safety exclusions from contract § 2.2 exercised individually by name:
+        let nine_fenced: [(&[u8], usize, f32, u8); 9] = [
+            (b"SYS_IMU_ROT", 9, 0.0, MAV_PARAM_TYPE_UINT8),
+            (b"SYS_VEH_DOMAIN", 10, 0.0, MAV_PARAM_TYPE_UINT8),
+            (b"SYS_ACT_PWM_HZ", 11, 50.0, MAV_PARAM_TYPE_UINT16),
+            (b"SYS_RC_RX_MODE", 12, 0.0, MAV_PARAM_TYPE_UINT8),
+            (b"SYS_RC_POLICY", 13, 0.0, MAV_PARAM_TYPE_UINT8),
+            (b"SYS_TRUNK_BAUD", 14, 0.0, MAV_PARAM_TYPE_UINT8),
+            (b"QUAD_HOVER_THR", 15, 0.9, MAV_PARAM_TYPE_REAL32),
+            (b"QUAD_DESC_THR", 16, 0.1, MAV_PARAM_TYPE_REAL32),
+            (b"QUAD_DESC_MAX", 17, 0.8, MAV_PARAM_TYPE_REAL32),
+        ];
+        // Plus representative non-fenced IDs (including 16 B names and malformed NaN/wrong-type):
+        let other_known: [(&[u8], usize, f32, u8); 5] = [
+            (b"CAL_GYRO0_XOFF", 0, 9.9, MAV_PARAM_TYPE_REAL32),
+            (b"QUAD_MAX_TILT", 18, f32::NAN, MAV_PARAM_TYPE_UINT8),
+            (
+                b"QUAD_RATE_YAW_KP",
+                24,
+                f32::INFINITY,
+                MAV_PARAM_TYPE_REAL32,
+            ),
+            (b"ROVER_MAX_SPD", 25, 99.0, MAV_PARAM_TYPE_UINT16),
+            (b"BOAT_LAT_TRIM_KP", 34, -5.0, MAV_PARAM_TYPE_REAL32),
+        ];
+        for (k, (name, idx, attempted, ptype)) in
+            nine_fenced.into_iter().chain(other_known).enumerate()
+        {
+            let out = lb.handle_inbound_frame(
+                1_010_000 + (k as u64) * 1_000,
+                &req_set(
+                    60 + k as u8,
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    pad_id(name),
+                    attempted,
+                    ptype,
+                ),
+            );
+            assert!(out.command.is_none());
+            assert!(out.sitl_fault.is_none());
+            assert_eq!(out.outbound_frames.len(), 2);
+            assert_eq!(
+                out.outbound_frames[0].message,
+                MavlinkMessage::ParamValue(expected_msg(idx))
+            );
+            assert_eq!(out.outbound_frames[1].message, expected_warn);
+            assert!(encode_frame(&out.outbound_frames[1]).is_ok());
+        }
+        // Unknown and non-UTF-8 param_id on #23: no #22 fabricated, only fixed PARAM: read-only.
+        nul_junk[0] = 0xFF;
+        for bad_id in [pad_id(b"UNKNOWN_PARAM"), [0; 16], [0xFF; 16], nul_junk] {
+            let out = lb.handle_inbound_frame(
+                1_050_000,
+                &req_set(
+                    90,
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    bad_id,
+                    1.0,
+                    MAV_PARAM_TYPE_REAL32,
+                ),
+            );
+            assert!(out.command.is_none());
+            assert!(out.sitl_fault.is_none());
+            assert_eq!(out.outbound_frames.len(), 1);
+            assert_eq!(out.outbound_frames[0].message, expected_warn);
+            assert!(encode_frame(&out.outbound_frames[0]).is_ok());
+        }
+        // Off-target #23 stays silent; inbound #22 stays permanently ignored.
+        assert_eq!(
+            lb.handle_inbound_frame(
+                1_060_000,
+                &req_set(
+                    91,
+                    2,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    pad_id(b"SYS_RC_POLICY"),
+                    0.0,
+                    MAV_PARAM_TYPE_UINT8,
+                ),
+            ),
+            InboundOutcome::none()
+        );
+        assert_eq!(
+            lb.handle_inbound_frame(
+                1_061_000,
+                &MavlinkFrame {
+                    sequence: 92,
+                    system_id: 255,
+                    component_id: 190,
+                    message: MavlinkMessage::ParamValue(expected_msg(0)),
+                },
+            ),
+            InboundOutcome::none()
+        );
+        // Teleop command and 300 ms deadman untouched; all 35 parameters remain bit-for-bit unchanged.
+        assert_eq!(
+            lb.current_companion_mode(1_200_000),
+            Some(CompanionMode::TeleopVelocity {
+                vx_m_s: 1.25,
+                vy_m_s: 0.0,
+                vz_m_s: 0.0,
+                yaw_rate_rad_s: 0.0,
+            })
+        );
+        assert_eq!(
+            lb.current_companion_mode(1_300_001),
+            Some(CompanionModeKind::TeleopVelocity.into_zeroed_mode())
+        );
+        let after_list =
+            lb.handle_inbound_frame(1_305_000, &req_list(93, 1, MAV_COMP_ID_AUTOPILOT1));
+        assert_eq!(after_list.outbound_frames.len(), 35);
+        for (idx, frame) in after_list.outbound_frames.iter().enumerate() {
+            assert_eq!(frame.message, MavlinkMessage::ParamValue(expected_msg(idx)));
+        }
+
+        // 6. set_param_snapshot refresh, clear_staged_mode() clear, and poll_outbound(None) clear.
+        let mut vals2 = vals1;
+        vals2.actuator_pwm_hz = 250;
+        let snap2 = ParamSnapshot {
+            session_nonce: 0x2002,
+            param_status: ParamLoadStatus::Loaded,
+            generation: 2,
+            values: Some(vals2),
+        };
+        lb.set_param_snapshot(Some(snap2));
+        let refreshed = lb.handle_inbound_frame(
+            1_310_000,
+            &req_read(94, 1, MAV_COMP_ID_AUTOPILOT1, -1, pad_id(b"SYS_ACT_PWM_HZ")),
+        );
+        assert_eq!(
+            refreshed.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(ParamValueMsg {
+                param_value: 250.0,
+                param_count: 35,
+                param_index: 11,
+                param_id: pad_id(b"SYS_ACT_PWM_HZ"),
+                param_type: MAV_PARAM_TYPE_UINT16,
+            })
+        );
+        lb.clear_staged_mode();
+        assert_eq!(
+            lb.handle_inbound_frame(1_311_000, &req_list(95, 1, MAV_COMP_ID_AUTOPILOT1)),
+            InboundOutcome::none()
+        );
+        input.param_snapshot = Some(snap1);
+        let _ = lb.poll_outbound(1_312_000, &input);
+        assert_eq!(
+            lb.handle_inbound_frame(1_313_000, &req_list(96, 1, MAV_COMP_ID_AUTOPILOT1))
+                .outbound_frames
+                .len(),
+            35
+        );
+        input.param_snapshot = None;
+        let _ = lb.poll_outbound(1_314_000, &input);
+        assert_eq!(
+            lb.handle_inbound_frame(1_315_000, &req_list(97, 1, MAV_COMP_ID_AUTOPILOT1)),
+            InboundOutcome::none()
+        );
+        // Missing current-boot Hello build_id (e.g. > 200 ms blackout invalidation) also withholds #22.
+        input.param_snapshot = Some(snap1);
+        input.mcu_build_id = None;
+        let _ = lb.poll_outbound(1_316_000, &input);
+        assert_eq!(
+            lb.handle_inbound_frame(1_317_000, &req_list(98, 1, MAV_COMP_ID_AUTOPILOT1)),
+            InboundOutcome::none()
+        );
+
+        // 7. UntrustedNetworkTelemetryOnly: silently drops #20/#21/#23 even with Loaded snapshot.
+        let mut untrusted = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::SurfaceBoat,
+            LinkTier::DirectBench,
+            EdgeIngress::UntrustedNetworkTelemetryOnly,
+        )
+        .unwrap();
+        untrusted.set_param_snapshot(Some(snap1));
+        assert_eq!(
+            untrusted.handle_inbound_frame(1_000, &req_list(1, 1, MAV_COMP_ID_AUTOPILOT1)),
+            InboundOutcome::none()
+        );
+        assert_eq!(
+            untrusted.handle_inbound_frame(
+                2_000,
+                &req_read(2, 1, MAV_COMP_ID_AUTOPILOT1, -1, pad_id(b"SYS_RC_POLICY"))
+            ),
+            InboundOutcome::none()
+        );
+        assert_eq!(
+            untrusted.handle_inbound_frame(
+                3_000,
+                &req_set(
+                    3,
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    pad_id(b"SYS_RC_POLICY"),
+                    0.0,
+                    MAV_PARAM_TYPE_UINT8,
+                ),
+            ),
+            InboundOutcome::none()
+        );
+
+        // 8. NetworkSigned: 6 s skew & pre-watermark accepted for #21 and valid #20; forged,
+        //    replayed, unsigned, skewed invalid #20, and skewed/pre-watermark #23 fail silently
+        //    with replay state unchanged; in-window #23 past watermark emits signed #22 + #253.
+        let key = test_key();
+        let bad_key = MavlinkSigningKey::from_bytes([0xEE; 32]);
+        let mut signed = MavlinkEdgeAdapter::new_signed(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::SurfaceBoat,
+            LinkTier::SitlLocal,
+            test_key(),
+            7,
+        )
+        .unwrap();
+        signed.set_param_snapshot(Some(snap1));
+
+        // Unsigned frame seeds watermark NOW_TS and drops silently.
+        let unsigned_list =
+            decode_received(&encode_frame(&req_list(1, 1, MAV_COMP_ID_AUTOPILOT1)).unwrap())
+                .unwrap();
+        assert_eq!(
+            signed.handle_inbound_received(1_000, NOW_TS, &unsigned_list),
+            InboundOutcome::none()
+        );
+
+        // Skewed (+6 s) invalid #20 and skewed (+6 s) / pre-watermark #23 fail silently WITHOUT
+        // advancing replay state on stream (255, 190, 1).
+        let skewed_ts = NOW_TS + 600_000;
+        for (seq, frame, ts) in [
+            (
+                2u8,
+                req_read(2, 1, MAV_COMP_ID_AUTOPILOT1, 35, [0; 16]),
+                skewed_ts + 50,
+            ),
+            (
+                3,
+                req_read(3, 1, MAV_COMP_ID_AUTOPILOT1, -2, [0; 16]),
+                skewed_ts + 60,
+            ),
+            (
+                4,
+                req_read(4, 1, MAV_COMP_ID_AUTOPILOT1, -1, pad_id(b"NO_SUCH_PARAM")),
+                skewed_ts + 70,
+            ),
+            (
+                5,
+                req_set(
+                    5,
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    pad_id(b"SYS_RC_POLICY"),
+                    0.0,
+                    MAV_PARAM_TYPE_UINT8,
+                ),
+                skewed_ts + 80,
+            ),
+            (
+                6,
+                req_set(
+                    6,
+                    1,
+                    MAV_COMP_ID_AUTOPILOT1,
+                    pad_id(b"SYS_RC_POLICY"),
+                    0.0,
+                    MAV_PARAM_TYPE_UINT8,
+                ),
+                NOW_TS + SIGNING_START_COMMAND_MAX_OFFSET,
+            ),
+        ] {
+            let rx = signed_rx(&frame, &key, 1, ts);
+            assert_eq!(
+                signed.handle_inbound_received(2_000 + u64::from(seq), NOW_TS, &rx),
+                InboundOutcome::none(),
+                "skewed/pre-watermark rejected frame seq={seq} must drop silently"
+            );
+        }
+        // Forged (wrong key) #21 drops silently without touching replay state.
+        let forged_list = signed_rx(
+            &req_list(7, 1, MAV_COMP_ID_AUTOPILOT1),
+            &bad_key,
+            1,
+            skewed_ts + 90,
+        );
+        assert_eq!(
+            signed.handle_inbound_received(3_000, NOW_TS, &forged_list),
+            InboundOutcome::none()
+        );
+
+        // Pre-watermark valid #21 at timestamp NOW_TS succeeds (proving none of the refused future
+        // frames above advanced stream (255, 190, 1)), and its exact replay drops silently.
+        let s_list = signed_rx(&req_list(8, 1, MAV_COMP_ID_AUTOPILOT1), &key, 1, NOW_TS);
+        let s_list_out = signed.handle_inbound_received(4_000, NOW_TS, &s_list);
+        assert_eq!(s_list_out.outbound_frames.len(), 35);
+        assert_eq!(
+            signed.handle_inbound_received(4_500, NOW_TS, &s_list),
+            InboundOutcome::none()
+        );
+
+        // +6 s skewed valid #20 by param_id and by param_index both succeed and reject replay.
+        let s_read_name = signed_rx(
+            &req_read(
+                9,
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                -1,
+                pad_id(b"BOAT_LAT_TRIM_KP"),
+            ),
+            &key,
+            1,
+            skewed_ts,
+        );
+        let s_read_name_out = signed.handle_inbound_received(5_000, NOW_TS, &s_read_name);
+        assert_eq!(s_read_name_out.outbound_frames.len(), 1);
+        assert_eq!(
+            s_read_name_out.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(expected_msg(34))
+        );
+        assert_eq!(
+            signed.handle_inbound_received(5_500, NOW_TS, &s_read_name),
+            InboundOutcome::none()
+        );
+        let s_read_idx = signed_rx(
+            &req_read(10, 1, MAV_COMP_ID_AUTOPILOT1, 11, [0; 16]),
+            &key,
+            1,
+            skewed_ts + 1,
+        );
+        let s_read_idx_out = signed.handle_inbound_received(6_000, NOW_TS, &s_read_idx);
+        assert_eq!(s_read_idx_out.outbound_frames.len(), 1);
+        assert_eq!(
+            s_read_idx_out.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(expected_msg(11))
+        );
+
+        // Fresh in-window signed #23 past watermark W + 5 s emits #22 + #253 and signs cleanly.
+        let fresh_ts = skewed_ts + 100;
+        let s_set = signed_rx(
+            &req_set(
+                11,
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                pad_id(b"QUAD_HOVER_THR"),
+                0.9,
+                MAV_PARAM_TYPE_REAL32,
+            ),
+            &key,
+            1,
+            fresh_ts,
+        );
+        let s_set_out = signed.handle_inbound_received(7_000, fresh_ts, &s_set);
+        assert_eq!(s_set_out.outbound_frames.len(), 2);
+        assert_eq!(
+            s_set_out.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(expected_msg(15))
+        );
+        assert_eq!(s_set_out.outbound_frames[1].message, expected_warn);
+        for f in &s_set_out.outbound_frames {
+            let wire = signed.encode_outbound(f, fresh_ts).expect("signed reply");
+            let dec = decode_received(&wire).expect("valid signed frame");
+            let sp = dec.signed().expect("must carry signature");
+            assert!(signature_verifies(&key, sp));
+        }
     }
 }

@@ -4,12 +4,15 @@
 //! MAVLink socket, driven by a test GCS. Bounds are on the simulated MCU clock.
 
 use bbnav::mavlink::{
-    AutopilotVersionMsg, CommandAckMsg, CommandLongMsg, HeartbeatMsg, SetPositionTargetLocalNedMsg,
+    AutopilotVersionMsg, CommandAckMsg, CommandLongMsg, HeartbeatMsg, MAV_PARAM_TYPE_REAL32,
+    MAV_PARAM_TYPE_UINT8, MAV_PARAM_TYPE_UINT16, MAV_SEVERITY_WARNING, ParamRequestListMsg,
+    ParamRequestReadMsg, ParamSetMsg, ParamValueMsg, SetPositionTargetLocalNedMsg,
 };
 use bbnav::sitl::{SimObservation, SitlRunConfig, SitlRunner, Transition, start_sitl};
 use bbnav::{
     LinkHealthState, MAV_CMD_NAV_LOITER_UNLIM, MAV_CMD_REQUEST_MESSAGE, MAV_CMD_USER_1,
     MAV_FRAME_LOCAL_NED, MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_INT,
+    MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST,
     MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
     MAV_RESULT_UNSUPPORTED, MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage, MavlinkStreamParser,
     POSITION_TARGET_VELOCITY_YAW_RATE_MASK, decode_vehicle_heartbeat, encode_frame,
@@ -747,6 +750,7 @@ async fn sitl_udp_serves_autopilot_version_pre_and_post_hello_and_denies_untrust
 
     let expected_caps = MAV_PROTOCOL_CAPABILITY_MAVLINK2
         | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+        | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST
         | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED;
 
     for sysid in [quad, rover] {
@@ -901,6 +905,370 @@ async fn sitl_udp_serves_autopilot_version_pre_and_post_hello_and_denies_untrust
     assert!(
         net_gcs.seen.lock().unwrap().versions.is_empty(),
         "untrusted network bind must never emit #148"
+    );
+    net_runner.shutdown().await;
+}
+
+// spec: mavlink-edge / Runtime read-only 0xB1 MAVLink PARAM_* list/read service and permanent safety fence
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sitl_udp_serves_read_only_params_across_vehicles_blackout_multi_socket_and_untrusted() {
+    let runner = start(
+        &[VehicleDomain::Quadcopter, VehicleDomain::Rover],
+        "127.0.0.1:0",
+        false,
+    )
+    .await;
+    let quad = runner.sysids()[0];
+    let rover = runner.sysids()[1];
+    let edge_addr = runner.local_addr();
+
+    // Wait for both SITL vehicles' trunks to observe HelloFrame (ParamSnapshot follows immediately).
+    for idx in [0, 1] {
+        let mut health = runner.trunk_health(idx);
+        tokio::time::timeout(
+            WAIT,
+            health.wait_for(|h| h.peer_build_id == Some(WIRE_BUILD_ID)),
+        )
+        .await
+        .expect("SITL trunk must observe HelloFrame")
+        .unwrap();
+    }
+
+    // Primary GCS claims periodic telemetry; secondary socket queries PARAM_* directly so we prove
+    // requester-only routing with zero periodic telemetry redirection.
+    let mut gcs = Gcs::new(edge_addr).await;
+    gcs.heartbeat().await;
+    tokio::time::timeout(WAIT, async {
+        while gcs.seen.lock().unwrap().heartbeats.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("primary GCS must receive heartbeats from both vehicles");
+
+    let query_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut rx_buf = [0u8; 4096];
+
+    async fn fetch_all_35(
+        query_sock: &UdpSocket,
+        edge_addr: SocketAddr,
+        sysid: u8,
+    ) -> BTreeMap<u16, ParamValueMsg> {
+        let mut buf = [0u8; 4096];
+        let pkt = encode_frame(&MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: sysid,
+                target_component: 1,
+            }),
+        })
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            query_sock.send_to(&pkt, edge_addr).await.unwrap();
+            let mut by_idx: BTreeMap<u16, ParamValueMsg> = BTreeMap::new();
+            let window = tokio::time::Instant::now() + Duration::from_millis(300);
+            while by_idx.len() < 35 && tokio::time::Instant::now() < window {
+                let rem = window.saturating_duration_since(tokio::time::Instant::now());
+                let Ok(Ok((n, _))) =
+                    tokio::time::timeout(rem, query_sock.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                for f in MavlinkStreamParser::new()
+                    .push_bytes(&buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    if f.system_id == sysid
+                        && let MavlinkMessage::ParamValue(pv) = f.message
+                    {
+                        by_idx.insert(pv.param_index, pv);
+                    }
+                }
+            }
+            if by_idx.len() == 35 {
+                return by_idx;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for 35 #22 PARAM_VALUE frames for sysid={sysid}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // 1. Both vehicles return all 35 real BootParamState parameters matching their domain.
+    let quad_params = fetch_all_35(&query_sock, edge_addr, quad).await;
+    let rover_params = fetch_all_35(&query_sock, edge_addr, rover).await;
+    assert_eq!(quad_params[&10].param_id, *b"SYS_VEH_DOMAIN\0\0");
+    assert_eq!(quad_params[&10].param_type, MAV_PARAM_TYPE_UINT8);
+    assert_eq!(quad_params[&10].param_value, 0.0);
+    assert_eq!(quad_params[&11].param_id, *b"SYS_ACT_PWM_HZ\0\0");
+    assert_eq!(quad_params[&11].param_type, MAV_PARAM_TYPE_UINT16);
+    assert_eq!(quad_params[&11].param_value, 400.0);
+    assert_eq!(quad_params[&15].param_id, *b"QUAD_HOVER_THR\0\0");
+    assert_eq!(
+        quad_params[&15].param_value,
+        bbcore::QUAD_HOVER_THROTTLE_NORM
+    );
+    assert_eq!(quad_params[&24].param_id, *b"QUAD_RATE_YAW_KP");
+    assert_eq!(
+        quad_params[&24].param_value,
+        bbcore::DomainGains::SEED_DEFAULTS.quad_rate_yaw_kp
+    );
+    assert_eq!(rover_params[&10].param_value, 1.0);
+    assert_eq!(rover_params[&11].param_value, 50.0);
+    assert_eq!(rover_params[&34].param_id, *b"BOAT_LAT_TRIM_KP");
+    assert_eq!(rover_params[&34].param_value, bbcore::BOAT_LAT_TRIM_KP);
+
+    // 2. #20 PARAM_REQUEST_READ by 16 B param_id and by param_index on secondary socket.
+    let read_name = encode_frame(&MavlinkFrame {
+        sequence: 2,
+        system_id: 255,
+        component_id: 190,
+        message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+            param_index: -1,
+            target_system: rover,
+            target_component: 1,
+            param_id: *b"BOAT_LAT_TRIM_KP",
+        }),
+    })
+    .unwrap();
+    query_sock.send_to(&read_name, edge_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(WAIT, query_sock.recv_from(&mut rx_buf))
+        .await
+        .expect("single #20 by name")
+        .unwrap();
+    let dec: Vec<_> = MavlinkStreamParser::new()
+        .push_bytes(&rx_buf[..n])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(dec.len(), 1);
+    assert_eq!(dec[0].system_id, rover);
+    assert_eq!(
+        dec[0].message,
+        MavlinkMessage::ParamValue(rover_params[&34])
+    );
+
+    let read_idx = encode_frame(&MavlinkFrame {
+        sequence: 3,
+        system_id: 255,
+        component_id: 190,
+        message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+            param_index: 10,
+            target_system: quad,
+            target_component: 1,
+            param_id: [0xFF; 16],
+        }),
+    })
+    .unwrap();
+    query_sock.send_to(&read_idx, edge_addr).await.unwrap();
+    let (n2, _) = tokio::time::timeout(WAIT, query_sock.recv_from(&mut rx_buf))
+        .await
+        .expect("single #20 by index")
+        .unwrap();
+    let dec2: Vec<_> = MavlinkStreamParser::new()
+        .push_bytes(&rx_buf[..n2])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(dec2.len(), 1);
+    assert_eq!(dec2[0].system_id, quad);
+    assert_eq!(
+        dec2[0].message,
+        MavlinkMessage::ParamValue(quad_params[&10])
+    );
+
+    // 3. #23 PARAM_SET on fenced, non-fenced, and unknown IDs: zero mutation, unchanged #22 (when
+    //    known) + fixed PARAM: read-only WARNING routed strictly to query_sock.
+    for (id, val, ptype, expected_echo) in [
+        (
+            *b"SYS_RC_POLICY\0\0\0",
+            1.0,
+            MAV_PARAM_TYPE_UINT8,
+            Some(rover_params[&13]),
+        ),
+        (
+            *b"QUAD_HOVER_THR\0\0",
+            0.9,
+            MAV_PARAM_TYPE_REAL32,
+            Some(rover_params[&15]),
+        ),
+        (
+            *b"ROVER_MAX_SPD\0\0\0",
+            9.0,
+            MAV_PARAM_TYPE_REAL32,
+            Some(rover_params[&25]),
+        ),
+        (*b"NO_SUCH_PARAM\0\0\0", 1.0, MAV_PARAM_TYPE_REAL32, None),
+    ] {
+        let pkt = encode_frame(&MavlinkFrame {
+            sequence: 4,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamSet(ParamSetMsg {
+                param_value: val,
+                target_system: rover,
+                target_component: 1,
+                param_id: id,
+                param_type: ptype,
+            }),
+        })
+        .unwrap();
+        query_sock.send_to(&pkt, edge_addr).await.unwrap();
+        let mut saw_echo = expected_echo.is_none();
+        let mut saw_warn = false;
+        let dl = tokio::time::Instant::now() + WAIT;
+        while !(saw_echo && saw_warn) && tokio::time::Instant::now() < dl {
+            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+            let (nr, _) = tokio::time::timeout(rem, query_sock.recv_from(&mut rx_buf))
+                .await
+                .expect("expected #23 refusal replies")
+                .unwrap();
+            for f in MavlinkStreamParser::new()
+                .push_bytes(&rx_buf[..nr])
+                .into_iter()
+                .flatten()
+            {
+                match f.message {
+                    MavlinkMessage::ParamValue(pv) => {
+                        assert_eq!(Some(pv), expected_echo);
+                        saw_echo = true;
+                    }
+                    MavlinkMessage::StatusText(st) => {
+                        assert_eq!(st.severity, MAV_SEVERITY_WARNING);
+                        assert_eq!(st.text, "PARAM: read-only");
+                        saw_warn = true;
+                    }
+                    other => panic!("unexpected frame on query_sock: {other:?}"),
+                }
+            }
+        }
+        assert!(saw_echo && saw_warn);
+    }
+    // Re-read Rover list to confirm zero state mutation.
+    assert_eq!(
+        fetch_all_35(&query_sock, edge_addr, rover).await,
+        rover_params
+    );
+
+    // 4. 400 ms trunk blackout on Quad clears cached ParamSnapshot -> #21/#20 withhold #22 and
+    //    #23 emits only PARAM: read-only without #22; recovery restores all 35 parameters.
+    gcs.user_1(quad, [400.0, -1.0, 0.0, 0.0, -1.0]).await;
+    let mut quad_health = runner.trunk_health(0);
+    tokio::time::timeout(WAIT, quad_health.wait_for(|h| h.peer_build_id.is_none()))
+        .await
+        .expect("blackout must clear peer_build_id and param_snapshot")
+        .unwrap();
+    let list_quad = encode_frame(&MavlinkFrame {
+        sequence: 5,
+        system_id: 255,
+        component_id: 190,
+        message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+            target_system: quad,
+            target_component: 1,
+        }),
+    })
+    .unwrap();
+    query_sock.send_to(&list_quad, edge_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), query_sock.recv_from(&mut rx_buf))
+            .await
+            .is_err(),
+        "blackout-cleared Quad must withhold #22 on #21"
+    );
+    let set_quad = encode_frame(&MavlinkFrame {
+        sequence: 6,
+        system_id: 255,
+        component_id: 190,
+        message: MavlinkMessage::ParamSet(ParamSetMsg {
+            param_value: 0.9,
+            target_system: quad,
+            target_component: 1,
+            param_id: *b"QUAD_HOVER_THR\0\0",
+            param_type: MAV_PARAM_TYPE_REAL32,
+        }),
+    })
+    .unwrap();
+    query_sock.send_to(&set_quad, edge_addr).await.unwrap();
+    let (nb, _) = tokio::time::timeout(WAIT, query_sock.recv_from(&mut rx_buf))
+        .await
+        .expect("blackout-cleared #23 must still emit PARAM: read-only")
+        .unwrap();
+    let b_frames: Vec<_> = MavlinkStreamParser::new()
+        .push_bytes(&rx_buf[..nb])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(b_frames.len(), 1);
+    assert!(matches!(
+        &b_frames[0].message,
+        MavlinkMessage::StatusText(st)
+            if st.severity == MAV_SEVERITY_WARNING && st.text == "PARAM: read-only"
+    ));
+
+    tokio::time::timeout(
+        WAIT,
+        quad_health.wait_for(|h| h.peer_build_id == Some(WIRE_BUILD_ID)),
+    )
+    .await
+    .expect("Quad trunk must recover after blackout")
+    .unwrap();
+    assert_eq!(
+        fetch_all_35(&query_sock, edge_addr, quad).await,
+        quad_params
+    );
+    runner.shutdown().await;
+
+    // 5. Untrusted network bind silently drops #21, #20, and #23 with zero frames.
+    let net_runner = start(&[VehicleDomain::Rover], "0.0.0.0:0", true).await;
+    let mut net_health = net_runner.trunk_health(0);
+    tokio::time::timeout(
+        WAIT,
+        net_health.wait_for(|h| h.peer_build_id == Some(WIRE_BUILD_ID)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let net_addr = SocketAddr::from(([127, 0, 0, 1], net_runner.local_addr().port()));
+    let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for msg in [
+        MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+            target_system: 1,
+            target_component: 1,
+        }),
+        MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+            param_index: -1,
+            target_system: 1,
+            target_component: 1,
+            param_id: *b"SYS_VEH_DOMAIN\0\0",
+        }),
+        MavlinkMessage::ParamSet(ParamSetMsg {
+            param_value: 0.0,
+            target_system: 1,
+            target_component: 1,
+            param_id: *b"SYS_RC_POLICY\0\0\0",
+            param_type: MAV_PARAM_TYPE_UINT8,
+        }),
+    ] {
+        let wire = encode_frame(&MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: msg,
+        })
+        .unwrap();
+        probe.send_to(&wire, net_addr).await.unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), probe.recv_from(&mut rx_buf))
+            .await
+            .is_err(),
+        "untrusted network bind must emit zero frames for #20/#21/#23"
     );
     net_runner.shutdown().await;
 }
