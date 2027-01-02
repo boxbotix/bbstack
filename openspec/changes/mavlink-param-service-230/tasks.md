@@ -1,6 +1,6 @@
 ## 1. Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval.
+- [x] 1.1 Proposal approved by judge.
   - Premise: `.agents/protocol.md:19,35-43`, `openspec/changes/mavlink-param-service-230/{proposal.md,design.md,specs/mavlink-edge/spec.md}` (planned gate files in `tasks.md`: `none`; 35-parameter `C-cast` table, 9-parameter fence, and ingress rules are bound in `docs/architecture/mavlink-0xb1-setup-contract.md:122-135,148-200,221`, with Decisions 1–3 resolving `#230`'s § 6 runtime details). Acceptance: owner records `Approved-by:` (or judge records `Judged-by:` under `hold_my_beer`) matching `ateam state spec-queue` digest, clears this hold in the approval commit, and `ateam state spec-check` passes.
 
 ## 2. Plumb `ParamSnapshot` & Implement Read-Only `PARAM_*` Service (`#20`–`#23`)

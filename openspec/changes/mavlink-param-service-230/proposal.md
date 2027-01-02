@@ -4,6 +4,7 @@ Track: `design` (adds a `mavlink-edge` Requirement, updates `#148` capability ad
 Addresses: #230
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:139163dce855
 
 ## Decisions you are making by approving
 
