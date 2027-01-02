@@ -1,0 +1,29 @@
+## MODIFIED Requirements
+
+### Requirement: Sans-I/O PARAM_* and AUTOPILOT_VERSION wire codecs and Slice-1 ignored-message deferral
+`bbnav::mavlink` SHALL export pure, panic-free, sans-I/O codecs, `CRC_EXTRA`, and constants (`#20`–`#23`, `#148` up to `78 B`, `512`, `401`, `MAV_SYS_STATUS_PREARM_CHECK`, `MAV_PARAM_TYPE_*`, `MAV_PROTOCOL_CAPABILITY_*`, `MAV_RESULT_TEMPORARILY_REJECTED`) per `docs/architecture/mavlink-0xb1-setup-contract.md`. Slices 2 (`#228`), 4 (`#230`), and 5 (`#231`) supersede the Slice-1 ignored-message and `401` deferrals while keeping inbound `#22` and `#148` permanently ignored.
+
+#### Scenario: Golden PARAM_* and AUTOPILOT_VERSION codecs, #148 uid2 trimming, chunked stream-resync, and unchanged Slice-1 dispatch
+- **WHEN** all 5 setup messages (including `#148` zeroed `uid2` trimmed `<= 60 B`, populated `78 B` `uid2`, and full/NUL-padded `param_id`) are coded against pinned XML fixtures and an independent bitwise X.25 CRC oracle, interleaved with noise, bad CRCs, and excluded `#37`–`#41`/`#70`/`#110`/`#256`/`#300` in `MavlinkStreamParser`
+- **AND** decoded setup frames and addressed/off-target `512`/`401`/`519` `COMMAND_LONG`s hit `MavlinkEdgeAdapter` across `LoopbackTrusted`, `UntrustedNetworkTelemetryOnly`, and `NetworkSigned` (admitted and failed admission) during active teleop
+- **THEN** all 5 messages match the wire tables and `CRC_EXTRA` (`214`, `159`, `220`, `168`, `178`), excluded IDs fail with `UnsupportedMessageId`, and `MavlinkStreamParser` resynchronizes linearly across all chunk sizes
+- **AND** live `MavlinkEdgeAdapter` dispatch follows the Slice-2 (`#228`), Slice-4 (`#230`), and Slice-5 (`#231`) setup requirements while preserving zero `CompanionMode` or teleop-deadman mutation, silent drop on `UntrustedNetworkTelemetryOnly` for `#20`–`#23`, silent failed `NetworkSigned` admission, and silent off-target handling
+
+## ADDED Requirements
+
+### Requirement: Runtime 0xB1 preflight readiness via SYS_STATUS PREARM_CHECK, STATUSTEXT, and MAV_CMD_RUN_PREARM_CHECKS (401)
+`bbnav` SHALL populate `#1 SYS_STATUS` sensor and `PREARM_CHECK` (`0x1000_0000`) bitmasks from Wire v8 `arm_blockers`, `ImuTelemetry`, `ParamSnapshot`, and trunk health; emit `<= 50 B` `#253 STATUSTEXT` on disarmed transitions with a `1 s` per-condition cooldown; serve `MAV_CMD_RUN_PREARM_CHECKS (401)` on trusted ingress (query-exempt on `NetworkSigned`, enabled pre-`Loaded` on `DirectBench`, `TEMPORARILY_REJECTED` when armed, `DENIED` on untrusted); and keep `400` `DENIED`.
+
+#### Scenario: Independent-oracle SYS_STATUS bitmasks, disarmed STATUSTEXT cooldown, fail-closed RcPolicy/reserved bits, and 401 ingress rules
+- **WHEN** `MavlinkEdgeAdapter` evaluates all 12 contract § 5.2 blockers, reserved `arm_blockers` bits `9..=15`, `Required` low-switch ready vs `Optional` veto vs pre-`ParamSnapshot` unknown `RcPolicy`, `Syncing` vs offline/stale/`clear_staged_mode()` trunk, and `50_000 us`/`50_001 us` IMU boundaries
+- **AND** it exercises armed vs disarmed `SYS_STATUS`, oscillating disarmed transitions across the `1 s` per-condition cooldown, and `401`/`400` across `LoopbackTrusted`, `UntrustedNetworkTelemetryOnly`, `NetworkSigned` (`+6 s` skew, pre-watermark, forged, replayed, unsigned, non-finite), off-target, and stale-between-polls ticks
+- **THEN** `#1 SYS_STATUS` always marks `PREARM_CHECK` present/enabled (`health = 1` when armed or disarmed with zero blockers; `0` on any active blocker, offline trunk, unknown `RcPolicy` low switch, or reserved bit) and sets `3D_GYRO`/`3D_ACCEL`/`RC_RECEIVER` with `health ⊆ enabled ⊆ present`
+- **AND** offline/stale trunk short-circuits stale MCU fields to emit only `PREARM: trunk offline`, reserved bits fail closed to `PREARM: unknown arm blocker`, and disarmed transitions stay silent on baseline, emit immediately in § 5.2 order on new blockers/ready clearance, and throttle identical repeats for `1 s`
+- **AND** trusted finite `401` (including `+6 s`-skewed and pre-watermark `NetworkSigned`) returns `TEMPORARILY_REJECTED` with zero `STATUSTEXT` when armed and `ACCEPTED` plus `<= 50 B` blockers/ready `STATUSTEXT` when disarmed with zero state mutation
+- **AND** `UntrustedNetworkTelemetryOnly` and admitted non-finite `401` answer `DENIED`, forged/replayed/unsigned/skewed-non-finite `NetworkSigned` and off-target `401` stay silent with replay state unchanged, and `400` stays `MAV_RESULT_DENIED`
+
+#### Scenario: Live loopback UDP bbnav sitl multi-domain readiness, DirectBench pre-Loaded/reboot diagnostics, and bblink_ipc Stale gating
+- **WHEN** live loopback UDP `bbnav sitl` runs across `Quadcopter`, `Rover`, and `SurfaceBoat` through startup blockers, `NAV_LOITER_UNLIM` readiness clearance, on-demand `401`, `400 ms` `USER_1` blackout and recovery, `USER_1` `param5 = 1.0` arm and disarm, `UntrustedNetworkTelemetryOnly`, and `NetworkSigned` (`+6 s` skewed signed `401`, replay, and unsigned)
+- **AND** live duplex `DirectBench` handles `401` and `SYS_STATUS` across pre-`Hello`, `CorruptUnrecovered` pre-`Loaded`, post-`Loaded` `ParamSnapshot` (`Required` and `Optional`), armed, and post-reboot stages, and `bblink_ipc` builds `EdgeStateInput` under `Stale` vs `Healthy` trunk state
+- **THEN** live `bbnav sitl` transitions `#1 SYS_STATUS` `PREARM_CHECK` `0 -> 1 -> 0 -> 1`, emits `<= 50 B` `#253 STATUSTEXT` transitions and `401` replies strictly to the requesting socket (`TEMPORARILY_REJECTED` when armed, `DENIED` on untrusted, signed replies on `+6 s`-skewed `NetworkSigned` with replay/unsigned silent)
+- **AND** `DirectBench` answers pre-`Hello` `401` with `PREARM: trunk offline` and `CorruptUnrecovered` `401` with `PREARM: params not loaded` (keeping `512`/`DO_SET_MODE`/`#84` denied pre-`Loaded`), serves accurate `Required`/`Optional` readiness post-`Loaded`, resets across reboot, and `bblink_ipc` gates `mcu_build_id` on `state != Stale` with zero `trunk.rs`, `bbwire`, `bbcore`, or `bbsim` edits
