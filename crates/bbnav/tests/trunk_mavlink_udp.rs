@@ -9,10 +9,12 @@ use bbnav::mavlink::{
     MAV_CMD_DO_SET_MODE, MAV_CMD_REQUEST_MESSAGE, MAV_CMD_USER_1, MAV_COMP_ID_AUTOPILOT1,
     MAV_FRAME_BODY_NED, MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
     MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_INT,
+    MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST,
     MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
-    MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage, MavlinkStreamParser, MavlinkUdpBind,
-    POSITION_TARGET_VELOCITY_YAW_RATE_MASK, SetPositionTargetLocalNedMsg, decode_vehicle_heartbeat,
-    encode_frame,
+    MAV_SEVERITY_WARNING, MAV_TYPE_GCS, MavlinkFrame, MavlinkMessage, MavlinkStreamParser,
+    MavlinkUdpBind, POSITION_TARGET_VELOCITY_YAW_RATE_MASK, ParamRequestListMsg,
+    ParamRequestReadMsg, ParamSetMsg, ParamValueMsg, SetPositionTargetLocalNedMsg,
+    decode_vehicle_heartbeat, encode_frame,
 };
 use bbnav::{
     EdgeIngress, LinkHealthState, LinkTier, TrunkConfig, spawn_companion_trunk_io,
@@ -21,8 +23,8 @@ use bbnav::{
 use bbwire::{
     CompanionCommand, CompanionFrame, CompanionFrameDecoder, CompanionMode, ControlAuthority,
     HelloFrame, ImuTelemetry, MAX_COBS_BODY_LEN, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry,
-    McuTrunkEndpoint, ParamLoadStatus, PingFrame, VehicleDomain, decode_companion_frame,
-    encode_companion_frame, encode_mcu_frame,
+    McuTrunkEndpoint, ParamLoadStatus, ParamSnapshot, ParamSnapshotValues, PingFrame,
+    VehicleDomain, decode_companion_frame, encode_companion_frame, encode_mcu_frame,
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -2183,7 +2185,9 @@ async fn direct_bench_autopilot_version_gates_pre_loaded_and_tracks_hello_and_re
     );
     assert_eq!(
         v_pre_hello.capabilities,
-        MAV_PROTOCOL_CAPABILITY_MAVLINK2 | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+        MAV_PROTOCOL_CAPABILITY_MAVLINK2
+            | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+            | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST
     );
 
     // 3. Boot 1 HelloFrame + Loaded Biped telemetry: #148 reports Boot 1 build_id.
@@ -2219,7 +2223,9 @@ async fn direct_bench_autopilot_version_gates_pre_loaded_and_tracks_hello_and_re
     assert_eq!(v_boot1.flight_custom_version, build1.to_le_bytes());
     assert_eq!(
         v_boot1.capabilities,
-        MAV_PROTOCOL_CAPABILITY_MAVLINK2 | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+        MAV_PROTOCOL_CAPABILITY_MAVLINK2
+            | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+            | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST
     );
 
     // 4. MCU reboot (Boot 2 HelloFrame with new nonce & build_id) + Loaded Rover telemetry:
@@ -2258,8 +2264,241 @@ async fn direct_bench_autopilot_version_gates_pre_loaded_and_tracks_hello_and_re
         v_boot2.capabilities,
         MAV_PROTOCOL_CAPABILITY_MAVLINK2
             | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+            | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST
             | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
     );
+
+    edge.stop().await;
+    let _ = handle.shutdown().await;
+}
+
+// spec: mavlink-edge / Runtime read-only 0xB1 MAVLink PARAM_* list/read service and permanent safety fence
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_bench_param_service_withholds_pre_loaded_pre_snapshot_and_across_reboot() {
+    use std::collections::BTreeMap;
+
+    let (comp_io, mut mcu_io) = tokio::io::duplex(16_384);
+    let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+    let trunk_cfg = TrunkConfig {
+        sysid: 1,
+        mavlink_udp: Some("127.0.0.1:0".to_string()),
+        ..TrunkConfig::default()
+    };
+    let handle = spawn_companion_trunk_io(comp_rd, comp_wr, trunk_cfg.clone()).unwrap();
+    let edge = start_trunk_mavlink_udp(&trunk_cfg, &handle).await.unwrap();
+    let gcs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let req_list = gcs_frame(MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+        target_system: 1,
+        target_component: MAV_COMP_ID_AUTOPILOT1,
+    }));
+    let req_pwm = gcs_frame(MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+        param_index: -1,
+        target_system: 1,
+        target_component: MAV_COMP_ID_AUTOPILOT1,
+        param_id: *b"SYS_ACT_PWM_HZ\0\0",
+    }));
+    let req_set = gcs_frame(MavlinkMessage::ParamSet(ParamSetMsg {
+        param_value: 999.0,
+        target_system: 1,
+        target_component: MAV_COMP_ID_AUTOPILOT1,
+        param_id: *b"SYS_ACT_PWM_HZ\0\0",
+        param_type: 3,
+    }));
+
+    let make_snap = |nonce: u32, generation: u32, pwm_hz: u16| ParamSnapshot {
+        session_nonce: nonce,
+        param_status: ParamLoadStatus::Loaded,
+        generation,
+        values: Some(ParamSnapshotValues {
+            gyro_bias_rad_s: [0.0; 3],
+            accel_bias_m_s2: [0.0; 3],
+            accel_scale: [1.0; 3],
+            imu_rotation: 0,
+            vehicle_domain: 1,
+            actuator_pwm_hz: pwm_hz,
+            rc_receiver_mode: 0,
+            rc_policy: 0,
+            trunk_baud: 0,
+            gains: [
+                0.5, 0.3, 0.4, 0.5, 1.5, 0.2, 0.3, 4.0, 0.15, 0.25, 2.0, 1.5, 0.6, 0.5, 1.2, 1.5,
+                1.0, 0.7, 0.5, 0.4,
+            ],
+        }),
+    };
+
+    // 1. Pre-Loaded: #21, #20, and #23 all emit zero frames on DirectBench.
+    for pkt in [&req_list, &req_pwm, &req_set] {
+        gcs.send_to(pkt, edge.local_addr()).await.unwrap();
+    }
+    assert!(
+        recv_matching(&gcs, Duration::from_millis(100), |f| Some(
+            f.message.clone()
+        ))
+        .await
+        .is_none(),
+        "pre-Loaded DirectBench must emit zero frames for #20/#21/#23"
+    );
+
+    // 2. Post-Loaded Boot 1 Hello + Telemetry WITHOUT ParamSnapshot:
+    //    #21/#20 withhold #22; #23 emits only PARAM: read-only without #22.
+    let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+    let mut health = handle.health_receiver();
+    let nonce1 = 0x1111_AAAA;
+    mcu_io
+        .write_all(
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce1)), &mut wire_buf).unwrap(),
+        )
+        .await
+        .unwrap();
+    let t1 = make_telemetry(
+        100_000,
+        Some(VehicleDomain::Rover),
+        ParamLoadStatus::Loaded,
+        ControlAuthority::McuFailsafe,
+    );
+    mcu_io
+        .write_all(encode_mcu_frame(&McuFrame::Telemetry(t1), &mut wire_buf).unwrap())
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(1),
+        health.wait_for(|h| h.mcu_domain == Some(VehicleDomain::Rover)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    gcs.send_to(&req_list, edge.local_addr()).await.unwrap();
+    gcs.send_to(&req_pwm, edge.local_addr()).await.unwrap();
+    assert!(
+        recv_matching(&gcs, Duration::from_millis(80), |f| match f.message {
+            MavlinkMessage::ParamValue(pv) => Some(pv),
+            _ => None,
+        })
+        .await
+        .is_none(),
+        "pre-snapshot DirectBench must withhold #22"
+    );
+    gcs.send_to(&req_set, edge.local_addr()).await.unwrap();
+    let pre_warn = recv_matching(&gcs, Duration::from_secs(1), |f| match &f.message {
+        MavlinkMessage::StatusText(st) => Some(st.clone()),
+        MavlinkMessage::ParamValue(pv) => panic!("must not emit #22 pre-snapshot: {pv:?}"),
+        _ => None,
+    })
+    .await
+    .expect("post-Loaded pre-snapshot #23 must emit PARAM: read-only");
+    assert_eq!(pre_warn.severity, MAV_SEVERITY_WARNING);
+    assert_eq!(pre_warn.text, "PARAM: read-only");
+
+    // 3. Boot 1 ParamSnapshot (pwm = 400): #21 returns all 35 values, #23 echoes unchanged 400 + warning.
+    mcu_io
+        .write_all(
+            encode_mcu_frame(
+                &McuFrame::ParamSnapshot(make_snap(nonce1, 1, 400)),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while handle.observe_state().param_snapshot.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gcs.send_to(&req_list, edge.local_addr()).await.unwrap();
+    let mut boot1_params = BTreeMap::<u16, ParamValueMsg>::new();
+    let mut rx_buf = [0u8; 4096];
+    let dl1 = Instant::now() + Duration::from_secs(2);
+    while boot1_params.len() < 35 && Instant::now() < dl1 {
+        let rem = dl1.saturating_duration_since(Instant::now());
+        let (n, _) = timeout(rem, gcs.recv_from(&mut rx_buf))
+            .await
+            .expect("Boot 1 #21 must return 35 #22 frames")
+            .unwrap();
+        for f in MavlinkStreamParser::new()
+            .push_bytes(&rx_buf[..n])
+            .into_iter()
+            .flatten()
+        {
+            if let MavlinkMessage::ParamValue(pv) = f.message {
+                boot1_params.insert(pv.param_index, pv);
+            }
+        }
+    }
+    assert_eq!(boot1_params.len(), 35);
+    assert_eq!(boot1_params[&11].param_value, 400.0);
+
+    // 4. MCU reboot (Boot 2 Hello nonce2 + Loaded Telemetry WITHOUT Boot 2 ParamSnapshot yet):
+    //    Boot 1 snapshot is cleared atomically and #21/#20 withhold #22 until Boot 2 snapshot arrives.
+    let nonce2 = 0x2222_BBBB;
+    mcu_io
+        .write_all(
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce2)), &mut wire_buf).unwrap(),
+        )
+        .await
+        .unwrap();
+    let t2 = make_telemetry(
+        50_000,
+        Some(VehicleDomain::Rover),
+        ParamLoadStatus::Loaded,
+        ControlAuthority::McuFailsafe,
+    );
+    mcu_io
+        .write_all(encode_mcu_frame(&McuFrame::Telemetry(t2), &mut wire_buf).unwrap())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while handle.observe_state().param_snapshot.is_some()
+            || handle.observe_state().telemetry.map(|(t, _)| t.uptime_us) != Some(50_000)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gcs.send_to(&req_list, edge.local_addr()).await.unwrap();
+    assert!(
+        recv_matching(&gcs, Duration::from_millis(80), |f| match f.message {
+            MavlinkMessage::ParamValue(pv) => Some(pv),
+            _ => None,
+        })
+        .await
+        .is_none(),
+        "post-reboot DirectBench must withhold stale Boot 1 #22 before Boot 2 ParamSnapshot"
+    );
+
+    // 5. Boot 2 ParamSnapshot (pwm = 250): #20 immediately serves Boot 2's 250 Hz.
+    mcu_io
+        .write_all(
+            encode_mcu_frame(
+                &McuFrame::ParamSnapshot(make_snap(nonce2, 2, 250)),
+                &mut wire_buf,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while handle.observe_state().param_snapshot.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gcs.send_to(&req_pwm, edge.local_addr()).await.unwrap();
+    let boot2_pwm = recv_matching(&gcs, Duration::from_secs(1), |f| match f.message {
+        MavlinkMessage::ParamValue(pv) => Some(pv),
+        _ => None,
+    })
+    .await
+    .expect("Boot 2 #20 must return new boot's ParamValue");
+    assert_eq!(boot2_pwm.param_value, 250.0);
 
     edge.stop().await;
     let _ = handle.shutdown().await;

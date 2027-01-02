@@ -1237,6 +1237,10 @@ impl BblinkTeleopArbiter {
             companion_trunk_healthy: obs.health.state == LinkHealthState::Healthy,
             last_rtt_us: obs.health.last_rtt_us,
             mcu_build_id: obs.health.peer_build_id,
+            param_snapshot: obs
+                .health
+                .peer_build_id
+                .and(obs.param_snapshot.map(|(s, _)| s)),
             local_position: None,
             global_position: None,
         };
@@ -1922,6 +1926,149 @@ mod tests {
             }
             ref other => panic!("expected #148, got {other:?}"),
         }
+
+        let _ = handle.shutdown().await;
+    }
+
+    // spec: mavlink-edge / Runtime read-only 0xB1 MAVLink PARAM_* list/read service and permanent safety fence
+    #[tokio::test]
+    async fn bblink_ipc_plumbs_param_snapshot_into_edge_state_input() {
+        use crate::mavlink::{
+            MAV_COMP_ID_AUTOPILOT1, MAV_PARAM_TYPE_UINT16, MavlinkFrame, MavlinkMessage,
+            ParamRequestListMsg, ParamRequestReadMsg, ParamValueMsg,
+        };
+        use crate::trunk::{TrunkConfig, spawn_companion_trunk_io};
+        use bbwire::{
+            HelloFrame, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuFrame, McuTelemetry, ParamLoadStatus,
+            ParamSnapshot, ParamSnapshotValues, encode_mcu_frame,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+        let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+        let handle = spawn_companion_trunk_io(comp_rd, comp_wr, TrunkConfig::default()).unwrap();
+        let mut health = handle.health_receiver();
+        let mut arbiter = BblinkTeleopArbiter::new(1, handle.command_handle(), None).unwrap();
+        assert!(arbiter.handle_link_state([0x11; 16], 2));
+
+        let req_list = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+            }),
+        };
+        let req_pwm = MavlinkFrame {
+            sequence: 2,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                param_index: -1,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: *b"SYS_ACT_PWM_HZ\0\0",
+            }),
+        };
+
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let nonce = 0x55AA_1234;
+        let h_bytes = encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        let telem = McuTelemetry {
+            uptime_us: 100_000,
+            domain: Some(VehicleDomain::Rover),
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            arm_blockers: 0,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        let t_bytes = encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&h_bytes).await.unwrap();
+        mcu_io.write_all(&t_bytes).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            health.wait_for(|h| h.mcu_domain == Some(VehicleDomain::Rover)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // 1. Pre-snapshot: bblink_ipc passes param_snapshot = None -> adapter withholds #22.
+        let _ = arbiter.step_tick(0);
+        assert!(
+            arbiter
+                .mavlink
+                .handle_inbound_frame(1_000, &req_list)
+                .outbound_frames
+                .is_empty()
+        );
+
+        // 2. Post-snapshot: bblink_ipc plumbs obs.param_snapshot -> adapter serves all 35 values.
+        let snap = ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation: 1,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 0,
+                vehicle_domain: 1,
+                actuator_pwm_hz: 333,
+                rc_receiver_mode: 0,
+                rc_policy: 0,
+                trunk_baud: 0,
+                gains: [
+                    0.5, 0.3, 0.4, 0.5, 1.5, 0.2, 0.3, 4.0, 0.15, 0.25, 2.0, 1.5, 0.6, 0.5, 1.2,
+                    1.5, 1.0, 0.7, 0.5, 0.4,
+                ],
+            }),
+        };
+        let s_bytes = encode_mcu_frame(&McuFrame::ParamSnapshot(snap), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&s_bytes).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handle.observe_state().param_snapshot.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("trunk must cache ParamSnapshot");
+
+        let _ = arbiter.step_tick(20_000);
+        assert_eq!(
+            arbiter
+                .mavlink
+                .handle_inbound_frame(21_000, &req_list)
+                .outbound_frames
+                .len(),
+            35
+        );
+        let pwm_out = arbiter.mavlink.handle_inbound_frame(22_000, &req_pwm);
+        assert_eq!(
+            pwm_out.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(ParamValueMsg {
+                param_value: 333.0,
+                param_count: 35,
+                param_index: 11,
+                param_id: *b"SYS_ACT_PWM_HZ\0\0",
+                param_type: MAV_PARAM_TYPE_UINT16,
+            })
+        );
 
         let _ = handle.shutdown().await;
     }

@@ -682,6 +682,7 @@ pub(crate) fn sitl_edge_state_input(
     telemetry: McuTelemetry,
     telemetry_rx_us: u64,
     health: &TrunkHealthSnapshot,
+    param_snapshot: Option<bbwire::ParamSnapshot>,
     truth: &SimObservation,
     now_us: u64,
 ) -> EdgeStateInput {
@@ -708,6 +709,7 @@ pub(crate) fn sitl_edge_state_input(
         companion_trunk_healthy: health.state == LinkHealthState::Healthy,
         last_rtt_us: health.last_rtt_us,
         mcu_build_id: health.peer_build_id,
+        param_snapshot,
         local_position: Some(LocalPositionSample {
             pos_ned_m: s.pos_ned_m,
             vel_ned_m_s: s.vel_ned_m_s,
@@ -1722,12 +1724,12 @@ mod tests {
         fault_telem.param_status = bbwire::ParamLoadStatus::CorruptUnrecovered;
         let truth = v.sitl_truth().unwrap();
         assert_eq!(
-            sitl_edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
+            sitl_edge_state_input(fault_telem, 1_000, &health, None, &truth, 52_000).ground_contact,
             GroundContact::Unknown
         );
         fault_telem.domain = None;
         assert_eq!(
-            sitl_edge_state_input(fault_telem, 1_000, &health, &truth, 52_000).ground_contact,
+            sitl_edge_state_input(fault_telem, 1_000, &health, None, &truth, 52_000).ground_contact,
             GroundContact::Unknown
         );
     }

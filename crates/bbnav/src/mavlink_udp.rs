@@ -23,7 +23,9 @@ use crate::trunk::{
     CompanionTrunkHandle, LinkHealthState, TrunkCommandHandle, TrunkConfig, TrunkHealthSnapshot,
     TrunkStateObservation, TrunkTapEvent,
 };
-use bbwire::{CompanionMode, ControlAuthority, McuTelemetry, ParamLoadStatus, VehicleDomain};
+use bbwire::{
+    CompanionMode, ControlAuthority, McuTelemetry, ParamLoadStatus, ParamSnapshot, VehicleDomain,
+};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -140,6 +142,11 @@ impl EdgeVehicle {
             self.adapter.set_domain(domain);
         }
         self.adapter.set_mcu_build_id(obs.health.peer_build_id);
+        self.adapter.set_param_snapshot(
+            obs.health
+                .peer_build_id
+                .and(obs.param_snapshot.map(|(s, _)| s)),
+        );
         (obs, loaded_domain.is_some())
     }
 
@@ -337,7 +344,8 @@ impl EdgeVehicle {
                 // Drain tap telemetry AND 1 kHz SITL stop latches first so even a brief
                 // sub-telemetry-period disarm / P1 / P4 pulse is applied before evaluating any
                 // inbound commands or mission frames.
-                let (events, latest, health, truth) = match &mut self.source {
+                let obs = self.cmd.observe_state();
+                let (events, latest, truth) = match &mut self.source {
                     EdgeVehicleSource::Sitl(sitl) => {
                         let tap_events =
                             drain_telemetry_tap(&mut sitl.tap, &mut sitl.latest_telemetry);
@@ -347,16 +355,14 @@ impl EdgeVehicle {
                             &truth,
                             &mut sitl.seen_stop_counters,
                         );
-                        (
-                            events,
-                            sitl.latest_telemetry,
-                            sitl.trunk.latest_health(),
-                            truth,
-                        )
+                        (events, sitl.latest_telemetry, truth)
                     }
                     EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
+                let health = obs.health;
+                let param_snapshot = health.peer_build_id.and(obs.param_snapshot.map(|(s, _)| s));
                 self.adapter.set_mcu_build_id(health.peer_build_id);
+                self.adapter.set_param_snapshot(param_snapshot);
                 let rx_us = rx_us.unwrap_or(0);
                 let mode_before_stop = self.adapter.staged_mode();
                 let stop_frames = self.adapter.apply_intervening_stop_events(rx_us, events);
@@ -374,6 +380,7 @@ impl EdgeVehicle {
                                 telemetry,
                                 telem_rx_us,
                                 &health,
+                                param_snapshot,
                                 &truth,
                                 rx_us,
                             );
@@ -445,7 +452,14 @@ impl EdgeVehicle {
                     return Vec::new();
                 };
                 let mode_before_poll = self.adapter.staged_mode();
-                let input = direct_bench_edge_state_input(telemetry, telemetry_rx_us, &obs.health);
+                let input = direct_bench_edge_state_input(
+                    telemetry,
+                    telemetry_rx_us,
+                    &obs.health,
+                    obs.health
+                        .peer_build_id
+                        .and(obs.param_snapshot.map(|(s, _)| s)),
+                );
                 let frames = self.adapter.poll_outbound(now, &input);
                 if boot_confirmed && self.adapter.staged_mode() != mode_before_poll {
                     if self.adapter.last_teleop_rx_us().is_none() {
@@ -459,7 +473,8 @@ impl EdgeVehicle {
                 Self::route_tick_frames(&mut self.adapter, now_signing_ts, prev_owner, frames)
             }
             EdgeVehicleSource::Sitl(_) => {
-                let (events, latest, health, truth) = match &mut self.source {
+                let obs = self.cmd.observe_state();
+                let (events, latest, truth) = match &mut self.source {
                     EdgeVehicleSource::Sitl(sitl) => {
                         let tap_events =
                             drain_telemetry_tap(&mut sitl.tap, &mut sitl.latest_telemetry);
@@ -469,16 +484,14 @@ impl EdgeVehicle {
                             &truth,
                             &mut sitl.seen_stop_counters,
                         );
-                        (
-                            events,
-                            sitl.latest_telemetry,
-                            sitl.trunk.latest_health(),
-                            truth,
-                        )
+                        (events, sitl.latest_telemetry, truth)
                     }
                     EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
+                let health = obs.health;
+                let param_snapshot = health.peer_build_id.and(obs.param_snapshot.map(|(s, _)| s));
                 self.adapter.set_mcu_build_id(health.peer_build_id);
+                self.adapter.set_param_snapshot(param_snapshot);
                 // Sample companion time AFTER draining the telemetry tap (matching DirectBench's
                 // observe-then-now order) so a sample received concurrently on the trunk reader
                 // thread never appears future-dated relative to `now`.
@@ -489,7 +502,14 @@ impl EdgeVehicle {
                     self.last_teleop_rx_us = None;
                 }
                 if let Some((telemetry, rx_us)) = latest {
-                    let input = sitl_edge_state_input(telemetry, rx_us, &health, &truth, now);
+                    let input = sitl_edge_state_input(
+                        telemetry,
+                        rx_us,
+                        &health,
+                        param_snapshot,
+                        &truth,
+                        now,
+                    );
                     frames.extend(self.adapter.poll_outbound(now, &input));
                     if !telemetry_supersedes_sitl_stops(&truth, telemetry) {
                         self.adapter.invalidate_run_eligibility();
@@ -543,6 +563,7 @@ impl EdgeVehicle {
         now_us: u64,
         health: &TrunkHealthSnapshot,
     ) -> Option<EdgeStateInput> {
+        let param_snapshot = self.cmd.observe_state().param_snapshot.map(|(s, _)| s);
         let EdgeVehicleSource::Sitl(sitl) = &mut self.source else {
             return None;
         };
@@ -552,6 +573,7 @@ impl EdgeVehicle {
             telemetry,
             rx_us,
             health,
+            param_snapshot,
             &sitl.truth.borrow(),
             now_us,
         ))
@@ -565,6 +587,7 @@ pub(crate) fn direct_bench_edge_state_input(
     telemetry: McuTelemetry,
     telemetry_rx_us: u64,
     health: &TrunkHealthSnapshot,
+    param_snapshot: Option<ParamSnapshot>,
 ) -> EdgeStateInput {
     // shortcut: DirectBench passes AttitudeObservation::Unavailable while firmware/bbpilot
     // streams placeholder quat_wxyz = [1, 0, 0, 0], switch to AttitudeObservation::Valid once
@@ -583,6 +606,7 @@ pub(crate) fn direct_bench_edge_state_input(
         companion_trunk_healthy: health.state == LinkHealthState::Healthy,
         last_rtt_us: health.last_rtt_us,
         mcu_build_id: health.peer_build_id,
+        param_snapshot,
         local_position: None,
         global_position: None,
     }
@@ -693,7 +717,11 @@ pub(crate) fn current_signing_timestamp() -> u64 {
 }
 
 /// Returns `true` when `msg` is eligible to select/update `last_peer` on an unpinned UDP socket.
-// shortcut: treat deferred #20-#23 PARAM_* frames as ineligible to select `last_peer` until #230 implements read-only parameter serving (inbound #148 AUTOPILOT_VERSION stays vehicle-ignored)
+///
+/// `#20`/`#21`/`#23` parameter requests reply strictly to their requesting socket `Some(src)`
+/// without redirecting periodic telemetry `last_peer` (and stay silent on
+/// `UntrustedNetworkTelemetryOnly`), while inbound `#22 PARAM_VALUE` and `#148 AUTOPILOT_VERSION`
+/// remain permanently vehicle-ignored.
 const fn is_peer_selecting_message(msg: &MavlinkMessage) -> bool {
     !matches!(
         msg,
@@ -928,7 +956,7 @@ mod tests {
                 crc_error_count: 0,
                 schema_mismatch_count: 0,
             };
-            let input = direct_bench_edge_state_input(telemetry, 42_000, &health);
+            let input = direct_bench_edge_state_input(telemetry, 42_000, &health, None);
             assert_eq!(input.link_tier, LinkTier::DirectBench);
             assert_eq!(input.telemetry_rx_us, 42_000);
             assert_eq!(input.attitude, AttitudeObservation::Unavailable);
@@ -963,7 +991,7 @@ mod tests {
             schema_mismatch_count: 0,
         };
         assert_eq!(
-            direct_bench_edge_state_input(telem, 43_000, &health).mcu_build_id,
+            direct_bench_edge_state_input(telem, 43_000, &health, None).mcu_build_id,
             Some(0x1122_3344_5566_7788)
         );
     }
@@ -1755,6 +1783,7 @@ mod tests {
             companion_trunk_healthy: true,
             last_rtt_us: Some(500),
             mcu_build_id: None,
+            param_snapshot: None,
             local_position: Some(crate::mavlink::LocalPositionSample {
                 pos_ned_m: [0.0, 0.0, 0.0],
                 vel_ned_m_s: [0.0, 0.0, 0.0],
@@ -3348,9 +3377,32 @@ mod tests {
             ));
 
             // (a) No prior peer: setup-only datagrams from sock_b must NOT establish last_peer.
+            //     #23 PARAM_SET replies only with its read-only #253 STATUSTEXT directly to sock_b
+            //     without starting periodic telemetry; #20/#21/#22/#148 emit nothing pre-snapshot.
             let mut rx_buf = [0u8; 512];
             for (label, d) in &setup_datagrams {
                 sock_b.send_to(d, edge_addr).await.unwrap();
+                if *label == "#23 PARAM_SET" {
+                    let (n_refusal, _) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        sock_b.recv_from(&mut rx_buf),
+                    )
+                    .await
+                    .expect("is_sitl: #23 PARAM_SET must emit read-only STATUSTEXT to requester")
+                    .unwrap();
+                    let frames: Vec<_> = MavlinkStreamParser::new()
+                        .push_bytes(&rx_buf[..n_refusal])
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    assert_eq!(frames.len(), 1);
+                    assert!(matches!(
+                        &frames[0].message,
+                        MavlinkMessage::StatusText(st)
+                            if st.severity == crate::mavlink::MAV_SEVERITY_WARNING
+                                && st.text == "PARAM: read-only"
+                    ));
+                }
                 let res =
                     tokio::time::timeout(Duration::from_millis(70), sock_b.recv_from(&mut rx_buf))
                         .await;
@@ -3369,10 +3421,26 @@ mod tests {
                     .unwrap();
             assert!(n_a0 > 0);
 
-            // Sock B sends each of the 5 deferred setup datagrams + batch -> sock_b gets ZERO frames
-            // while sock_a keeps receiving periodic telemetry (SYS_STATUS at 500 ms / HEARTBEAT at 1 s).
+            // Sock B sends each of the 5 setup datagrams + batch -> sock_b gets only the direct
+            // #253 refusal for #23 (never periodic telemetry), while sock_a keeps periodic telemetry.
             for (label, d) in &setup_datagrams {
                 sock_b.send_to(d, edge_addr).await.unwrap();
+                if *label == "#23 PARAM_SET" {
+                    let (n_refusal, _) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        sock_b.recv_from(&mut rx_buf),
+                    )
+                    .await
+                    .expect("#23 PARAM_SET must reply directly to sock_b")
+                    .unwrap();
+                    assert!(
+                        MavlinkStreamParser::new()
+                            .push_bytes(&rx_buf[..n_refusal])
+                            .into_iter()
+                            .flatten()
+                            .all(|f| matches!(f.message, MavlinkMessage::StatusText(_)))
+                    );
+                }
                 let res_b =
                     tokio::time::timeout(Duration::from_millis(60), sock_b.recv_from(&mut rx_buf))
                         .await;
@@ -3382,6 +3450,18 @@ mod tests {
                 );
             }
             sock_b.send_to(&all_setup_batch, edge_addr).await.unwrap();
+            let (n_batch, _) =
+                tokio::time::timeout(Duration::from_millis(500), sock_b.recv_from(&mut rx_buf))
+                    .await
+                    .expect("batch containing #23 must emit one read-only STATUSTEXT")
+                    .unwrap();
+            assert!(
+                MavlinkStreamParser::new()
+                    .push_bytes(&rx_buf[..n_batch])
+                    .into_iter()
+                    .flatten()
+                    .all(|f| matches!(f.message, MavlinkMessage::StatusText(_)))
+            );
             let res_b_batch =
                 tokio::time::timeout(Duration::from_millis(60), sock_b.recv_from(&mut rx_buf))
                     .await;
@@ -3430,6 +3510,7 @@ mod tests {
         use crate::mavlink::{
             CommandAckMsg, CommandLongMsg, MAV_CMD_REQUEST_MESSAGE,
             MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_INT,
+            MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST,
             MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_RESULT_ACCEPTED,
             MAV_RESULT_DENIED, MavlinkSigningKey, decode_received, encode_signed_frame,
             signature_verifies,
@@ -3568,6 +3649,7 @@ mod tests {
             ver1.capabilities,
             MAV_PROTOCOL_CAPABILITY_MAVLINK2
                 | MAV_PROTOCOL_CAPABILITY_MISSION_INT
+                | MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST
                 | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
         );
 
@@ -3764,5 +3846,763 @@ mod tests {
         );
         let _ = stop_tx3.send(true);
         let _ = edge_task3.await;
+    }
+
+    // spec: mavlink-edge / Runtime read-only 0xB1 MAVLink PARAM_* list/read service and permanent safety fence
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn param_service_multi_socket_routing_network_signed_and_untrusted_udp() {
+        use crate::mavlink::{
+            HeartbeatMsg, MAV_PARAM_TYPE_REAL32, MAV_PARAM_TYPE_UINT8, MAV_PARAM_TYPE_UINT16,
+            MAV_SEVERITY_WARNING, MAV_TYPE_GCS, MAVLINK_VERSION_V2, MavlinkSigningKey,
+            ParamRequestListMsg, ParamRequestReadMsg, ParamSetMsg, ParamValueMsg,
+            SIGNING_START_COMMAND_MAX_OFFSET, decode_received, encode_signed_frame,
+            signature_verifies,
+        };
+        use crate::sitl::{FaultState, SimObservation, Transition};
+        use crate::trunk::spawn_companion_trunk_io;
+        use bbsim::{VehicleState, Wgs84Origin};
+        use bbwire::{
+            HelloFrame, MAX_WIRE_FRAME_LEN, McuFrame, ParamSnapshotValues, encode_mcu_frame,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let make_sitl_obs = || SimObservation {
+            mcu_us: 100_000,
+            authority: ControlAuthority::McuFailsafe,
+            authority_since: Transition::default(),
+            reported_authority: ControlAuthority::McuFailsafe,
+            reported_authority_since: Transition::default(),
+            armed: false,
+            has_launched: false,
+            zero_motion: true,
+            zero_motion_since: Transition::default(),
+            zero_motion_command_source_mcu_us: None,
+            state: VehicleState::at_origin_rest(),
+            pose: Wgs84Origin::default().project_ned([0.0; 3], 0.0),
+            last_command_rx_mcu_us: None,
+            last_command_source_mcu_us: None,
+            last_command_producer_mcu_us: None,
+            stop_counters: SitlStopCounters::default(),
+            faults: FaultState::default(),
+        };
+
+        let sample_snap = |nonce: u32, pwm_hz: u16| ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation: 1,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [-0.01, 0.02, -0.03],
+                accel_bias_m_s2: [0.1, -0.2, 0.3],
+                accel_scale: [1.0, 1.0, 1.0],
+                imu_rotation: 1,
+                vehicle_domain: 1,
+                actuator_pwm_hz: pwm_hz,
+                rc_receiver_mode: 2,
+                rc_policy: 1,
+                trunk_baud: 0,
+                gains: [
+                    0.52, 0.31, 0.42, 0.55, 1.6, 0.21, 0.31, 4.1, 0.16, 0.26, 2.25, 1.7, 0.65,
+                    0.55, 1.3, 1.75, 1.1, 0.8, 0.52, 0.47,
+                ],
+            }),
+        };
+
+        let req_list = |seq: u8| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+            }),
+        };
+        let req_read = |seq: u8, idx: i16, id: [u8; 16]| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                param_index: idx,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: id,
+            }),
+        };
+        let req_set = |seq: u8, id: [u8; 16], val: f32, ptype: u8| MavlinkFrame {
+            sequence: seq,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamSet(ParamSetMsg {
+                param_value: val,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: id,
+                param_type: ptype,
+            }),
+        };
+        let gcs_hb = encode_frame(&MavlinkFrame {
+            sequence: 0,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::Heartbeat(HeartbeatMsg {
+                custom_mode: 0,
+                mav_type: MAV_TYPE_GCS,
+                autopilot: 8,
+                base_mode: 0,
+                system_status: 4,
+                mavlink_version: MAVLINK_VERSION_V2,
+            }),
+        })
+        .unwrap();
+
+        // 1. Multi-socket LoopbackTrusted UDP routing:
+        //    sock_a streams periodic telemetry; sock_b queries #21/#20/#23 -> all #22/#253 arrive
+        //    only at sock_b, zero #22/#253 leak to sock_a, sock_a retains periodic telemetry, and
+        //    concurrent #20 queries from sock_a and sock_b each route exclusively to their caller.
+        {
+            let (comp_io, mut mcu_io) = tokio::io::duplex(16_384);
+            let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+            let handle = spawn_companion_trunk_io(
+                comp_rd,
+                comp_wr,
+                TrunkConfig {
+                    tap_capacity: Some(64),
+                    ..TrunkConfig::default()
+                },
+            )
+            .unwrap();
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let nonce = 0xAA11_2233;
+            let telem = McuTelemetry {
+                uptime_us: 100_000,
+                domain: Some(VehicleDomain::Rover),
+                param_status: ParamLoadStatus::Loaded,
+                active_authority: ControlAuthority::McuFailsafe,
+                armed: false,
+                arm_blockers: 0,
+                quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                imu: bbwire::ImuTelemetry::Unavailable,
+                imu_fault_count: 0,
+                loop_dt_us: 1_000,
+                max_loop_dt_us: 1_000,
+                failsafe_count: 0,
+                crc_error_count: 0,
+                schema_mismatch_count: 0,
+            };
+            mcu_io
+                .write_all(
+                    encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            mcu_io
+                .write_all(
+                    encode_mcu_frame(
+                        &McuFrame::ParamSnapshot(sample_snap(nonce, 400)),
+                        &mut wire_buf,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            mcu_io
+                .write_all(encode_mcu_frame(&McuFrame::Telemetry(telem), &mut wire_buf).unwrap())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle.observe_state().param_snapshot.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("trunk must cache ParamSnapshot");
+
+            let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+            let (_truth_tx, truth_rx) = watch::channel(make_sitl_obs());
+            let adapter = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                EdgeIngress::LoopbackTrusted,
+            )
+            .unwrap();
+            let vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
+            let edge_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = edge_sock.local_addr().unwrap();
+            let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let hello_keepalive =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+                    .unwrap()
+                    .to_vec();
+            let mut ka_stop = stop_rx.clone();
+            let ka_task = tokio::spawn(async move {
+                let mut iv = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    tokio::select! {
+                        _ = ka_stop.changed() => break,
+                        _ = iv.tick() => {
+                            if mcu_io.write_all(&hello_keepalive).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let edge_task = tokio::spawn(run_mavlink_udp_edge(
+                edge_sock,
+                EdgeIngress::LoopbackTrusted,
+                None,
+                vec![vehicle],
+                stop_rx,
+            ));
+
+            // sock_a claims periodic telemetry.
+            sock_a.send_to(&gcs_hb, edge_addr).await.unwrap();
+            let mut rx_buf = [0u8; 4096];
+            let (n0, _) =
+                tokio::time::timeout(Duration::from_secs(1), sock_a.recv_from(&mut rx_buf))
+                    .await
+                    .expect("sock_a must receive telemetry")
+                    .unwrap();
+            assert!(n0 > 0);
+
+            // sock_b requests full 35-item list + single read + fenced/non-fenced/unknown #23.
+            sock_b
+                .send_to(&encode_frame(&req_list(1)).unwrap(), edge_addr)
+                .await
+                .unwrap();
+            let mut b_list = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while b_list.len() < 35 && Instant::now() < dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, sock_b.recv_from(&mut rx_buf))
+                    .await
+                    .expect("sock_b must receive all 35 #22 PARAM_VALUE frames")
+                    .unwrap();
+                for f in MavlinkStreamParser::new()
+                    .push_bytes(&rx_buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    if let MavlinkMessage::ParamValue(pv) = f.message {
+                        b_list.push(pv);
+                    }
+                }
+            }
+            assert_eq!(b_list.len(), 35);
+            assert_eq!(b_list[11].param_value, 400.0);
+            assert_eq!(b_list[11].param_type, MAV_PARAM_TYPE_UINT16);
+            assert_eq!(b_list[34].param_id, *b"BOAT_LAT_TRIM_KP");
+            assert_eq!(b_list[34].param_value, 0.47);
+
+            sock_b
+                .send_to(
+                    &encode_frame(&req_set(
+                        2,
+                        *b"SYS_RC_POLICY\0\0\0",
+                        0.0,
+                        MAV_PARAM_TYPE_UINT8,
+                    ))
+                    .unwrap(),
+                    edge_addr,
+                )
+                .await
+                .unwrap();
+            let mut saw_echo = false;
+            let mut saw_warn = false;
+            let dl2 = Instant::now() + Duration::from_secs(1);
+            while !(saw_echo && saw_warn) && Instant::now() < dl2 {
+                let rem = dl2.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, sock_b.recv_from(&mut rx_buf))
+                    .await
+                    .expect("sock_b must receive #22 + #253 refusal")
+                    .unwrap();
+                for f in MavlinkStreamParser::new()
+                    .push_bytes(&rx_buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    match f.message {
+                        MavlinkMessage::ParamValue(pv) => {
+                            assert_eq!(pv.param_id, *b"SYS_RC_POLICY\0\0\0");
+                            assert_eq!(pv.param_value, 1.0);
+                            saw_echo = true;
+                        }
+                        MavlinkMessage::StatusText(st) => {
+                            assert_eq!(st.severity, MAV_SEVERITY_WARNING);
+                            assert_eq!(st.text, "PARAM: read-only");
+                            saw_warn = true;
+                        }
+                        other => panic!("unexpected periodic telemetry on sock_b: {other:?}"),
+                    }
+                }
+            }
+            assert!(saw_echo && saw_warn);
+
+            // Drain sock_a: must still receive periodic telemetry and ZERO #22 / #253 param replies.
+            let mut a_saw_telem = false;
+            let dl_a = Instant::now() + Duration::from_millis(650);
+            while Instant::now() < dl_a {
+                let rem = dl_a.saturating_duration_since(Instant::now());
+                let Ok(Ok((n, _))) = tokio::time::timeout(rem, sock_a.recv_from(&mut rx_buf)).await
+                else {
+                    break;
+                };
+                for f in MavlinkStreamParser::new()
+                    .push_bytes(&rx_buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    match f.message {
+                        MavlinkMessage::ParamValue(_) | MavlinkMessage::StatusText(_) => {
+                            panic!("sock_b param reply leaked to sock_a: {f:?}");
+                        }
+                        MavlinkMessage::Heartbeat(_)
+                        | MavlinkMessage::SysStatus(_)
+                        | MavlinkMessage::AttitudeQuaternion(_)
+                        | MavlinkMessage::LocalPositionNed(_)
+                        | MavlinkMessage::GlobalPositionInt(_) => {
+                            a_saw_telem = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if a_saw_telem {
+                    break;
+                }
+            }
+            assert!(
+                a_saw_telem,
+                "sock_a must continue receiving periodic telemetry after sock_b param queries"
+            );
+
+            // Concurrent #20 queries from sock_a (CAL_GYRO0_XOFF) and sock_b (BOAT_LAT_TRIM_KP)
+            // each route strictly to their own requester.
+            sock_a
+                .send_to(
+                    &encode_frame(&req_read(3, -1, *b"CAL_GYRO0_XOFF\0\0")).unwrap(),
+                    edge_addr,
+                )
+                .await
+                .unwrap();
+            sock_b
+                .send_to(
+                    &encode_frame(&req_read(4, -1, *b"BOAT_LAT_TRIM_KP")).unwrap(),
+                    edge_addr,
+                )
+                .await
+                .unwrap();
+
+            let mut a_param = None;
+            let dl_pa = Instant::now() + Duration::from_secs(1);
+            while a_param.is_none() && Instant::now() < dl_pa {
+                let rem = dl_pa.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, sock_a.recv_from(&mut rx_buf))
+                    .await
+                    .expect("sock_a must receive its own #22")
+                    .unwrap();
+                for f in MavlinkStreamParser::new()
+                    .push_bytes(&rx_buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    if let MavlinkMessage::ParamValue(pv) = f.message {
+                        a_param = Some(pv);
+                    }
+                }
+            }
+            let a_pv = a_param.unwrap();
+            assert_eq!(a_pv.param_id, *b"CAL_GYRO0_XOFF\0\0");
+            assert_eq!(a_pv.param_value, -0.01);
+
+            let (nb, _) =
+                tokio::time::timeout(Duration::from_secs(1), sock_b.recv_from(&mut rx_buf))
+                    .await
+                    .expect("sock_b must receive its own #22")
+                    .unwrap();
+            let b_frames: Vec<_> = MavlinkStreamParser::new()
+                .push_bytes(&rx_buf[..nb])
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(b_frames.len(), 1);
+            assert_eq!(
+                b_frames[0].message,
+                MavlinkMessage::ParamValue(ParamValueMsg {
+                    param_value: 0.47,
+                    param_count: 35,
+                    param_index: 34,
+                    param_id: *b"BOAT_LAT_TRIM_KP",
+                    param_type: MAV_PARAM_TYPE_REAL32,
+                })
+            );
+
+            let _ = stop_tx.send(true);
+            let _ = edge_task.await;
+            let _ = ka_task.await;
+        }
+
+        // 2. Live loopback UDP NetworkSigned: +6 s skewed #21 / valid #20 return signed #22;
+        //    replay, unsigned, wrong-key, skewed invalid #20, and skewed #23 drop silently;
+        //    deterministic dispatch_datagram_from_at proves selects_peer == false and in-window #23
+        //    returns signed unchanged #22 + #253.
+        {
+            let key = MavlinkSigningKey::from_bytes([0x5A; 32]);
+            let wrong_key = MavlinkSigningKey::from_bytes([0xA5; 32]);
+            let (comp_io, mut mcu_io) = tokio::io::duplex(16_384);
+            let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+            let handle = spawn_companion_trunk_io(
+                comp_rd,
+                comp_wr,
+                TrunkConfig {
+                    tap_capacity: Some(64),
+                    ..TrunkConfig::default()
+                },
+            )
+            .unwrap();
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let nonce = 0xBB22_3344;
+            mcu_io
+                .write_all(
+                    encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            mcu_io
+                .write_all(
+                    encode_mcu_frame(
+                        &McuFrame::ParamSnapshot(sample_snap(nonce, 250)),
+                        &mut wire_buf,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle.observe_state().param_snapshot.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("trunk must cache ParamSnapshot");
+
+            let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+            let (_truth_tx, truth_rx) = watch::channel(make_sitl_obs());
+            let adapter = MavlinkEdgeAdapter::new_signed(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                MavlinkSigningKey::from_bytes([0x5A; 32]),
+                9,
+            )
+            .unwrap();
+            let vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
+            let edge_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = edge_sock.local_addr().unwrap();
+            let gcs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let hello_keepalive =
+                encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+                    .unwrap()
+                    .to_vec();
+            let mut ka_stop = stop_rx.clone();
+            let ka_task = tokio::spawn(async move {
+                let mut iv = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    tokio::select! {
+                        _ = ka_stop.changed() => break,
+                        _ = iv.tick() => {
+                            if mcu_io.write_all(&hello_keepalive).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let edge_task = tokio::spawn(run_mavlink_udp_edge(
+                edge_sock,
+                EdgeIngress::NetworkSigned,
+                None,
+                vec![vehicle],
+                stop_rx,
+            ));
+
+            let skewed_ts = current_signing_timestamp() + 600_000;
+            let signed_list = encode_signed_frame(&req_list(1), &key, 2, skewed_ts).unwrap();
+            gcs.send_to(&signed_list, edge_addr).await.unwrap();
+            let mut rx_buf = [0u8; 4096];
+            let mut got_list = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while got_list.len() < 35 && Instant::now() < dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, gcs.recv_from(&mut rx_buf))
+                    .await
+                    .expect("NetworkSigned +6 s #21 must return 35 signed #22 frames")
+                    .unwrap();
+                let dec = decode_received(&rx_buf[..n]).expect("valid signed #22");
+                let sp = dec.signed().expect("must be signed");
+                assert_eq!(sp.trailer().link_id(), 9);
+                assert!(signature_verifies(&key, sp));
+                if let MavlinkMessage::ParamValue(pv) = dec.frame().message {
+                    got_list.push(pv);
+                }
+            }
+            assert_eq!(got_list.len(), 35);
+            assert_eq!(got_list[11].param_value, 250.0);
+
+            // Exact replay of signed #21 stays silent.
+            gcs.send_to(&signed_list, edge_addr).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), gcs.recv_from(&mut rx_buf))
+                    .await
+                    .is_err(),
+                "replayed signed #21 must produce no reply"
+            );
+
+            // Skewed invalid #20, skewed #23, unsigned #21, and wrong-key #21 all stay silent.
+            let bad_packets = [
+                encode_signed_frame(&req_read(2, 35, [0; 16]), &key, 2, skewed_ts + 10).unwrap(),
+                encode_signed_frame(
+                    &req_set(3, *b"SYS_RC_POLICY\0\0\0", 0.0, MAV_PARAM_TYPE_UINT8),
+                    &key,
+                    2,
+                    skewed_ts + 20,
+                )
+                .unwrap(),
+                encode_frame(&req_list(4)).unwrap(),
+                encode_signed_frame(&req_list(5), &wrong_key, 2, skewed_ts + 30).unwrap(),
+            ];
+            for pkt in &bad_packets {
+                rogue.send_to(pkt, edge_addr).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), rogue.recv_from(&mut rx_buf))
+                    .await
+                    .is_err(),
+                "invalid/skewed/unsigned/forged NetworkSigned PARAM_* packets must stay silent"
+            );
+
+            // +6 s skewed valid #20 at timestamp skewed_ts + 1 succeeds (proving none of the
+            // rejected packets above advanced stream (255, 190, 2)).
+            let signed_read = encode_signed_frame(
+                &req_read(6, -1, *b"SYS_ACT_PWM_HZ\0\0"),
+                &key,
+                2,
+                skewed_ts + 1,
+            )
+            .unwrap();
+            gcs.send_to(&signed_read, edge_addr).await.unwrap();
+            let (nr, _) = tokio::time::timeout(Duration::from_secs(1), gcs.recv_from(&mut rx_buf))
+                .await
+                .expect("NetworkSigned +6 s valid #20 must return signed #22")
+                .unwrap();
+            let dec_r = decode_received(&rx_buf[..nr]).unwrap();
+            assert!(signature_verifies(&key, dec_r.signed().unwrap()));
+            assert_eq!(
+                dec_r.frame().message,
+                MavlinkMessage::ParamValue(ParamValueMsg {
+                    param_value: 250.0,
+                    param_count: 35,
+                    param_index: 11,
+                    param_id: *b"SYS_ACT_PWM_HZ\0\0",
+                    param_type: MAV_PARAM_TYPE_UINT16,
+                })
+            );
+
+            let _ = stop_tx.send(true);
+            let _ = edge_task.await;
+            let _ = ka_task.await;
+
+            // Deterministic NetworkSigned in-window #23 past watermark via dispatch_datagram_from_at.
+            let (comp_io2, mut mcu_io2) = tokio::io::duplex(8192);
+            let (comp_rd2, comp_wr2) = tokio::io::split(comp_io2);
+            let handle2 = spawn_companion_trunk_io(
+                comp_rd2,
+                comp_wr2,
+                TrunkConfig {
+                    tap_capacity: Some(64),
+                    ..TrunkConfig::default()
+                },
+            )
+            .unwrap();
+            mcu_io2
+                .write_all(
+                    encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            mcu_io2
+                .write_all(
+                    encode_mcu_frame(
+                        &McuFrame::ParamSnapshot(sample_snap(nonce, 250)),
+                        &mut wire_buf,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle2.observe_state().param_snapshot.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (faults_tx2, _faults_rx2) = mpsc::unbounded_channel();
+            let (_truth_tx2, truth_rx2) = watch::channel(make_sitl_obs());
+            let adapter2 = MavlinkEdgeAdapter::new_signed(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                MavlinkSigningKey::from_bytes([0x5A; 32]),
+                9,
+            )
+            .unwrap();
+            let mut vehicles2 = vec![EdgeVehicle::new_sitl(
+                adapter2, handle2, faults_tx2, truth_rx2,
+            )];
+            let src: SocketAddr = "127.0.0.1:45556".parse().unwrap();
+            let base_ts: u64 = 40_000_000_000;
+            // Seed watermark via unsigned #21 (must not select peer or reply).
+            let (sel0, rep0) = dispatch_datagram_from_at(
+                &mut vehicles2,
+                &encode_frame(&req_list(1)).unwrap(),
+                Instant::now(),
+                base_ts,
+                src,
+            );
+            assert!(!sel0 && rep0.is_empty());
+            // In-window #23 past watermark W + 5 s emits signed #22 + #253 routed to Some(src)
+            // with selects_peer == false.
+            let fresh_ts = base_ts + SIGNING_START_COMMAND_MAX_OFFSET + 10;
+            let signed_set = encode_signed_frame(
+                &req_set(2, *b"ROVER_MAX_SPD\0\0\0", 9.0, MAV_PARAM_TYPE_REAL32),
+                &key,
+                4,
+                fresh_ts,
+            )
+            .unwrap();
+            let (sel_set, rep_set) = dispatch_datagram_from_at(
+                &mut vehicles2,
+                &signed_set,
+                Instant::now(),
+                fresh_ts,
+                src,
+            );
+            assert!(!sel_set, "#23 PARAM_SET must not redirect last_peer");
+            assert_eq!(rep_set.len(), 2);
+            for rf in &rep_set {
+                assert_eq!(rf.dest, Some(src));
+                let dec = decode_received(&rf.wire).unwrap();
+                assert!(signature_verifies(&key, dec.signed().unwrap()));
+            }
+            assert!(matches!(
+                rep_set[0].frame.message,
+                MavlinkMessage::ParamValue(pv) if pv.param_value == 2.25
+            ));
+            assert!(matches!(
+                &rep_set[1].frame.message,
+                MavlinkMessage::StatusText(st)
+                    if st.severity == MAV_SEVERITY_WARNING && st.text == "PARAM: read-only"
+            ));
+            vehicles2.remove(0).shutdown().await;
+        }
+
+        // 3. Live loopback UDP UntrustedNetworkTelemetryOnly with Loaded ParamSnapshot:
+        //    #21, #20, and #23 produce ZERO frames (~35x UDP amplification guard).
+        {
+            let (comp_io, mut mcu_io) = tokio::io::duplex(8192);
+            let (comp_rd, comp_wr) = tokio::io::split(comp_io);
+            let handle = spawn_companion_trunk_io(
+                comp_rd,
+                comp_wr,
+                TrunkConfig {
+                    tap_capacity: Some(64),
+                    ..TrunkConfig::default()
+                },
+            )
+            .unwrap();
+            let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+            let nonce = 0xCC33_4455;
+            mcu_io
+                .write_all(
+                    encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            mcu_io
+                .write_all(
+                    encode_mcu_frame(
+                        &McuFrame::ParamSnapshot(sample_snap(nonce, 400)),
+                        &mut wire_buf,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle.observe_state().param_snapshot.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
+            let (_truth_tx, truth_rx) = watch::channel(make_sitl_obs());
+            let adapter = MavlinkEdgeAdapter::new(
+                1,
+                MAV_COMP_ID_AUTOPILOT1,
+                VehicleDomain::Rover,
+                LinkTier::SitlLocal,
+                EdgeIngress::UntrustedNetworkTelemetryOnly,
+            )
+            .unwrap();
+            let vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
+            let edge_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = edge_sock.local_addr().unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let edge_task = tokio::spawn(run_mavlink_udp_edge(
+                edge_sock,
+                EdgeIngress::UntrustedNetworkTelemetryOnly,
+                None,
+                vec![vehicle],
+                stop_rx,
+            ));
+
+            for msg in [
+                encode_frame(&req_list(1)).unwrap(),
+                encode_frame(&req_read(2, -1, *b"SYS_RC_POLICY\0\0\0")).unwrap(),
+                encode_frame(&req_read(3, 0, [0; 16])).unwrap(),
+                encode_frame(&req_set(
+                    4,
+                    *b"SYS_RC_POLICY\0\0\0",
+                    0.0,
+                    MAV_PARAM_TYPE_UINT8,
+                ))
+                .unwrap(),
+            ] {
+                client.send_to(&msg, edge_addr).await.unwrap();
+            }
+            let mut rx_buf = [0u8; 4096];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), client.recv_from(&mut rx_buf))
+                    .await
+                    .is_err(),
+                "UntrustedNetworkTelemetryOnly must emit zero frames for #20/#21/#23"
+            );
+
+            let _ = stop_tx.send(true);
+            let _ = edge_task.await;
+        }
     }
 }
