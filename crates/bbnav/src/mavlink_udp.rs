@@ -142,11 +142,8 @@ impl EdgeVehicle {
             self.adapter.set_domain(domain);
         }
         self.adapter.set_mcu_build_id(obs.health.peer_build_id);
-        self.adapter.set_param_snapshot(
-            obs.health
-                .peer_build_id
-                .and(obs.param_snapshot.map(|(s, _)| s)),
-        );
+        self.adapter
+            .set_param_snapshot(current_boot_param_snapshot(&obs));
         (obs, loaded_domain.is_some())
     }
 
@@ -360,7 +357,7 @@ impl EdgeVehicle {
                     EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
                 let health = obs.health;
-                let param_snapshot = health.peer_build_id.and(obs.param_snapshot.map(|(s, _)| s));
+                let param_snapshot = current_boot_param_snapshot(&obs);
                 self.adapter.set_mcu_build_id(health.peer_build_id);
                 self.adapter.set_param_snapshot(param_snapshot);
                 let rx_us = rx_us.unwrap_or(0);
@@ -456,9 +453,7 @@ impl EdgeVehicle {
                     telemetry,
                     telemetry_rx_us,
                     &obs.health,
-                    obs.health
-                        .peer_build_id
-                        .and(obs.param_snapshot.map(|(s, _)| s)),
+                    current_boot_param_snapshot(&obs),
                 );
                 let frames = self.adapter.poll_outbound(now, &input);
                 if boot_confirmed && self.adapter.staged_mode() != mode_before_poll {
@@ -489,7 +484,7 @@ impl EdgeVehicle {
                     EdgeVehicleSource::DirectBench { .. } => unreachable!(),
                 };
                 let health = obs.health;
-                let param_snapshot = health.peer_build_id.and(obs.param_snapshot.map(|(s, _)| s));
+                let param_snapshot = current_boot_param_snapshot(&obs);
                 self.adapter.set_mcu_build_id(health.peer_build_id);
                 self.adapter.set_param_snapshot(param_snapshot);
                 // Sample companion time AFTER draining the telemetry tap (matching DirectBench's
@@ -563,7 +558,7 @@ impl EdgeVehicle {
         now_us: u64,
         health: &TrunkHealthSnapshot,
     ) -> Option<EdgeStateInput> {
-        let param_snapshot = self.cmd.observe_state().param_snapshot.map(|(s, _)| s);
+        let param_snapshot = current_boot_param_snapshot(&self.cmd.observe_state());
         let EdgeVehicleSource::Sitl(sitl) = &mut self.source else {
             return None;
         };
@@ -578,6 +573,18 @@ impl EdgeVehicle {
             now_us,
         ))
     }
+}
+
+/// Returns the current-boot [`ParamSnapshot`] iff the trunk has confirmed a live `HelloFrame`
+/// (`peer_build_id.is_some()`) and is not [`LinkHealthState::Stale`], keeping fresh
+/// [`LinkHealthState::Syncing`] and [`LinkHealthState::Healthy`] eligible while withholding values
+/// immediately upon staleness (even before `expire_if_stale` clears `peer_hello`).
+#[must_use]
+pub(crate) fn current_boot_param_snapshot(obs: &TrunkStateObservation) -> Option<ParamSnapshot> {
+    if obs.health.state == LinkHealthState::Stale || obs.health.peer_build_id.is_none() {
+        return None;
+    }
+    obs.param_snapshot.map(|(s, _)| s)
 }
 
 /// Builds pre-EKF `LinkTier::DirectBench` [`EdgeStateInput`] from live MCU telemetry and trunk
@@ -4292,7 +4299,7 @@ mod tests {
 
             let (faults_tx, _faults_rx) = mpsc::unbounded_channel();
             let (_truth_tx, truth_rx) = watch::channel(make_sitl_obs());
-            let adapter = MavlinkEdgeAdapter::new_signed(
+            let mut adapter = MavlinkEdgeAdapter::new_signed(
                 1,
                 MAV_COMP_ID_AUTOPILOT1,
                 VehicleDomain::Rover,
@@ -4301,6 +4308,18 @@ mod tests {
                 9,
             )
             .unwrap();
+            // Seed an earlier startup watermark (6 s before live clock) via one silent unsigned
+            // frame so an in-window signed #23 PARAM_SET on a separate stream passes the startup
+            // gate immediately over the live UDP socket without sleeping 5 s.
+            let earlier_wm = current_signing_timestamp()
+                .saturating_sub(SIGNING_START_COMMAND_MAX_OFFSET + 100_000);
+            let seed_unsigned = decode_received(&encode_frame(&req_list(0)).unwrap()).unwrap();
+            assert!(
+                adapter
+                    .handle_inbound_received(0, earlier_wm, &seed_unsigned)
+                    .outbound_frames
+                    .is_empty()
+            );
             let vehicle = EdgeVehicle::new_sitl(adapter, handle, faults_tx, truth_rx);
             let edge_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let edge_addr = edge_sock.local_addr().unwrap();
@@ -4413,6 +4432,55 @@ mod tests {
                     param_id: *b"SYS_ACT_PWM_HZ\0\0",
                     param_type: MAV_PARAM_TYPE_UINT16,
                 })
+            );
+
+            // Admitted in-window signed #23 PARAM_SET on a separate stream (link_id = 4) over the
+            // running live signed UDP socket must deliver BOTH signed replies (#22 unchanged value
+            // first, then #253 "PARAM: read-only" warning) in order to gcs (zero frames to rogue).
+            let live_set_ts = current_signing_timestamp();
+            let live_signed_set = encode_signed_frame(
+                &req_set(7, *b"ROVER_MAX_SPD\0\0\0", 9.0, MAV_PARAM_TYPE_REAL32),
+                &key,
+                4,
+                live_set_ts,
+            )
+            .unwrap();
+            gcs.send_to(&live_signed_set, edge_addr).await.unwrap();
+            let mut ordered_replies = Vec::with_capacity(2);
+            let dl_set = Instant::now() + Duration::from_secs(1);
+            while ordered_replies.len() < 2 && Instant::now() < dl_set {
+                let rem = dl_set.saturating_duration_since(Instant::now());
+                let (ns, _) = tokio::time::timeout(rem, gcs.recv_from(&mut rx_buf))
+                    .await
+                    .expect("live NetworkSigned #23 must return both signed #22 and #253")
+                    .unwrap();
+                let dec = decode_received(&rx_buf[..ns]).expect("valid signed reply");
+                let sp = dec.signed().expect("live #23 reply must be signed");
+                assert_eq!(sp.trailer().link_id(), 9);
+                assert!(signature_verifies(&key, sp));
+                ordered_replies.push(dec.frame().message.clone());
+            }
+            assert_eq!(ordered_replies.len(), 2);
+            assert_eq!(
+                ordered_replies[0],
+                MavlinkMessage::ParamValue(ParamValueMsg {
+                    param_value: 2.25,
+                    param_count: 35,
+                    param_index: 25,
+                    param_id: *b"ROVER_MAX_SPD\0\0\0",
+                    param_type: MAV_PARAM_TYPE_REAL32,
+                })
+            );
+            assert!(matches!(
+                &ordered_replies[1],
+                MavlinkMessage::StatusText(st)
+                    if st.severity == MAV_SEVERITY_WARNING && st.text == "PARAM: read-only"
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), rogue.recv_from(&mut rx_buf))
+                    .await
+                    .is_err(),
+                "live signed #23 replies must route strictly to gcs, never rogue"
             );
 
             let _ = stop_tx.send(true);
@@ -4604,5 +4672,207 @@ mod tests {
             let _ = stop_tx.send(true);
             let _ = edge_task.await;
         }
+    }
+
+    // spec: mavlink-edge / Runtime read-only 0xB1 MAVLink PARAM_* list/read service and permanent safety fence
+    #[test]
+    fn current_boot_param_snapshot_withholds_on_stale_before_expire_if_stale_and_recovers() {
+        use crate::mavlink::{
+            MAV_PARAM_TYPE_UINT16, MAV_SEVERITY_WARNING, ParamRequestListMsg, ParamRequestReadMsg,
+            ParamSetMsg, ParamValueMsg,
+        };
+        use crate::trunk::CompanionTrunkCore;
+        use bbwire::{
+            HelloFrame, ImuTelemetry, MAX_WIRE_FRAME_LEN, McuFrame, ParamSnapshotValues,
+            encode_mcu_frame,
+        };
+
+        let cfg = TrunkConfig::default();
+        let stale_timeout_us = cfg.stale_timeout_us;
+        let mut core =
+            CompanionTrunkCore::new(cfg.stale_timeout_us, cfg.max_rtt_us, cfg.max_slew_us);
+        let mut wire_buf = [0u8; MAX_WIRE_FRAME_LEN];
+        let nonce = 0xDEAD_1001;
+        let snap = ParamSnapshot {
+            session_nonce: nonce,
+            param_status: ParamLoadStatus::Loaded,
+            generation: 1,
+            values: Some(ParamSnapshotValues {
+                gyro_bias_rad_s: [0.0; 3],
+                accel_bias_m_s2: [0.0; 3],
+                accel_scale: [1.0; 3],
+                imu_rotation: 0,
+                vehicle_domain: 1,
+                actuator_pwm_hz: 400,
+                rc_receiver_mode: 0,
+                rc_policy: 0,
+                trunk_baud: 0,
+                gains: [
+                    0.5, 0.3, 0.4, 0.5, 1.5, 0.2, 0.3, 4.0, 0.15, 0.25, 2.0, 1.5, 0.6, 0.5, 1.2,
+                    1.5, 1.0, 0.7, 0.5, 0.4,
+                ],
+            }),
+        };
+        let telem = McuTelemetry {
+            uptime_us: 100_000,
+            domain: Some(VehicleDomain::Rover),
+            param_status: ParamLoadStatus::Loaded,
+            active_authority: ControlAuthority::McuFailsafe,
+            armed: false,
+            arm_blockers: 0,
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            imu: ImuTelemetry::Unavailable,
+            imu_fault_count: 0,
+            loop_dt_us: 1_000,
+            max_loop_dt_us: 1_000,
+            failsafe_count: 0,
+            crc_error_count: 0,
+            schema_mismatch_count: 0,
+        };
+        let last_rx = 100_000u64;
+        for frame in [
+            McuFrame::Hello(HelloFrame::current(nonce)),
+            McuFrame::Telemetry(telem),
+            McuFrame::ParamSnapshot(snap),
+        ] {
+            let wire = encode_mcu_frame(&frame, &mut wire_buf).unwrap();
+            let _ = core.ingest_rx_bytes(last_rx, wire);
+        }
+
+        let req_list = MavlinkFrame {
+            sequence: 1,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestList(ParamRequestListMsg {
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+            }),
+        };
+        let req_read = MavlinkFrame {
+            sequence: 2,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamRequestRead(ParamRequestReadMsg {
+                param_index: -1,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: *b"SYS_ACT_PWM_HZ\0\0",
+            }),
+        };
+        let req_set = MavlinkFrame {
+            sequence: 3,
+            system_id: 255,
+            component_id: 190,
+            message: MavlinkMessage::ParamSet(ParamSetMsg {
+                param_value: 50.0,
+                target_system: 1,
+                target_component: MAV_COMP_ID_AUTOPILOT1,
+                param_id: *b"SYS_ACT_PWM_HZ\0\0",
+                param_type: MAV_PARAM_TYPE_UINT16,
+            }),
+        };
+
+        let mut adapter = MavlinkEdgeAdapter::new(
+            1,
+            MAV_COMP_ID_AUTOPILOT1,
+            VehicleDomain::Rover,
+            LinkTier::DirectBench,
+            EdgeIngress::LoopbackTrusted,
+        )
+        .unwrap();
+
+        // 1. Fresh Syncing at exact stale deadline (last_rx + stale_timeout_us) remains eligible.
+        let obs_fresh = core.observe_state(last_rx + stale_timeout_us);
+        assert_eq!(obs_fresh.health.state, LinkHealthState::Syncing);
+        assert!(obs_fresh.health.peer_build_id.is_some());
+        assert_eq!(current_boot_param_snapshot(&obs_fresh), Some(snap));
+        adapter.set_param_snapshot(current_boot_param_snapshot(&obs_fresh));
+        assert_eq!(
+            adapter
+                .handle_inbound_frame(last_rx + stale_timeout_us, &req_list)
+                .outbound_frames
+                .len(),
+            35
+        );
+
+        // 2. Just beyond stale deadline (last_rx + stale_timeout_us + 1) BEFORE expire_if_stale
+        //    runs: trunk reports Stale while peer_build_id is STILL Some(...). All three requests
+        //    must emit zero #22 frames and #23 must emit only "PARAM: read-only".
+        let stale_us = last_rx + stale_timeout_us + 1;
+        let obs_stale = core.observe_state(stale_us);
+        assert_eq!(obs_stale.health.state, LinkHealthState::Stale);
+        assert!(
+            obs_stale.health.peer_build_id.is_some(),
+            "peer_build_id survives until expire_if_stale runs"
+        );
+        assert!(obs_stale.param_snapshot.is_some());
+        assert_eq!(current_boot_param_snapshot(&obs_stale), None);
+
+        adapter.set_param_snapshot(current_boot_param_snapshot(&obs_stale));
+        assert!(
+            adapter
+                .handle_inbound_frame(stale_us, &req_list)
+                .outbound_frames
+                .is_empty()
+        );
+        assert!(
+            adapter
+                .handle_inbound_frame(stale_us, &req_read)
+                .outbound_frames
+                .is_empty()
+        );
+        let stale_set = adapter.handle_inbound_frame(stale_us, &req_set);
+        assert_eq!(stale_set.outbound_frames.len(), 1);
+        assert!(matches!(
+            &stale_set.outbound_frames[0].message,
+            MavlinkMessage::StatusText(st)
+                if st.severity == MAV_SEVERITY_WARNING && st.text == "PARAM: read-only"
+        ));
+
+        // 3. Recovery after fresh same-boot Hello + Telemetry restores Syncing and normal replies.
+        let rec_us = stale_us + 10_000;
+        let _ = core.expire_if_stale(stale_us + 1_000);
+        let obs_expired = core.observe_state(stale_us + 2_000);
+        assert_eq!(obs_expired.health.state, LinkHealthState::Stale);
+        assert_eq!(obs_expired.health.peer_build_id, None);
+        assert_eq!(current_boot_param_snapshot(&obs_expired), None);
+
+        let wire_h =
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce)), &mut wire_buf).unwrap();
+        let _ = core.ingest_rx_bytes(rec_us, wire_h);
+        let obs_rec = core.observe_state(rec_us);
+        assert_eq!(obs_rec.health.state, LinkHealthState::Syncing);
+        assert_eq!(current_boot_param_snapshot(&obs_rec), Some(snap));
+
+        adapter.set_param_snapshot(current_boot_param_snapshot(&obs_rec));
+        assert_eq!(
+            adapter
+                .handle_inbound_frame(rec_us, &req_list)
+                .outbound_frames
+                .len(),
+            35
+        );
+        let rec_read = adapter.handle_inbound_frame(rec_us, &req_read);
+        assert_eq!(
+            rec_read.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(ParamValueMsg {
+                param_value: 400.0,
+                param_count: 35,
+                param_index: 11,
+                param_id: *b"SYS_ACT_PWM_HZ\0\0",
+                param_type: MAV_PARAM_TYPE_UINT16,
+            })
+        );
+        let rec_set = adapter.handle_inbound_frame(rec_us, &req_set);
+        assert_eq!(rec_set.outbound_frames.len(), 2);
+        assert!(matches!(
+            rec_set.outbound_frames[0].message,
+            MavlinkMessage::ParamValue(pv) if pv.param_value == 400.0
+        ));
+        assert!(matches!(
+            &rec_set.outbound_frames[1].message,
+            MavlinkMessage::StatusText(st)
+                if st.severity == MAV_SEVERITY_WARNING && st.text == "PARAM: read-only"
+        ));
     }
 }

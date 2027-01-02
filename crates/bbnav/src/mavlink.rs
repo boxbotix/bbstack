@@ -13549,6 +13549,40 @@ mod tests {
             InboundOutcome::none()
         );
 
+        // Distinguish all three binary {0, 1} fields (imu_rotation=9, rc_policy=13, trunk_baud=14)
+        // one-hot against literal triples so swapping any pair of extractors fails immediately.
+        for (imu_rot, rc_pol, baud, expected_triple) in [
+            (1u8, 0u8, 0u8, [1.0f32, 0.0, 0.0]),
+            (0, 1, 0, [0.0, 1.0, 0.0]),
+            (0, 0, 1, [0.0, 0.0, 1.0]),
+        ] {
+            let mut v = vals1;
+            v.imu_rotation = imu_rot;
+            v.rc_policy = rc_pol;
+            v.trunk_baud = baud;
+            lb.set_param_snapshot(Some(ParamSnapshot {
+                session_nonce: 0x1001,
+                param_status: ParamLoadStatus::Loaded,
+                generation: 1,
+                values: Some(v),
+            }));
+            let out = lb.handle_inbound_frame(13_000, &req_list(9, 1, MAV_COMP_ID_AUTOPILOT1));
+            assert_eq!(out.outbound_frames.len(), 35);
+            let got_triple = [9usize, 13, 14].map(|idx| match out.outbound_frames[idx].message {
+                MavlinkMessage::ParamValue(pv) => {
+                    assert_eq!(pv.param_index, idx as u16);
+                    assert_eq!(pv.param_type, MAV_PARAM_TYPE_UINT8);
+                    pv.param_value
+                }
+                ref other => panic!("expected #22 at idx {idx}, got {other:?}"),
+            });
+            assert_eq!(
+                got_triple, expected_triple,
+                "binary fields (imu_rotation, rc_policy, trunk_baud) mismatch"
+            );
+        }
+        lb.set_param_snapshot(Some(snap1));
+
         // 4. #20 PARAM_REQUEST_READ by param_id (all 35 including 16 B names and NUL + trailing
         //    junk) and by param_index (0..=34 ignoring param_id), plus invalid/unknown/off-target.
         for idx in 0..35 {

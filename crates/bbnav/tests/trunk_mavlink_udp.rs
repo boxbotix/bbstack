@@ -2433,6 +2433,55 @@ async fn direct_bench_param_service_withholds_pre_loaded_pre_snapshot_and_across
     assert_eq!(boot1_params.len(), 35);
     assert_eq!(boot1_params[&11].param_value, 400.0);
 
+    // 3b. Stale blackout (> 200 ms without MCU frames) on live DirectBench UDP:
+    //     #21 and #20 withhold #22 immediately, #23 emits only PARAM: read-only, and resuming
+    //     same-boot Hello recovers normal #20 replies.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(handle.observe_state().health.state, LinkHealthState::Stale);
+    gcs.send_to(&req_list, edge.local_addr()).await.unwrap();
+    gcs.send_to(&req_pwm, edge.local_addr()).await.unwrap();
+    assert!(
+        recv_matching(&gcs, Duration::from_millis(80), |f| match f.message {
+            MavlinkMessage::ParamValue(pv) => Some(pv),
+            _ => None,
+        })
+        .await
+        .is_none(),
+        "stale DirectBench must withhold #22 for #21/#20"
+    );
+    gcs.send_to(&req_set, edge.local_addr()).await.unwrap();
+    let stale_warn = recv_matching(&gcs, Duration::from_secs(1), |f| match &f.message {
+        MavlinkMessage::StatusText(st) => Some(st.clone()),
+        MavlinkMessage::ParamValue(pv) => panic!("stale DirectBench #23 must not emit #22: {pv:?}"),
+        _ => None,
+    })
+    .await
+    .expect("stale DirectBench #23 must emit PARAM: read-only");
+    assert_eq!(stale_warn.severity, MAV_SEVERITY_WARNING);
+    assert_eq!(stale_warn.text, "PARAM: read-only");
+
+    mcu_io
+        .write_all(
+            encode_mcu_frame(&McuFrame::Hello(HelloFrame::current(nonce1)), &mut wire_buf).unwrap(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while handle.observe_state().health.state == LinkHealthState::Stale {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gcs.send_to(&req_pwm, edge.local_addr()).await.unwrap();
+    let rec_pwm = recv_matching(&gcs, Duration::from_secs(1), |f| match f.message {
+        MavlinkMessage::ParamValue(pv) => Some(pv),
+        _ => None,
+    })
+    .await
+    .expect("recovered DirectBench #20 must resume returning Boot 1 400 Hz");
+    assert_eq!(rec_pwm.param_value, 400.0);
+
     // 4. MCU reboot (Boot 2 Hello nonce2 + Loaded Telemetry WITHOUT Boot 2 ParamSnapshot yet):
     //    Boot 1 snapshot is cleared atomically and #21/#20 withhold #22 until Boot 2 snapshot arrives.
     let nonce2 = 0x2222_BBBB;

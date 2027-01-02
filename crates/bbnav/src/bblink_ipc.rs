@@ -1237,10 +1237,7 @@ impl BblinkTeleopArbiter {
             companion_trunk_healthy: obs.health.state == LinkHealthState::Healthy,
             last_rtt_us: obs.health.last_rtt_us,
             mcu_build_id: obs.health.peer_build_id,
-            param_snapshot: obs
-                .health
-                .peer_build_id
-                .and(obs.param_snapshot.map(|(s, _)| s)),
+            param_snapshot: crate::mavlink_udp::current_boot_param_snapshot(&obs),
             local_position: None,
             global_position: None,
         };
@@ -2068,6 +2065,42 @@ mod tests {
                 param_id: *b"SYS_ACT_PWM_HZ\0\0",
                 param_type: MAV_PARAM_TYPE_UINT16,
             })
+        );
+
+        // 3. Stale blackout (> 200 ms without MCU frames): bblink_ipc feeds param_snapshot = None
+        //    via current_boot_param_snapshot -> adapter withholds #22, then recovers on fresh Hello.
+        tokio::time::sleep(Duration::from_millis(230)).await;
+        let _ = arbiter.step_tick(260_000);
+        assert!(
+            arbiter
+                .mavlink
+                .handle_inbound_frame(261_000, &req_list)
+                .outbound_frames
+                .is_empty(),
+            "stale trunk must cause bblink_ipc to withhold #22"
+        );
+        mcu_io.write_all(&h_bytes).await.unwrap();
+        let mut telem2 = telem;
+        telem2.uptime_us = 360_000;
+        let t2_bytes = encode_mcu_frame(&McuFrame::Telemetry(telem2), &mut wire_buf)
+            .unwrap()
+            .to_vec();
+        mcu_io.write_all(&t2_bytes).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            health.wait_for(|h| h.state != LinkHealthState::Stale && h.peer_build_id.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = arbiter.step_tick(280_000);
+        assert_eq!(
+            arbiter
+                .mavlink
+                .handle_inbound_frame(281_000, &req_list)
+                .outbound_frames
+                .len(),
+            35
         );
 
         let _ = handle.shutdown().await;
