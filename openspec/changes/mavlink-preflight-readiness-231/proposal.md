@@ -4,6 +4,7 @@ Track: `design` (adds a `mavlink-edge` Requirement, adds one § 5.2 pre-snapshot
 Addresses: #231
 Author: `gemini` (`gemini-4-neon`, `high`)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:40f212bf6d61
 
 ## Decisions you are making by approving
 
